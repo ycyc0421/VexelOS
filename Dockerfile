@@ -1,0 +1,51 @@
+# VexelOS Reproducible Build & Verification Environment
+# Base image: Ubuntu 24.04 LTS
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG RUST_TOOLCHAIN=nightly-2026-12-08
+ARG LIMINE_BRANCH=v9.x-binary
+
+# Install build tools, ISO creation tools, QEMU (x86_64), OVMF (UEFI), and Python/PIL
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        dosfstools \
+        git \
+        make \
+        mtools \
+        nasm \
+        ovmf \
+        python3 \
+        python3-pil \
+        qemu-system-x86 \
+        xorriso \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install pinned Rust nightly toolchain with no_std components and x86_64-unknown-none target
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:/opt/limine:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+        --default-toolchain "${RUST_TOOLCHAIN}" \
+        --profile minimal \
+        --component rust-src,llvm-tools-preview \
+        --target x86_64-unknown-none \
+    && chmod -R a+rX /opt/rustup /opt/cargo \
+    && mkdir -p /cargo-cache \
+    && chmod 1777 /cargo-cache
+
+# Pre-fetch and build fixed Limine binary branch for completely offline ISO packaging
+RUN git clone --branch "${LIMINE_BRANCH}" --depth 1 \
+        https://github.com/limine-bootloader/limine.git /opt/limine \
+    && make -C /opt/limine \
+    && chmod -R a+rX /opt/limine
+
+# Runtime defaults for non-root UID:GID invocation (avoids root-owned artifacts on host)
+ENV CARGO_HOME=/cargo-cache \
+    HOME=/tmp \
+    LIMINE_DIR=/opt/limine
+
+WORKDIR /workspace

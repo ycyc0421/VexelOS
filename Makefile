@@ -1,0 +1,86 @@
+# VexelOS Build, Run & Verification Makefile
+
+DOCKER_IMAGE ?= vexelos-builder:latest
+CARGO_CACHE_VOL ?= vexelos-cargo-cache
+UID_GID := $(shell id -u):$(shell id -g)
+
+DOCKER_RUN = docker run --rm \
+	-u $(UID_GID) \
+	-v "$(CURDIR):/workspace" \
+	-v "$(CARGO_CACHE_VOL):/cargo-cache" \
+	-w /workspace \
+	$(DOCKER_IMAGE)
+
+QEMU_HOST := $(shell command -v qemu-system-x86_64 2>/dev/null)
+KVM_FLAG := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-enable-kvm")
+OVMF_HOST := $(firstword $(wildcard \
+	/usr/share/OVMF/OVMF_CODE_4M.fd \
+	/usr/share/OVMF/OVMF_CODE.fd \
+	/usr/share/edk2/x64/OVMF_CODE.4m.fd \
+	/usr/share/edk2/ovmf/OVMF_CODE.fd \
+	/usr/share/ovmf/OVMF.fd))
+OVMF_DOCKER := /usr/share/OVMF/OVMF_CODE_4M.fd
+
+DEFAULT_ISO := build/vexel-os.iso
+SMOKE_ISO := build/vexel-os-smoke.iso
+
+.PHONY: help docker-image iso iso-smoke verify-iso run-bios run-uefi test-smoke screenshot clean
+
+help:
+	@echo "VexelOS M0 Makefile targets:"
+	@echo "  make docker-image  Build reproducible Docker builder & QEMU/OVMF image"
+	@echo "  make iso           Build hybrid UEFI + BIOS ISO (build/vexel-os.iso)"
+	@echo "  make iso-smoke     Build headless smoke-test ISO (with qemu-test feature)"
+	@echo "  make verify-iso    Inspect El Torito BIOS + EFI boot entries via xorriso"
+	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
+	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
+	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests"
+	@echo "  make screenshot    Capture UEFI GOP boot preview to docs/assets/m0-boot-preview.png"
+	@echo "  make clean         Remove build/ and target/ artifacts"
+
+docker-image:
+	docker build -t $(DOCKER_IMAGE) .
+
+iso:
+	$(DOCKER_RUN) bash scripts/build-iso.sh --mode default
+
+iso-smoke:
+	$(DOCKER_RUN) bash scripts/build-iso.sh --mode smoke
+
+verify-iso: $(DEFAULT_ISO)
+	$(DOCKER_RUN) xorriso -indev $(DEFAULT_ISO) -report_el_torito plain
+
+run-bios: $(DEFAULT_ISO)
+ifneq ($(QEMU_HOST),)
+	$(QEMU_HOST) -M q35 -m 256M -vga std -cdrom $(DEFAULT_ISO) -boot d -serial stdio $(KVM_FLAG)
+else
+	@echo "==> Host qemu-system-x86_64 not found; falling back to Docker QEMU (headless serial)"
+	docker run --rm -it -u $(UID_GID) -v "$(CURDIR):/workspace" -w /workspace $(DOCKER_IMAGE) \
+		qemu-system-x86_64 -M q35 -m 256M -vga std -cdrom $(DEFAULT_ISO) -boot d -display none -serial stdio
+endif
+
+run-uefi: $(DEFAULT_ISO)
+ifneq ($(and $(QEMU_HOST),$(OVMF_HOST)),)
+	$(QEMU_HOST) -M q35 -m 256M -vga std \
+		-drive if=pflash,unit=0,format=raw,file=$(OVMF_HOST),readonly=on \
+		-cdrom $(DEFAULT_ISO) -serial stdio $(KVM_FLAG)
+else
+	@echo "==> Host QEMU or OVMF not found; falling back to Docker QEMU (headless serial)"
+	docker run --rm -it -u $(UID_GID) -v "$(CURDIR):/workspace" -w /workspace $(DOCKER_IMAGE) \
+		qemu-system-x86_64 -M q35 -m 256M -vga std \
+		-drive if=pflash,unit=0,format=raw,file=$(OVMF_DOCKER),readonly=on \
+		-cdrom $(DEFAULT_ISO) -display none -serial stdio
+endif
+
+test-smoke: iso-smoke
+ifneq ($(and $(QEMU_HOST),$(OVMF_HOST)),)
+	bash scripts/smoke-test.sh $(SMOKE_ISO)
+else
+	$(DOCKER_RUN) bash scripts/smoke-test.sh $(SMOKE_ISO)
+endif
+
+screenshot: $(DEFAULT_ISO)
+	$(DOCKER_RUN) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets/m0-boot-preview.png
+
+clean:
+	rm -rf build target
