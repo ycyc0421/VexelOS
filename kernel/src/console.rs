@@ -328,7 +328,7 @@ impl GfxConsole {
         let text_y = 8;
         let mut x = 12;
 
-        self.draw_str_at(x, text_y, "VexelOS v0.4.0-m3a", STATUS_ACCENT, STATUS_BG);
+        self.draw_str_at(x, text_y, "VexelOS v0.5.0-m3b", STATUS_ACCENT, STATUS_BG);
         x += 19 * CELL_W;
 
         let mut buf = StackLine::new();

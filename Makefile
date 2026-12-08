@@ -35,12 +35,13 @@ DEFAULT_ISO_DEPS := \
 	LICENSE \
 	docs/LICENSE-DOCS.md \
 	docs/THIRD_PARTY.md \
-	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker.ld kernel/src/*.rs kernel/src/*/*.rs)
+	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker.ld kernel/src/*.rs kernel/src/*/*.rs) \
+	$(wildcard user/Cargo.toml user/build.rs user/linker.ld user/src/*.rs user/src/bin/*.rs)
 
 .PHONY: help docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke screenshot clean
 
 help:
-	@echo "VexelOS M3a Makefile targets:"
+	@echo "VexelOS M3b Makefile targets:"
 	@echo "  make docker-image  Build reproducible Docker builder & QEMU/OVMF image"
 	@echo "  make build         Alias for 'make iso' (build production hybrid ISO)"
 	@echo "  make iso           Build hybrid UEFI + BIOS ISO (build/vexel-os.iso)"
@@ -50,7 +51,7 @@ help:
 	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
 	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
 	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests + e2fsck/btrfs checks"
-	@echo "  make screenshot    Capture UEFI GOP console preview to docs/assets/m3a-fs-preview.png"
+	@echo "  make screenshot    Capture UEFI GOP console preview to docs/assets/m3b-ring3-preview.png"
 	@echo "  make clean         Remove build/ and target/ artifacts"
 
 docker-image:
@@ -98,7 +99,7 @@ test-smoke: iso-smoke
 	$(DOCKER_RUN) bash scripts/smoke-test.sh $(SMOKE_ISO)
 
 screenshot: $(DEFAULT_ISO)
-	$(DOCKER_RUN) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets/m3a-fs-preview.png
+	$(DOCKER_RUN) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets/m3b-ring3-preview.png
 
 clean:
 	rm -rf build target

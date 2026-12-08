@@ -23,6 +23,9 @@ pub enum VmaKind {
     Guard,
     Anonymous,
     HugePage,
+    UserCode,
+    UserData,
+    UserStack,
 }
 
 impl fmt::Display for VmaKind {
@@ -36,6 +39,9 @@ impl fmt::Display for VmaKind {
             Self::Guard => "guard",
             Self::Anonymous => "anonymous",
             Self::HugePage => "hugepage",
+            Self::UserCode => "user-text",
+            Self::UserData => "user-data",
+            Self::UserStack => "user-stack",
         };
         f.pad(s)
     }
@@ -207,10 +213,36 @@ impl VmaMap {
         self.areas.remove(&start)
     }
 
-    /// 导出当前全部 VMA 的有序快照（便于无锁打印或 HUD 渲染）。
-    #[cfg_attr(feature = "qemu-test", allow(dead_code))]
+    /// 导出当前全部 VMA 的有序快照（便于无锁打印、CoW 克隆或 HUD 渲染）。
     pub fn snapshot(&self) -> Vec<VmaArea> {
         self.areas.values().copied().collect()
+    }
+
+    /// 供 CoW `fork()` 批量为全部可写用户 VMA 附加 `VmaFlags::COW` 标志。
+    pub fn mark_writable_user_cow(&mut self) {
+        for area in self.areas.values_mut() {
+            if area.flags.contains(VmaFlags::USER | VmaFlags::WRITE) {
+                area.flags |= VmaFlags::COW;
+            }
+        }
+    }
+
+    /// 检查给定半开区间 `[start, end)` 是否与现有任意 VMA 重叠。
+    pub fn has_overlap(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        if let Some((_, prev)) = self.areas.range(..=start).next_back()
+            && prev.end > start
+        {
+            return true;
+        }
+        if let Some((_, next)) = self.areas.range(start..).next()
+            && next.start < end
+        {
+            return true;
+        }
+        false
     }
 
     /// 返回当前登记的 VMA 总数。

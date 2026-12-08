@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Capture a headless QEMU UEFI GOP Framebuffer screenshot of the default VexelOS M3a ISO.
+# Capture a headless QEMU UEFI GOP Framebuffer screenshot of the default VexelOS M3b ISO.
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
-OUT_PNG="${2:-docs/assets/m3a-fs-preview.png}"
+OUT_PNG="${2:-docs/assets/m3b-ring3-preview.png}"
 
 if [[ ! -f "${ISO_PATH}" ]]; then
     echo "ERROR: Default ISO not found: ${ISO_PATH}" >&2
@@ -63,10 +63,10 @@ qemu-system-x86_64 \
     -no-shutdown &
 QEMU_PID=$!
 
-# Wait for kernel to finish rendering the M3a console & prompt
+# Wait for kernel to finish rendering the M3b console & prompt
 READY=0
 for _ in $(seq 1 90); do
-    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M3a ready" "${SERIAL_LOG}"; then
+    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M3b ready" "${SERIAL_LOG}"; then
         READY=1
         break
     fi
@@ -74,7 +74,7 @@ for _ in $(seq 1 90); do
 done
 
 if [[ "${READY}" -ne 1 ]]; then
-    echo "ERROR: Timed out waiting for VexelOS M3a boot readiness" >&2
+    echo "ERROR: Timed out waiting for VexelOS M3b boot readiness" >&2
     cat "${SERIAL_LOG}" 2>/dev/null || true
     exit 1
 fi
@@ -114,20 +114,18 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.recv(4096)
     except Exception:
         pass
-    # Showcase /proc, ext4, JBD2, Btrfs CRC32C/B-Tree inspect, and Page Cache LRU vs Clock on GOP console
+    # Showcase Ring 3 hello, CoW fork, Capsicum CAP_DERIVE/CAP_REVOKE, Fault Containment & Security Audit on GOP console
     send_text(s, "clear\n")
     time.sleep(0.4)
-    send_text(s, "cache bench\n")
+    send_text(s, "exec /bin/hello.elf\n")
     time.sleep(0.8)
-    send_text(s, "cat /proc/mounts\n")
-    time.sleep(0.6)
-    send_text(s, "ls /mnt/ext4\n")
-    time.sleep(0.6)
-    send_text(s, "ext4-journal-demo\n")
+    send_text(s, "demo cow\n")
     time.sleep(0.8)
-    send_text(s, "btrfs inspect /docs/large-extent.txt\n")
+    send_text(s, "demo cap\n")
     time.sleep(0.8)
-    send_text(s, "cat /proc/cacheinfo\n")
+    send_text(s, "demo fault\n")
+    time.sleep(0.8)
+    send_text(s, "audit\n")
     time.sleep(0.8)
     s.sendall(f"screendump {raw_ppm}\n".encode("ascii"))
     time.sleep(0.8)

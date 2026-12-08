@@ -123,12 +123,18 @@ impl Drop for PfDepthGuard {
     }
 }
 
-/// 公共汇编陷阱入口：保存全部 15 个通用寄存器，按 System V AMD64 ABI 传入 `&mut TrapFrame`
-/// 调用 [`trap_dispatch`]，返回后恢复上下文并执行 `iretq`。
+/// 公共汇编陷阱入口：若源自 Ring 3 (`(cs & 3) == 3`) 则对称执行 `swapgs`，
+/// 保存全部 15 个通用寄存器，按 System V AMD64 ABI 传入 `&mut TrapFrame` 调用 [`trap_dispatch`]，
+/// 返回前再次校验返回目标特权级对称执行 `swapgs` 并执行 `iretq`。
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 extern "C" fn trap_common_stub() {
     naked_asm!(
+        // 栈布局：[rsp+0]=vector, [rsp+8]=error_code, [rsp+16]=rip, [rsp+24]=cs
+        "test qword ptr [rsp + 24], 3",
+        "jz 2f",
+        "swapgs",
+        "2:",
         "push rax",
         "push rbx",
         "push rcx",
@@ -163,6 +169,12 @@ extern "C" fn trap_common_stub() {
         "pop rbx",
         "pop rax",
         "add rsp, 16",
+        // 栈布局：[rsp+0]=rip, [rsp+8]=cs
+        "cli",
+        "test qword ptr [rsp + 8], 3",
+        "jz 3f",
+        "swapgs",
+        "3:",
         "iretq",
         dispatch = sym trap_dispatch,
     );
@@ -326,6 +338,12 @@ pub fn demand_fault_count() -> u64 {
     DEMAND_FAULT_COUNT.load(Ordering::Acquire)
 }
 
+/// 供 `uaccess` 按需调页路径递增全局按需缺页计数。
+#[inline]
+pub fn inc_demand_fault_count() {
+    DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
 /// 异常向量名称辅助映射。
 fn exception_name(vec: u64) -> &'static str {
     match vec {
@@ -381,6 +399,25 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         }
         // 0..31 其余 CPU 异常
         0..=31 => {
+            if (frame.cs & 3) == 3 {
+                let pid = crate::sched::current_tid_lockfree();
+                let name = exception_name(frame.vector);
+                serial_println!(
+                    "[USER] Trapped Ring 3 CPU exception [{}] (pid={}, vec={}, err={:#x}, rip={:#018x}); terminating task (-11)",
+                    name,
+                    pid,
+                    frame.vector,
+                    frame.error_code,
+                    frame.rip
+                );
+                crate::user::cap::try_record_user_fault(
+                    pid,
+                    0,
+                    frame.rip,
+                    name,
+                );
+                crate::user::terminate_current_user_task(-11);
+            }
             serial_println!(
                 "[IDT] FATAL CPU EXCEPTION [{}] (vec={}): err={:#x} rip={:#018x} cs={:#x} rsp={:#018x} ss={:#x} rflags={:#018x}",
                 exception_name(frame.vector),
@@ -428,11 +465,15 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     }
 }
 
-/// `#PF` (Vector 14) 缺页异常处理程序：优先执行按需调页，失败则打印详尽诊断转储。
+/// `#PF` (Vector 14) 缺页异常处理程序：
+/// - Ring 3 缺页优先处理 CoW 写时复制与用户态按需调页；非法用户访问绝不停机内核，
+///   而是记录审计事件并仅终止违规用户进程（退出码 `-11` `SIGSEGV`）；
+/// - Ring 0 缺页保留既有 M1 内核匿名按需调页与详尽诊断转储。
 fn handle_page_fault(frame: &TrapFrame) {
-    let (depth, _pf_guard) = PfDepthGuard::enter();
+    let (depth, pf_guard) = PfDepthGuard::enter();
     let cr2 = cpu::read_cr2();
     let err = frame.error_code;
+    let from_user = (frame.cs & 3) == 3;
 
     // 检测到嵌套/重入 #PF：绝不再尝试获取 VMA/VMM/Buddy 锁，避免递归与死锁
     if depth > 1 {
@@ -449,7 +490,35 @@ fn handle_page_fault(frame: &TrapFrame) {
         fatal_exception_halt();
     }
 
-    // 尝试查询 VMA 并自动补页（严格校验权限且全程仅使用非阻塞 try_lock）
+    if from_user {
+        use crate::mm::address_space::UserPfOutcome;
+        match crate::sched::try_handle_current_user_pf(cr2, err) {
+            Ok(UserPfOutcome::DemandPaged) => {
+                DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            Ok(UserPfOutcome::CowResolved) => {
+                return;
+            }
+            Ok(UserPfOutcome::Denied(reason)) | Err(reason) => {
+                let pid = crate::sched::current_tid_lockfree();
+                serial_println!(
+                    "[USER #PF] Trapped illegal Ring 3 fault (pid={}, cr2={:#018x}, err={:#x}, rip={:#018x}, reason={}); terminating with -11 (SIGSEGV)",
+                    pid,
+                    cr2,
+                    err,
+                    frame.rip,
+                    reason
+                );
+                crate::user::cap::try_record_user_fault(pid, cr2, frame.rip, reason);
+                // 必须在永不返回的 `terminate_current_user_task` 之前显式释放 PF 递归守卫！
+                drop(pf_guard);
+                crate::user::terminate_current_user_task(-11);
+            }
+        }
+    }
+
+    // Ring 0 内核态：尝试查询内核 VMA 并自动补页（严格校验权限且全程仅使用非阻塞 try_lock）
     match mm::try_handle_demand_page_fault(cr2, err) {
         Ok(true) => {
             DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);

@@ -51,6 +51,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+echo "==> [build-iso] Compiling Ring 3 no_std ELF64 userland binaries (target/user)..."
+CARGO_PROFILE_RELEASE_LTO="false" \
+    RUSTFLAGS="-C relocation-model=static -C code-model=small -C link-arg=-z -C link-arg=max-page-size=0x1000" \
+    CARGO_TARGET_DIR="target/user" \
+    cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
+
+USER_BIN_DIR="target/user/x86_64-unknown-none/release"
+for bin in hello cow_demo cap_demo fault_demo; do
+    if [[ ! -f "${USER_BIN_DIR}/${bin}" ]]; then
+        echo "ERROR: Expected Ring 3 user ELF not found at ${USER_BIN_DIR}/${bin}" >&2
+        exit 1
+    fi
+done
+
 echo "==> [build-iso] Compiling VexelOS kernel (mode=${MODE}, target_dir=${CARGO_TARGET_DIR})..."
 cargo "${CARGO_ARGS[@]}"
 
@@ -62,10 +76,10 @@ fi
 
 echo "==> [build-iso] Staging hybrid ISO filesystem (${STAGE_DIR})..."
 rm -rf "${STAGE_DIR}"
-echo "==> [build-iso] Generating M3a InitRD, ext4 (JBD2) & Btrfs disk images..."
+echo "==> [build-iso] Generating M3b InitRD (with /bin/*.elf), ext4 (JBD2) & Btrfs disk images..."
 IMG_DIR="${STAGE_DIR}/boot"
 mkdir -p build "${STAGE_DIR}/boot/limine" "${STAGE_DIR}/EFI/BOOT" "${STAGE_DIR}/notices"
-bash scripts/gen-disk-images.sh "${IMG_DIR}"
+USER_BIN_DIR="${USER_BIN_DIR}" bash scripts/gen-disk-images.sh "${IMG_DIR}"
 
 cp "${KERNEL_ELF}" "${STAGE_DIR}/boot/vexel-os"
 cp "${LIMINE_CONF}" "${STAGE_DIR}/boot/limine/limine.conf"

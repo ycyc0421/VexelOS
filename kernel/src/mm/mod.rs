@@ -8,6 +8,7 @@
 //! 5. 在 [`vma`] 区间表中注册内核镜像各段、GOP 帧缓冲与 `IST1` 保护栈/Guard VMA。
 
 pub mod addr;
+pub mod address_space;
 pub mod buddy;
 pub mod slub;
 pub mod vma;
@@ -51,6 +52,9 @@ pub fn init(info: &BootInfo<'_>, fb_range: Option<(u64, u64)>) -> MmInitSummary 
     // 在 VMM 上为 #DF (IST1) 挑选经核验完全未映射的高半核槽位并建立 20 KiB Guard+Stack
     let (ist1_guard_va, ist1_stack_top) = vmm::setup_ist1_guard_stack()
         .expect("Failed to allocate and map IST1 guard-protected stack");
+
+    // 锁定并记录已包含 PML4[480] 的主内核 PML4 物理基址，供 M3b 所有用户地址空间克隆高半核
+    vmm::init_kernel_pml4();
 
     // 严格登记 IST1 Guard Page 与 Stack VMA，绝不忽略错误
     register_ist1_vmas(ist1_guard_va);

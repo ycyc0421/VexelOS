@@ -9,13 +9,14 @@
 //!   供 [`crate::sched::switch::switch_context`] 裸汇编直接读写。
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::addr::{
-    PAGE_SIZE_4K, TASK_STACK_MAX_SLOTS, TASK_STACK_PAGES, TASK_STACK_REGION_BASE,
+    PAGE_SIZE_4K, PhysAddr, TASK_STACK_MAX_SLOTS, TASK_STACK_PAGES, TASK_STACK_REGION_BASE,
     TASK_STACK_SLOT_STRIDE, TASK_STACK_TOTAL_PAGES, VirtAddr,
 };
 use crate::mm::buddy;
@@ -379,6 +380,10 @@ pub struct Task {
     pub waiting_on: Option<u64>,
     /// 动态 `set_pip_enabled` 重建期间记录旧有效优先级的零分配暂存槽。
     pub(crate) pi_saved_prio: u8,
+    // M3b 每进程地址空间与 Ring 3 进程状态（内核线程固定使用内核 PML4、pcid=0、user_proc=None）
+    pub pml4_phys: PhysAddr,
+    pub pcid: u16,
+    pub user_proc: Option<Arc<crate::user::UserProcess>>,
     // 硬件上下文、受保护栈与一次性入口闭包
     pub ctx: CpuContext,
     pub stack: Option<GuardedStack>,
@@ -448,6 +453,9 @@ impl Task {
             owned_mutexes: Vec::new(),
             waiting_on: None,
             pi_saved_prio: cfg.base_prio,
+            pml4_phys: vmm::kernel_pml4_phys(),
+            pcid: 0,
+            user_proc: None,
             ctx,
             stack: Some(stack),
             entry: Some(entry),
@@ -485,6 +493,10 @@ pub struct TaskSnapshot {
     pub switches: u64,
     pub guard_va: u64,
     pub stack_top_va: u64,
+    #[allow(dead_code)]
+    pub pcid: u16,
+    #[allow(dead_code)]
+    pub is_user: bool,
 }
 
 impl TaskSnapshot {
@@ -504,6 +516,8 @@ impl TaskSnapshot {
             switches: t.switches,
             guard_va: t.stack.as_ref().map_or(0, |s| s.guard_va().as_u64()),
             stack_top_va: t.stack.as_ref().map_or(0, |s| s.stack_top_va().as_u64()),
+            pcid: t.pcid,
+            is_user: t.user_proc.is_some(),
         }
     }
 

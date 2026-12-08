@@ -902,6 +902,103 @@ pub fn dec_page_refcount(phys: PhysAddr) -> u32 {
     m.refcount
 }
 
+/// 原子递减单页引用计数；若引用计数归零则在同一把 Buddy 锁内立即回收至 Buddy（用于 CoW 与地址空间销毁）。
+#[inline]
+pub fn dec_page_refcount_and_free(phys: PhysAddr) -> u32 {
+    assert!(
+        phys.is_aligned(PAGE_SIZE_4K),
+        "dec_page_refcount_and_free: unaligned physical address"
+    );
+    let mut guard = BUDDY.lock();
+    assert!(guard.initialized, "Buddy allocator not initialized");
+    let pfn = phys.pfn();
+    assert!(
+        pfn < guard.total_pfn_slots,
+        "dec_page_refcount_and_free: PFN {} out of managed range",
+        pfn
+    );
+    let m = guard.meta_mut(pfn);
+    assert!(
+        (m.flags & PG_USABLE) != 0,
+        "dec_page_refcount_and_free: unmanaged/reserved frame pfn={}",
+        pfn
+    );
+    assert_eq!(
+        m.state,
+        PageState::Allocated,
+        "dec_page_refcount_and_free: frame pfn={} is not PageState::Allocated",
+        pfn
+    );
+    assert_eq!(
+        m.order, 0,
+        "dec_page_refcount_and_free: frame pfn={} is not order 0",
+        pfn
+    );
+    assert!(
+        m.refcount >= 1,
+        "dec_page_refcount_and_free: refcount underflow on frame pfn={}",
+        pfn
+    );
+    m.refcount -= 1;
+    let remaining = m.refcount;
+    if remaining == 0 {
+        guard.free_order(phys, 0, false);
+    }
+    remaining
+}
+
+/// 非阻塞读取单页引用计数（供 `#PF` CoW 路径使用，锁争用返回 `Err(())`）。
+#[inline]
+pub fn try_page_refcount(phys: PhysAddr) -> Result<u32, ()> {
+    if !phys.is_aligned(PAGE_SIZE_4K) {
+        return Ok(0);
+    }
+    let Some(guard) = BUDDY.try_lock() else {
+        return Err(());
+    };
+    if !guard.initialized {
+        return Ok(0);
+    }
+    let pfn = phys.pfn();
+    if pfn >= guard.total_pfn_slots {
+        return Ok(0);
+    }
+    let m = guard.meta(pfn);
+    if (m.flags & PG_USABLE) != 0 && m.state == PageState::Allocated {
+        Ok(m.refcount)
+    } else {
+        Ok(0)
+    }
+}
+
+/// 非阻塞原子递减单页引用计数并在归零时回收（供 `#PF` CoW 路径使用，锁争用返回 `Err(())`）。
+#[inline]
+pub fn try_dec_page_refcount_and_free(phys: PhysAddr) -> Result<u32, ()> {
+    if !phys.is_aligned(PAGE_SIZE_4K) {
+        return Ok(0);
+    }
+    let Some(mut guard) = BUDDY.try_lock() else {
+        return Err(());
+    };
+    if !guard.initialized {
+        return Ok(0);
+    }
+    let pfn = phys.pfn();
+    if pfn >= guard.total_pfn_slots {
+        return Ok(0);
+    }
+    let m = guard.meta_mut(pfn);
+    if (m.flags & PG_USABLE) == 0 || m.state != PageState::Allocated || m.order != 0 || m.refcount == 0 {
+        return Ok(0);
+    }
+    m.refcount -= 1;
+    let remaining = m.refcount;
+    if remaining == 0 {
+        guard.free_order(phys, 0, false);
+    }
+    Ok(remaining)
+}
+
 /// 获取 `/proc/buddyinfo` 风格统计快照。
 #[inline]
 pub fn stats() -> BuddyStats {

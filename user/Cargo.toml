@@ -1,0 +1,28 @@
+[package]
+name = "vexel-user"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "VexelOS M3b Ring 3 no_std ELF64 userland binaries"
+
+[lib]
+name = "vexel_user"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[[bin]]
+name = "cow_demo"
+path = "src/bin/cow_demo.rs"
+
+[[bin]]
+name = "cap_demo"
+path = "src/bin/cap_demo.rs"
+
+[[bin]]
+name = "fault_demo"
+path = "src/bin/fault_demo.rs"
+
+[dependencies]

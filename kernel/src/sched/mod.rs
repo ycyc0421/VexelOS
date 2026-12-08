@@ -24,12 +24,14 @@ pub mod trace;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{self, pit};
-use crate::mm::addr::TASK_STACK_MAX_SLOTS;
-use crate::mm::vmm::VmmError;
+use crate::mm::addr::{PhysAddr, TASK_STACK_MAX_SLOTS};
+use crate::mm::address_space::UserPfOutcome;
+use crate::mm::vmm::{self, VmmError};
 use crate::sched::eevdf::{EevdfRunQueue, calc_vslice, weight_for_nice};
 use crate::sched::mlfq::MlfqRunQueue;
 use crate::sched::rr::{RR_QUANTUM_TICKS, RrRunQueue};
@@ -383,6 +385,11 @@ static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
 static REAP_PENDING: AtomicUsize = AtomicUsize::new(0);
 /// 当前正在阻塞等待键盘输入的 Shell TID（`NO_TID_SENTINEL` 表示无等待者，受 `SCHED` 锁同步）。
 static INPUT_WAITER_TID: AtomicU32 = AtomicU32::new(NO_TID_SENTINEL);
+/// 当前正在运行任务的无锁只读 TID 镜像（供 `#PF`/异常审计路径避免获取 `SCHED` 锁）。
+static CURRENT_TID_LOCKFREE: AtomicU32 = AtomicU32::new(IDLE_TID);
+/// 当前运行任务 `Arc<UserProcess>` 裸指针镜像（`0` 表示内核线程；在 `switch_locked` 关中断临界区内与 `CR3` 原子同步更新，
+/// 仅在 `IF == 0` 的 `#PF` 异常路径中只读解引用并经 `try_lock()` 访问进程地址空间，绝不触碰 `SCHED` 锁）。
+static CURRENT_USER_PROC_PTR: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 const fn policy_to_u8(p: SchedPolicy) -> u8 {
@@ -530,30 +537,47 @@ unsafe fn switch_locked(sched_ptr: *mut Scheduler, reason: SchedReason, requeue_
     }
 
     let policy = sched.policy;
+    let (prev_pml4, prev_pcid) = sched
+        .tasks
+        .get(&prev_tid)
+        .map_or((vmm::kernel_pml4_phys(), 0u16), |t| (t.pml4_phys, t.pcid));
+
     sched.current_tid = next_tid;
     sched.total_switches = sched.total_switches.saturating_add(1);
-    let next_stack_top = {
+    let (next_stack_top, next_pml4, next_pcid, next_user_ptr) = {
         let next_task = sched
             .tasks
             .get_mut(&next_tid)
             .expect("next task missing during switch");
         next_task.state = TaskState::Running;
         next_task.switches = next_task.switches.saturating_add(1);
-        next_task
+        let stack_top = next_task
             .stack
             .as_ref()
             .expect("next task missing guarded stack")
             .stack_top_va()
-            .as_u64()
+            .as_u64();
+        let user_ptr = next_task
+            .user_proc
+            .as_ref()
+            .map_or(0usize, |arc| Arc::as_ptr(arc) as usize);
+        (stack_top, next_task.pml4_phys, next_task.pcid, user_ptr)
     };
     sched.sync_atomic_counters();
 
     trace::record_switch(prev_tid, next_tid, policy, reason);
 
-    // 同步更新 TSS.RSP0 为切入任务的受保护内核栈顶（M3 Ring 3 中断/陷阱切换准备）
-    // SAFETY: `next_stack_top` 来自当前切入任务已映射的 4 KiB 对齐受保护内核栈顶。
+    // 无锁同步 CR3 (PML4 + PCID)、TSS.RSP0、每 CPU SYSCALL 内核栈暂存区及当前用户进程镜像
+    if next_pml4 != prev_pml4 || next_pcid != prev_pcid {
+        vmm::switch_cr3(next_pml4, next_pcid, true);
+    }
+    CURRENT_TID_LOCKFREE.store(next_tid, Ordering::Release);
+    CURRENT_USER_PROC_PTR.store(next_user_ptr, Ordering::Release);
+
+    // SAFETY: `next_stack_top` 来自当前切入任务已映射的 4 KiB 对齐受保护内核栈顶，且当前处于关中断临界区。
     unsafe {
         arch::gdt::set_kernel_stack(next_stack_top);
+        arch::syscall::set_kernel_stack(next_stack_top);
     }
 
     let prev_ctx: *mut CpuContext = &mut sched
@@ -705,8 +729,11 @@ where
         sched.sync_atomic_counters();
         SCHED_ACTIVE.store(true, Ordering::Release);
 
-        // 首次进入任务前设置 TSS.RSP0 为初始任务受保护内核栈顶
+        // 首次进入任务前设置 TSS.RSP0、每 CPU SYSCALL 栈顶与无锁当前任务镜像
+        CURRENT_TID_LOCKFREE.store(INIT_TID, Ordering::Release);
+        CURRENT_USER_PROC_PTR.store(0, Ordering::Release);
         arch::gdt::set_kernel_stack(init_stack_top);
+        arch::syscall::set_kernel_stack(init_stack_top);
 
         &sched.tasks.get(&INIT_TID).expect("init task missing").ctx as *const CpuContext
     };
@@ -727,6 +754,35 @@ where
 
 /// 按显式优先级、nice 值与时间片派生新的内核任务（含 20 KiB 受保护内核栈）。
 pub fn spawn_with_config<F>(name: &str, cfg: SpawnConfig, entry: F) -> Result<Tid, VmmError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    spawn_internal(name, cfg, vmm::kernel_pml4_phys(), 0, None, entry)
+}
+
+/// 派生绑定独立用户地址空间与 Ring 3 进程控制块 (`UserProcess`) 的用户态任务。
+pub fn spawn_user_task<F>(
+    name: &str,
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Arc<crate::user::UserProcess>,
+    entry: F,
+) -> Result<Tid, VmmError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    spawn_internal(name, SpawnConfig::default(), pml4_phys, pcid, Some(user_proc), entry)
+}
+
+/// 统一内部任务派生实现（同时服务内核线程与 M3b Ring 3 进程）。
+fn spawn_internal<F>(
+    name: &str,
+    cfg: SpawnConfig,
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Option<Arc<crate::user::UserProcess>>,
+    entry: F,
+) -> Result<Tid, VmmError>
 where
     F: FnOnce() + Send + 'static,
 {
@@ -758,7 +814,7 @@ where
         };
 
         // SAFETY: `stack` 为刚分配的独占受保护栈，`tramp` 为合法内核入口。
-        let task = Box::new(Task::new(
+        let mut task = Box::new(Task::new(
             tid,
             name,
             cfg,
@@ -770,6 +826,12 @@ where
             tramp,
             Box::new(entry),
         ));
+        task.pml4_phys = pml4_phys;
+        task.pcid = pcid;
+        if let Some(ref proc) = user_proc {
+            proc.bind_pid(tid);
+        }
+        task.user_proc = user_proc;
         sched.tasks.insert(tid, task);
         sched.enqueue_ready_locked(tid);
         sched.sync_atomic_counters();
@@ -1670,6 +1732,40 @@ pub fn current_tid() -> Tid {
         return 0;
     }
     SCHED.lock().current_tid
+}
+
+/// 无锁读取当前运行任务的 TID（供 `#PF` / 异常审计热路径使用）。
+#[inline]
+pub fn current_tid_lockfree() -> Tid {
+    CURRENT_TID_LOCKFREE.load(Ordering::Acquire)
+}
+
+/// 获取当前运行任务的 Ring 3 进程控制块句柄（内核线程返回 `None`）。
+pub fn current_user_proc() -> Option<Arc<crate::user::UserProcess>> {
+    if !is_active() {
+        return None;
+    }
+    let sched = SCHED.lock();
+    sched
+        .tasks
+        .get(&sched.current_tid)
+        .and_then(|t| t.user_proc.as_ref().map(Arc::clone))
+}
+
+/// 供 `#PF` 异常处理程序在关中断上下文中非阻塞访问当前用户地址空间并处理 CoW / Demand Paging。
+///
+/// 全程不触碰 `SCHED` 锁，仅通过 `CURRENT_USER_PROC_PTR` 与 `AddressSpace::try_lock()` 避免任何锁争用死锁。
+pub fn try_handle_current_user_pf(cr2: u64, error_code: u64) -> Result<UserPfOutcome, &'static str> {
+    let ptr = CURRENT_USER_PROC_PTR.load(Ordering::Acquire);
+    if ptr == 0 {
+        return Ok(UserPfOutcome::Denied("no active user address space"));
+    }
+    // SAFETY: 在 `#PF`（中断门 `IF=0`）中当前任务不会被切走或回收，其 `Box<Task>` 持续拥有该 `Arc<UserProcess>`。
+    let proc_ref: &crate::user::UserProcess = unsafe { &*(ptr as *const crate::user::UserProcess) };
+    let Some(mut as_guard) = proc_ref.address_space.try_lock() else {
+        return Err("user AddressSpace lock contended during #PF");
+    };
+    as_guard.try_handle_user_page_fault(cr2, error_code)
 }
 
 /// 返回当前运行任务累计执行的 PIT 滴答数（供确定性 CPU-hog 负载使用）。

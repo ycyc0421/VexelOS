@@ -161,6 +161,14 @@ run_case() {
         "[SMOKE] PASS: M2 assertions verified"
         "[SMOKE] PASS: M3a assertions verified"
         "ext4=${expected_src}, btrfs=${expected_src}"
+        "[PASS] ELF64 Loader Hardening: W^X + bounds + zero-leak verified"
+        "[PASS] Ring 3 /bin/hello.elf:"
+        "[PASS] Ring 3 CoW fork() (/bin/cow_demo.elf):"
+        "leaked_frames=0"
+        "[PASS] Capsicum Capability FD (/bin/cap_demo.elf):"
+        "[PASS] Ring 3 Fault Containment (/bin/fault_demo.elf):"
+        "exit=-11 (SIGSEGV)"
+        "[SMOKE] PASS: M3b assertions verified"
     )
 
     for marker in "${required_markers[@]}"; do
@@ -178,7 +186,8 @@ run_case() {
         debugfs -R "stat /m3a_smoke/extent_depth1_a.bin" "${ext4_work}" | grep -Fq "Size: 24576"
         debugfs -R "stat /m3a_smoke/unwritten.bin" "${ext4_work}" | grep -Fq "Size: 12288"
         debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}" | grep -Fq "Size: 2777096"
-        echo "PASS [${mode^^}]: post-QEMU e2fsck -fn exited 0 & persisted ext4 extents verified!"
+        debugfs -R "stat /cap_test.txt" "${ext4_work}" | grep -Fq "Size: 18"
+        echo "PASS [${mode^^}]: post-QEMU e2fsck -fn exited 0 & persisted ext4 extents + cap_test.txt verified!"
     fi
 
     echo "PASS [${mode^^}]: exit code ${rc}, all ${#required_markers[@]} serial markers verified."
@@ -227,5 +236,5 @@ run_serial_none_case "uefi" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL M3a SMOKE TESTS PASSED (BIOS+ATA, UEFI+ATA, UEFI ISO-Only, BIOS/UEFI -serial none, e2fsck=0, btrfs check=0)"
+echo "==> ALL M3b SMOKE TESTS PASSED (BIOS+ATA, UEFI+ATA, UEFI ISO-Only, BIOS/UEFI -serial none, Ring 3 CoW/Capsicum/Fault, e2fsck=0, btrfs check=0)"
 echo "============================================================"

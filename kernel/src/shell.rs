@@ -18,9 +18,10 @@ use crate::fs;
 use crate::fs::page_cache::{self, CachePolicy};
 use crate::fs::vfs;
 use crate::mm::addr::{PAGE_SIZE_4K, VirtAddr, hhdm_offset};
-use crate::mm::{buddy, slub, vma, vmm};
+use crate::mm::{address_space, buddy, slub, vma, vmm};
 use crate::sched::{self, demo, trace};
 use crate::sched::trace::SchedPolicy;
+use crate::user;
 use crate::{kprint, kprintln, selftest, serial};
 
 /// 命令行输入最大长度。
@@ -41,7 +42,7 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
     };
 
     kprintln!();
-    kprintln!("\x1b[1;36mVexelOS M3a Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m' for commands.");
+    kprintln!("\x1b[1;36mVexelOS M3b Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m' for commands.");
     print_prompt();
     console::set_cursor_visible(true);
     console::refresh_status_bar();
@@ -262,11 +263,16 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>) {
             match parts.next() {
                 Some("pip") => demo::cmd_demo_pip(parts.next()),
                 Some("lock") => demo::cmd_demo_lock(),
+                Some("cow") => cmd_demo_cow(),
+                Some("cap") => cmd_demo_cap(),
+                Some("fault") => cmd_demo_fault(),
                 _ => {
-                    kprintln!("\x1b[33mUsage:\x1b[0m demo pip [off|on|compare]  |  demo lock");
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
                 }
             }
         }
+        "exec" => cmd_exec(parts.next()),
+        "audit" => cmd_audit(),
         "bench-sched" => demo::cmd_bench_sched(),
         "ls" => cmd_ls(parts.next()),
         "cat" => cmd_cat(parts.next()),
@@ -289,7 +295,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>) {
 }
 
 fn cmd_help() {
-    kprintln!("\x1b[1;36mVexelOS M3a Kernel Commands:\x1b[0m");
+    kprintln!("\x1b[1;36mVexelOS M3b Kernel Commands:\x1b[0m");
     kprintln!("  \x1b[33mhelp\x1b[0m                      Show this command list");
     kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
     kprintln!("  \x1b[33mbuddyinfo\x1b[0m / \x1b[33mslabinfo\x1b[0m      Buddy physical allocator & SLUB heap cache stats");
@@ -303,6 +309,9 @@ fn cmd_help() {
     kprintln!("  \x1b[33mcache [status|lru|clock|bench]\x1b[0m  Page Cache telemetry, hot-switch & benchmark");
     kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
     kprintln!("  \x1b[33mext4-journal-demo\x1b[0m         JBD2 committed replay vs torn transaction rollback demo");
+    kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
+    kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m  M3b Ring 3 CoW fork, Capsicum & fault demos");
+    kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
     kprintln!("  \x1b[33mclear\x1b[0m                     Clear console output viewport");
 }
 
@@ -1035,5 +1044,126 @@ fn cmd_ext4_journal_demo() {
             );
         }
         Err(e) => kprintln!("\x1b[31mext4-journal-demo failed:\x1b[0m {}", e),
+    }
+}
+
+// ============================================================================
+// M3b Ring 3 ELF64、CoW fork、Capsicum 能力描述符与安全审计交互命令
+// ============================================================================
+
+fn cmd_exec(path: Option<&str>) {
+    let Some(target) = path else {
+        kprintln!("\x1b[33mUsage:\x1b[0m exec <path>  (e.g. exec /bin/hello.elf)");
+        return;
+    };
+    kprintln!("\x1b[1;36m[EXEC]\x1b[0m Launching Ring 3 ELF64 '{}'...", target);
+    match user::run_elf_and_wait(target) {
+        Ok((pid, code)) => {
+            let color = if code == 0 { "\x1b[32m" } else { "\x1b[33m" };
+            kprintln!(
+                "{}[EXEC]\x1b[0m '{}' (pid={}) exited with status {}",
+                color,
+                target,
+                pid,
+                code
+            );
+        }
+        Err(reason) => {
+            kprintln!("\x1b[31m[EXEC] Failed '{}':\x1b[0m {}", target, reason);
+        }
+    }
+}
+
+fn cmd_demo_cow() {
+    let cow_before = address_space::cow_fault_count();
+    let demand_before = idt::demand_fault_count();
+    kprintln!("\x1b[1;36m=== Ring 3 Demand Paging + Copy-on-Write fork() Demo ===\x1b[0m");
+    match user::run_elf_and_wait("/bin/cow_demo.elf") {
+        Ok((pid, code)) => {
+            let cow_delta = address_space::cow_fault_count().saturating_sub(cow_before);
+            let demand_delta = idt::demand_fault_count().saturating_sub(demand_before);
+            kprintln!(
+                "\x1b[32m[DEMO COW]\x1b[0m pid={} exit={} | demand_pf=+{} cow_pf=+{} (isolated address spaces)",
+                pid, code, demand_delta, cow_delta
+            );
+        }
+        Err(e) => kprintln!("\x1b[31m[DEMO COW] Failed:\x1b[0m {}", e),
+    }
+}
+
+fn cmd_demo_cap() {
+    kprintln!("\x1b[1;36m=== FreeBSD Capsicum Capability FD (CAP_DERIVE + CAP_REVOKE) Demo ===\x1b[0m");
+    match user::run_elf_and_wait("/bin/cap_demo.elf") {
+        Ok((pid, code)) => {
+            let _ = vfs::sync_all();
+            let st = user::cap::audit_stats();
+            kprintln!(
+                "\x1b[32m[DEMO CAP]\x1b[0m pid={} exit={} | audit: derives={} revokes={} EACCES={} EREVOKED={}",
+                pid, code, st.derives, st.revokes, st.cap_denials, st.revoked_denials
+            );
+        }
+        Err(e) => kprintln!("\x1b[31m[DEMO CAP] Failed:\x1b[0m {}", e),
+    }
+}
+
+fn cmd_demo_fault() {
+    kprintln!("\x1b[1;36m=== Ring 3 User-Fault Containment Demo (Illegal Kernel VA Read) ===\x1b[0m");
+    match user::run_elf_and_wait("/bin/fault_demo.elf") {
+        Ok((pid, code)) => {
+            kprintln!(
+                "\x1b[32m[DEMO FAULT]\x1b[0m pid={} terminated cleanly with status {} (SIGSEGV) - kernel healthy!",
+                pid, code
+            );
+        }
+        Err(e) => kprintln!("\x1b[31m[DEMO FAULT] Failed:\x1b[0m {}", e),
+    }
+}
+
+fn cmd_audit() {
+    let st = user::cap::audit_stats();
+    let events = user::cap::audit_snapshot();
+    kprintln!(
+        "\x1b[1;36m=== Security Audit Ring Buffer (total={}, derives={}, revokes={}, EACCES={}, EREVOKED={}, faults={}) ===\x1b[0m",
+        st.total_events,
+        st.derives,
+        st.revokes,
+        st.cap_denials,
+        st.revoked_denials,
+        st.user_faults
+    );
+    if events.is_empty() {
+        kprintln!("  (no security audit events recorded yet; try 'demo cap' or 'demo fault')");
+        return;
+    }
+    kprintln!("  SEQ  TICK   PID  EVENT        FD   RIGHTS  DETAIL");
+    let start = events.len().saturating_sub(16);
+    for ev in &events[start..] {
+        if ev.kind == user::cap::AuditEventKind::UserFault
+            || ev.kind == user::cap::AuditEventKind::SysretBlocked
+        {
+            kprintln!(
+                "  {:3}  {:5}  {:3}  {:<11}  -    ------  {} (va={:#x} rip={:#x})",
+                ev.seq,
+                ev.tick,
+                ev.pid,
+                ev.kind.label(),
+                ev.detail,
+                ev.fault_va,
+                ev.fault_rip
+            );
+        } else {
+            kprintln!(
+                "  {:3}  {:5}  {:3}  {:<11}  {:2}   {}  {} (req={}, tok={})",
+                ev.seq,
+                ev.tick,
+                ev.pid,
+                ev.kind.label(),
+                ev.fd,
+                ev.rights,
+                ev.detail,
+                ev.req_rights,
+                ev.token_id
+            );
+        }
     }
 }

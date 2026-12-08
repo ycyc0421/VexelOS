@@ -18,24 +18,38 @@ INITRD_ROOT="${WORK_DIR}/initrd"
 mkdir -p "${INITRD_ROOT}/etc" "${INITRD_ROOT}/bin" "${INITRD_ROOT}/proc" "${INITRD_ROOT}/mnt/ext4" "${INITRD_ROOT}/mnt/btrfs"
 
 cat >"${INITRD_ROOT}/README.txt" <<'EOF'
-VexelOS M3a - Storage, VFS, Page Cache, /proc, ext4 (JBD2) & Btrfs Inspector
-============================================================================
+VexelOS M3b - Ring 3 SYSCALL/SYSRET, Per-Process PML4/PCID/CoW, ELF64 & Capsicum Capability FD
+==============================================================================================
 Mount Layout:
-  /           -> POSIX USTAR InitRD (read-only)
+  /           -> POSIX USTAR InitRD (RO, includes /bin/{hello,cow_demo,cap_demo,fault_demo}.elf)
   /proc       -> Dynamic Linux-style kernel telemetry (/proc/meminfo, buddyinfo,
                  slabinfo, schedstat, mounts, cacheinfo)
   /mnt/ext4   -> Standard Linux ext4 (RW, extent tree, JBD2 journal)
   /mnt/btrfs  -> Native Linux Btrfs (RO, CRC32C B-Tree, genuine subvolumes & extent inspector)
 
-Try: ls /, cat /proc/cacheinfo, ls /mnt/ext4, btrfs info, btrfs subvols, btrfs inspect /README.txt
+Try: exec /bin/hello.elf, demo cow, demo cap, demo fault, audit, ls /bin, btrfs info
 EOF
 
 echo "vexel-os" >"${INITRD_ROOT}/etc/hostname"
 cat >"${INITRD_ROOT}/etc/motd" <<'EOF'
-Welcome to VexelOS v0.4.0-m3a (26OS_HDK / Team T2026102699913644)
+Welcome to VexelOS v0.5.0-m3b (26OS_HDK / Team T2026102699913644)
 EOF
-cat >"${INITRD_ROOT}/bin/README.txt" <<'EOF'
-Reserved for M3b Ring 3 ELF64 userland binaries.
+
+USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
+PACKED_ELFS=0
+for bin in hello cow_demo cap_demo fault_demo; do
+    if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
+        cp "${USER_BIN_SRC}/${bin}" "${INITRD_ROOT}/bin/${bin}.elf"
+        chmod 0755 "${INITRD_ROOT}/bin/${bin}.elf"
+        PACKED_ELFS=$((PACKED_ELFS + 1))
+    fi
+done
+cat >"${INITRD_ROOT}/bin/README.txt" <<EOF
+VexelOS M3b Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
+  /bin/hello.elf      - Ring 3 getpid + /README.txt & /proc/meminfo syscalls
+  /bin/cow_demo.elf   - Demand Paging (SYS_MMAP_ANON) + Copy-on-Write fork() isolation
+  /bin/cap_demo.elf   - Capsicum CAP_DERIVE attenuation (EACCES) & CAP_REVOKE cascade (EREVOKED)
+  /bin/fault_demo.elf - Illegal kernel VA read trapped cleanly with SIGSEGV (-11)
 EOF
 
 tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \

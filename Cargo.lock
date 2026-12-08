@@ -23,3 +23,7 @@ version = "0.1.0"
 dependencies = [
  "limine",
 ]
+
+[[package]]
+name = "vexel-user"
+version = "0.1.0"

@@ -49,6 +49,20 @@ pub const TASK_STACK_SLOT_STRIDE: u64 = 8 * PAGE_SIZE_4K;
 /// 最大并发受保护任务栈槽位数（256 槽位 = 8 MiB 虚拟窗口）。
 pub const TASK_STACK_MAX_SLOTS: usize = 256;
 
+/// M3b Ring 3 规范用户虚拟地址空间上界（非包含，`0x0000_0000_0000_0000..0x0000_8000_0000_0000`）。
+pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+/// 用户虚拟地址最低合法页地址（0 号页永久未映射作为 NULL 解引用保护页）。
+pub const USER_MIN_ADDR: u64 = PAGE_SIZE_4K;
+/// 用户态初始栈顶地址（16 KiB 栈 + 4 KiB 底端 Guard Page，位于规范低半空间高处）。
+pub const USER_STACK_TOP: u64 = 0x0000_7FFF_F000_0000;
+/// 用户态栈页数（4 页 = 16 KiB）。
+pub const USER_STACK_PAGES: u64 = 4;
+/// 用户态栈底端未映射 Guard Page 起始地址。
+pub const USER_STACK_GUARD_VA: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE_SIZE_4K;
+/// 用户态 `SYS_MMAP_ANON` 动态匿名映射区起始基址与上界。
+pub const USER_MMAP_BASE: u64 = 0x0000_0000_4000_0000;
+pub const USER_MMAP_LIMIT: u64 = 0x0000_7FFF_0000_0000;
+
 /// 全局记录的 Limine HHDM 偏移值（由 `mm::init` 在启动早期一次性写入）。
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 

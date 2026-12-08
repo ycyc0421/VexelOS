@@ -1755,7 +1755,7 @@ pub fn test_vfs_initrd_and_procfs() {
     // 3. InitRD USTAR 正常文件与 /bin/ 占位校验
     let readme = vfs::read_to_vec("/README.txt").expect("read /README.txt from InitRD");
     let readme_str = core::str::from_utf8(&readme).expect("InitRD README UTF-8");
-    assert!(readme_str.contains("VexelOS M3a"), "unexpected InitRD README content");
+    assert!(readme_str.contains("VexelOS M3"), "unexpected InitRD README content");
 
     let host = vfs::read_to_vec("/proc/../etc/./hostname").expect("read /etc/hostname via normalized path");
     assert_eq!(core::str::from_utf8(&host).unwrap().trim(), "vexel-os");
@@ -2144,4 +2144,209 @@ pub fn run_all_m3a_selftests(_strict_smoke: bool) {
     test_page_cache_lru_clock();
     test_ext4_rw_extents_and_jbd2();
     test_btrfs_crc32c_and_btree();
+}
+
+/// M3b-1. 静态 ELF64 加载器安全边界校验（拒绝 W^X 违例、非法魔数与高半核越界段，零帧泄露）。
+#[cfg(feature = "qemu-test")]
+pub fn test_m3b_elf_loader_hardening() {
+    use crate::user::elf::{self, ElfError};
+
+    let free_before = buddy::stats().free_frames;
+
+    // 1. 截断/非法魔数必须拒绝
+    assert_eq!(elf::load_elf64(&[0u8; 16]).err(), Some(ElfError::Truncated));
+    let mut bad = [0u8; 128];
+    assert_eq!(elf::load_elf64(&bad).err(), Some(ElfError::InvalidHeader));
+
+    // 2. 构造合法 ELF64 头 + 违反 W^X (PF_R|PF_W|PF_X = 7) 的 PT_LOAD 段，必须拒绝
+    bad[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    bad[4] = 2; // ELFCLASS64
+    bad[5] = 1; // ELFDATA2LSB
+    bad[6] = 1; // EV_CURRENT
+    bad[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    bad[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    bad[20..24].copy_from_slice(&1u32.to_le_bytes());
+    bad[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // e_entry
+    bad[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+    bad[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    bad[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+    // PT_LOAD header @ offset 64
+    bad[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    bad[68..72].copy_from_slice(&7u32.to_le_bytes()); // PF_R | PF_W | PF_X (W^X violation!)
+    bad[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+    bad[80..88].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // p_vaddr
+    bad[96..104].copy_from_slice(&64u64.to_le_bytes()); // p_filesz
+    bad[104..112].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+    assert_eq!(
+        elf::load_elf64(&bad).err(),
+        Some(ElfError::WriteExecuteViolation),
+        "ELF64 loader must reject PF_W|PF_X segments"
+    );
+
+    // 3. 越界内核高半地址段必须拒绝
+    bad[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    bad[80..88].copy_from_slice(&0xffff_8000_0000_0000u64.to_le_bytes()); // kernel VA!
+    assert_eq!(
+        elf::load_elf64(&bad).err(),
+        Some(ElfError::BoundsViolation),
+        "ELF64 loader must reject kernel-half PT_LOAD segments"
+    );
+
+    let free_after = buddy::stats().free_frames;
+    assert_eq!(
+        free_before, free_after,
+        "ELF64 rejection leaked Buddy frames ({} -> {})",
+        free_before, free_after
+    );
+
+    kprintln!("\x1b[32m[PASS]\x1b[0m ELF64 Loader Hardening: W^X + bounds + zero-leak verified");
+}
+
+/// M3b-2. 运行 `/bin/hello.elf` 验证 Ring 3 `iretq` 入口、`SYSCALL`/`SYSRET`、`getpid`、VFS 与 `/proc` 读取。
+#[cfg(feature = "qemu-test")]
+pub fn test_m3b_hello_ring3() {
+    use crate::user;
+
+    let syscalls_before = user::syscall::total_syscalls();
+    let (pid, exit_code) =
+        user::run_elf_and_wait("/bin/hello.elf").expect("failed to execute /bin/hello.elf");
+    assert_eq!(exit_code, 0, "/bin/hello.elf exited with non-zero status {}", exit_code);
+    let syscalls_delta = user::syscall::total_syscalls().saturating_sub(syscalls_before);
+    assert!(syscalls_delta >= 6, "expected >= 6 Ring 3 syscalls from hello.elf");
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Ring 3 /bin/hello.elf: pid={} exit=0 syscalls={}",
+        pid,
+        syscalls_delta
+    );
+}
+
+/// M3b-3. 运行 `/bin/cow_demo.elf` 验证 Demand Paging + 真 CoW `fork()` 隔离与退出后 0 Buddy 帧泄露。
+#[cfg(feature = "qemu-test")]
+pub fn test_m3b_cow_fork_zero_leak() {
+    use crate::mm::address_space;
+    use crate::user;
+
+    sched::reap_exited();
+    let free_before = buddy::stats().free_frames;
+    let cow_before = address_space::cow_fault_count();
+    let demand_before = idt::demand_fault_count();
+
+    let (pid, exit_code) =
+        user::run_elf_and_wait("/bin/cow_demo.elf").expect("failed to execute /bin/cow_demo.elf");
+    assert_eq!(exit_code, 0, "/bin/cow_demo.elf exited with non-zero status {}", exit_code);
+
+    sched::reap_exited();
+    let cow_delta = address_space::cow_fault_count().saturating_sub(cow_before);
+    let demand_delta = idt::demand_fault_count().saturating_sub(demand_before);
+    let free_after = buddy::stats().free_frames;
+
+    assert!(demand_delta >= 2, "expected >= 2 user demand page faults in cow_demo (got {})", demand_delta);
+    assert!(cow_delta >= 1, "expected >= 1 CoW page fault in cow_demo (got {})", cow_delta);
+    assert_eq!(
+        free_before, free_after,
+        "cow_demo leaked Buddy frames after exit/reap (before={}, after={}, leaked={})",
+        free_before,
+        free_after,
+        free_before.saturating_sub(free_after)
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Ring 3 CoW fork() (/bin/cow_demo.elf): pid={} exit=0 demand_pf=+{} cow_pf=+{} leaked_frames=0",
+        pid,
+        demand_delta,
+        cow_delta
+    );
+}
+
+/// M3b-4. 运行 `/bin/cap_demo.elf` 验证 FreeBSD Capsicum `CAP_DERIVE` 单调衰减拒绝与 `CAP_REVOKE` 级联吊销。
+#[cfg(feature = "qemu-test")]
+pub fn test_m3b_capsicum_capabilities() {
+    use crate::fs::vfs;
+    use crate::user;
+
+    let audit_before = user::cap::audit_stats();
+    let (pid, exit_code) =
+        user::run_elf_and_wait("/bin/cap_demo.elf").expect("failed to execute /bin/cap_demo.elf");
+    assert_eq!(exit_code, 0, "/bin/cap_demo.elf exited with non-zero status {}", exit_code);
+
+    // 刷盘同步使 /mnt/ext4/cap_test.txt 在退出后通过 e2fsck -fn 与 debugfs 验证
+    vfs::sync_all().expect("vfs::sync_all after cap_demo");
+    let persisted = vfs::read_to_vec("/mnt/ext4/cap_test.txt").expect("read /mnt/ext4/cap_test.txt");
+    assert_eq!(persisted.as_slice(), b"VEXEL-CAPSICUM-OK\n");
+
+    let audit_after = user::cap::audit_stats();
+    assert!(
+        audit_after.derives > audit_before.derives,
+        "expected CAP_DERIVE audit event"
+    );
+    assert!(
+        audit_after.revokes > audit_before.revokes,
+        "expected CAP_REVOKE audit event"
+    );
+    assert!(
+        audit_after.cap_denials > audit_before.cap_denials,
+        "expected EACCES CAP_DENIED audit event"
+    );
+    assert!(
+        audit_after.revoked_denials > audit_before.revoked_denials,
+        "expected EREVOKED CAP_REVOKED audit event"
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Capsicum Capability FD (/bin/cap_demo.elf): pid={} exit=0 derives={} revokes={} EACCES={} EREVOKED={}",
+        pid,
+        audit_after.derives - audit_before.derives,
+        audit_after.revokes - audit_before.revokes,
+        audit_after.cap_denials - audit_before.cap_denials,
+        audit_after.revoked_denials - audit_before.revoked_denials
+    );
+}
+
+/// M3b-5. 运行 `/bin/fault_demo.elf` 验证非法 Ring 3 内核地址读取被安全捕获为 `-11` (`SIGSEGV`) 且内核健康。
+#[cfg(feature = "qemu-test")]
+pub fn test_m3b_user_fault_containment() {
+    use crate::user;
+
+    sched::reap_exited();
+    let free_before = buddy::stats().free_frames;
+    let audit_before = user::cap::audit_stats();
+
+    let (pid, exit_code) =
+        user::run_elf_and_wait("/bin/fault_demo.elf").expect("failed to execute /bin/fault_demo.elf");
+    assert_eq!(
+        exit_code, -11,
+        "/bin/fault_demo.elf must be terminated with -11 (SIGSEGV), got {}",
+        exit_code
+    );
+
+    sched::reap_exited();
+    let audit_after = user::cap::audit_stats();
+    assert!(
+        audit_after.user_faults > audit_before.user_faults,
+        "expected USER_FAULT audit event for fault_demo"
+    );
+    let free_after = buddy::stats().free_frames;
+    assert_eq!(
+        free_before, free_after,
+        "fault_demo termination leaked Buddy frames (before={}, after={})",
+        free_before, free_after
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Ring 3 Fault Containment (/bin/fault_demo.elf): pid={} exit=-11 (SIGSEGV) user_faults={} leaked_frames=0",
+        pid,
+        audit_after.user_faults - audit_before.user_faults
+    );
+}
+
+/// 仅限 `qemu-test`：在多任务 TID 1 中执行 M3b Ring 3、CoW fork、ELF64 与 Capsicum 全栈自检套件。
+#[cfg(feature = "qemu-test")]
+pub fn run_all_m3b_selftests(_strict_smoke: bool) {
+    kprintln!("\x1b[1;36m--- VexelOS M3b Ring 3 SYSCALL/SYSRET, CoW fork & Capsicum Self-Tests ---\x1b[0m");
+    test_m3b_elf_loader_hardening();
+    test_m3b_hello_ring3();
+    test_m3b_cow_fork_zero_leak();
+    test_m3b_capsicum_capabilities();
+    test_m3b_user_fault_containment();
 }

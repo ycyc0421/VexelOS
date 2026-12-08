@@ -32,6 +32,7 @@ mod serial;
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
 mod shell;
 mod sync;
+mod user;
 
 use core::panic::PanicInfo;
 
@@ -48,7 +49,7 @@ pub extern "C" fn _start() -> ! {
     arch::cli();
 
     serial::init();
-    serial_println!("[VexelOS] Booting VexelOS v0.4.0-m3a (26OS_HDK / T2026102699913644)");
+    serial_println!("[VexelOS] Booting VexelOS v0.5.0-m3b (26OS_HDK / T2026102699913644)");
 
     let mut info = boot::init();
     log_boot_info(&info);
@@ -88,10 +89,11 @@ pub extern "C" fn _start() -> ! {
         None
     };
 
-    // 1. 架构基础：64-bit GDT/TSS -> CPU 特性加固 -> 256 项 IDT
+    // 1. 架构基础：64-bit GDT/TSS -> CPU 特性加固 -> 256 项 IDT -> SYSCALL/SYSRET + swapgs MSR
     arch::gdt::init();
     let (_cpu_feat, cpu_state) = arch::cpu::init();
     arch::idt::init();
+    arch::syscall::init();
 
     // 2. 内存管理全栈：HHDM -> Buddy -> SLUB -> VMM (含 IST1 Guard Page 栈) -> VMA
     let mm_summary = mm::init(&info, fb_range);
@@ -149,6 +151,7 @@ pub extern "C" fn _start() -> ! {
         sched::start_multitasking("smoke-init", move || {
             selftest::run_all_m2_selftests(true);
             selftest::run_all_m3a_selftests(true);
+            selftest::run_all_m3b_selftests(true);
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });
@@ -165,10 +168,10 @@ pub extern "C" fn _start() -> ! {
         sched::start_multitasking("shell", move || {
             selftest::run_all_m2_selftests(false);
             kprintln!(
-                "\x1b[36m[INFO]\x1b[0m Storage & VFS mounted safely (destructive/fixture FS self-tests disabled in production boot; run 'mount', 'cache bench', 'ext4-journal-demo', or 'btrfs info')"
+                "\x1b[36m[INFO]\x1b[0m Ring 3 SYSCALL/SYSRET, Per-Process PML4/PCID/CoW & Capsicum ready (try 'exec /bin/hello.elf', 'demo cow', 'demo cap', 'demo fault', 'audit')"
             );
             console::refresh_status_bar();
-            serial_println!("[VexelOS] M3a ready; launching interactive kernel shell.");
+            serial_println!("[VexelOS] M3b ready; launching interactive kernel shell.");
             shell::run(bl_name, bl_ver, fw_name, kphys, kvirt);
         });
     }
@@ -224,7 +227,7 @@ fn print_m1_banner(
     let free_mib = (mm_summary.buddy.free_frames * 4) / 1024;
 
     kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
-    kprintln!("\x1b[1;37m  VexelOS v0.4.0-m3a\x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
+    kprintln!("\x1b[1;37m  VexelOS v0.5.0-m3b\x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
     kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
     kprintln!(
         "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",
@@ -320,6 +323,16 @@ fn run_qemu_smoke_assertions(meta: &SmokeBootMeta) -> ! {
         pc.misses,
         pc.evictions,
         pc.writebacks,
+    );
+    let audit = user::cap::audit_stats();
+    serial_println!(
+        "[SMOKE] PASS: M3b assertions verified (syscalls={}, cow_faults={}, audit_total={}, cap_denials={}, revoked_denials={}, user_faults={})",
+        user::syscall::total_syscalls(),
+        mm::address_space::cow_fault_count(),
+        audit.total_events,
+        audit.cap_denials,
+        audit.revoked_denials,
+        audit.user_faults,
     );
     qemu_exit(0x10); // QEMU exit code = (0x10 << 1) | 1 = 33
 }
