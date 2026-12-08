@@ -1,0 +1,13 @@
+<type>(<scope>): <subject>
+
+# 描述本次提交的关键改动与验证方式：
+# - 改动内容：
+# - 验证命令与结果：
+
+# AI 辅助开发合规披露（依据 2026 全国大学生计算机系统能力大赛操作系统设计赛章程第八条）
+# AI-Assisted: yes | no
+# AI-Tool: <工具与模型名称，未借助 AI 则填 none>
+# AI-Scope: <AI 参与范围，如脚手架生成/文档撰写/调试分析/代码补全；未借助 AI 则填 none>
+AI-Assisted: no
+AI-Tool: none
+AI-Scope: none

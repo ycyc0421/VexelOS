@@ -1,0 +1,20 @@
+# Cargo / Rust build artifacts
+/target/
+**/target/
+
+# ISO & image build outputs
+/build/
+/iso_root/
+*.iso
+*.hdd
+*.img
+*.ppm
+*.log
+
+# Local editor / OS artifacts
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
