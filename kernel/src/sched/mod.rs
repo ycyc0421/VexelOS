@@ -37,7 +37,7 @@ use crate::sched::mlfq::MlfqRunQueue;
 use crate::sched::rr::{RR_QUANTUM_TICKS, RrRunQueue};
 use crate::sched::task::{
     CpuContext, GuardedStack, PRIO_IDLE, PRIO_NORMAL, SpawnConfig, Task, TaskSnapshot, TaskState,
-    Tid, WaitReason,
+    TaskTable, Tid, WaitReason,
 };
 use crate::sched::trace::{SchedPolicy, SchedReason, TraceStats};
 use crate::sync::rt_mutex::{self, RtMutexError};
@@ -104,7 +104,7 @@ struct Scheduler {
     policy: SchedPolicy,
     current_tid: Tid,
     next_tid: Tid,
-    tasks: BTreeMap<Tid, Box<Task>>,
+    tasks: TaskTable,
     /// RT/PIP 高优先级就绪队列（`effective_prio > PRIO_NORMAL`）。
     rt_queue: Vec<Tid>,
     eevdf: EevdfRunQueue,
@@ -132,7 +132,7 @@ impl Scheduler {
             policy: SchedPolicy::Eevdf,
             current_tid: IDLE_TID,
             next_tid: MIN_DYNAMIC_TID,
-            tasks: BTreeMap::new(),
+            tasks: TaskTable::new(),
             rt_queue: Vec::new(),
             eevdf: EevdfRunQueue::new(),
             mlfq: MlfqRunQueue::new(),
@@ -161,6 +161,24 @@ impl Scheduler {
         ACTIVE_POLICY_CODE.store(policy_to_u8(self.policy), Ordering::Release);
         REAP_PENDING.store(self.reap_queue.len(), Ordering::Release);
         USER_REAP_PENDING.store(self.user_reap_queue.len(), Ordering::Release);
+    }
+
+    /// 为一次任务创建可失败预留全部调度器表项与队列槽位，确保持锁入表与入队零堆扩容 Panic。
+    fn try_reserve_spawn_slot(&mut self) -> Result<(), VmmError> {
+        self.tasks.try_reserve(1)?;
+        self.rt_queue
+            .try_reserve(1)
+            .map_err(|_| VmmError::OutOfMemory)?;
+        self.eevdf.try_reserve(1)?;
+        self.mlfq.try_reserve(1)?;
+        self.rr.try_reserve(1)?;
+        self.reap_queue
+            .try_reserve(1)
+            .map_err(|_| VmmError::OutOfMemory)?;
+        self.user_reap_queue
+            .try_reserve(1)
+            .map_err(|_| VmmError::OutOfMemory)?;
+        Ok(())
     }
 
     /// 碰撞检测 TID 分配：严格限制并发任务数 <= `MAX_TASKS`，环绕跳过活跃 TID，绝不覆盖现存 TCB。
@@ -743,7 +761,8 @@ where
         sched.policy = SchedPolicy::Eevdf;
         sched.current_tid = INIT_TID;
         sched.next_tid = MIN_DYNAMIC_TID;
-        // 按完整 MAX_TASKS (256) 上界预分配全部调度队列，确保运行期 IRQ 唤醒/重入队/MLFQ Boost 零堆扩容
+        // 按完整 MAX_TASKS (256) 上界预分配全部调度表与队列，确保运行期 IRQ 唤醒/重入队/MLFQ Boost 零堆扩容
+        sched.tasks.reserve(MAX_TASKS);
         sched.rt_queue.reserve(MAX_TASKS);
         sched.eevdf.reserve(MAX_TASKS);
         sched.mlfq.reserve(MAX_TASKS);
@@ -780,13 +799,69 @@ where
     spawn_with_config(name, SpawnConfig::default(), entry)
 }
 
-/// 按显式优先级、nice 值与时间片派生新的内核任务（含 20 KiB 受保护内核栈）。
+/// 可失败堆装箱：直接通过全局 `alloc` 申请内存并在 OOM 时返回 `Err(VmmError::OutOfMemory)`，
+/// 绝不触发不可恢复的 `alloc_error_handler` 内核 Panic。
+fn try_box<T>(val: T) -> Result<Box<T>, VmmError> {
+    let layout = alloc::alloc::Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new(val));
+    }
+    // SAFETY: `layout.size() > 0`；空指针时立即返回 `OutOfMemory`；成功时写入完整值并转交 `Box::from_raw`。
+    let raw = unsafe { alloc::alloc::alloc(layout) } as *mut T;
+    if raw.is_null() {
+        return Err(VmmError::OutOfMemory);
+    }
+    unsafe {
+        raw.write(val);
+        Ok(Box::from_raw(raw))
+    }
+}
+
+/// 预分配的 `Task` 堆槽位（RAII 守卫：在任何提前错误返回路径自动释放堆块，杜绝泄露与锁内 OOM Panic）。
+struct RawTaskSlot {
+    ptr: core::ptr::NonNull<Task>,
+}
+
+impl RawTaskSlot {
+    fn alloc() -> Result<Self, VmmError> {
+        let layout = alloc::alloc::Layout::new::<Task>();
+        // SAFETY: `Task` 为非零尺寸类型，`alloc` 失败返回空指针而不触发全局 OOM Panic。
+        let raw = unsafe { alloc::alloc::alloc(layout) } as *mut Task;
+        let ptr = core::ptr::NonNull::new(raw).ok_or(VmmError::OutOfMemory)?;
+        Ok(Self { ptr })
+    }
+
+    fn into_box(self, task: Task) -> Box<Task> {
+        let ptr = self.ptr.as_ptr();
+        core::mem::forget(self);
+        // SAFETY: `ptr` 按 `Layout::new::<Task>()` 由全局分配器分配且已取消 `RawTaskSlot::drop`。
+        unsafe {
+            ptr.write(task);
+            Box::from_raw(ptr)
+        }
+    }
+}
+
+impl Drop for RawTaskSlot {
+    fn drop(&mut self) {
+        let layout = alloc::alloc::Layout::new::<Task>();
+        // SAFETY: 仅在未调用 `into_box` 的回滚路径释放未初始化的 `Task` 内存槽。
+        unsafe {
+            alloc::alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout);
+        }
+    }
+}
+
+/// 按显式优先级、nice 值与时间片派生新的内核任务（含 20 KiB 受保护内核栈，全程可失败分配零 OOM Panic）。
 pub fn spawn_with_config<F>(name: &str, cfg: SpawnConfig, entry: F) -> Result<Tid, VmmError>
 where
     F: FnOnce() + Send + 'static,
 {
-    // 在持有 SCHED 锁之前先回收旧栈并分配新栈（严格遵守无锁序冲突）
+    // 在持有 SCHED 锁之前先回收旧栈并完成全部可失败堆分配（严格遵守无锁序冲突且杜绝锁内 OOM Panic）
     reap_exited();
+    let entry_box: Box<F> = try_box(entry)?;
+    let dyn_entry: Box<dyn FnOnce() + Send + 'static> = entry_box;
+    let task_slot = RawTaskSlot::alloc()?;
     let stack = GuardedStack::alloc()?;
     let tramp = task_entry_trampoline as *const () as usize as u64;
     let weight = weight_for_nice(cfg.nice);
@@ -800,8 +875,18 @@ where
         let Some(tid) = sched.alloc_tid_locked() else {
             SCHED.unlock_raw();
             stack.free();
+            drop(task_slot);
+            drop(dyn_entry);
             return Err(VmmError::NoVirtualSpace);
         };
+
+        if let Err(err) = sched.try_reserve_spawn_slot() {
+            SCHED.unlock_raw();
+            stack.free();
+            drop(task_slot);
+            drop(dyn_entry);
+            return Err(err);
+        }
 
         let running_fair = sched.running_fair_tid();
         let cur_avg_v = sched.eevdf.update_avg_vruntime(&sched.tasks, running_fair);
@@ -811,7 +896,7 @@ where
             SchedPolicy::Eevdf => cfg.slice_ticks.clamp(1, task::MAX_SLICE_TICKS),
         };
 
-        let task = Box::new(Task::new(
+        let task = task_slot.into_box(Task::new(
             tid,
             name,
             cfg,
@@ -821,7 +906,7 @@ where
             init_quantum,
             stack,
             tramp,
-            Box::new(entry),
+            dyn_entry,
         ));
         sched.tasks.insert(tid, task);
         sched.enqueue_ready_locked(tid);
@@ -837,7 +922,7 @@ where
     }
 }
 
-/// 派生绑定独立用户地址空间、Ring 3 进程控制块 (`UserProcess`) 与内联初始入口帧的用户态任务（零 128B 闭包堆分配）。
+/// 派生绑定独立用户地址空间、Ring 3 进程控制块 (`UserProcess`) 与内联初始入口帧的用户态任务（零 128B 闭包堆分配，全程可失败分配零 OOM Panic）。
 pub fn spawn_user_task(
     name: &str,
     pml4_phys: PhysAddr,
@@ -847,6 +932,7 @@ pub fn spawn_user_task(
 ) -> Result<Tid, VmmError> {
     reap_exited();
     let cfg = SpawnConfig::default();
+    let task_slot = RawTaskSlot::alloc()?;
     let stack = GuardedStack::alloc()?;
     let tramp = task_entry_trampoline as *const () as usize as u64;
     let weight = weight_for_nice(cfg.nice);
@@ -860,8 +946,16 @@ pub fn spawn_user_task(
         let Some(tid) = sched.alloc_tid_locked() else {
             SCHED.unlock_raw();
             stack.free();
+            drop(task_slot);
             return Err(VmmError::NoVirtualSpace);
         };
+
+        if let Err(err) = sched.try_reserve_spawn_slot() {
+            SCHED.unlock_raw();
+            stack.free();
+            drop(task_slot);
+            return Err(err);
+        }
 
         let running_fair = sched.running_fair_tid();
         let cur_avg_v = sched.eevdf.update_avg_vruntime(&sched.tasks, running_fair);
@@ -872,7 +966,7 @@ pub fn spawn_user_task(
         };
 
         user_proc.bind_pid(tid);
-        let task = Box::new(Task::new_user(
+        let task = task_slot.into_box(Task::new_user(
             tid,
             name,
             cfg,

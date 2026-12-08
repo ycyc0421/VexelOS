@@ -606,3 +606,82 @@ impl TaskSnapshot {
         core::str::from_utf8(&self.name_buf[..self.name_len]).unwrap_or("?")
     }
 }
+
+/// 可失败预分配的有序任务控制块表（替代不可失败扩容的 `BTreeMap`，消除创建任务时的堆 OOM Panic）。
+pub struct TaskTable {
+    entries: Vec<(Tid, Box<Task>)>,
+}
+
+impl TaskTable {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), VmmError> {
+        self.entries
+            .try_reserve(additional)
+            .map_err(|_| VmmError::OutOfMemory)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, tid: &Tid) -> bool {
+        self.entries.binary_search_by_key(tid, |&(k, _)| k).is_ok()
+    }
+
+    #[inline]
+    pub fn get(&self, tid: &Tid) -> Option<&Box<Task>> {
+        let idx = self.entries.binary_search_by_key(tid, |&(k, _)| k).ok()?;
+        Some(&self.entries[idx].1)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, tid: &Tid) -> Option<&mut Box<Task>> {
+        let idx = self.entries.binary_search_by_key(tid, |&(k, _)| k).ok()?;
+        Some(&mut self.entries[idx].1)
+    }
+
+    /// 在调用方已预留容量（`reserve` / `try_reserve(1)`）的前提下插入任务条目（零额外堆分配）。
+    pub fn insert(&mut self, tid: Tid, task: Box<Task>) {
+        match self.entries.binary_search_by_key(&tid, |&(k, _)| k) {
+            Ok(idx) => self.entries[idx].1 = task,
+            Err(idx) => self.entries.insert(idx, (tid, task)),
+        }
+    }
+
+    pub fn remove(&mut self, tid: &Tid) -> Option<Box<Task>> {
+        let idx = self.entries.binary_search_by_key(tid, |&(k, _)| k).ok()?;
+        Some(self.entries.remove(idx).1)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Box<Task>> {
+        self.entries.iter().map(|(_, t)| t)
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Box<Task>> {
+        self.entries.iter_mut().map(|(_, t)| t)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Tid, &Box<Task>)> {
+        self.entries.iter().map(|(k, t)| (k, t))
+    }
+}
+
+impl IntoIterator for TaskTable {
+    type Item = (Tid, Box<Task>);
+    type IntoIter = alloc::vec::IntoIter<(Tid, Box<Task>)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}

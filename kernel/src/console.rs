@@ -113,6 +113,7 @@ struct GfxConsole {
     dirty_y_min: usize,
     dirty_y_max: usize,
     cursor_visible: bool,
+    hud_enter_seq: u64,
 }
 
 impl GfxConsole {
@@ -162,6 +163,7 @@ impl GfxConsole {
             dirty_y_min: usize::MAX,
             dirty_y_max: 0,
             cursor_visible: false,
+            hud_enter_seq: 0,
         };
         console.clear_all();
         console
@@ -575,18 +577,20 @@ impl GfxConsole {
         }
     }
 
-    fn ensure_hud_backbuf(&mut self) {
+    fn ensure_hud_backbuf(&mut self) -> Result<(), &'static str> {
         if self.hud_backbuf.is_some() {
-            return;
+            return Ok(());
         }
         let total_bytes = self.canvas.total_bytes();
-        if total_bytes <= MAX_CONTIGUOUS_BACKBUF_BYTES {
-            let mut buf = Vec::new();
-            if buf.try_reserve_exact(total_bytes).is_ok() {
-                buf.resize(total_bytes, 0);
-                self.hud_backbuf = Some(buf);
-            }
+        if total_bytes > MAX_CONTIGUOUS_BACKBUF_BYTES {
+            return Err("GOP framebuffer exceeds 4 MiB HUD double-buffer limit");
         }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(total_bytes)
+            .map_err(|_| "HUD backbuffer allocation failed (insufficient contiguous RAM)")?;
+        buf.resize(total_bytes, 0);
+        self.hud_backbuf = Some(buf);
+        Ok(())
     }
 
     fn release_hud_backbuf(&mut self) {
@@ -904,17 +908,11 @@ pub fn is_hud_active() -> bool {
     HUD_ACTIVE.load(Ordering::Acquire)
 }
 
-/// 返回 GOP 控制台文本写入序列号（用于检测 HUD 期间是否有后台日志写入后备缓冲，以便退出时精准恢复提示符与输入行）。
-#[inline]
-pub fn write_seq() -> u64 {
-    CONSOLE_WRITE_SEQ.load(Ordering::Acquire)
-}
-
-/// 切换进入 M4 HUD 前台模式（分配独立 HUD 双缓冲并暂停控制台 MMIO 刷新，完整保留控制台后备缓冲历史）。
+/// 切换进入 M4 HUD 前台模式（强制校验控制台后备缓冲与独立 HUD 双缓冲均就绪，并在 `CONSOLE` 锁内原子快照写入序号与置位）。
 ///
 /// 严格前置校验：
-/// - 若无 GOP 帧缓冲、无控制台 RAM 后备缓冲（无法无损恢复终端与提示符）或视口小于 `640x400`，
-///   显式拒绝进入模态 HUD 并返回错误原因（绝不静默进入隐形 HUD）；
+/// - 若无 GOP 帧缓冲、无控制台 RAM 后备缓冲（无法无损恢复终端与提示符）、视口小于 `640x400`
+///   或无法分配独立 HUD RAM 双缓冲，显式拒绝进入模态 HUD 并返回错误原因（绝不静默降级或进入隐形 HUD）；
 /// - 调度器启动后必须在开中断 (`IF=1`) 任务上下文调用，绝不在关中断状态下阻塞于 [`TaskMutex`]。
 pub fn enter_hud() -> Result<(), &'static str> {
     if !is_gfx_active() {
@@ -939,34 +937,48 @@ pub fn enter_hud() -> Result<(), &'static str> {
     if gfx.canvas.width() < HUD_MIN_WIDTH || gfx.canvas.height() < HUD_MIN_HEIGHT {
         return Err("GOP viewport smaller than minimum 640x400 required for HUD");
     }
-    gfx.ensure_hud_backbuf();
+    gfx.ensure_hud_backbuf()?;
+    gfx.hud_enter_seq = CONSOLE_WRITE_SEQ.load(Ordering::Acquire);
     HUD_ACTIVE.store(true, Ordering::Release);
     Ok(())
 }
 
-/// 退出 M4 HUD 前台模式：立即释放 HUD 后备缓冲并将完整控制台画面零闪烁恢复至 GOP MMIO。
-pub fn exit_hud() {
-    let was_active = HUD_ACTIVE.swap(false, Ordering::AcqRel);
-    if !was_active || !is_gfx_active() {
-        return;
+/// 退出 M4 HUD 前台模式：在 `CONSOLE` 锁内原子清除活跃标志、比对 HUD 期间后台写入序号、
+/// 释放 HUD 后备缓冲并将完整控制台画面零闪烁恢复至 GOP MMIO。
+///
+/// 返回 `true` 表示 HUD 激活期间有后台日志写入了控制台后备缓冲，Shell 退出后需重绘提示符与输入行。
+pub fn exit_hud() -> bool {
+    if !is_hud_active() || !is_gfx_active() {
+        HUD_ACTIVE.store(false, Ordering::Release);
+        return false;
     }
     if sched::is_active() && !arch::are_interrupts_enabled() {
-        return;
+        return false;
     }
-    {
+    let dirty_during_hud = {
         let mut guard = CONSOLE.lock();
+        let was_active = HUD_ACTIVE.swap(false, Ordering::AcqRel);
+        if !was_active {
+            return false;
+        }
         if let Some(ref mut gfx) = *guard {
+            let dirty = CONSOLE_WRITE_SEQ.load(Ordering::Acquire) != gfx.hud_enter_seq;
             gfx.release_hud_backbuf();
             gfx.blit_full_console_backbuf();
+            dirty
+        } else {
+            false
         }
-    }
+    };
     refresh_status_bar();
+    dirty_during_hud
 }
 
 /// 在任务态开中断 (`IF=1`) [`TaskMutex`] 序列化下渲染一帧 M4 HUD 并单次提交至 GOP MMIO。
 ///
 /// 返回 `(rendered, double_buffered, irqs_enabled_under_lock)`：
-/// 严格在**持锁提交 MMIO 前后**采样 `IF` 位（消除锁前采样的竞态），供自检核验绝未持关中断锁刷屏。
+/// 严格在持锁绘制完成后、**紧贴实际 framebuffer MMIO `commit()` 前后**采样 `IF` 位（消除 `draw_fn` 时间窗偏差），
+/// 供自检核验绝未持关中断锁刷屏。
 pub fn render_hud<F>(draw_fn: F) -> (bool, bool, bool)
 where
     F: FnOnce(&mut HudSurface<'_>),
@@ -978,26 +990,38 @@ where
         return (false, false, false);
     }
     let mut guard = CONSOLE.lock();
-    let irqs_before_commit = arch::are_interrupts_enabled();
-    if sched::is_active() && !irqs_before_commit {
+    if sched::is_active() && !arch::are_interrupts_enabled() {
         return (false, false, false);
     }
     let Some(ref mut gfx) = *guard else {
-        return (false, false, irqs_before_commit);
+        return (false, false, arch::are_interrupts_enabled());
     };
-    if gfx.canvas.width() < HUD_MIN_WIDTH || gfx.canvas.height() < HUD_MIN_HEIGHT {
-        return (false, false, irqs_before_commit);
+    if gfx.backbuf.is_none() {
+        return (false, false, arch::are_interrupts_enabled());
     }
-    gfx.ensure_hud_backbuf();
+    if gfx.canvas.width() < HUD_MIN_WIDTH || gfx.canvas.height() < HUD_MIN_HEIGHT {
+        return (false, false, arch::are_interrupts_enabled());
+    }
+    if gfx.ensure_hud_backbuf().is_err() {
+        return (false, false, arch::are_interrupts_enabled());
+    }
     let mut surface = HudSurface {
         canvas: &mut gfx.canvas,
         backbuf: gfx.hud_backbuf.as_deref_mut(),
     };
     let db = surface.is_double_buffered();
+    if !db {
+        return (false, false, arch::are_interrupts_enabled());
+    }
     draw_fn(&mut surface);
+    // P2-3: 在绘制完成后、紧贴实际 framebuffer MMIO 提交动作处采样 IF 中断标志
+    let irqs_before_mmio = arch::are_interrupts_enabled();
+    if sched::is_active() && !irqs_before_mmio {
+        return (false, db, false);
+    }
     surface.commit();
-    let irqs_after_commit = arch::are_interrupts_enabled();
-    (true, db, irqs_before_commit && irqs_after_commit)
+    let irqs_after_mmio = arch::are_interrupts_enabled();
+    (true, db, irqs_before_mmio && irqs_after_mmio)
 }
 
 /// 采集最新硬件与内存遥测快照并刷新顶部实时状态栏。

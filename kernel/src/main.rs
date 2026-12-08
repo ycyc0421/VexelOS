@@ -126,12 +126,33 @@ pub extern "C" fn _start() -> ! {
     // 5.5 探测存储子系统（ATA PIO 优先，Limine 模块 RAMDisk 回退）并挂载统一 VFS（/, /proc, /mnt/ext4, /mnt/btrfs）
     drivers::block::init(info.modules());
     let fs_summary = fs::init();
+    let mounts = fs::vfs::list_mounts();
+    let ext4_mode = match mounts.iter().find(|m| m.mountpoint == "/mnt/ext4") {
+        Some(m) if fs_summary.ext4_mounted => {
+            if m.read_only || fs_summary.ext4_read_only {
+                "RO"
+            } else {
+                "RW"
+            }
+        }
+        _ => "NO",
+    };
+    let btrfs_mode = match mounts.iter().find(|m| m.mountpoint == "/mnt/btrfs") {
+        Some(m) if fs_summary.btrfs_mounted => {
+            if m.read_only || fs_summary.btrfs_read_only {
+                "RO"
+            } else {
+                "RW"
+            }
+        }
+        _ => "NO",
+    };
     kprintln!(
         "  \x1b[36mStorage\x1b[0m  : InitRD={} entries  |  ext4={}({})  |  btrfs={}({})  |  PageCache={}",
         fs_summary.initrd_entries,
-        if fs_summary.ext4_mounted { "RW" } else { "NO" },
+        ext4_mode,
         fs_summary.ext4_source_kind,
-        if fs_summary.btrfs_mounted { "RO" } else { "NO" },
+        btrfs_mode,
         fs_summary.btrfs_source_kind,
         fs::page_cache::current_policy()
     );

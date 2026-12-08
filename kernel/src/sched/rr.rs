@@ -2,6 +2,7 @@
 
 use alloc::collections::VecDeque;
 
+use crate::mm::vmm::VmmError;
 use crate::sched::task::Tid;
 
 /// 轮转调度固定时间片（4 ticks = 40 ms @ 100 Hz）。
@@ -32,6 +33,13 @@ impl RrRunQueue {
     /// 预分配就绪队列容量，避免运行期在调度器锁内发生堆扩容。
     pub fn reserve(&mut self, additional: usize) {
         self.queue.reserve(additional);
+    }
+
+    /// 可失败预留额外就绪槽位（OOM 时返回 `OutOfMemory` 而不 Panic）。
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), VmmError> {
+        self.queue
+            .try_reserve(additional)
+            .map_err(|_| VmmError::OutOfMemory)
     }
 
     /// 入队尾（自动去重）。

@@ -171,7 +171,7 @@ fn summarize_samples<const N: usize>(samples: &mut [u64; N]) -> (u64, u64, u64, 
 /// - 在同一块 2 MiB 物理内存上构建覆盖全部 512 页的单环指针追逐链表（Hull-Dobell 全周期 `next = (cur * 21 + 37) & 511`），
 ///   借助严格数据依赖抑制硬件预取与乱序并行（MLP）掩盖 TLB 缺失；
 /// - 16 轮**交替配对**执行（偶轮 `4K -> 2M`、奇轮 `2M -> 4K`）消除轮次顺序与温漂偏置；
-/// - 单轮（~10–20 us，远小于 10 ms PIT tick）短暂关中断排除定时器抢占伪影，轮间立即恢复中断；
+/// - 单轮短暂关中断排除定时器抢占伪影，轮间立即恢复中断（实测追逐窗口不含前置 `CR3` TLB flush 且取决于宿主机/负载）；
 /// - 输出每组中位数、min/max 与 IQR（单位 `TSC ticks`）。
 fn bench_4k_vs_2m_cold_tlb() -> Result<PagingBenchResult, &'static str> {
     const ROUNDS: usize = 16;
@@ -336,16 +336,17 @@ fn run_suite_memory() -> Result<MemSuiteReport, &'static str> {
     let b9_end = cpu::rdtsc_end();
     let buddy_o9_cyc = b9_end.saturating_sub(b9_start).max(1) / O9_ITERS;
 
-    // 4. SLUB kmalloc-64 与 kmalloc-512 alloc+free 延迟（1024 次独立热路径实测）
+    // 4. SLUB kmalloc-64 与 kmalloc-512 alloc+free 延迟（1024 次独立热路径实测；遇空指针立即失败中止）
     const SLUB_ITERS: u64 = 1024;
     let s64_0 = cpu::rdtsc_start();
     for _ in 0..SLUB_ITERS {
         unsafe {
             let p = alloc(layout64);
-            core::hint::black_box(p);
-            if !p.is_null() {
-                dealloc(p, layout64);
+            if p.is_null() {
+                return Err("SLUB kmalloc-64 alloc returned null pointer");
             }
+            core::hint::black_box(p);
+            dealloc(p, layout64);
         }
     }
     let s64_1 = cpu::rdtsc_end();
@@ -355,10 +356,11 @@ fn run_suite_memory() -> Result<MemSuiteReport, &'static str> {
     for _ in 0..SLUB_ITERS {
         unsafe {
             let p = alloc(layout512);
-            core::hint::black_box(p);
-            if !p.is_null() {
-                dealloc(p, layout512);
+            if p.is_null() {
+                return Err("SLUB kmalloc-512 alloc returned null pointer");
             }
+            core::hint::black_box(p);
+            dealloc(p, layout512);
         }
     }
     let s512_1 = cpu::rdtsc_end();
@@ -438,22 +440,19 @@ fn create_unique_ext4_scratch() -> Result<(String, u64), &'static str> {
     Err("ext4 bench could not allocate unique scratch path after 64 attempts")
 }
 
-/// 仅当路径仍精确指向本轮独占创建的 `(scratch_path, created_ino)` 常规文件时执行 `unlink + sync_all`，
-/// 并严格以 `Err(VfsError::NotFound)` 核验删除生效。
+/// 在同一 ext4 锁内按 `(scratch_path, created_ino)` 原子执行 `unlink_bound + sync_all`（消除 stat->unlink TOCTOU），
+/// 并在清理后严格以 `Err(VfsError::NotFound)` 核验删除生效。若清理前文件已丢失或 inode 不匹配，直接报错绝不伪报成功。
 fn cleanup_owned_ext4_scratch(scratch_path: &str, created_ino: u64) -> Result<(u64, bool), &'static str> {
-    match vfs::stat(scratch_path) {
-        Ok(meta) if meta.ino == created_ino && meta.file_type == FileType::File => {}
-        Ok(_) => return Err("ext4 bench scratch path inode/type mismatch; refusing unlink"),
-        Err(VfsError::NotFound) => return Ok((1, true)),
-        Err(_) => return Err("ext4 bench stat before cleanup failed"),
-    }
-
     let u0 = cpu::rdtsc_start();
-    vfs::unlink(scratch_path).map_err(|_| "ext4 bench unlink failed")?;
+    vfs::unlink_bound(scratch_path, created_ino)
+        .map_err(|_| "ext4 bench atomic unlink_bound failed (missing or inode/type mismatch)")?;
     vfs::sync_all().map_err(|_| "ext4 bench post-unlink sync_all failed")?;
     let u1 = cpu::rdtsc_end();
 
     let cleaned = matches!(vfs::stat(scratch_path), Err(VfsError::NotFound));
+    if !cleaned {
+        return Err("ext4 bench scratch path still present after unlink_bound + sync_all");
+    }
     Ok((u1.saturating_sub(u0).max(1), cleaned))
 }
 
@@ -467,7 +466,7 @@ fn run_suite_storage(tsc_hz: Option<u64>) -> Result<StorageSuiteReport, &'static
 
     let total_bytes = EXT4_BENCH_BLOCKS * BLOCK_4K;
 
-    // 所有读写/同步路径统一汇聚至后续清理逻辑，任何错误均不绕过 owned scratch unlink + sync_all
+    // 所有读写/同步路径全程绑定 `created_ino` 并统一汇聚至原子 `unlink_bound + sync_all` 清理
     let io_result: Result<(u64, u64, bool), &'static str> = (|| {
         let mut wr_buf = vec![0u8; BLOCK_4K];
         let mut rd_buf = vec![0u8; BLOCK_4K];
@@ -478,8 +477,8 @@ fn run_suite_storage(tsc_hz: Option<u64>) -> Result<StorageSuiteReport, &'static
             wr_buf[0..4].copy_from_slice(&tag);
             wr_buf[BLOCK_4K - 4..BLOCK_4K].copy_from_slice(&tag);
             let off = (blk * BLOCK_4K) as u64;
-            let written = vfs::write_at(&scratch_path, off, &wr_buf)
-                .map_err(|_| "ext4 bench write_at failed")?;
+            let written = vfs::write_bound(&scratch_path, created_ino, off, &wr_buf)
+                .map_err(|_| "ext4 bench write_bound failed")?;
             if written != BLOCK_4K {
                 return Err("ext4 bench short write");
             }
@@ -487,12 +486,20 @@ fn run_suite_storage(tsc_hz: Option<u64>) -> Result<StorageSuiteReport, &'static
         vfs::sync_all().map_err(|_| "ext4 bench sync_all failed")?;
         let w1 = cpu::rdtsc_end();
 
+        let meta_after_write = vfs::stat_bound(&scratch_path, created_ino)
+            .map_err(|_| "ext4 bench stat_bound after write failed")?;
+        if meta_after_write.file_type != FileType::File
+            || meta_after_write.size != total_bytes as u64
+        {
+            return Err("ext4 bench written file type/size mismatch");
+        }
+
         let mut verified = true;
         let r0 = cpu::rdtsc_start();
         for blk in 0..EXT4_BENCH_BLOCKS {
             let off = (blk * BLOCK_4K) as u64;
-            let read_n = vfs::read_at(&scratch_path, off, &mut rd_buf)
-                .map_err(|_| "ext4 bench read_at failed")?;
+            let read_n = vfs::read_bound(&scratch_path, created_ino, off, &mut rd_buf)
+                .map_err(|_| "ext4 bench read_bound failed")?;
             let tag = (0x4D34_0000u32 | (blk as u32)).to_le_bytes();
             if read_n != BLOCK_4K
                 || rd_buf[0..4] != tag
@@ -942,6 +949,9 @@ pub fn run_all_benchmarks() -> BenchAllReport {
         s.rr.steady_switches > 0
             && s.mlfq.steady_switches > 0
             && s.eevdf.steady_switches > 0
+            && s.rr.wake_samples > 0
+            && s.mlfq.wake_samples > 0
+            && s.eevdf.wake_samples > 0
             && s.pip_on.pip_inherits >= 1
             && s.pip_on.pip_restores >= 1
             && s.pip_off.high_wait_ticks > s.pip_on.high_wait_ticks

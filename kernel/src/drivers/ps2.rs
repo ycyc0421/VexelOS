@@ -114,20 +114,41 @@ impl Ps2State {
         item
     }
 
+    /// 检查并真正消费缓冲队列中首个待处理的 HUD 退出键（`Esc`/`F5`/`q`/`Q`）及其自动重复副本，
+    /// 杜绝仅 peek 导致退出键 `'q'` 回流进 Shell 未提交输入行；返回 `true` 表示命中并已消费。
     #[cfg_attr(feature = "qemu-test", allow(dead_code))]
-    fn has_hud_exit_pending(&self) -> bool {
+    fn consume_hud_exit_pending(&mut self) -> bool {
+        let mut exit_key: Option<KeyEvent> = None;
+        let mut kept: [Option<(KeyEvent, bool)>; RING_CAPACITY] = [None; RING_CAPACITY];
+        let mut new_count = 0usize;
         for i in 0..self.count {
             let idx = (self.tail + i) % RING_CAPACITY;
-            if let Some((ev, _)) = self.ring[idx]
-                && matches!(
-                    ev,
-                    KeyEvent::Escape | KeyEvent::Function(5) | KeyEvent::Char('q') | KeyEvent::Char('Q')
-                )
-            {
-                return true;
+            if let Some((ev, rep)) = self.ring[idx].take() {
+                if exit_key.is_none()
+                    && !rep
+                    && matches!(
+                        ev,
+                        KeyEvent::Escape
+                            | KeyEvent::Function(5)
+                            | KeyEvent::Char('q')
+                            | KeyEvent::Char('Q')
+                    )
+                {
+                    exit_key = Some(ev);
+                    continue;
+                }
+                if rep && exit_key == Some(ev) {
+                    continue;
+                }
+                kept[new_count] = Some((ev, rep));
+                new_count += 1;
             }
         }
-        false
+        self.ring = kept;
+        self.tail = 0;
+        self.head = new_count % RING_CAPACITY;
+        self.count = new_count;
+        exit_key.is_some()
     }
 
     #[cfg_attr(feature = "qemu-test", allow(dead_code))]
@@ -661,10 +682,10 @@ pub fn pop_event_ex() -> Option<(KeyEvent, bool)> {
     PS2.lock().pop_event_ex()
 }
 
-/// 查询缓冲队列中是否存在待处理的 HUD 退出键（`Esc`/`F5`/`q`），确保长耗时动作中可即时让路退出。
+/// 检查并原子消费缓冲队列中待处理的 HUD 退出键（`Esc`/`F5`/`q`/`Q`），确保退出键绝不回流进 Shell 输入行。
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
-pub fn has_hud_exit_pending() -> bool {
-    PS2.lock().has_hud_exit_pending()
+pub fn consume_hud_exit_pending() -> bool {
+    PS2.lock().consume_hud_exit_pending()
 }
 
 /// 清除缓冲队列中残留的指定字符按键（不区分大小写），保留 `Esc`/`F1-F5` 等控制键。

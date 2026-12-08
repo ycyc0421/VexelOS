@@ -581,7 +581,11 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
     stop_partner.store(true, Ordering::Release);
     sched::join(partner);
 
-    let steady_switches = sw_after.saturating_sub(sw_before).max(1);
+    let steady_switches = sw_after.saturating_sub(sw_before);
+    if steady_switches == 0 {
+        let _ = sched::set_policy(orig_policy);
+        return Err("bench-sched: zero steady-state context switches observed");
+    }
     let steady_cycles_per_switch = c1.saturating_sub(c0) / steady_switches;
 
     // 2. 真实 runnable-to-dispatch 唤醒延迟测量：
@@ -685,11 +689,10 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
         }
     }
 
-    let wake_avg_cycles = if wake_samples > 0 {
-        wake_cycles_sum / wake_samples
-    } else {
-        0
-    };
+    if wake_samples == 0 {
+        return Err("bench-sched: zero Wake->Dispatch samples observed in trace ring");
+    }
+    let wake_avg_cycles = wake_cycles_sum / wake_samples;
 
     Ok(PolicyBenchResult {
         policy,

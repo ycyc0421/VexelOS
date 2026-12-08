@@ -201,6 +201,10 @@ pub trait Filesystem: Send + Sync {
         }
         self.write_at(rel_path, offset, data)
     }
+    /// 按已绑定的稳定 `(rel_path, expected_ino)` 原子删除常规文件（拒绝路径替换或删错非目标 inode/目录）。
+    fn unlink_bound(&self, _rel_path: &str, _expected_ino: u64) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
 }
 
 /// 挂载条目描述（用于 `/proc/mounts` 与 `mount` 命令）。
@@ -601,6 +605,52 @@ pub fn unlink(path: &str) -> Result<(), VfsError> {
         return Err(VfsError::InvalidPath);
     }
     r.fs.unlink(&r.rel_path)
+}
+
+/// 按已绑定的稳定 `(path, expected_ino)` 查询元数据（拒绝路径替换重定向）。
+pub fn stat_bound(path: &str, expected_ino: u64) -> Result<Metadata, VfsError> {
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash {
+        return Err(VfsError::NotDir);
+    }
+    r.fs.stat_bound(&r.rel_path, expected_ino)
+}
+
+/// 按已绑定的稳定 `(path, expected_ino)` 从文件指定偏移读取字节（拒绝路径替换重定向）。
+pub fn read_bound(
+    path: &str,
+    expected_ino: u64,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, VfsError> {
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash {
+        return Err(VfsError::NotDir);
+    }
+    r.fs.read_bound(&r.rel_path, expected_ino, offset, buf)
+}
+
+/// 按已绑定的稳定 `(path, expected_ino)` 向文件指定偏移写入字节（拒绝路径替换重定向）。
+pub fn write_bound(
+    path: &str,
+    expected_ino: u64,
+    offset: u64,
+    data: &[u8],
+) -> Result<usize, VfsError> {
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash {
+        return Err(VfsError::NotDir);
+    }
+    r.fs.write_bound(&r.rel_path, expected_ino, offset, data)
+}
+
+/// 按已绑定的稳定 `(path, expected_ino)` 原子删除常规文件（单文件系统锁内校验 inode 与文件类型，消除 TOCTOU）。
+pub fn unlink_bound(path: &str, expected_ino: u64) -> Result<(), VfsError> {
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash || r.leaf_is_dot_or_dotdot || r.rel_path.is_empty() {
+        return Err(VfsError::InvalidPath);
+    }
+    r.fs.unlink_bound(&r.rel_path, expected_ino)
 }
 
 /// 截断文件大小。

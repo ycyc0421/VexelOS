@@ -18,7 +18,7 @@ use crate::drivers::ps2::{self, KeyEvent};
 use crate::fs;
 use crate::fs::page_cache::{self, CachePolicy};
 use crate::fs::vfs;
-use crate::hud::{HudController, HudPanel};
+use crate::hud::{HudController, HudKeyOutcome, HudPanel};
 use crate::mm::addr::{PAGE_SIZE_4K, VirtAddr, hhdm_offset};
 use crate::mm::{address_space, buddy, slub, vma, vmm};
 use crate::sched::{self, demo, trace};
@@ -157,6 +157,23 @@ fn replace_input_line(line: &mut String, new_text: &str) {
     kprint!("{}", line);
 }
 
+/// 统一原语：在 HUD 退出后按 `CONSOLE` 锁内原子判定的 `console_dirty` 状态恢复提示符、未提交输入行与光标。
+fn restore_shell_after_hud(line: &str, prompt_after_hud_exit: &mut bool, console_dirty: bool) {
+    if *prompt_after_hud_exit {
+        *prompt_after_hud_exit = false;
+        print_prompt();
+        if !line.is_empty() {
+            kprint!("{}", line);
+        }
+    } else if console_dirty {
+        // HUD 期间有后台日志写入后备缓冲，退出后重绘提示符与尚未提交的输入行
+        kprintln!();
+        print_prompt();
+        kprint!("{}", line);
+    }
+    console::set_cursor_visible(true);
+}
+
 fn dispatch_key_event(
     ev: KeyEvent,
     is_repeat: bool,
@@ -168,19 +185,8 @@ fn dispatch_key_event(
     prompt_after_hud_exit: &mut bool,
 ) {
     if hud.is_active() {
-        let dirty_before_close = hud.console_dirty_since_enter();
-        let still_active = hud.handle_key_ex(ev, is_repeat);
-        if !still_active {
-            if *prompt_after_hud_exit {
-                *prompt_after_hud_exit = false;
-                print_prompt();
-            } else if dirty_before_close {
-                // HUD 期间若有后台日志写入后备缓冲，退出后重绘提示符与尚未提交的输入行
-                kprintln!();
-                print_prompt();
-                kprint!("{}", line);
-            }
-            console::set_cursor_visible(true);
+        if let HudKeyOutcome::Exited { console_dirty } = hud.handle_key_ex(ev, is_repeat) {
+            restore_shell_after_hud(line, prompt_after_hud_exit, console_dirty);
         }
         return;
     }
@@ -1258,7 +1264,7 @@ fn cmd_hud(arg: Option<&str>, hud: &mut HudController) {
         Some("3") | Some("sched") => Some(HudPanel::Sched),
         Some("4") | Some("fs") | Some("sec") => Some(HudPanel::FsSec),
         Some("off") => {
-            hud.close();
+            let _ = hud.close();
             kprintln!("\x1b[32m[HUD]\x1b[0m Returned to interactive vexel> console.");
             return;
         }

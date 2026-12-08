@@ -3039,6 +3039,106 @@ impl Ext4Fs {
         g.commit_tx()?;
         Ok(done)
     }
+
+    /// 在同一把 `Ext4Inner` 锁内原子执行删除；当 `expected_reg_ino` 为 `Some(ino)` 时，
+    /// 必须严格匹配目录项 `target_ino == expected_ino && target.is_reg()`，绝不跨锁 TOCTOU 或误删他人文件/目录。
+    fn unlink_checked(&self, rel_path: &str, expected_reg_ino: Option<u64>) -> Result<(), VfsError> {
+        let mut g = self.inner.lock();
+        if g.read_only {
+            return Err(VfsError::ReadOnly);
+        }
+        let (parent_path, name) = split_parent_name(rel_path)?;
+        let mut parent = g.resolve_path(parent_path)?;
+        if !parent.is_dir() {
+            return Err(VfsError::NotDir);
+        }
+        if parent.is_htree_dir() {
+            return Err(VfsError::Unsupported);
+        }
+        let target_ino_num = g
+            .dir_entries(&parent)?
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.ino as u32)
+            .ok_or(VfsError::NotFound)?;
+        let mut target = g.read_inode(target_ino_num)?;
+
+        if let Some(expected_ino) = expected_reg_ino {
+            if (target_ino_num as u64) != expected_ino {
+                return Err(VfsError::NotFound);
+            }
+            if !target.is_reg() {
+                return Err(if target.is_dir() {
+                    VfsError::IsDir
+                } else {
+                    VfsError::InvalidPath
+                });
+            }
+        }
+
+        let is_dir = target.is_dir();
+
+        // 预检：必须在删除目录项前完整验证目录空性与目标 Inode 布局支持度，绝不产生孤儿 Inode
+        if is_dir {
+            if !target.uses_extents() {
+                return Err(VfsError::Unsupported);
+            }
+            if !g.dir_validate_and_is_empty(&target)? {
+                return Err(VfsError::NotEmpty);
+            }
+            g.validate_extent_tree(&target)?;
+        } else if target.links_count <= 1 {
+            if target.is_fast_symlink() {
+                // 快速符号链接无数据块，可安全直接释放 Inode
+            } else if target.is_reg() || target.is_symlink() {
+                if !target.uses_extents() {
+                    return Err(VfsError::Unsupported);
+                }
+                g.validate_extent_tree(&target)?;
+            } else {
+                return Err(VfsError::Unsupported);
+            }
+        }
+
+        g.begin_tx();
+        let _ = g.dir_remove_entry(&parent, name)?;
+
+        // 当前尚无 CMOS/RTC 墙钟驱动，暂使用固定合成非零删除时间戳（Unix 纪元秒）；
+        // 该常量假设远高于典型实验盘的 `s_inodes_count`（并非对所有理论合法 ext4 几何都必然大于 `s_inodes_count`），
+        // 用以在当前实验盘几何下合法标记已删除 inode，避免 `e2fsck` 将极小非零 `i_dtime` 误判为孤儿链表 next-inode 指针。
+        const EXT4_SYNTHETIC_DELETE_DTIME: u32 = 1_765_200_000;
+
+        if is_dir {
+            parent.links_count = parent.links_count.saturating_sub(1);
+            g.write_inode(&parent)?;
+            g.extent_free_all(&mut target)?;
+            target.links_count = 0;
+            target.size = 0;
+            // 无 CMOS/RTC 前的固定合成非零删除时间戳（详见上方 EXT4_SYNTHETIC_DELETE_DTIME 说明）
+            target.dtime = EXT4_SYNTHETIC_DELETE_DTIME;
+            g.write_inode(&target)?;
+            g.free_inode(target_ino_num, true)?;
+        } else {
+            target.links_count = target.links_count.saturating_sub(1);
+            if target.links_count == 0 {
+                if !target.is_fast_symlink() {
+                    g.extent_free_all(&mut target)?;
+                } else {
+                    target.block.fill(0);
+                    target.blocks_512 = 0;
+                }
+                target.size = 0;
+                // 无 CMOS/RTC 前的固定合成非零删除时间戳（详见上方 EXT4_SYNTHETIC_DELETE_DTIME 说明）
+                target.dtime = EXT4_SYNTHETIC_DELETE_DTIME;
+                g.write_inode(&target)?;
+                g.free_inode(target_ino_num, false)?;
+            } else {
+                g.write_inode(&target)?;
+            }
+        }
+        g.commit_tx()?;
+        Ok(())
+    }
 }
 
 impl Filesystem for Ext4Fs {
@@ -3248,86 +3348,11 @@ impl Filesystem for Ext4Fs {
     }
 
     fn unlink(&self, rel_path: &str) -> Result<(), VfsError> {
-        let mut g = self.inner.lock();
-        if g.read_only {
-            return Err(VfsError::ReadOnly);
-        }
-        let (parent_path, name) = split_parent_name(rel_path)?;
-        let mut parent = g.resolve_path(parent_path)?;
-        if !parent.is_dir() {
-            return Err(VfsError::NotDir);
-        }
-        if parent.is_htree_dir() {
-            return Err(VfsError::Unsupported);
-        }
-        let target_ino_num = g
-            .dir_entries(&parent)?
-            .iter()
-            .find(|e| e.name == name)
-            .map(|e| e.ino as u32)
-            .ok_or(VfsError::NotFound)?;
-        let mut target = g.read_inode(target_ino_num)?;
-        let is_dir = target.is_dir();
+        self.unlink_checked(rel_path, None)
+    }
 
-        // 预检：必须在删除目录项前完整验证目录空性与目标 Inode 布局支持度，绝不产生孤儿 Inode
-        if is_dir {
-            if !target.uses_extents() {
-                return Err(VfsError::Unsupported);
-            }
-            if !g.dir_validate_and_is_empty(&target)? {
-                return Err(VfsError::NotEmpty);
-            }
-            g.validate_extent_tree(&target)?;
-        } else if target.links_count <= 1 {
-            if target.is_fast_symlink() {
-                // 快速符号链接无数据块，可安全直接释放 Inode
-            } else if target.is_reg() || target.is_symlink() {
-                if !target.uses_extents() {
-                    return Err(VfsError::Unsupported);
-                }
-                g.validate_extent_tree(&target)?;
-            } else {
-                return Err(VfsError::Unsupported);
-            }
-        }
-
-        g.begin_tx();
-        let _ = g.dir_remove_entry(&parent, name)?;
-
-        // 在尚无 CMOS/RTC 墙钟驱动前使用的确定性合成非零删除时间戳（Unix 纪元秒，远大于 `s_inodes_count`），
-        // 用以合法标记已删除 inode 而避免 `e2fsck` 将极小非零 `i_dtime` 误判为损坏的孤儿链表（orphan list）next-inode 指针。
-        const EXT4_SYNTHETIC_DELETE_DTIME: u32 = 1_765_200_000;
-
-        if is_dir {
-            parent.links_count = parent.links_count.saturating_sub(1);
-            g.write_inode(&parent)?;
-            g.extent_free_all(&mut target)?;
-            target.links_count = 0;
-            target.size = 0;
-            // 无 CMOS/RTC 前的确定性合成非零删除时间戳（详见上方 EXT4_SYNTHETIC_DELETE_DTIME 说明）
-            target.dtime = EXT4_SYNTHETIC_DELETE_DTIME;
-            g.write_inode(&target)?;
-            g.free_inode(target_ino_num, true)?;
-        } else {
-            target.links_count = target.links_count.saturating_sub(1);
-            if target.links_count == 0 {
-                if !target.is_fast_symlink() {
-                    g.extent_free_all(&mut target)?;
-                } else {
-                    target.block.fill(0);
-                    target.blocks_512 = 0;
-                }
-                target.size = 0;
-                // 无 CMOS/RTC 前的确定性合成非零删除时间戳（详见上方 EXT4_SYNTHETIC_DELETE_DTIME 说明）
-                target.dtime = EXT4_SYNTHETIC_DELETE_DTIME;
-                g.write_inode(&target)?;
-                g.free_inode(target_ino_num, false)?;
-            } else {
-                g.write_inode(&target)?;
-            }
-        }
-        g.commit_tx()?;
-        Ok(())
+    fn unlink_bound(&self, rel_path: &str, expected_ino: u64) -> Result<(), VfsError> {
+        self.unlink_checked(rel_path, Some(expected_ino))
     }
 
     fn truncate(&self, rel_path: &str, new_size: u64) -> Result<(), VfsError> {

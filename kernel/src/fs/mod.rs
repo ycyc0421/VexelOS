@@ -34,8 +34,10 @@ static MOUNTED_BTRFS: IrqSpinLock<Option<Arc<BtrfsFs>>> = IrqSpinLock::new(None)
 pub struct FsInitSummary {
     pub initrd_entries: usize,
     pub ext4_mounted: bool,
+    pub ext4_read_only: bool,
     pub ext4_source_kind: &'static str,
     pub btrfs_mounted: bool,
+    pub btrfs_read_only: bool,
     pub btrfs_source_kind: &'static str,
 }
 
@@ -72,6 +74,7 @@ pub fn init() -> FsInitSummary {
 
     // 3. 挂载标准 ext4（物理 ATA 优先；若 ATA 磁盘损坏或含不支持特性，干净回退至 Limine 模块 RAMDisk）
     let mut ext4_mounted = false;
+    let mut ext4_read_only = true;
     let mut ext4_source_kind = "none";
     for (dev_id, dev, kind) in block::ext4_ata_candidates() {
         let src_name = alloc::format!("{}({})", dev.name(), kind);
@@ -79,7 +82,8 @@ pub fn init() -> FsInitSummary {
             Ok(fs) => {
                 let arc = Arc::new(fs);
                 let (label, bs, blocks, free, j) = arc.summary();
-                let mode_str = if arc.read_only() { "RO" } else { "RW" };
+                let is_ro = arc.read_only();
+                let mode_str = if is_ro { "RO" } else { "RW" };
                 serial_println!(
                     "[VexelOS] VFS: mounted ext4 ({}) at /mnt/ext4 from {} (label='{}', bs={}, free={}/{}, jbd2={}, seq={})",
                     mode_str,
@@ -94,6 +98,7 @@ pub fn init() -> FsInitSummary {
                 *MOUNTED_EXT4.lock() = Some(Arc::clone(&arc));
                 let _ = vfs::mount("/mnt/ext4", &src_name, arc);
                 ext4_mounted = true;
+                ext4_read_only = is_ro;
                 ext4_source_kind = kind;
                 break;
             }
@@ -114,7 +119,8 @@ pub fn init() -> FsInitSummary {
                 Ok(fs) => {
                     let arc = Arc::new(fs);
                     let (label, bs, blocks, free, j) = arc.summary();
-                    let mode_str = if arc.read_only() { "RO" } else { "RW" };
+                    let is_ro = arc.read_only();
+                    let mode_str = if is_ro { "RO" } else { "RW" };
                     serial_println!(
                         "[VexelOS] VFS: mounted ext4 ({}) at /mnt/ext4 from {} (label='{}', bs={}, free={}/{}, jbd2={}, seq={})",
                         mode_str,
@@ -129,6 +135,7 @@ pub fn init() -> FsInitSummary {
                     *MOUNTED_EXT4.lock() = Some(Arc::clone(&arc));
                     let _ = vfs::mount("/mnt/ext4", &src_name, arc);
                     ext4_mounted = true;
+                    ext4_read_only = is_ro;
                     ext4_source_kind = kind;
                 }
                 Err(e) => {
@@ -147,15 +154,18 @@ pub fn init() -> FsInitSummary {
 
     // 4. 挂载原生只读 Btrfs（物理 ATA 优先；若 ATA 挂载失败则干净回退至 Limine 模块 RAMDisk）
     let mut btrfs_mounted = false;
+    let mut btrfs_read_only = true;
     let mut btrfs_source_kind = "none";
     for (dev_id, dev, kind) in block::btrfs_ata_candidates() {
         let src_name = alloc::format!("{}({})", dev.name(), kind);
         match BtrfsFs::mount(dev_id, Arc::clone(&dev)) {
             Ok(fs) => {
                 let arc = Arc::new(fs);
+                let is_ro = arc.read_only();
                 let info = arc.volume_info();
                 serial_println!(
-                    "[VexelOS] VFS: mounted btrfs (RO) at /mnt/btrfs from {} (label='{}', nodesize={}, chunks={}, subvols={}, sb_crc32c={:#010x} OK)",
+                    "[VexelOS] VFS: mounted btrfs ({}) at /mnt/btrfs from {} (label='{}', nodesize={}, chunks={}, subvols={}, sb_crc32c={:#010x} OK)",
+                    if is_ro { "RO" } else { "RW" },
                     src_name,
                     info.label,
                     info.nodesize,
@@ -166,6 +176,7 @@ pub fn init() -> FsInitSummary {
                 *MOUNTED_BTRFS.lock() = Some(Arc::clone(&arc));
                 let _ = vfs::mount("/mnt/btrfs", &src_name, arc);
                 btrfs_mounted = true;
+                btrfs_read_only = is_ro;
                 btrfs_source_kind = kind;
                 break;
             }
@@ -185,9 +196,11 @@ pub fn init() -> FsInitSummary {
             match BtrfsFs::mount(dev_id, Arc::clone(&dev)) {
                 Ok(fs) => {
                     let arc = Arc::new(fs);
+                    let is_ro = arc.read_only();
                     let info = arc.volume_info();
                     serial_println!(
-                        "[VexelOS] VFS: mounted btrfs (RO) at /mnt/btrfs from {} (label='{}', nodesize={}, chunks={}, subvols={}, sb_crc32c={:#010x} OK)",
+                        "[VexelOS] VFS: mounted btrfs ({}) at /mnt/btrfs from {} (label='{}', nodesize={}, chunks={}, subvols={}, sb_crc32c={:#010x} OK)",
+                        if is_ro { "RO" } else { "RW" },
                         src_name,
                         info.label,
                         info.nodesize,
@@ -198,6 +211,7 @@ pub fn init() -> FsInitSummary {
                     *MOUNTED_BTRFS.lock() = Some(Arc::clone(&arc));
                     let _ = vfs::mount("/mnt/btrfs", &src_name, arc);
                     btrfs_mounted = true;
+                    btrfs_read_only = is_ro;
                     btrfs_source_kind = kind;
                 }
                 Err(e) => {
@@ -217,8 +231,10 @@ pub fn init() -> FsInitSummary {
     FsInitSummary {
         initrd_entries,
         ext4_mounted,
+        ext4_read_only,
         ext4_source_kind,
         btrfs_mounted,
+        btrfs_read_only,
         btrfs_source_kind,
     }
 }

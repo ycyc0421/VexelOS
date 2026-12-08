@@ -7,10 +7,10 @@
 //! - 每 `MLFQ_BOOST_INTERVAL = 100` ticks 执行全局优先级提升（Priority Boost），将所有任务回迁至 `Q0`
 //!   并记录 [`crate::sched::trace::SchedReason::Boost`]，彻底杜绝低优先级队列饥饿。
 
-use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 
-use crate::sched::task::{Task, Tid};
+use crate::mm::vmm::VmmError;
+use crate::sched::task::{TaskTable, Tid};
 
 /// MLFQ 队列级数（Q0..=Q3）。
 pub const MLFQ_LEVELS: usize = 4;
@@ -67,6 +67,15 @@ impl MlfqRunQueue {
         for q in &mut self.queues {
             q.reserve(per_level);
         }
+    }
+
+    /// 可失败预留各级就绪槽位（OOM 时返回 `OutOfMemory` 而不 Panic）。
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), VmmError> {
+        for q in &mut self.queues {
+            q.try_reserve(additional)
+                .map_err(|_| VmmError::OutOfMemory)?;
+        }
+        Ok(())
     }
 
     /// 将任务按所属级数加入对应队列队尾（自动去重）。
@@ -132,7 +141,7 @@ impl MlfqRunQueue {
     /// 每个 PIT 滴答推进提升计数器；达到 `MLFQ_BOOST_INTERVAL` 时将所有就绪与运行任务重置至 Q0 并返回 `true`。
     pub fn tick_and_maybe_boost(
         &mut self,
-        tasks: &mut BTreeMap<Tid, Box<Task>>,
+        tasks: &mut TaskTable,
         running_normal: Option<Tid>,
     ) -> bool {
         self.ticks_since_boost = self.ticks_since_boost.saturating_add(1);

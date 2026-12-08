@@ -31,7 +31,7 @@ use crate::sched::demo;
 use crate::sched::eevdf;
 use crate::sched::task::{
     GuardedStack, MAX_SLICE_TICKS, PRIO_NORMAL, PRIO_RT_HIGH, PRIO_RT_LOW, SpawnConfig, Task,
-    TaskState, WaitReason,
+    TaskState, TaskTable, WaitReason,
 };
 #[cfg(feature = "qemu-test")]
 use crate::sched::trace::{self, SchedPolicy};
@@ -1394,7 +1394,8 @@ pub fn test_eevdf_eligibility_lag_and_precision() {
     let stack_b = GuardedStack::alloc().expect("eevdf test stack B");
     let stack_rt = GuardedStack::alloc().expect("eevdf test stack RT");
 
-    let mut map: BTreeMap<u32, Box<Task>> = BTreeMap::new();
+    let mut map = TaskTable::new();
+    map.reserve(4);
     let w_hi = eevdf::weight_for_nice(-20); // 88761
     let w_mid = eevdf::weight_for_nice(1); // 820
     let vs_hi = eevdf::calc_vslice(4, w_hi);
@@ -2910,29 +2911,103 @@ pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
 /// M4-2. 验证完整 M4 `bench-all` 定量微基准套件（4 大套件、防生产文件误删、隔离缓存对比、零泄露、ext4 临时文件彻底清理）。
 #[cfg(feature = "qemu-test")]
 pub fn test_m4_bench_all() {
-    use crate::fs::vfs;
+    use crate::fs::vfs::{self, FileType, VfsError};
 
-    // P0-1 回归验证：预先在旧固定路径放置哨兵文件，断言 `bench-all` 绝不误删或覆写已有用户文件！
+    // P0-1a 回归验证：绝不提前 unlink 旧固定路径 `/mnt/ext4/m4_bench.tmp`！
+    // - 若路径已存在（无论文件或目录），只读快照其元信息且绝不覆盖/删除，运行 `bench-all` 后验证原对象完好无损；
+    // - 若返回 `NotFound`，排他创建唯一哨兵并记录 `created_ino`，运行后验证无损且仅通过原子 `unlink_bound` 删除自建哨兵。
     const SENTINEL_PATH: &str = "/mnt/ext4/m4_bench.tmp";
     const SENTINEL_BYTES: &[u8] = b"VEXEL_M4_SENTINEL_KEEP";
-    let _ = vfs::unlink(SENTINEL_PATH);
-    vfs::create(SENTINEL_PATH, 0o644).expect("create P0-1 sentinel file");
-    let wn = vfs::write_at(SENTINEL_PATH, 0, SENTINEL_BYTES).expect("write P0-1 sentinel");
-    assert_eq!(wn, SENTINEL_BYTES.len());
-    vfs::sync_all().expect("sync P0-1 sentinel");
+
+    enum SentinelGuard {
+        PreExisting {
+            meta: vfs::Metadata,
+            prefix: [u8; 32],
+            prefix_len: usize,
+        },
+        OwnedCreated {
+            ino: u64,
+        },
+    }
+
+    let sentinel = match vfs::stat(SENTINEL_PATH) {
+        Ok(meta) => {
+            let mut prefix = [0u8; 32];
+            let prefix_len = if meta.file_type == FileType::File && meta.size > 0 {
+                vfs::read_bound(SENTINEL_PATH, meta.ino, 0, &mut prefix)
+                    .expect("read pre-existing sentinel prefix")
+            } else {
+                0
+            };
+            SentinelGuard::PreExisting {
+                meta,
+                prefix,
+                prefix_len,
+            }
+        }
+        Err(VfsError::NotFound) => {
+            let created = vfs::create(SENTINEL_PATH, 0o644)
+                .expect("exclusively create P0-1a sentinel file");
+            let wn = vfs::write_bound(SENTINEL_PATH, created.ino, 0, SENTINEL_BYTES)
+                .expect("write_bound P0-1a sentinel");
+            assert_eq!(wn, SENTINEL_BYTES.len());
+            vfs::sync_all().expect("sync P0-1a sentinel");
+            SentinelGuard::OwnedCreated { ino: created.ino }
+        }
+        Err(e) => panic!("unexpected vfs::stat error on P0-1a sentinel path: {}", e),
+    };
 
     let rep = crate::bench::run_all_benchmarks();
 
-    // 确认哨兵文件毫发无损，再自行清理测试哨兵
-    let mut check_buf = [0u8; 32];
-    let rn = vfs::read_at(SENTINEL_PATH, 0, &mut check_buf).expect("P0-1 sentinel must survive bench-all");
-    assert_eq!(
-        &check_buf[..rn],
-        SENTINEL_BYTES,
-        "bench-all corrupted pre-existing user file at legacy scratch path!"
-    );
-    vfs::unlink(SENTINEL_PATH).expect("cleanup P0-1 sentinel");
-    vfs::sync_all().expect("sync cleanup P0-1 sentinel");
+    match sentinel {
+        SentinelGuard::PreExisting {
+            meta: orig,
+            prefix,
+            prefix_len,
+        } => {
+            let after = vfs::stat(SENTINEL_PATH)
+                .expect("pre-existing object at legacy scratch path must survive bench-all intact");
+            assert_eq!(after.ino, orig.ino, "bench-all replaced pre-existing inode!");
+            assert_eq!(
+                after.file_type, orig.file_type,
+                "bench-all changed pre-existing file type!"
+            );
+            assert_eq!(after.size, orig.size, "bench-all modified pre-existing size!");
+            assert_eq!(after.mode, orig.mode, "bench-all modified pre-existing mode!");
+            if orig.file_type == FileType::File && prefix_len > 0 {
+                let mut check = [0u8; 32];
+                let rn = vfs::read_bound(SENTINEL_PATH, orig.ino, 0, &mut check)
+                    .expect("read_bound pre-existing file after bench-all");
+                assert_eq!(
+                    &check[..rn.min(prefix_len)],
+                    &prefix[..prefix_len],
+                    "bench-all corrupted pre-existing file contents!"
+                );
+            }
+        }
+        SentinelGuard::OwnedCreated { ino: created_ino } => {
+            let after = vfs::stat_bound(SENTINEL_PATH, created_ino)
+                .expect("owned P0-1a sentinel inode must survive bench-all");
+            assert_eq!(after.ino, created_ino);
+            assert_eq!(after.file_type, FileType::File);
+            assert_eq!(after.size, SENTINEL_BYTES.len() as u64);
+            let mut check_buf = [0u8; 32];
+            let rn = vfs::read_bound(SENTINEL_PATH, created_ino, 0, &mut check_buf)
+                .expect("read_bound owned P0-1a sentinel");
+            assert_eq!(
+                &check_buf[..rn],
+                SENTINEL_BYTES,
+                "bench-all corrupted owned sentinel file at legacy scratch path!"
+            );
+            vfs::unlink_bound(SENTINEL_PATH, created_ino)
+                .expect("atomic unlink_bound owned P0-1a sentinel");
+            vfs::sync_all().expect("sync cleanup P0-1a sentinel");
+            assert!(
+                matches!(vfs::stat(SENTINEL_PATH), Err(VfsError::NotFound)),
+                "owned P0-1a sentinel still present after unlink_bound"
+            );
+        }
+    }
 
     assert!(rep.all_ok, "M4 bench-all fail-closed all_ok gate must pass");
 
@@ -2943,6 +3018,13 @@ pub fn test_m4_bench_all() {
 
     let sc = rep.sched.expect("M4 bench-all Scheduler Suite must succeed");
     assert!(sc.rr.steady_switches > 0 && sc.mlfq.steady_switches > 0 && sc.eevdf.steady_switches > 0);
+    assert!(
+        sc.rr.wake_samples > 0 && sc.mlfq.wake_samples > 0 && sc.eevdf.wake_samples > 0,
+        "All scheduler policies must record >= 1 Wake->Dispatch sample (rr={} mlfq={} eevdf={})",
+        sc.rr.wake_samples,
+        sc.mlfq.wake_samples,
+        sc.eevdf.wake_samples
+    );
     assert!(
         sc.pip_off.high_wait_ticks > sc.pip_on.high_wait_ticks,
         "PIP ON must reduce high-prio wait ticks (off={} on={})",

@@ -296,16 +296,39 @@ if int(mem.get("cyc4k_med", "0")) <= 0 or int(mem.get("cyc2m_med", "0")) <= 0:
 for pol in ("RR", "MLFQ", "EEVDF"):
     if int(sched_pols[pol].get("steady_sw", "0")) <= 0:
         failures.append(f"SCHED_POL.{pol} steady_sw <= 0")
+    if int(sched_pols[pol].get("wake_samples", "0")) <= 0:
+        failures.append(f"SCHED_POL.{pol} wake_samples <= 0")
 if int(pip.get("off_ticks", "0")) <= int(pip.get("on_ticks", "0")):
     failures.append(f"PIP off_ticks={pip.get('off_ticks')} must exceed on_ticks={pip.get('on_ticks')}")
 if int(pip.get("on_inherits", "0")) < 1 or int(pip.get("on_restores", "0")) < 1:
     failures.append("PIP ON must record >= 1 inherit and >= 1 restore")
 
 cap_p = int(cache.get("cap", "0"))
-if int(cache.get("lru_evict", "-1")) != max(0, int(cache.get("lru_misses", "0")) - cap_p):
-    failures.append("CACHE LRU eviction count violates isolated empty-baseline invariant (evict == misses - cap)")
-if int(cache.get("clock_evict", "-1")) != max(0, int(cache.get("clock_misses", "0")) - cap_p):
-    failures.append("CACHE Clock eviction count violates isolated empty-baseline invariant (evict == misses - cap)")
+ops_p = int(cache.get("ops", "0"))
+lru_hits = int(cache.get("lru_hits", "-1"))
+lru_misses = int(cache.get("lru_misses", "-1"))
+lru_pm = int(cache.get("lru_pm", "-1"))
+lru_evict = int(cache.get("lru_evict", "-1"))
+clock_hits = int(cache.get("clock_hits", "-1"))
+clock_misses = int(cache.get("clock_misses", "-1"))
+clock_pm = int(cache.get("clock_pm", "-1"))
+clock_evict = int(cache.get("clock_evict", "-1"))
+
+if cap_p <= 0 or ops_p <= 0:
+    failures.append(f"CACHE invalid cap={cap_p} or ops={ops_p}")
+else:
+    if lru_hits < 0 or lru_misses < 0 or lru_hits + lru_misses != ops_p:
+        failures.append(f"CACHE LRU invariant violated: lru_hits({lru_hits}) + lru_misses({lru_misses}) != ops({ops_p})")
+    if clock_hits < 0 or clock_misses < 0 or clock_hits + clock_misses != ops_p:
+        failures.append(f"CACHE Clock invariant violated: clock_hits({clock_hits}) + clock_misses({clock_misses}) != ops({ops_p})")
+    if lru_misses < cap_p or lru_evict != lru_misses - cap_p:
+        failures.append(f"CACHE LRU eviction invariant violated: lru_evict({lru_evict}) != lru_misses({lru_misses}) - cap({cap_p})")
+    if clock_misses < cap_p or clock_evict != clock_misses - cap_p:
+        failures.append(f"CACHE Clock eviction invariant violated: clock_evict({clock_evict}) != clock_misses({clock_misses}) - cap({cap_p})")
+    if lru_pm != (lru_hits * 1000) // ops_p:
+        failures.append(f"CACHE LRU hit-rate permille mismatch: lru_pm({lru_pm}) != ({lru_hits}*1000)//{ops_p}")
+    if clock_pm != (clock_hits * 1000) // ops_p:
+        failures.append(f"CACHE Clock hit-rate permille mismatch: clock_pm({clock_pm}) != ({clock_hits}*1000)//{ops_p}")
 
 if ext4.get("verified") != "true":
     failures.append(f"EXT4 verified={ext4.get('verified')} (expected true)")
@@ -320,6 +343,13 @@ if int(ring3.get("cow_pf_delta", "0")) < 4:
     failures.append(f"RING3 cow_pf_delta={ring3.get('cow_pf_delta')} (< 4)")
 if int(ring3.get("buddy_leaked", "1")) != 0:
     failures.append(f"RING3 buddy_leaked={ring3.get('buddy_leaked')} (expected 0)")
+if "pc_delta" not in ring3:
+    failures.append("RING3 missing required pc_delta field")
+else:
+    try:
+        int(ring3["pc_delta"])
+    except ValueError:
+        failures.append(f"RING3 invalid pc_delta={ring3.get('pc_delta')}")
 if int(ring3.get("slub_leaked", "1")) != 0:
     failures.append(f"RING3 slub_leaked={ring3.get('slub_leaked')} (expected 0)")
 if int(ring3.get("slub_large_leaked", "1")) != 0:
@@ -351,6 +381,12 @@ else:
     pcid_suite4_note = f"isolated per-process PML4 (`CPUID.PCID={pcid_cap}`, runtime `CR4.PCIDE={pcide_active}` — full `CR3` TLB flush fallback on this host CPU/vCPU)"
 
 if pit_cal:
+    tsc_hz_val = max(1, int(begin.get("tsc_hz", "1")))
+    max_chase_cyc = max(int(mem["cyc4k_max"]), int(mem["cyc2m_max"]))
+    max_chase_us_x10 = (max_chase_cyc * 10_000_000) // tsc_hz_val
+    max_chase_window_note = (
+        f"~{max_chase_us_x10 // 10}.{max_chase_us_x10 % 10} us (`max={max_chase_cyc} TSC ticks`)"
+    )
     tsc_telemetry = (
         f"`vendor={begin.get('cpu_vendor', 'unknown')}`, `pit_cal=true`, "
         f"`est_mhz={begin.get('est_mhz', '?')} MHz`, `tsc_per_tick={begin.get('tsc_per_tick', '?')}`, "
@@ -362,6 +398,8 @@ if pit_cal:
     rd_kibs_str = f"**{ext4['rd_kibs']} KiB/s**"
     unlink_us_str = ext4["unlink_us"]
 else:
+    max_chase_cyc = max(int(mem["cyc4k_max"]), int(mem["cyc2m_max"]))
+    max_chase_window_note = f"`max={max_chase_cyc} TSC ticks` (PIT uncalibrated)"
     tsc_telemetry = f"`vendor={begin.get('cpu_vendor', 'unknown')}`, `pit_cal=false` (uncalibrated; wall-clock `us` & `KiB/s` omitted)"
     wr_us_str = "— (uncalibrated)"
     wr_kibs_str = "— (cycles only)"
@@ -407,6 +445,7 @@ Measures TLB-miss impact across identical 2 MiB physical backing mapped via 512 
 | **SLUB `kmalloc-512`** | 1024 alloc+free | — | — | {mem['slub512_cyc']} | Medium slab freelist |
 
 - **Memory Leak Check**: `buddy_leaked_frames = {mem['buddy_leaked']}` (`PASS`, exact coalesce back to baseline).
+- **IRQ-Masked Chase Window Scope**: The longest measured 512-page pointer-chase pass on this run is {max_chase_window_note}; this measured chase window **excludes** the preceding `CR3` TLB flush executed inside the brief `cli`..`sti` section and is **host- and load-dependent** rather than a universal hardware upper bound.
 
 ---
 
@@ -465,7 +504,7 @@ Executed inside an unprivileged Ring 3 `no_std` ELF64 binary (`/bin/bench_syscal
 | **Ring 3 CoW Write `#PF` Fault** | {ring3_cow['pages']} pages | {ring3_cow['total_cycles']} | **{ring3_cow['avg_cycles']} cyc/page** | Kernel `cow_pf_delta=+{ring3['cow_pf_delta']}` |
 | **End-to-End ELF Wall & Accounting** | `syscalls=+{ring3['syscalls_delta']}` | {ring3['wall_cycles']} | — | `exit={ring3['exit']}` |
 
-- **Zero-Leak Verification**: `buddy_leaked_frames = {ring3['buddy_leaked']}` (`page_cache_delta = {ring3.get('pc_delta', '0')}`), `slub_leaked_objs = {ring3['slub_leaked']}`, `slub_leaked_large_pages = {ring3['slub_large_leaked']}` (`PASS`).
+- **Zero-Leak Verification**: `buddy_leaked_frames = {ring3['buddy_leaked']}` (`page_cache_delta = {ring3['pc_delta']}`), `slub_leaked_objs = {ring3['slub_leaked']}`, `slub_leaked_large_pages = {ring3['slub_large_leaked']}` (`PASS`).
 
 ---
 

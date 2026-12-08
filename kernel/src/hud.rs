@@ -158,6 +158,14 @@ struct PipCompareRecord {
     policy: SchedPolicy,
 }
 
+/// HUD 按键处理结果：将退出事件与 `CONSOLE` 锁内原子采样的后台写入脏标记一起返回给 Shell。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub enum HudKeyOutcome {
+    StayActive,
+    Exited { console_dirty: bool },
+}
+
 /// M4 HUD 控制器（由交互式 Shell 持有，单任务上下文管理，无跨核竞态）。
 pub struct HudController {
     active_panel: Option<HudPanel>,
@@ -168,7 +176,6 @@ pub struct HudController {
     last_pip_err: Option<&'static str>,
     last_pip_tick: u64,
     last_render_tick: u64,
-    console_seq_at_enter: u64,
 }
 
 impl HudController {
@@ -182,7 +189,6 @@ impl HudController {
             last_pip_err: None,
             last_pip_tick: 0,
             last_render_tick: 0,
-            console_seq_at_enter: 0,
         }
     }
 
@@ -192,21 +198,13 @@ impl HudController {
         self.active_panel.is_some()
     }
 
-    /// 检查 HUD 激活期间是否有后台常规控制台输出写入了后备缓冲。
-    #[inline]
-    #[cfg_attr(feature = "qemu-test", allow(dead_code))]
-    pub fn console_dirty_since_enter(&self) -> bool {
-        console::write_seq() != self.console_seq_at_enter
-    }
-
     /// 切换并激活指定 HUD 面板，立即同步渲染一帧。
     ///
-    /// 若无 GOP 帧缓冲、无控制台后备缓冲或视口小于 `640x400`，直接返回 `Err` 且绝不进入隐形模态 HUD。
+    /// 若无 GOP 帧缓冲、无控制台后备缓冲、无独立 HUD 双缓冲或视口小于 `640x400`，直接返回 `Err` 且绝不进入隐形模态 HUD。
     pub fn open(&mut self, panel: HudPanel) -> Result<(bool, bool, bool), &'static str> {
         let was_active = self.active_panel.is_some();
         if !was_active {
             console::enter_hud()?;
-            self.console_seq_at_enter = console::write_seq();
         }
         self.active_panel = Some(panel);
         if panel == HudPanel::Vmm {
@@ -217,11 +215,14 @@ impl HudController {
         Ok(self.render_now())
     }
 
-    /// 退出 HUD 并零闪烁恢复 `vexel>` 控制台与释放临时 2 MiB 演示页。
-    pub fn close(&mut self) {
+    /// 退出 HUD 并零闪烁恢复 `vexel>` 控制台与释放临时 2 MiB 演示页；
+    /// 返回 `console::exit_hud()` 在 `CONSOLE` 锁内原子判定的后台写入脏标记。
+    pub fn close(&mut self) -> bool {
         self.release_huge_demo();
         if self.active_panel.take().is_some() {
-            console::exit_hud();
+            console::exit_hud()
+        } else {
+            false
         }
     }
 
@@ -242,76 +243,77 @@ impl HudController {
         }
     }
 
-    /// 处理 HUD 前台模式下的键盘事件（带长按自动重复过滤与 `P` 冷却防抖）。
-    /// 返回 `true` 表示仍在 HUD 中，`false` 表示已退出至 Shell。
+    /// 处理 HUD 前台模式下的键盘事件（带长按自动重复过滤、退出键真正消费与 `P` 冷却防抖）。
     #[cfg_attr(feature = "qemu-test", allow(dead_code))]
-    pub fn handle_key_ex(&mut self, ev: KeyEvent, is_repeat: bool) -> bool {
+    pub fn handle_key_ex(&mut self, ev: KeyEvent, is_repeat: bool) -> HudKeyOutcome {
         let Some(panel) = self.active_panel else {
-            return false;
+            return HudKeyOutcome::Exited {
+                console_dirty: false,
+            };
         };
 
         // 模态 HUD 内所有快捷键均为离散状态切换/动作触发，直接忽略长按自动重复防止事件积压
         if is_repeat {
-            return true;
+            return HudKeyOutcome::StayActive;
         }
 
         match ev {
             KeyEvent::Escape | KeyEvent::Function(5) => {
-                self.close();
-                return false;
+                let console_dirty = self.close();
+                HudKeyOutcome::Exited { console_dirty }
             }
             KeyEvent::Char('q') | KeyEvent::Char('Q') => {
-                self.close();
-                return false;
+                let console_dirty = self.close();
+                HudKeyOutcome::Exited { console_dirty }
             }
             KeyEvent::Function(n @ 1..=4) => {
                 if let Some(target) = HudPanel::from_num(n) {
                     let _ = self.open(target);
                 }
-                return true;
+                HudKeyOutcome::StayActive
             }
             KeyEvent::Char(' ') | KeyEvent::Char('\t') if panel == HudPanel::Vmm => {
                 self.vmm_preset_idx = (self.vmm_preset_idx + 1) % VMM_PRESET_COUNT;
                 let _ = self.render_now();
-                return true;
+                HudKeyOutcome::StayActive
             }
             KeyEvent::Char('1') if panel == HudPanel::Sched => {
                 let _ = sched::set_policy(SchedPolicy::Rr);
                 let _ = self.render_now();
-                return true;
+                HudKeyOutcome::StayActive
             }
             KeyEvent::Char('2') if panel == HudPanel::Sched => {
                 let _ = sched::set_policy(SchedPolicy::Mlfq);
                 let _ = self.render_now();
-                return true;
+                HudKeyOutcome::StayActive
             }
             KeyEvent::Char('3') if panel == HudPanel::Sched => {
                 let _ = sched::set_policy(SchedPolicy::Eevdf);
                 let _ = self.render_now();
-                return true;
+                HudKeyOutcome::StayActive
             }
             KeyEvent::Char('p') | KeyEvent::Char('P') if panel == HudPanel::Sched => {
                 let now = pit::ticks();
                 if self.last_pip_tick != 0
                     && now.saturating_sub(self.last_pip_tick) < HUD_PIP_COOLDOWN_TICKS
                 {
-                    return true;
+                    return HudKeyOutcome::StayActive;
                 }
                 if !pit::is_calibrated() {
                     self.last_pip_err = Some("PIT 100Hz unavailable");
                     let _ = self.render_now();
-                    return true;
+                    return HudKeyOutcome::StayActive;
                 }
                 let policy = sched::current_policy();
                 match demo::run_pip_trial(false) {
                     Ok(off) => {
-                        // 在两轮试验间隙主动检查退出键，保证 Esc/q/F5 即时响应不被同步试验阻塞
+                        // 在两轮试验间隙主动检查并真正消费退出键（Esc/F5/q），确保 'q' 绝不残留回流进 Shell 输入行
                         ps2::poll();
-                        if ps2::has_hud_exit_pending() {
+                        if ps2::consume_hud_exit_pending() {
                             self.last_pip_tick = pit::ticks();
                             ps2::discard_pending_char_ci('p');
-                            self.close();
-                            return false;
+                            let console_dirty = self.close();
+                            return HudKeyOutcome::Exited { console_dirty };
                         }
                         match demo::run_pip_trial(true) {
                             Ok(on) => {
@@ -330,7 +332,7 @@ impl HudController {
                 self.last_pip_tick = pit::ticks();
                 ps2::discard_pending_char_ci('p');
                 let _ = self.render_now();
-                return true;
+                HudKeyOutcome::StayActive
             }
             KeyEvent::Char('c') | KeyEvent::Char('C') if panel == HudPanel::FsSec => {
                 let next = match page_cache::current_policy() {
@@ -339,9 +341,9 @@ impl HudController {
                 };
                 page_cache::set_policy(next);
                 let _ = self.render_now();
-                return true;
+                HudKeyOutcome::StayActive
             }
-            _ => true,
+            _ => HudKeyOutcome::StayActive,
         }
     }
 
@@ -550,22 +552,57 @@ struct GanttPrep {
 
 impl GanttPrep {
     fn from_events(events: &[SchedEvent]) -> Self {
-        let mut all_switches: Vec<SchedEvent> = Vec::new();
-        for ev in events {
+        // 定位包含最近 160 次 CPU 切换事件的统一原始窗口起点，随后对同一窗口内的全部事件
+        // （CPU switch 切片 + PIP/Boost 标记）执行单趟单调 TSC 归一并提取唯一精确 `(t_min, t_max)`，
+        // 彻底消除切片与标记采用两套局部边界导致的时间轴错位。
+        let mut switch_indices: Vec<usize> = Vec::new();
+        for (i, ev) in events.iter().enumerate() {
             if ev.is_switch {
-                all_switches.push(*ev);
+                switch_indices.push(i);
             }
         }
-        let start_idx = all_switches.len().saturating_sub(160);
-        let mut switches = Vec::with_capacity(all_switches.len().saturating_sub(start_idx));
+        let window_start = if switch_indices.len() > 160 {
+            switch_indices[switch_indices.len() - 160]
+        } else {
+            switch_indices.first().copied().unwrap_or(events.len())
+        };
+
+        let mut switches: Vec<SchedEvent> = Vec::with_capacity(switch_indices.len().min(160));
+        let mut markers: Vec<SchedEvent> = Vec::new();
         let mut mono_tsc = 0u64;
-        for &ev in &all_switches[start_idx..] {
+        let mut has_any = false;
+        let mut t_min = u64::MAX;
+        let mut t_max = 0u64;
+
+        for &ev in &events[window_start..] {
             let mut fixed = ev;
-            if fixed.tsc < mono_tsc {
+            if has_any && fixed.tsc < mono_tsc {
                 fixed.tsc = mono_tsc;
             }
             mono_tsc = fixed.tsc;
-            switches.push(fixed);
+            has_any = true;
+
+            if fixed.is_switch {
+                t_min = t_min.min(fixed.tsc);
+                t_max = t_max.max(fixed.tsc);
+                switches.push(fixed);
+            }
+            if matches!(
+                fixed.reason,
+                SchedReason::PipInherit | SchedReason::PipRestore | SchedReason::Boost
+            ) {
+                t_min = t_min.min(fixed.tsc);
+                t_max = t_max.max(fixed.tsc);
+                markers.push(fixed);
+            }
+        }
+
+        if has_any && t_min != u64::MAX {
+            // 将窗口尾部的最新单调时间戳纳入统一上界，使最后一片运行区间与尾部标记精确对齐
+            t_max = t_max.max(mono_tsc).max(t_min.saturating_add(1));
+        } else {
+            t_min = 0;
+            t_max = 1;
         }
 
         let mut lane_tids: [Tid; 6] = [0; 6];
@@ -578,23 +615,6 @@ impl GanttPrep {
             }
         }
         lane_tids[..lane_count].sort_unstable();
-
-        let t_min = switches.first().map(|e| e.tsc).unwrap_or(0);
-        let last_ev_tsc = events.last().map(|e| e.tsc).unwrap_or(t_min);
-        let last_sw_tsc = switches.last().map(|e| e.tsc).unwrap_or(t_min);
-        let t_max = last_ev_tsc.max(last_sw_tsc).max(t_min.saturating_add(1));
-
-        let mut markers: Vec<SchedEvent> = Vec::new();
-        for &ev in events {
-            if matches!(
-                ev.reason,
-                SchedReason::PipInherit | SchedReason::PipRestore | SchedReason::Boost
-            ) && ev.tsc >= t_min
-                && ev.tsc <= t_max
-            {
-                markers.push(ev);
-            }
-        }
 
         Self {
             total_events: events.len(),
@@ -1680,25 +1700,47 @@ fn draw_panel_sched(
     if tbl_h < 64 {
         return;
     }
-    draw_card(
-        fb,
-        cx,
-        tbl_y,
-        cw,
-        tbl_h,
-        "Live Task Table (sched::task_snapshots)",
-        Some(format_args!(
-            "tasks={} | runnable_norm={} | runnable_rt={} | sleeping={}",
-            st.total_tasks, st.runnable_normal, st.runnable_rt, st.sleeping
-        )),
-    );
+    let narrow_tbl = cw < 840;
+    if narrow_tbl {
+        draw_card(
+            fb,
+            cx,
+            tbl_y,
+            cw,
+            tbl_h,
+            "Live Task Table",
+            Some(format_args!(
+                "n={} run={} rt={} slp={}",
+                st.total_tasks, st.runnable_normal, st.runnable_rt, st.sleeping
+            )),
+        );
+    } else {
+        draw_card(
+            fb,
+            cx,
+            tbl_y,
+            cw,
+            tbl_h,
+            "Live Task Table (sched::task_snapshots)",
+            Some(format_args!(
+                "tasks={} | runnable_norm={} | runnable_rt={} | sleeping={}",
+                st.total_tasks, st.runnable_normal, st.runnable_rt, st.sleeping
+            )),
+        );
+    }
 
     let th_y = tbl_y + 30;
+    let tbl_header = if narrow_tbl {
+        // 69 chars = 552px <= 584px available inside 640x480 card: keeps TICKS and SWITCHES fully visible
+        "TID NAME      STATE    PRIO  Q         VRT        VDL  TICKS SWITCHES"
+    } else {
+        "TID   NAME             STATE      PRIO(B/E)  MLFQ   VRUNTIME       VDEADLINE      TICKS    SWITCHES"
+    };
     fb.draw_str_clipped(
         cx + 12,
         th_y,
         cw.saturating_sub(24),
-        "TID   NAME             STATE      PRIO(B/E)  MLFQ   VRUNTIME       VDEADLINE      TICKS    SWITCHES",
+        tbl_header,
         ACCENT_CYAN,
         Some(BG_CARD),
     );
@@ -1717,26 +1759,49 @@ fn draw_panel_sched(
         } else {
             FG_PRIMARY
         };
-        fb.draw_fmt_clipped(
-            cx + 12,
-            ry,
-            cw.saturating_sub(24),
-            col,
-            Some(BG_CARD),
-            format_args!(
-                "{:3}   {:<15}  {:<9}  {:2}/{:<2}       Q{}     {:12}   {:12}   {:6}   {:8}",
-                t.tid,
-                t.name(),
-                t.state.short_label(),
-                t.base_prio,
-                t.effective_prio,
-                t.mlfq_level,
-                t.vruntime,
-                t.vdeadline,
-                t.ticks_run,
-                t.switches,
-            ),
-        );
+        if narrow_tbl {
+            fb.draw_fmt_clipped(
+                cx + 12,
+                ry,
+                cw.saturating_sub(24),
+                col,
+                Some(BG_CARD),
+                format_args!(
+                    "{:3} {:<9.9} {:<8.8} {:2}/{:<2} Q{} {:10} {:10} {:6} {:8}",
+                    t.tid,
+                    t.name(),
+                    t.state.short_label(),
+                    t.base_prio,
+                    t.effective_prio,
+                    t.mlfq_level,
+                    t.vruntime,
+                    t.vdeadline,
+                    t.ticks_run,
+                    t.switches,
+                ),
+            );
+        } else {
+            fb.draw_fmt_clipped(
+                cx + 12,
+                ry,
+                cw.saturating_sub(24),
+                col,
+                Some(BG_CARD),
+                format_args!(
+                    "{:3}   {:<15.15}  {:<9}  {:2}/{:<2}       Q{}     {:12}   {:12}   {:6}   {:8}",
+                    t.tid,
+                    t.name(),
+                    t.state.short_label(),
+                    t.base_prio,
+                    t.effective_prio,
+                    t.mlfq_level,
+                    t.vruntime,
+                    t.vdeadline,
+                    t.ticks_run,
+                    t.switches,
+                ),
+            );
+        }
     }
 }
 

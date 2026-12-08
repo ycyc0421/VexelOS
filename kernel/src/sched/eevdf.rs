@@ -12,11 +12,10 @@
 //! - 在全部具备资格的可运行任务中选择虚拟截止时间 $vd_i = ve_i + \frac{\text{slice}_i \cdot \text{VTIME\_SCALE} \cdot 1024}{w_i}$
 //!   最早者（若受整数舍入影响无任务满足 $ve_i \le V$，安全回退为最小 $ve_i$ 任务）。
 
-use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::sched::task::{MAX_SLICE_TICKS, Task, TaskState, Tid};
+use crate::mm::vmm::VmmError;
+use crate::sched::task::{MAX_SLICE_TICKS, Task, TaskState, TaskTable, Tid};
 
 /// `nice = 0` 对应的基准权重（与 Linux `NICE_0_LOAD` 完全一致）。
 pub const NICE_0_WEIGHT: u64 = 1024;
@@ -94,7 +93,7 @@ fn is_fair_runnable(t: &Task) -> bool {
 
 /// 严格仅由公平（非 RT/PIP）可运行实体计算加权平均虚拟时钟 `avg_vruntime` ($V$)。
 pub fn compute_avg_vruntime(
-    tasks: &BTreeMap<Tid, Box<Task>>,
+    tasks: &TaskTable,
     ready_tids: &[Tid],
     extra_running: Option<Tid>,
     fallback_v: u64,
@@ -184,6 +183,13 @@ impl EevdfRunQueue {
         self.ready.reserve(additional);
     }
 
+    /// 可失败预留额外就绪槽位（OOM 时返回 `OutOfMemory` 而不 Panic）。
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), VmmError> {
+        self.ready
+            .try_reserve(additional)
+            .map_err(|_| VmmError::OutOfMemory)
+    }
+
     /// 返回底层预分配容量（供零分配热切换自检核验）。
     #[inline]
     #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
@@ -223,7 +229,7 @@ impl EevdfRunQueue {
     /// 刷新加权虚拟时钟并返回最新 `avg_vruntime`（严格仅纳入公平可运行实体）。
     pub fn update_avg_vruntime(
         &mut self,
-        tasks: &BTreeMap<Tid, Box<Task>>,
+        tasks: &TaskTable,
         running_fair: Option<Tid>,
     ) -> u64 {
         let v = compute_avg_vruntime(tasks, &self.ready, running_fair, self.avg_vruntime);
@@ -237,7 +243,7 @@ impl EevdfRunQueue {
     /// 2. 若当前任务仍具备资格，则仅当存在具备资格且 `vdeadline < cur_vdeadline` 的公平任务时抢占。
     pub fn should_preempt_current(
         &mut self,
-        tasks: &BTreeMap<Tid, Box<Task>>,
+        tasks: &TaskTable,
         running_tid: Tid,
         cur_eligible_time: u64,
         cur_vdeadline: u64,
@@ -263,7 +269,7 @@ impl EevdfRunQueue {
     /// 1. 严格基于公平可运行实体计算加权虚拟时钟 `avg_v` ($V$)；
     /// 2. 在满足 `eligible_time <= avg_v` 的公平任务中选择最小 `vdeadline`（平局按最小 `vruntime`、最小 `tid`）；
     /// 3. 若因整数舍入无任务满足资格条件，安全回退为最小 `eligible_time` 任务。
-    pub fn pick_next(&mut self, tasks: &BTreeMap<Tid, Box<Task>>) -> Option<Tid> {
+    pub fn pick_next(&mut self, tasks: &TaskTable) -> Option<Tid> {
         if self.ready.is_empty() {
             return None;
         }

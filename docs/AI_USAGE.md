@@ -288,4 +288,25 @@
   - `vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 全部通过（含 `awk` 扫描器自测 `clean=0, xmm=2/2, x87=5/5, crc32=1/1, f4=2/2`，prod ISO `30,427,136` 字节，SHA-256 `3d42bbd4cea09bfd72bfb8c8c47fc01cefcdb009fc60743ea73e3e23e3b08e04`，prod/smoke/5 用户 ELF 零 XMM/x87/crc32），`make test-smoke` 前后生产 ISO SHA-256 严格一致。
   - `make test-smoke` 全通过：3 组全串口模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only）65/65 标记 + 退出码 `33` + 变更 ATA `ext4` `e2fsck -fn=0` + 只读 base-fixture `btrfs check --readonly=0`，2 组 `-serial none` 模式（BIOS、UEFI）退出码 `33`/无卡死。
   - `make bench` 重跑通过并生成最新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)；`make screenshot` 重抓并人工目检 4 张 1280×800 HUD 截图，额外实测 `-vga none` 拒绝进入隐形 HUD 与 `640x480` 窄屏 4 Tab / `[Esc/q] Exit` 完整可见。
-- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 收口加固提交记录。
+- **对应 Commit**：`6de46c5`。
+
+---
+
+### [M4-03] Astra Review 2 二审阻断项精准收口（2 P0 + 5 P1 + 4 P2）
+
+- **阶段 / 里程碑**：`M4`（原子 inode-bound 删除、可失败任务分配、HUD 原子交接与退出键消费、扫描器与基准门控全闭环）
+- **日期**：`2026-12-09`
+- **工具与模型**：
+  - 独立二审：`Astra`（Review 2 只读复审）
+  - 精准修复、构建测试、全量基准与视觉复核：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **P0-1a & P0-1b（`kernel/src/fs/ext4.rs`、`kernel/src/fs/vfs.rs`、`kernel/src/bench.rs`、`kernel/src/selftest.rs`、`docs/DEVLOG.md`）**：在 `Ext4Fs` 单锁内实现原子 `unlink_bound` 并经 `Filesystem`/`vfs` 暴露，`bench.rs` 全程绑定 `created_ino`（`write_bound`/`stat_bound`/`read_bound`/`unlink_bound`）且清理遇 `NotFound` 严判失败；`selftest.rs` 移除前置 `unlink`，保护已存在对象不删不改、仅对自建哨兵执行原子 `unlink_bound` 清理并同步更正 `DEVLOG.md`。
+  2. **P1-1 ~ P1-3（`kernel/src/bench.rs`、`kernel/src/sched/demo.rs`、`scripts/run-bench.sh`、`kernel/src/fs/mod.rs`、`kernel/src/main.rs`、`scripts/verify-iso.sh`）**：SLUB 空指针即刻判失败、移除 `steady_switches.max(1)` 静默钳位、强制 `wake_samples > 0` 与 `pc_delta` 显式匹配及 Page Cache 全数学不变量门控；基于实际 `read_only()` 与 `vfs::list_mounts()` 如实输出 `ext4=RW/RO`；补齐 `verify-iso.sh` AWK 解析器对 `in al,0xf4`、`frstpm(287 only)`/`fnsetpm(287 only)`、`vzeroupper`/`vzeroall` 的拦截与正例自测夹具。
+  3. **P1-4 ~ P1-5（`kernel/src/console.rs`、`kernel/src/drivers/ps2.rs`、`kernel/src/hud.rs`、`kernel/src/shell.rs`、`kernel/src/sched/{task,mod,rr,mlfq,eevdf}.rs`）**：强制 HUD 双缓冲就绪并在 `CONSOLE` 锁内原子快照/交接退出脏标记、`ps2::consume_hud_exit_pending()` 消费退出键防 `'q'` 回流 Shell；引入预分配可失败 `TaskTable`、`try_box`、`RawTaskSlot` 与队列 `try_reserve`，消除任务创建中的不可恢复堆 OOM Panic。
+  4. **P2-1 ~ P2-4（`kernel/src/hud.rs`、`kernel/src/console.rs`、`kernel/src/fs/ext4.rs`、`scripts/run-bench.sh`、`docs/BENCHMARKS.md`）**：统一单趟单调 TSC 窗归一 CPU 切片与 PIP 标记；`640x480` 窄屏压缩 F3 Live Task Table 确保 `TICKS`/`SWITCHES` 完整可见；将 `IF` 采样移至 `draw_fn` 后紧贴 `surface.commit()`；修正 `ext4.rs` 合成 `i_dtime` 注释并在 `docs/BENCHMARKS.md` 标注约 `16.4 us` 最大追逐窗口不含 `CR3` flush 且取决于宿主机/负载。
+- **第三方来源与依赖核验**：
+  - 零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
+- **人工审查与实测验证**：
+  - `vexel-user`、`vexel-kernel` prod/smoke `--locked` **0 warnings** 编译；`make verify-iso` 全通（自检 `clean=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3`，prod ISO SHA-256 `92f64bef00e56cac83029826a9a36e9a5a1b384892090a566ca2b55d66080266`，smoke ISO SHA-256 `0300f00bbe9ad35e041040c3f0bbca097907e38563679f65135869c96d4a4c4b`）。
+  - `make test-smoke` 全部 5 模式通过（`e2fsck -fn=0`、`btrfs check --readonly=0`、prod ISO SHA-256 前后一致）；`make bench` 重新生成 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)；`make screenshot` 重抓并人工目检 4 张 `1280×800` PNG 及 `640×480` F3 截图，额外实测 PIP 试验中 `'q'` 消费无回流与 `-vga none` 拒入 HUD。
+- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 二审收口提交记录。
