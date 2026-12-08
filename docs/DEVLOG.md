@@ -375,3 +375,45 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
     - `Ring 3 FP/SIMD Trap & Return-Frame Containment`：`CR0.TS=1` 下 x87 `#NM (-4)`、SSE `#UD (-4)`、内核态非法 `RSP` 系统调用返回 (`-11`) 与非规范 `RIP` `iretq` 返回 (`-11`) 均安全隔离零泄露；
     - Post-QEMU `e2fsck -fn` 退出码 `0`，`btrfs check --readonly` 退出码 `0`。
   - **实时 UEFI `sendkey` 交互与 GOP 目检**：`make screenshot` 实时 UEFI `sendkey` 驱动 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault`（精确在 `rip=0x400020` 内联汇编处捕获 `-11`）与 `audit` 全部通过并已目检 [`docs/assets/m3b-ring3-preview.png`](./assets/m3b-ring3-preview.png)。
+
+---
+
+## 2026-12-09 · M4 克制式 4 面板 GOP 遥测 HUD 与可复现定量微基准套件
+
+### 目标与收敛原则
+- 保持 **克制、清晰、零臃肿、100% 面向操作系统原理**：无复杂窗口系统、无花哨动画、不改变 M1–M3 内核语义，所有 HUD 视图直接只读消费既有 M1–M3 遥测快照与零堆分配环形缓冲区。
+- 重点打造 **可复现 `RDTSC` 全栈微基准套件（`bench-all` + `make bench` + [`docs/BENCHMARKS.md`](./BENCHMARKS.md)）** 与 **4 张 1280×800 高对比度 GOP HUD 截图**，直接支撑 M5 设计文档。
+
+### 核心实现与工程要点
+1. **开中断 (`IF=1`) 双缓冲帧缓冲渲染与 `TaskMutex` 序列化（`kernel/src/console.rs`, `kernel/src/drivers/ps2.rs`, `kernel/src/mm/vmm.rs`）**：
+   - 将全局 `CONSOLE` 锁由 `IrqSpinLock` 升级为任务态阻塞锁 `TaskMutex`（早期单核引导自动回退），确保全屏 1280×800 GOP MMIO 刷屏全程保持 `IF=1`，**绝不持关中断锁刷屏**，彻底避免 PIT 100 Hz 与 PS/2 IRQ1 丢中断。
+   - HUD 激活时按需分配独立 4 MiB RAM 后备缓冲（`hud_backbuf`）实现零闪烁渲染，同时完整保留 `vexel>` 控制台滚动历史；退出 HUD（`Esc` / `F5` / `q`）时立即释放 `hud_backbuf` 并零闪烁还原控制台画面。
+   - `ps2.rs` 补充 `0x3F -> KeyEvent::Function(5)` 解码；`vmm.rs` 新增无锁原子计数 `split_2m_count()` 记录 2 MiB 大页在线分裂次数。
+2. **4 面板 GOP 遥测 HUD（`kernel/src/hud.rs`, `kernel/src/shell.rs`）**：
+   - 默认启动保持干净的 `vexel>` 交互式控制台，按 **`F1`–`F4`** 或命令 **`hud <1|2|3|4|off>`** 即刻切换，按 **`Esc` / `F5` / `q`** 瞬时返回；按 ~5 Hz 周期与按键即时刷新，支持 1280×800 默认及 1024×768 / 800×600 安全边界裁剪：
+     - **`F1` Memory**：Linux Buddy Order `0..10` 空闲块水平柱状图 + 总量/已用/空闲 MiB + `split/coalesce` 计数 + Linux SLUB `kmalloc-16..2048` 缓存利用率表；
+     - **`F2` VMM & Page Table**：可视化 4 级 / 3 级 `walk_va` 硬件页表流水框图（`PML4 -> PDPT -> PD -> PT -> PhysAddr`）与精确解码架构标志徽章（`P/W/U/NX/PS/PAT/G/A/D`），`[Space]/[Tab]` 轮换 5 个预设 VA（Kernel `.text`、`2M HugeDemo`、HHDM、IST1 Stack、IST1 Guard），下方附 VMA 区间表及 Demand/CoW `#PF` 与 2M 分裂计数；
+     - **`F3` Scheduler & Sync**：直接消费 1024 项零堆分配跟踪环绘制多泳道横向甘特图（含 `PipInherit`/`PipRestore`/`Boost` 竖线标注）+ 实时任务表 + `[1] RR / [2] MLFQ / [3] EEVDF` 热切换 + `[P]` 现场触发 Mars Pathfinder PIP 对比；
+     - **`F4` Storage & Security Audit**：4 KiB Page Cache 命中/失效率与容量条（`[C]` 热切 `LRU`/`Clock`）+ VFS 挂载点与原生 Btrfs `ROOT_REF` 子卷摘要 + 64 项 Capsicum 能力描述符与 Ring 3 故障安全审计环。
+3. **可复现 4 大定量微基准套件与自动化报告流水线（`kernel/src/bench.rs`, `user/src/bin/bench_syscall.rs`, `scripts/run-bench.sh`, `Makefile`, `docs/BENCHMARKS.md`）**：
+   - 新增 Ring 3 `no_std` ELF64 微基准程序 `/bin/bench_syscall.elf`（`lfence; rdtsc` 纯整数计时，`xmm=0 x87=0 static=ok W^X=ok`），实测 1000 次 `SYS_GETPID` 往返与 4 页 CoW `fork()` 写缺页延迟。
+   - `bench-all` 与 `make bench` 顺序执行 4 大套件（Memory 冷 TLB 4K vs 2M + Buddy O0/O9 + SLUB 64B/512B；Scheduler RR/MLFQ/EEVDF + Mars Pathfinder PIP；Storage LRU vs Clock + ext4 128 KiB 顺序读写并彻底清理临时文件；Ring 3 `bench_syscall.elf` + Buddy/SLUB 零泄露核验），由 `scripts/run-bench.sh` 自动驱动生产 ISO（UEFI/OVMF + KVM `-cpu host`）解析真实实测数据写入 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) 并复核 `e2fsck -fn == 0`。
+
+### 关键排障记录
+- **`ext4` 删除时间戳 `i_dtime = 1` 被 `e2fsck -fn` 误判为损坏孤儿链表**：M4 `bench-all` 在 `/mnt/ext4/m4_bench.tmp` 顺序读写后执行 `unlink + sync_all`，成为退出前最后一个被释放且未被复用的 inode（inode 24），`e2fsck -fn` 立即捕获 `Inode 24 was part of the orphaned inode list`。根因为原 `ext4.rs::unlink` 写入 `target.dtime = 1`，而 `e2fsck` 将满足 `0 < i_dtime <= s_inodes_count` 的小非零值视作孤儿链表 next-inode 指针。将删除时间戳修正为真实 Unix 纪元秒（`EXT4_DELETE_DTIME = 1_765_200_000`）后，任意 `unlink` 后的 `e2fsck -fn` 均稳定退出码 `0`。
+- **AMD Zen 4 3072-entry L2 STLB 掩盖单次刷新下的 4K vs 2M 差异**：将 `bench.rs` 中 Suite 1 4K vs 2M 对比改为 16 轮冷 TLB 刷新 + 素数步长（`stride=17`）跨 512 页遍历（共 8,192 touches），在 KVM `-cpu host` 上清晰复现 **1.25x–1.92x** 硬件大页 TLB 加速比。
+- **KVM 下 ATA PIO 逐字 VM-Exit 导致 `smoke-test.sh` 341 块测试触及 60s 阈值**：分离 `DOCKER_RUN`（保持 M3b 同款 TCG 使五模式冒烟总耗时约 50s 且提高 `SMOKE_TIMEOUT` 默认至 120s）与 `DOCKER_RUN_KVM`（面向 `make bench` 与 `make screenshot` 自动透传 `/dev/kvm` 测得真实硬件 TSC 与 `SMEP=ON`）。
+
+### M4 实测验证摘要
+- [x] **零警告构建与 ISO/ELF 洁净核验**：`vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译（零新增外部 crate）；`make verify-iso` 全部自动断言通过（`build/vexel-os.iso` `30,414,848` 字节，SHA-256 `1a641b3bca5675d6d593df9f6c3192e2d5aae8887b8364d1f97117eaff3a2299`，`xmm=0 crc32=0 out_f4=0 mov_f4=0 smoke=0`，含 `/bin/bench_syscall.elf` 在内全部 5 个用户 ELF `xmm=0 x87=0 static=ok W^X=ok`）；`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+- [x] **全量冒烟测试通过（65/65 标记，退出码 33）**：BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS `-serial none` 与 UEFI `-serial none` 五模式全过，覆盖全部 50 项 M1–M3b 标记 + 15 项 M4 HUD (`IF=1` 双缓冲渲染切换与零泄露) 及 `bench-all` 标记，post-QEMU `e2fsck -fn` 与 `btrfs check --readonly` 均退出码 `0`。
+- [x] **自动化基准报告（`make bench` -> [`docs/BENCHMARKS.md`](./BENCHMARKS.md)）**：UEFI/OVMF + KVM (`-cpu host`, `2495 MHz`) 实测关键指标：
+  - 4 KiB vs 2 MiB 冷 TLB 遍历：`32 cyc/touch` vs `26 cyc/touch`（**1.25x** 加速）；Buddy O0 `69 cyc/op`、Buddy O9 `62 cyc/op`、SLUB `kmalloc-64/512` `123/122 cyc/op`（`buddy_leaked=0`）；
+  - 调度器稳态切换与唤醒延迟：`RR 295 cyc/sw (wake 18t)`、`MLFQ 304 cyc/sw (wake 441 cyc / 0t)`、`EEVDF 260 cyc/sw (wake 1100 cyc / 0t)`；Mars Pathfinder PIP：`22t -> 2t`（**11.0x**  ticks / **11.00x** cycles 加速）；
+  - Page Cache：`LRU 44.4% (114 evict)` vs `Clock 44.4% (104 evict)`；`ext4` 128 KiB 顺序写（含 WAL `sync_all`）`24 KiB/s`、页缓存顺序读 `1,000,000 KiB/s`，`verified=true, cleaned=true` 且 post-bench `e2fsck -fn` = `0`；
+  - Ring 3 隔离：`1000x SYS_GETPID` **`103 cyc/call`**，`fork()` `17,850 cyc`，4 页 CoW `#PF` **`3,612 cyc/page`**，Buddy/SLUB 全量零泄露。
+- [x] **4 张 1280×800 HUD 截图与实时 UEFI `sendkey` 验证**：`make screenshot` 实时驱动 `F1`/`F2`/`F3`/`F4`/`Esc` 与交互返回 `vexel>` 并人工逐一视觉核验 4 张截图零重叠/零截断：
+  - [`docs/assets/m4-hud-mem.png`](./assets/m4-hud-mem.png)（F1 Buddy + SLUB）
+  - [`docs/assets/m4-hud-vmm.png`](./assets/m4-hud-vmm.png)（F2 3-Level 2 MiB `walk_va` + VMA）
+  - [`docs/assets/m4-hud-sched.png`](./assets/m4-hud-sched.png)（F3 6 泳道甘特图 + Mars Pathfinder PIP + 实时任务表）
+  - [`docs/assets/m4-hud-fs-sec.png`](./assets/m4-hud-fs-sec.png)（F4 Page Cache + Btrfs `ROOT_REF` 子卷 + Capsicum 安全审计环）

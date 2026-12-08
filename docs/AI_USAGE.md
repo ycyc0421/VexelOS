@@ -251,3 +251,19 @@
   - `make test-smoke` 五模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none`）全部以退出码 `33` 通过 50/50 标记（含重复 spawn/fork SLUB+Buddy 双零泄露、`waitpid` 通配/`EFAULT` 保留、`Capsicum` 配额、FP `#NM`/`#UD` 与非法 `RIP`/`RSP` 隔离、post-QEMU `e2fsck -fn` 与 `btrfs check --readonly` 退出码 `0`）。
   - 实时 UEFI `sendkey`（`make screenshot`）端到端运行并人工目检更新后的 [`docs/assets/m3b-ring3-preview.png`](./assets/m3b-ring3-preview.png)。
 - **对应 Commit**：见 `ycyc/m3-storage-fs` 分支 M3b 安全加固收口提交记录。
+
+### 记录 11：M4 克制式 4 面板 GOP 遥测 HUD、可复现定量微基准套件与 4 视图截图验证
+- **日期**：`2026-12-09`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **开中断双缓冲帧缓冲基础设施（`kernel/src/console.rs`, `kernel/src/drivers/ps2.rs`, `kernel/src/mm/vmm.rs`）**：将控制台与 HUD 渲染序列化迁移至开中断 (`IF=1`) 任务态 `TaskMutex`，新增独立可释放的 `hud_backbuf` 与裁剪绘图原语 `HudSurface`，补充 PS/2 `F5` 解码与 `vmm::split_2m_count()` 只读原子计数。
+  2. **4 面板克制式 GOP 遥测 HUD（`kernel/src/hud.rs`, `kernel/src/shell.rs`）**：完整实现 `F1`（Buddy Order `0..10` 柱状图 + SLUB `kmalloc-16..2048`）、`F2`（4 级/3 级 `walk_va` 框图 + 架构标志徽章 + 5 预设 VA 轮换 + VMA 表）、`F3`（1024-entry 跟踪环多泳道甘特图 + 任务表 + `[1/2/3]` 策略热切换 + `[P]` Mars Pathfinder PIP 实测）、`F4`（Page Cache `[C]` 切换 + VFS/Btrfs `ROOT_REF` 子卷 + 64-entry Capsicum 安全审计环）。
+  3. **全栈定量微基准与自动化报告流水线（`kernel/src/bench.rs`, `user/src/bin/bench_syscall.rs`, `scripts/run-bench.sh`, `scripts/capture-screenshot.sh`, `Makefile`, `docs/BENCHMARKS.md`）**：新增 Ring 3 `RDTSC` 用户态基准 ELF（`1000x SYS_GETPID` + 4 页 CoW `fork()`）及内核 4 大基准套件，自动化生成含完整环境元数据与实测表格的 `docs/BENCHMARKS.md` 与 4 张 1280×800 HUD PNG 截图。
+  4. **顺带修复 `ext4` 删除时间戳 `e2fsck` 兼容性缺陷（`kernel/src/fs/ext4.rs`）**：根据 `make test-smoke` 后置 `e2fsck -fn` 实测报错，将 `unlink` 释放 inode 的 `dtime` 由 `1` 修正为合法 Unix 纪元秒 `1_765_200_000`，消除 `e2fsck` 将末位释放 inode 误判为损坏孤儿链表的问题。
+- **第三方来源与依赖核验**：
+  - 零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
+- **人工审查与实测验证**：
+  - `vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 通过（`build/vexel-os.iso` `30,414,848` 字节，SHA-256 `1a641b3bca5675d6d593df9f6c3192e2d5aae8887b8364d1f97117eaff3a2299`，`xmm=0 crc32=0 out_f4=0 mov_f4=0 smoke=0`，全部 5 个用户 ELF `xmm=0 x87=0`），`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+  - `make test-smoke` 五模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none`）全部以退出码 `33` 通过 65/65 标记，post-QEMU `e2fsck -fn` 与 `btrfs check --readonly` 均退出码 `0`。
+  - `make bench` 在 UEFI/OVMF + KVM (`-cpu host`) 下完整跑通并生成 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)；`make screenshot` 验证实时 `F1`/`F2`/`F3`/`F4`/`Esc` 切换并人工目检 4 张 1280×800 HUD 截图（首轮目检发现 F1 `Ord 10` 右端 `)` 轻微裁剪与 F3 甘特窗偏短，修正后复抓复检确认 4 图零重叠零裁剪）。
+- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 交付提交记录。
