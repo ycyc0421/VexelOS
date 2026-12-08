@@ -372,4 +372,22 @@
 - **人工审查与实测验证**：
   - `pdffonts` 实测确认 0 专有/未披露字体（仅 `SourceHanSansSC`、`NotoSans`/`NotoSansMath`、`DejaVuSansMono`）；Python 字节与解压流全扫确认 `0` 个 `file://` URI（仅保留 2 条合法 `https://` 参考文献链接）；
   - `pdftoppm -png` 渲染关键页人工目检通过并清理 `/tmp` 预览图；全仓 Markdown 相对链接/图片/锚点、零凭据检查及 `git diff --name-only main` 全部通过。
-- **对应 Commit**：见 `ycyc/m5-docs-release` 分支 M5 阶段二 Astra 终审修复提交。
+- **对应 Commit**：`628f065`（`ycyc/m5-docs-release` 分支 M5 阶段二 Astra 终审修复提交）。
+
+---
+
+### [M5-03] M5 阶段三最终收口：PDF fail-closed 门禁、Poppler 短锚与细节口径统一
+
+- **阶段 / 里程碑**：`M5`（阶段三：PDF 脚本 fail-closed 加固与零 Poppler 告警、凭据检查全仓覆盖、无头 VGA 与 F4 640px 口径精准收口；冻结内核基线继续 100% 零改动）
+- **日期**：`2026-12-09`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **`scripts/build-docs-pdf.sh` & `docs/VexelOS-系统设计文档.pdf`**：强制要求 `pdffonts` 存在并严格白名单校验 `SourceHanSansSC*`/`NotoSans*`/`DejaVuSansMono*` 与零 Poppler 告警；升级 PDF 扫描为原始字节 + 全部 `FlateDecode` 流 `zlib` 解压双层 `0 file://` fail-closed 门禁；将 Chromium `--host-resolver-rules` 收紧为 `"MAP * ~NOTFOUND"`（去掉 `EXCLUDE localhost`）并加固 HTML/SVG 外链过滤；在临时 HTML 中将 54 个中文标题 ID 与 10 个目录链接映射为短 ASCII ID（`sec-01`..`sec-54`，`docs/DESIGN.md` 保持原生 GFM 中文锚点不变），消除全部 Poppler `name token is longer` 告警并保持 PDF 内目录准确跳转。
+  2. **`docs/VMWARE_CHECKLIST.md`**：将推送前构建产物与凭据检查修正为 `set -eo pipefail` + 无管道 `git ls-files -- build target`，并去掉 `:!docs/VMWARE_CHECKLIST.md` 整文件跳过，改用正则字符类拆分实现覆盖全仓被追踪文本文件（含本手册自身）的无误报真实检查。
+  3. **`docs/TEACHING_MANUAL.md`、`docs/DESIGN.md`、`docs/VMWARE_CHECKLIST.md`、`docs/DEVLOG.md`**：准确区分 `-display none` 无头模式（仍有 `-vga std` 后台帧缓冲可供 `capture-screenshot.sh` 抓取，仅缺宿主机实时交互窗口）与 `-vga none`；对照 `kernel/src/hud.rs` 统一三处文档关于 F4 最多 `20`/`6` 条上限与 `640px` 窄屏紧凑摘要（省略右侧完整汇总行）的精确表述；将 `DEVLOG.md` PDF 隔离表述写实为构建前 HTML/SVG 过滤 + Chromium DNS sinkhole。
+- **第三方来源与依赖核验**：
+  - 冻结源码（`kernel/`、`user/`、`Cargo.*`、`Dockerfile`、`Makefile` 及原有脚本）严格零改动；PDF 仍 100% 仅嵌入 9 个纯开源字体变体。
+- **人工审查与实测验证**：
+  - `bash scripts/build-docs-pdf.sh` 重出 16 页 PDF（`2,839,700` 字节，单次参考 SHA-256 `60d6658f2692e49b3726a9de733ff29757664e01e6068d56591d49949100c013`），`pdffonts`/`pdfinfo` 均 **0 Poppler warnings**、**0 专有字体**，双层扫描 **0 `file://` URI**（`objects=8094, streams=2502, zlib_decoded=2485, raw_streams=17`），10/10 目录短锚点有效，`pdftoppm` 渲染封面/目录与 F4 章节页目检通过并清理 `/tmp` 临时图；
+  - 全仓 9 个 Markdown 文件 71 条相对链接 / 8 张图片 / 10 个 TOC 锚点 100% 通过；`VMWARE_CHECKLIST.md` 凭据检查命令实测 `git_grep_rc=1`（洁净）且正例 5/5 命中；模拟缺失 `pdffonts` 时脚本 fail-closed 报错退出且未生成目标文件；`git diff --name-only main` 严格限定在 8 个允许文件内。
+- **对应 Commit**：见 `ycyc/m5-docs-release` 分支 M5 阶段三最终收口提交。

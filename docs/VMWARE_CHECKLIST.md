@@ -39,7 +39,7 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
 | **3** | **4 个 GOP HUD 面板切换与渲染** | 依次按 **`F1`** -> **`F2`**（按 4 次 `[Space]` 轮换 5 个预设 VA） -> **`F3`** -> **`F4`**（按 `[C]` 切换 `LRU`/`Clock`） | 全屏零闪烁切换，右下角显示 `~5Hz \| 2xBUF (IF=1)`；F1 显示 Buddy Order 0..10 与 SLUB 表；F2 显示 3 级 `2M HugeDemo` (`PS=1`) 与 `IST1 Guard (UNMAPPED)`；F4 显示 Page Cache、Btrfs 子卷与审计环 | `[ ]` |
 | **4** | **F3 策略热切换 `[1/2/3]` 与 PIP `[P]`** | 在 `F3:Sched/PIP` 面板依次按 **`1`**（RR）、**`2`**（MLFQ）、**`3`**（EEVDF），再按 **`P`** 触发 Mars Pathfinder PIP 对比 | 顶部 `Active Policy` 实时切换；按 `P` 后右上角卡片显示 `PIP OFF: wait=22 ticks (220ms)` vs `PIP ON: wait=2 ticks (20ms) \| ~11.0x faster`，中部甘特图同步出现琥珀色 `PipInherit` 与绿色 `PipRestore` 竖线 | `[ ]` |
 | **5** | **全栈微基准 `bench-all`** | 按 `Esc` 返回 Shell，输入 `bench-all` 等待 4 个 Suite 执行完毕 | 严格按序输出 `[BENCH][MEM]`（4K vs 2M 16 轮指针追逐 + Buddy/SLUB，`buddy_leaked=0`）、`[BENCH][SCHED_POL]`（RR/MLFQ/EEVDF，各 `wake_samples=3`）、`[BENCH][PIP]`、`[BENCH][EXT4]`（128 KiB 顺序写/缓存读/删除，`verified=true cleaned=true`）、`[BENCH][CACHE]`（隔离对比 LRU `60.0%` vs Clock `45.0%`）、`[BENCH][RING3]`（`exit=0 buddy_leaked=0 pc_delta=0 slub_leaked=0 slub_large_leaked=0`），末行必须打印 **`[BENCH][END] status=ok`** | `[ ]` |
-| **6** | **Ring 3 CoW / Capsicum / 故障隔离** | 在 Shell 依次输入 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault`、`audit`，再按 **`F4`** 查看审计环 | `hello.elf` 返回 `0`；`demo cow` 显示父子值隔离与 `cow_pf=+3`；`demo cap` 验证 `EACCES` 与 `EREVOKED`；`demo fault` 以 `-11 (SIGSEGV)` 终止违规进程且内核保持健康；Shell `audit` 完整输出 64 条环形缓冲中的保留记录，`F4` 看板顶栏汇总全量事件计数并在底部按视口高度渲染最新可见记录（`1280×800` 单屏显示最新 `20` 条、`640×480` 显示最新 `6` 条，不分页） | `[ ]` |
+| **6** | **Ring 3 CoW / Capsicum / 故障隔离** | 在 Shell 依次输入 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault`、`audit`，再按 **`F4`** 查看审计环 | `hello.elf` 返回 `0`；`demo cow` 显示父子值隔离与 `cow_pf=+3`；`demo cap` 验证 `EACCES` 与 `EREVOKED`；`demo fault` 以 `-11 (SIGSEGV)` 终止违规进程且内核保持健康；Shell `audit` 完整输出 64 条环形缓冲中的保留记录；`F4` 看板底部按视口高度动态渲染最近**最多 `20` 条**（`1280×800`）或**最多 `6` 条**（`640×480`）审计记录（上限而非定数，不分页），宽屏卡片顶栏右侧显示完整全量事件汇总行，而在 `640px` 窄视口下摘要区自动切换为紧凑/精简展示（省略宽屏右侧完整汇总行以防与标题重叠） | `[ ]` |
 | **7** | **无串口 (`COM1` 缺失) 与窄屏降级** | 在虚拟机设置中确认**不添加 Serial Port** 开机启动；可选在启动/显示设置切至 `640×480` 后按 `F1`–`F4` 检查界面 | 无串口时 `sysinfo` / 横幅显示 `COM1: Absent (Safe)`，全程零卡死无延迟；`640×480` 下 4 个 Tab、`[Esc/q] Exit` 与 F3 定宽 72 列任务表（含 `TICKS`/`SWITCHES`）无重叠无溢出 | `[ ]` |
 | **8** | **HUD 退出零泄漏与无键码回流** | 在 `F1`–`F4` 面板或 `F3` 按 `[P]` 试验过程中按 **`Esc`** 或 **`q`** 退出，随即检查 `buddyinfo` 并输入 `sysinfo` | 退出后 `hud_backbuf` 与临时 2 MiB 演示页全部释放回 Buddy；`vexel> ` 提示符完整恢复且**无残留 `'q'` 或历史按键回流**进命令行；`sysinfo` 正常执行 | `[ ]` |
 
@@ -52,7 +52,7 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
 1. **0:00 – 0:35 · 引导与平台能力**：展示 VMware UEFI（无 VirtIO、单 ISO）开机 -> Limine 菜单 -> VexelOS 控制台启动横幅 -> 输入 `sysinfo` 与 `mount`（说明双模混合 ISO、COM1 安全降级、统一 VFS 四大挂载点）。
 2. **0:35 – 1:30 · 内存与多级页表可视化 (`F1` / `F2`)**：按 **`F1`** 讲解 Buddy Order `0..10` 与 SLUB `kmalloc-16..2048`；切 **`F2`** 按 `[Space]` 切换 `Kernel .text` -> `2M HugeDemo`（展示 `PD.PS=1` 3 级直跳与 `PAT/NX` 标志） -> `IST1 Guard`（未映射保护页）。
 3. **1:30 – 2:30 · 调度策略热切换与火星探路者 PIP (`F3`)**：切 **`F3`** 按 `[1]`/`[2]`/`[3]` 演示 RR/MLFQ/EEVDF 热切换，按 **`[P]`** 现场运行有界 20-tick 火星探路者试验，指出 `22t -> 2t (11.0x)` 与统一 TSC 甘特图上的 `PipInherit`/`PipRestore` 竖线。
-4. **2:30 – 3:30 · 标准文件系统与 Ring 3 能力安全 (`F4` + Shell)**：按 `Esc` 返回 Shell，运行 `ext4-journal-demo`、`btrfs inspect /docs/large-extent.txt`、`demo cow`、`demo cap`、`demo fault`；按 **`F4`** 展示 Page Cache `[C]` 切换、Btrfs 真实 RW/RO 子卷与底部 Capsicum/Fault 安全审计看板（底层 64 条环形缓冲，`1280×800` 单屏展示最新 20 条及顶栏全量统计）。
+4. **2:30 – 3:30 · 标准文件系统与 Ring 3 能力安全 (`F4` + Shell)**：按 `Esc` 返回 Shell，运行 `ext4-journal-demo`、`btrfs inspect /docs/large-extent.txt`、`demo cow`、`demo cap`、`demo fault`；按 **`F4`** 展示 Page Cache `[C]` 切换、Btrfs 真实 RW/RO 子卷与底部 Capsicum/Fault 安全审计看板（底层 64 条环形缓冲，`1280×800` 单屏动态展示最近最多 20 条及顶栏全量统计汇总行）。
 5. **3:30 – 4:30 · 量化微基准闭环 (`bench-all`)**：返回 Shell 执行 `bench-all`（可适度加速展示），定格 `[BENCH][END] status=ok` 及全栈零泄漏指标，收尾展示 `docs/BENCHMARKS.md` 与 `e2fsck -fn = 0` / `btrfs check --readonly = 0` 验证结果。
 
 ---
@@ -92,21 +92,21 @@ git branch --show-current
 git log -n 10 --format="%h %s%n%(trailers:only)"
 
 # 3. 检查工作区与追踪文件不含大体积构建产物或敏感凭据字样
-#    严格区分 grep exit 0（命中异常）、exit 1（无匹配=通过）与 exit >= 2（命令/路径错误）
-rc=0
-git ls-files | grep -Eq '^(build|target)/' || rc=$?
-if [ "$rc" -eq 0 ]; then
-  echo "FAIL: build/target artifacts are tracked!" >&2
+#    开启 set -eo pipefail 且避免管道吞掉上游退出码；同时覆盖全仓所有被追踪文本文件（含本手册本身），
+#    利用字符类拆分使命令示例自身不误报、但能捕获文档任意其他段落的真实泄漏。
+set -eo pipefail
+tracked="$(git ls-files -- build target)"
+if [ -n "$tracked" ]; then
+  echo "FAIL: build/target artifacts are tracked:" >&2
+  printf '%s\n' "$tracked" >&2
   exit 1
-elif [ "$rc" -eq 1 ]; then
-  echo "OK: clean tree (no build/target tracked)"
 else
-  echo "ERROR: grep failed with exit code $rc" >&2
-  exit "$rc"
+  echo "OK: clean tree (no build/target tracked)"
 fi
 
+#    严格区分 git grep exit 0（命中异常）、exit 1（无匹配=通过）与 exit >= 2（命令/路径错误）
 rc=0
-git grep -nEi '(password[[:space:]]*[:=]|private_token|glpat-|ghp_|BEGIN (RSA|OPENSSH) PRIVATE KEY)' -- ':!docs/VMWARE_CHECKLIST.md' || rc=$?
+git grep -nEIi '([p]assword[[:space:]]*[:=]|private[_]token|glp[a]t-|gh[p]_|BEGIN (RSA|OPENSSH) PRIVATE [K]EY)' || rc=$?
 if [ "$rc" -eq 0 ]; then
   echo "FAIL: potential secret matched above!" >&2
   exit 1

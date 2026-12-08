@@ -17,7 +17,7 @@
    make build         # 编译并打包 build/vexel-os.iso（需 Docker 与 Make）
    make run           # UEFI/OVMF 模式启动（推荐）；或 make run-bios 使用 Legacy BIOS
    ```
-   > **图形显示与 HUD 前提说明**：`make run` / `make run-bios` 在宿主机已安装图形版 QEMU（及 OVMF）时会以 `-vga std` 弹出图形窗口；**若宿主机无图形窗口环境、经由 Docker 回退至无头串口模式（`-display none -serial stdio`）或未启用 `-vga std` 仅进入 COM1 串口控制台，将无法渲染 GOP 帧缓冲与 `F1`–`F4` 遥测 HUD**（此时 `vexel>` 文本 Shell 命令仍可正常使用）。如需体验 4 面板 GOP HUD，请在具备图形帧缓冲的宿主机图形 QEMU（`-vga std`）或 VMware 虚拟机图形控制台中运行。
+   > **图形显示与 HUD 前提说明**：`make run` / `make run-bios` 在宿主机已安装图形版 QEMU（及 OVMF）时会以 `-vga std` 弹出宿主机图形窗口；若经由 Docker 回退至 `-display none -serial stdio` 无头模式，虽然虚机内仍保留 `-vga std` 后台帧缓冲（`scripts/capture-screenshot.sh` 即从该后台帧缓冲读出 HUD 截图），但**没有宿主机图形交互窗口供学生实时按键观察 HUD**，仅可通过 COM1 串口操作 `vexel>` 文本 Shell（若显式以 `-vga none` 禁用显卡，内核则会直接拒绝进入 HUD）。如需实时按 `F1`–`F4` / `[P]` 上机交互体验 4 面板 GOP HUD，请使用带图形显示窗口的宿主机 QEMU（`-vga std`）或 VMware 虚拟机控制台。
 2. **VMware Workstation / Intel x86_64 宿主 Fusion 实机启动**：直接新建 64 位虚拟机挂载 `build/vexel-os.iso`（注：Apple Silicon / ARM 宿主 VMware Fusion 不适用 x86_64 客户机；详细参数与 8 项实机点验见 [VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)）。
 3. **全局交互快捷键速查**：
    - 在 `vexel>` Shell 中随时按 **`F1` / `F2` / `F3` / `F4`**（或输入 `hud 1` ~ `hud 4`）进入 4 面板实时遥测 HUD；
@@ -332,7 +332,7 @@
 - `demo cow` 输出子进程 CoW 写入值 `0x4348494c445f4f4b`（`"CHILD_OK"`）而父进程保留原值 `0x564558454c5f434f`（`"VEXEL_CO"`），底部报告 `demand_pf=+2 cow_pf=+3` 且以状态 `0` 退出；
 - `demo cap` 演示父 FD 写入 `18B`（`VEXEL-CAPSICUM-OK`）成功 -> `CAP_DERIVE(READ|STAT)` 派生只读子 FD -> 子 FD 写被拒绝 (`EACCES=-13`) -> 父 FD 执行 `CAP_REVOKE` -> 子 FD 随后 `read` 与 `stat` 均被级联拒绝 (`EREVOKED=-128`)，以状态 `0` 退出；
 - `demo fault` 精确在 `rip=0x400020` 触发非法访存，内核将其安全终止为 `-11 (SIGSEGV)` 且立即返回健康的 `vexel>` 提示符；
-- `audit` 完整列出 64 条安全审计环内的保留记录（含 `CAP_DERIVE`、`CAP_DENIED`、`CAP_REVOKE`、`CAP_REVOKED`、`USER_FAULT`），`F4` 面板顶栏同步汇总各类计数并在底部按当前视口高度实时显示最新若干条审计事件（`1280×800` 下同屏显示最新 `20` 条，`640×480` 下显示最新 `6` 条）；
+- `audit` 完整列出 64 条安全审计环内的保留记录（含 `CAP_DERIVE`、`CAP_DENIED`、`CAP_REVOKE`、`CAP_REVOKED`、`USER_FAULT`）；`F4` 面板底部按当前视口空间动态展示最近**最多 `20` 条**（`1280×800`）或**最多 `6` 条**（`640×480`）审计记录（上限而非定数）；宽屏（`1280×800`）下审计卡片顶栏右侧同步显示完整全量统计汇总行，而在 `640px` 窄视口下摘要区切换为紧凑/精简展示（不再显示宽屏右侧完整全量汇总行以防与标题重叠）；
 - `exec /bin/bench_syscall.elf` 实测 `1000` 次 `SYS_GETPID` 平均约 `103 ~ 110 cyc/call`（KVM 下），4 页 CoW `#PF` 约 `1,650 ~ 2,700 cyc/page`。
 
 ### 6.5 思考题

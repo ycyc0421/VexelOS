@@ -504,7 +504,7 @@ VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idl
 ![F4 FS/Audit HUD：Page Cache LRU/Clock、VFS/Btrfs 子卷与 Capsicum 安全审计环实机截图](./assets/m4-hud-fs-sec.png)
 
 - **存储与页缓存**：左上卡片实时展示 4 KiB Page Cache 命中/失效率条、页占用率与 `Evictions`/`Writebacks`/`Dirty`，按 **`[C]`** 可瞬时热切 `LRU` / `Clock`；右上卡片列出 4 个 VFS 挂载点（含真实 `RW`/`RO` 与后端来源）及原生 Btrfs 3 个子卷（`id=5 FS_TREE`、`id=256 subvol_rw [rw]`、`id=257 snap_ro [ro]`）与已校验 CRC32C 节点数。
-- **64 条 Capsicum 安全审计环**：底层环形缓冲保留最近 `AUDIT_RING_CAP = 64` 条事件，顶栏实时汇总全量事件计数，底部按当前视口高度渲染最新可见记录（`1280×800` 下同屏最多显示最新 `20` 条、`640×480` 下显示最新 `6` 条；完整保留记录可由 Shell `audit` 命令查看），清晰呈现 `CAP_DERIVE`、`CAP_DENIED (EACCES)`、`CAP_REVOKE`、`CAP_REVOKED (EREVOKED)` 与 `USER_FAULT (va=0xffff800000000000 rip=0x400020)` 结构化事件流，直观展现能力单调衰减、级联吊销与用户态故障隔离闭环。
+- **64 条 Capsicum 安全审计环**：底层环形缓冲保留最近 `AUDIT_RING_CAP = 64` 条事件，底部按当前视口空间动态展示最近**最多 `20` 条**（`1280×800`）或**最多 `6` 条**（`640×480`）可见审计记录（上限而非定数，不分页；完整保留记录可由 Shell `audit` 命令查看）；宽屏（`1280×800`）下审计卡片顶栏右侧同步显示完整全量事件汇总行（`Total`/`Derive`/`Revoke`/`EACCES`/`EREVOKED`/`Faults`/`SysretBlk`），而在 `640px` 窄视口下摘要区切换为紧凑/精简标题展示（受卡片宽度保护条件 `w > title_px + 48` 约束自动省略宽屏右侧完整全量汇总行以防与标题重叠），清晰呈现 `CAP_DERIVE`、`CAP_DENIED (EACCES)`、`CAP_REVOKE`、`CAP_REVOKED (EREVOKED)` 与 `USER_FAULT (va=0xffff800000000000 rip=0x400020)` 结构化事件流，直观展现能力单调衰减、级联吊销与用户态故障隔离闭环。
 
 ---
 

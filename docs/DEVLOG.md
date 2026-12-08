@@ -531,5 +531,27 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 4. **PDF 构建流水线安全加固与重出（`scripts/build-docs-pdf.sh`、`docs/VexelOS-系统设计文档.pdf`）**：
    - 全部中间 HTML/CSS/Profile/PDF 移入私有 `TMP_DIR="$(mktemp -d)"` 并绑定 `trap 'rm -rf "$TMP_DIR"' EXIT`；
    - 内嵌全部本地截图为 `data:image/png;base64,...`、将全部 14 处仓内相对链接改写为纯样式文本 `<span class="doc-ref">`（保留 PDF 内部 `#` 锚点与 `https://` 参考文献链接），彻底消除 PDF 中全部 `file://` URI（实测 `0` 个）；
-   - 移除 `--allow-file-access-from-files` 与默认 `--no-sandbox`（在宿主机启用完整 Chromium 沙箱），新增 `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost"` 与 `raw_html`/SVG 外部资源拦截；
-   - 全面切换为纯开源字体栈并在脚本内置 `pdffonts` 许可白名单与 `0 file://` fail-closed 门禁，重出 16 页 PDF（`2,834,862` 字节，单次参考 SHA-256 `8ffc6ef61518c7654fc246f0bc71561378d13979d710838c135a0d0d9ca53359`）并经 `pdftoppm -png` 逐页视觉核验通过。
+   - 移除 `--allow-file-access-from-files` 与默认 `--no-sandbox`（在宿主机启用完整 Chromium 沙箱），通过构建前 HTML/SVG 链接与外链过滤叠加 Chromium DNS sinkhole（阶段二初始使用 `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost"`，注：属应用层过滤 + DNS sinkhole，而非 OS 级网络命名空间隔离）抑制外部资源加载；
+   - 全面切换为纯开源字体栈并在脚本内置 `pdffonts` 字体白名单与 `0 file://` 原始字节检查（均于阶段三进一步收紧为强 fail-closed 门禁），重出 16 页 PDF（`2,834,862` 字节，单次参考 SHA-256 `8ffc6ef61518c7654fc246f0bc71561378d13979d710838c135a0d0d9ca53359`）并经 `pdftoppm -png` 逐页视觉核验通过。
+
+---
+
+## M5 阶段三：最终收口脚本 fail-closed 门禁、Poppler 短锚与细节口径
+
+- **日期**：`2026-12-09`
+- **分支**：`ycyc/m5-docs-release`（基于 `628f065`，冻结内核基线 `eda2213` 继续 **100% 零改动**）
+
+### 关键收口项
+
+1. **`scripts/build-docs-pdf.sh` fail-closed 门禁与零 Poppler 告警**：
+   - 强制要求 `pdffonts` 存在于 `PATH`，缺失、返回非零、输出任意 Poppler 告警或出现 `SourceHanSansSC*`/`NotoSans*`/`DejaVuSansMono*` 之外字体时立即报错退出且绝不覆盖目标 PDF；
+   - 升级 PDF `file://` 扫描为双层 fail-closed 核验（原始字节 + 全部 `FlateDecode` 流 `zlib` 解压与未压缩流全扫）；
+   - 将 Chromium `--host-resolver-rules` 严格收紧为 `"MAP * ~NOTFOUND"`（移除 `EXCLUDE localhost`），并收紧构建前 HTML/SVG 外链、单引号 `src`/`href`、`@import` 与 `srcset` 拦截；
+   - 在临时 HTML 预处理阶段将 54 个中文标题 ID 及 10 个目录跳转链接一对一改写为短 ASCII ID（`sec-01`..`sec-54`，保持 `docs/DESIGN.md` 原生 GFM 中文锚点 100% 不动以保证 GitLab 跳转），重出 16 页 PDF（`2,839,700` 字节，单次参考 SHA-256 `60d6658f2692e49b3726a9de733ff29757664e01e6068d56591d49949100c013`），实测 `pdffonts` 与 `pdfinfo` 均 **0 条 Poppler 告警**、**0 专有字体**、**0 `file://` URI**（`objects=8094, streams=2502, zlib_decoded=2485, raw_streams=17`），全部 10 个目录短锚点在 PDF 中有效解析，封面/目录与 F4 章节页经 `pdftoppm` 目检无误。
+2. **`docs/VMWARE_CHECKLIST.md` 推送前凭据检查脚本修正**：
+   - 开启 `set -eo pipefail` 并用无管道上游风险的 `git ls-files -- build target` 替代管道 `grep`，杜绝吞掉上游退出码；
+   - 移除 `:!docs/VMWARE_CHECKLIST.md` 整文件跳过，改用字符类拆分正则（`[p]assword`/`private[_]token`/`glp[a]t-`/`gh[p]_`/`[K]EY`）覆盖全仓全部被追踪文本文件（含本手册自身）且不误报示例行。
+3. **`docs/TEACHING_MANUAL.md` 无头容器与后台 VGA 渲染区分**：
+   - 明确区分 `-display none` 无头模式（虚机内仍保留 `-vga std` 后台帧缓冲供 `scripts/capture-screenshot.sh` 抓取，仅缺少宿主机图形交互窗口供学生实时按键观察 HUD）与 `-vga none` 无显卡拒绝进入 HUD。
+4. **`docs/DESIGN.md`、`docs/TEACHING_MANUAL.md`、`docs/VMWARE_CHECKLIST.md` F4 审计条目上限与 640px 摘要口径统一**：
+   - 对照 `kernel/src/hud.rs`（`draw_card` 宽度保护 `w > title_px + 48` 与 `max_rows = aud_h.saturating_sub(58) / 20`），统一写明 F4 底部按视口动态展示最近**最多 `20` 条**（`1280×800`）或**最多 `6` 条**（`640×480`）上限，并明确 `640px` 窄视口下摘要区切换为紧凑/精简展示（省略宽屏右侧完整全量汇总行）。
