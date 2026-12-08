@@ -232,7 +232,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
    - `initrd.rs` 零拷贝解析标准 USTAR 魔数、头部校验和、八进制长度与 `prefix+name` 路径；`procfs.rs` 实时渲染 `/proc/meminfo`、`/proc/buddyinfo`、`/proc/slabinfo`、`/proc/schedstat`、`/proc/mounts` 与 `/proc/cacheinfo`。
 5. **标准 `ext4` 读写驱动 + Extent Tree + JBD2 日志（`kernel/src/fs/ext4.rs`）**：
    - 全路径经由页缓存读写 Superblock、BGDT、Block/Inode Bitmaps、256B Inode Table 与数据块，严格维护 `bg_free_*` / `bg_used_dirs_count` / `bg_itable_unused` / `i_blocks_lo` / `i_links_count` 与目录 `rec_len` 4096 守恒。
-   - 完整支持 `EXT4_EXTENTS_FL` (`0xF30A`) 深度 0 内联叶子与深度 >= 1 外部索引/叶子树，实现相邻 Extent 自动合并、满 4 项自动分裂升级为 depth 1 外部叶子块及截断/删除递归释放。
+   - 完整支持 inode flag `EXT4_EXTENTS_FL` (`0x0008_0000`) 与 extent header magic `EXT4_EXT_MAGIC` (`0xF30A`) 深度 0 内联叶子与深度 >= 1 外部索引/叶子树，实现相邻 Extent 自动合并、满 4 项自动分裂升级为 depth 1 外部叶子块及截断/删除递归释放。
    - 完整解析并写入大端 JBD2 日志（`inode 8`，魔数 `0xC03B3998`），支持 `JBD2_DESCRIPTOR_BLOCK` + 数据块（含 `JBD2_FLAG_ESCAPE`）+ `JBD2_COMMIT_BLOCK` 事务提交，挂载时自动重放已提交事务并回滚忽略未提交撕裂事务；`ext4-journal-demo` 在 `OverlayBlockDevice` 沙箱上端到端演练已提交重放 vs 未提交回滚。
 6. **原生真实 Linux `Btrfs` 只读检查器与纯标量 CRC32C（`crc32c.rs`、`btrfs.rs`）**：
    - `crc32c.rs` 采用编译期 256 项查表实现纯标量 Castagnoli CRC32C（零 SSE4.2 / 零 XMM 指令）。
@@ -463,14 +463,14 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 
 1. **`scripts/verify-iso.sh` 段覆盖前缀修复**：在 `scan_objdump_asm` 前缀跳过列表中补充 x86 段覆盖前缀 `cs`/`ds`/`es`/`fs`/`gs`/`ss`，避免 `fs nop` / `gs mov` 等合法指令被误判为 `f*` 开头的 x87 指令；在清白负例自测夹具中新增 `fs nop` 与 `gs mov rax,QWORD PTR gs:0x0` 显式验证 `clean[incl. fs nop/gs mov]=0`。
 2. **`kernel/src/hud.rs` & `kernel/src/drivers/ps2.rs` 退出清队与 640px F3 数值封顶**：
-   - 新增 `ps2::drain_pending_events()` 与 `hud::HudController::exit_interactive()`，不论常规按 `Esc`/`F5`/`q` 还是在 Mars Pathfinder PIP 试验（第一/二轮间隙或结束后）触发退出，均在退出收敛点原子排空 i8042 缓冲并清空截至退出时刻已入队的全部残留 PS/2 事件，防止历史按键或同批 HUD 快捷键回流进 `shell::readline`。
+   - 新增 `ps2::drain_pending_events()` 与 `hud::HudController::exit_interactive()`，不论常规按 `Esc`/`F5`/`q` 还是在 Mars Pathfinder PIP 试验（第一/二轮间隙或结束后）触发退出，均在退出收敛点原子排空 i8042 缓冲并清空截至退出时刻已入队的全部残留 PS/2 事件，防止历史按键或同批 HUD 快捷键回流进 `shell::run()` 主循环输入行。
    - 为窄屏（`cw < 840`，含 `640×480`）F3 Live Task Table 引入零堆分配定宽 `CompactU64`（SI 千进位 `k`/`M`/`G`/`T`/`P`/`E` 自动缩放）与 `NarrowTaskRow`，将表头与全部数据行严格定宽于 `72` 字符（`<= 74` 字符上限），并在 `selftest.rs` 中以 `u32::MAX`/`u64::MAX`/`u8::MAX` 极值与实机快照双向校验最右侧 `SWITCHES` 列绝不截断。
 3. **`kernel/src/selftest.rs` 前置哨兵 `stat` 字段全核对**：在 `/mnt/ext4/m4_bench.tmp` 已存在对象的前后对比断言中补全 `nlink`、`fs_type` 及完整 `Metadata` 结构体等值校验。
 4. **日志口径修正与已接受的 M4 收敛工程边界（交由 M5 设计文档说明）**：
    - 修正上方 `ext4` 合成 `i_dtime` 口径为“适用于当前教学/实验镜像几何”及哨兵比对涵盖 `ino/file_type/size/mode/nlink/fs_type` 与前 32 字节；
    - 显式归档三项已接受的 M4 收敛工程边界：
      1. 单核命令行/顺序基准环境下的 `ext4` 唯一路径 + `O_CREAT|O_EXCL` + 锁内原子 `unlink_bound` 模型（未引入磁盘 `i_generation`）；
-     2. 沿用 M1 `VmaRegistry` `BTreeMap` 结构（极端派生 OOM 边界归属 M1 既定设计，M4 不扩改核心 VMM 数据结构）；
+     2. 沿用 M1 `VmaMap`（`KERNEL_VMAS`）`BTreeMap` 结构（极端派生 OOM 下 `BTreeMap::insert` 不可恢复边界归属 M1 既定设计，M4 不扩改核心 VMM 数据结构）；
      3. HUD 退出瞬间已清排在退出键前的所有积压事件，退出后物理长按触发的硬件 typematic 键码由正常 Shell 接收。
 
 #### 终版微调全量复验结果
@@ -492,13 +492,44 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 1. **《VexelOS 系统设计文档》（[`docs/DESIGN.md`](./DESIGN.md) 与 [`docs/VexelOS-系统设计文档.pdf`](./VexelOS-系统设计文档.pdf)）**：
    - 严格基于 `eda2213` 实际源码（59 个 Rust 源文件、34,702 行）与 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) 撰写完整 10 章参赛设计文档（CC-BY-SA 4.0）：涵盖四层总体架构、Boot & HAL、Buddy/SLUB/VMM/VMA、EEVDF/MLFQ/RR 与传递性 PIP、ATA/VFS/PageCache/`ext4`(JBD2)/`Btrfs`、Ring 3 `SYSCALL`/CoW `fork()`/Capsicum、4 面板 GOP HUD、全栈验证与三轮 Astra 审计工程收敛边界、Docker/VMware 复现教学应用，以及赛事章程第八条 AI 合规与开源协议专章。
    - 全部架构图采用离线内联矢量 SVG 与等宽 ASCII 图（零外网/JS 依赖 Mermaid），完整嵌入 4 张最新 `1280×800` M4 HUD 实机截图。
-2. **离线确定性 PDF 构建脚本与逐页视觉核验（`scripts/build-docs-pdf.sh`）**：
-   - 使用 `pandoc --from=gfm+raw_html` + 内嵌打印 CSS（思源黑体 + JetBrainsMono + A4 页眉页脚页码 + `break-inside: avoid` 防断表断图）+ headless `chromium --print-to-pdf` 离线生成 16 页排版文档 `docs/VexelOS-系统设计文档.pdf`（`2,756,946` 字节）。
+2. **离线 PDF 构建脚本与逐页视觉核验（`scripts/build-docs-pdf.sh`）**：
+   - 使用 `pandoc --from=gfm+raw_html` + 内嵌打印 CSS + headless `chromium --print-to-pdf` 离线生成 16 页排版文档 `docs/VexelOS-系统设计文档.pdf`（首版 `2,756,946` 字节；注：Chromium/Skia PDF 含渲染器/时间元数据，不承诺跨环境字节级确定性全等）。
    - 使用 `pdftoppm -png` 渲染全部关键页面逐页人工/视觉核验，在复检中定位并彻底修复了 4 处版式细节（消除 Pandoc 重复标题、去除 HTML 块内空行保证 4 张 SVG 100% 矢量渲染完整、优化深色表头与代码块高亮对比度及数字列防折行、微调第 5/8 页 SVG 文本边距），最终全 16 页中文清晰、图例完整、表格不溢出版心。
 3. **《VexelOS 操作系统原理教学实验指导书》（[`docs/TEACHING_MANUAL.md`](./TEACHING_MANUAL.md)）**：
    - 编写 6 个可直接用于本科 OS 课程的独立实验单元（Buddy/SLUB 与大页拆分、TLB 与 `RDTSC` 微基准、EEVDF/MLFQ/RR 与火星探路者 PIP、Page Cache `LRU` vs `Clock`、`ext4` JBD2 与 `Btrfs` 宿主机互操作、Ring 3 `SYSCALL`/CoW `fork()`/Capsicum），全部命令与快捷键经 `shell.rs` / `hud.rs` 逐一核实。
 4. **《VMware 实机验收与希冀 GitLab 交付手册》（[`docs/VMWARE_CHECKLIST.md`](./VMWARE_CHECKLIST.md)）**：
-   - 整理 VMware Workstation/Fusion 标准配置参数、8 项实机逐条验收表、3~5 分钟演示录屏动线，以及希冀 GitLab 正式提交核查清单（仓库名 `内核实现-VexelOS`、保留原始 URL slug、纯 HTTPS 推送前零凭据自检命令）。
+   - 整理 VMware Workstation / Intel x86_64 宿主 Fusion 标准配置参数、8 项实机逐条验收表、3~5 分钟演示录屏动线，以及希冀 GitLab 正式提交核查清单（仓库名 `内核实现-VexelOS`、保留原始 URL slug、纯 HTTPS 推送前零凭据自检命令）。
 5. **根目录主页焕新（[`README.md`](../README.md)）与全仓合规核验**：
    - 将原 M0 `README.md` 全面升级为正式参赛展示主页（架构特性矩阵、4 张 M4 HUD 实机截图、最新基准摘要、一键 Docker/QEMU/VMware 指令与完整文档导航）。
    - 全仓校验全部 Markdown 相对链接与图片路径 100% 存在、零未闭合链接、零敏感凭据，且 `git diff --name-only main` 确认冻结内核与原有构建测试脚本零改动。
+
+---
+
+## M5 阶段二：全面修复 Astra 终审 P1/P2 发现、纯开源字体重排与 PDF 安全加固
+
+- **日期**：`2026-12-09`
+- **分支**：`ycyc/m5-docs-release`（基于 `eda2213` 冻结内核与 `5b007a8` 阶段一提交）
+- **核心纪律**：继续严格保持内核/用户态源码、工程清单与原有构建/冒烟/跑分脚本 **100% 冻结**，全部 18 项修订均先核验实际源码/工具输出后精确落笔。
+
+### 关键修复项
+
+1. **《教学实验指导书》（`docs/TEACHING_MANUAL.md`）**：
+   - 补齐首次容器构建 `make docker-image` 步骤，明确说明无图形窗口 / Docker 无头串口回退（`-display none -serial stdio`）或无 `-vga std` 串口模式下无法渲染 GOP HUD；
+   - 将 `RR` `wake_ticks=18` 精确标注为 `3` 次唤醒样本合计 `18 ticks`（单次均值 `6 ticks`）；
+   - 对照 `kernel/src/fs/ext4.rs`（`write_at`/`write_bound` -> `commit_tx()`），修正实验四关于 `write` 返回时即已完成同步刷盘（`Writebacks` 递增、`Dirty == 0`）的准确预期；
+   - 明确区分 inode flag `EXT4_EXTENTS_FL` (`0x0008_0000`) 与 extent header magic `EXT4_EXT_MAGIC` (`0xF30A`)。
+2. **《系统设计文档》（`docs/DESIGN.md`）**：
+   - 全面修正 VMware 验收口径：准确表述为围绕 VMware Workstation 与 Intel x86_64 宿主 VMware Fusion（明确排除 Apple Silicon / ARM 宿主）完成兼容设计与 QEMU 全模式验证，待车主按《VMWARE_CHECKLIST.md》完成 8 项实机点验；
+   - 替换不存在的 `VmaRegistry` 为真实 `VmaMap`（全局 `KERNEL_VMAS: IrqSpinLock<VmaMap>`），并在 4.1 节与 8.4 节如实披露 M1 `BTreeMap::insert` 在极端堆 OOM 下的既有不可恢复边界；
+   - 将 PIP 链式传播最大深度修正为源码常量 `MAX_PI_CHAIN_DEPTH = MAX_TASKS = 256`；替换不存在的 `shell::readline` 为真实 `shell::run()`（`dispatch_key_event()` / `handle_key_event()`）；
+   - 同步更正 `RR` 3 样本合计 `18 ticks`（均值 `6 ticks`），并将 `1,142,534 KiB/s` 精确换算为 **`1.09 GiB/s`**（`1,142,534 / (1024 × 1024)`）；
+   - 第 10.2 节逐一披露 `pdffonts` 实测嵌入的全部纯开源字体（`Source Han Sans SC`、`Noto Sans` / `Noto Sans Math`、`DejaVu Sans Mono`，零 `TimesNewRomanPSMT` 等专有字体），并移除跨构建字节级确定性 PDF SHA-256 承诺。
+3. **《VMware 验收手册》（`docs/VMWARE_CHECKLIST.md`）与 `README.md`**：
+   - 统一诚实的 VMware 兼容设计/待实机 8 项点验状态及 Intel x86_64 宿主 Fusion 限定；
+   - 按 `docs/BENCHMARKS.md` 真实输出修正 `bench-all` 打印顺序（`[BENCH][EXT4]` 在 `[BENCH][CACHE]` 之前）与零泄漏字段（`buddy_leaked=0 pc_delta=0 slub_leaked=0 slub_large_leaked=0`），并如实标注 F4 审计看板按视口高度显示最新可见条数（`1280×800` 最新 `20` 条、`640×480` 最新 `6` 条，不分页）；
+   - 将第 4.3 节改标为“发布前构建与静态卫生检查”，修复 `grep`/`git grep` 退出码判别逻辑，严格区分 `exit 0`（命中异常）、`exit 1`（无匹配=通过）与 `exit >= 2`（命令报错）。
+4. **PDF 构建流水线安全加固与重出（`scripts/build-docs-pdf.sh`、`docs/VexelOS-系统设计文档.pdf`）**：
+   - 全部中间 HTML/CSS/Profile/PDF 移入私有 `TMP_DIR="$(mktemp -d)"` 并绑定 `trap 'rm -rf "$TMP_DIR"' EXIT`；
+   - 内嵌全部本地截图为 `data:image/png;base64,...`、将全部 14 处仓内相对链接改写为纯样式文本 `<span class="doc-ref">`（保留 PDF 内部 `#` 锚点与 `https://` 参考文献链接），彻底消除 PDF 中全部 `file://` URI（实测 `0` 个）；
+   - 移除 `--allow-file-access-from-files` 与默认 `--no-sandbox`（在宿主机启用完整 Chromium 沙箱），新增 `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost"` 与 `raw_html`/SVG 外部资源拦截；
+   - 全面切换为纯开源字体栈并在脚本内置 `pdffonts` 许可白名单与 `0 file://` fail-closed 门禁，重出 16 页 PDF（`2,834,862` 字节，单次参考 SHA-256 `8ffc6ef61518c7654fc246f0bc71561378d13979d710838c135a0d0d9ca53359`）并经 `pdftoppm -png` 逐页视觉核验通过。

@@ -33,7 +33,7 @@
 1. **拒绝玩具格式，坚持工业标准对齐**：从引导协议、内存分配、调度算法、文件系统磁盘布局到用户态安全模型，全面对接真实工业标准——采用 Limine v9.6.7 UEFI+BIOS 混合引导、Linux Buddy (Order `0..=10`) + Linux SLUB `#[global_allocator]`、Linux 6.6+ EEVDF / Unix MLFQ / RR 热切换调度器、Linux RT-Mutex 传递性优先级继承（PIP）、标准 Linux `ext4`（Extent Tree + JBD2 WAL，直接通过宿主机 `e2fsck -fn` 零错误核验）、原生 Linux `Btrfs` 只读检查器（Super/Chunk/Root/FS B-Tree + Castagnoli CRC32C + 真实 `ROOT_REF` RW/RO 子卷，直接通过 `btrfs check --readonly` 零错误核验）以及 FreeBSD Capsicum 风格能力文件描述符（Capability FD）。
 2. **极简依赖与硬件级洁净约束**：整个工作区（`kernel/` + `user/`，共 59 个 Rust 源文件、34,702 行代码）在构建期强制启用 `cargo build --locked`，**全内核仅引入 1 个直接外部 Crate（`limine 0.5.0` 及其传递依赖 `bitflags 2.13.2`）**，零第三方堆分配器、零第三方文件系统或 ELF 解析库；同时通过编译器目标属性与 `CR0.TS/EM` 硬件陷阱确保内核与全部 5 个 Ring 3 用户态 ELF 严格满足**零 XMM/AVX、零 x87、零硬件 `crc32` 指令**。
 3. **教学可视化与零干扰量化遥测**：在不改变核心内核语义的前提下，构建克制式 4 面板 GOP 实时遥测 HUD（`F1 Memory` / `F2 VMM/PT` / `F3 Sched/PIP` / `F4 FS/Audit`）与 4 大套件硬件序列化 `RDTSC` 微基准（`bench-all`），将抽象的操作系统原理转化为肉眼可见、现场可交互、数据可复现的课堂实验平台。
-4. **零 VirtIO 依赖与 VMware 实机优先**：内核不依赖 QEMU 专属 VirtIO 设备，图形输出走标准 Limine GOP Framebuffer，串口日志走带硬件探测与超时降级的 16550 COM1 (`0x3F8`)，输入走完整加固的 IBM PC `i8042` PS/2 键盘驱动，存储支持物理 ATA PIO 硬盘并在零外挂盘环境下自动回退至 Limine 启动模块 RAMDisk，实现单 ISO（`build/vexel-os.iso`）在 VMware Workstation/Fusion 与 QEMU（UEFI/BIOS）双平台开箱即用。
+4. **零 VirtIO 依赖与 VMware 硬件兼容设计**：内核不依赖 QEMU 专属 VirtIO 设备，图形输出走标准 Limine GOP Framebuffer，串口日志走带硬件探测与超时降级的 16550 COM1 (`0x3F8`)，输入走完整加固的 IBM PC `i8042` PS/2 键盘驱动，存储支持物理 ATA PIO 硬盘并在零外挂盘环境下自动回退至 Limine 启动模块 RAMDisk；围绕 **VMware Workstation 与 Intel x86_64 宿主 VMware Fusion**（注：Apple Silicon / ARM 宿主 Fusion 不适用于直接运行 x86_64 客户机）硬件规范完成兼容设计，并已在 QEMU（UEFI/OVMF + Legacy BIOS + ATA PIO + PS/2 + GOP + `-serial none` 无串口降级）全模式完成自动化验证，**待车主按《VMWARE_CHECKLIST.md》完成 8 项实机点验**。
 
 ### 1.2 四层模块化总体架构
 
@@ -51,10 +51,10 @@ VexelOS 严格按照自底向上、无循环依赖的四层架构组织内核代
     </marker>
   </defs>
   <rect x="0" y="0" width="920" height="430" rx="10" fill="url(#bgGrad)" stroke="#334155" stroke-width="1.5"/>
-  <text x="460" y="28" text-anchor="middle" fill="#f8fafc" font-size="15" font-weight="700" font-family="Source Han Sans SC, sans-serif">VexelOS 四层模块化内核与用户态总体架构 (x86_64 Rust no_std + alloc)</text>
+  <text x="460" y="28" text-anchor="middle" fill="#f8fafc" font-size="15" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">VexelOS 四层模块化内核与用户态总体架构 (x86_64 Rust no_std + alloc)</text>
   <!-- Layer 4: Userland & Interactive Teaching Layer -->
   <rect x="24" y="46" width="872" height="78" rx="8" fill="#172554" stroke="#38bdf8" stroke-width="1.4"/>
-  <text x="38" y="66" fill="#38bdf8" font-size="12" font-weight="700" font-family="Source Han Sans SC, sans-serif">L4 · 教学交互、可视化遥测与 Ring 3 用户态 (user/ · hud.rs · shell.rs · bench.rs)</text>
+  <text x="38" y="66" fill="#38bdf8" font-size="12" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">L4 · 教学交互、可视化遥测与 Ring 3 用户态 (user/ · hud.rs · shell.rs · bench.rs)</text>
   <rect x="38" y="75" width="202" height="38" rx="5" fill="#0f172a" stroke="#0ea5e9"/>
   <text x="139" y="92" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">4 面板 GOP 遥测 HUD</text>
   <text x="139" y="106" text-anchor="middle" fill="#94a3b8" font-size="9.5">F1 Mem | F2 VMM | F3 Sched | F4 FS</text>
@@ -69,7 +69,7 @@ VexelOS 严格按照自底向上、无循环依赖的四层架构组织内核代
   <text x="779" y="106" text-anchor="middle" fill="#6ee7b7" font-size="9.5">hello/cow/cap/fault/bench_syscall</text>
   <!-- Layer 3: Storage/VFS & User Isolation -->
   <rect x="24" y="138" width="872" height="82" rx="8" fill="#1e293b" stroke="#34d399" stroke-width="1.4"/>
-  <text x="38" y="158" fill="#34d399" font-size="12" font-weight="700" font-family="Source Han Sans SC, sans-serif">L3 · 存储文件系统栈与特权安全子系统 (fs/ · user/)</text>
+  <text x="38" y="158" fill="#34d399" font-size="12" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">L3 · 存储文件系统栈与特权安全子系统 (fs/ · user/)</text>
   <rect x="38" y="167" width="166" height="42" rx="5" fill="#0f172a" stroke="#10b981"/>
   <text x="121" y="185" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">统一 VFS &amp; /proc</text>
   <text x="121" y="199" text-anchor="middle" fill="#94a3b8" font-size="9.5">InitRD · 最长前缀挂载</text>
@@ -87,7 +87,7 @@ VexelOS 严格按照自底向上、无循环依赖的四层架构组织内核代
   <text x="804" y="199" text-anchor="middle" fill="#c4b5fd" font-size="9.5">15 Syscall · W^X ELF · 审计环</text>
   <!-- Layer 2: Core Kernel Services (MM & Sched/Sync) -->
   <rect x="24" y="234" width="872" height="82" rx="8" fill="#1e293b" stroke="#fbbf24" stroke-width="1.4"/>
-  <text x="38" y="254" fill="#fbbf24" font-size="12" font-weight="700" font-family="Source Han Sans SC, sans-serif">L2 · 工业级内存管理、抢占调度与同步原语 (mm/ · sched/ · sync/)</text>
+  <text x="38" y="254" fill="#fbbf24" font-size="12" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">L2 · 工业级内存管理、抢占调度与同步原语 (mm/ · sched/ · sync/)</text>
   <rect x="38" y="263" width="200" height="42" rx="5" fill="#0f172a" stroke="#f59e0b"/>
   <text x="138" y="281" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">Linux Buddy + SLUB</text>
   <text x="138" y="295" text-anchor="middle" fill="#94a3b8" font-size="9.5">Ord 0..10 · kmalloc-16..2048</text>
@@ -102,7 +102,7 @@ VexelOS 严格按照自底向上、无循环依赖的四层架构组织内核代
   <text x="790" y="295" text-anchor="middle" fill="#94a3b8" font-size="9.5">Semaphore · TaskMutex · 防死锁</text>
   <!-- Layer 1: Boot & Hardware Abstraction Layer -->
   <rect x="24" y="330" width="872" height="82" rx="8" fill="#1e293b" stroke="#f87171" stroke-width="1.4"/>
-  <text x="38" y="350" fill="#f87171" font-size="12" font-weight="700" font-family="Source Han Sans SC, sans-serif">L1 · 引导协议、架构陷阱与基础外设驱动 (boot.rs · arch/ · drivers/ · fb.rs · serial.rs)</text>
+  <text x="38" y="350" fill="#f87171" font-size="12" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">L1 · 引导协议、架构陷阱与基础外设驱动 (boot.rs · arch/ · drivers/ · fb.rs · serial.rs)</text>
   <rect x="38" y="359" width="166" height="42" rx="5" fill="#0f172a" stroke="#ef4444"/>
   <text x="121" y="377" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">Limine v9.6.7 混合 ISO</text>
   <text x="121" y="391" text-anchor="middle" fill="#94a3b8" font-size="9.5">UEFI + BIOS · BaseRev 3 · HHDM</text>
@@ -217,7 +217,7 @@ VexelOS 在 `kernel/src/mm/addr.rs` 中将 x86_64 48-bit 规范虚拟地址空�
 <div class="diagram-box">
 <svg viewBox="0 0 920 345" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="VexelOS x86_64 虚拟地址空间与内存管理联动图">
   <rect x="0" y="0" width="920" height="345" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="460" y="26" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, sans-serif">x86_64 虚拟地址空间分区 (PML4[0..511]) 与 Buddy / SLUB / VMM 联动架构</text>
+  <text x="460" y="26" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">x86_64 虚拟地址空间分区 (PML4[0..511]) 与 Buddy / SLUB / VMM 联动架构</text>
   <text x="225" y="50" text-anchor="middle" fill="#38bdf8" font-size="12" font-weight="700">48-bit Canonical 虚拟地址空间</text>
   <rect x="28" y="60" width="394" height="34" rx="4" fill="#1e3a5f" stroke="#38bdf8"/>
   <text x="38" y="76" fill="#f8fafc" font-size="10.5" font-weight="600">0xffff_ffff_8000_0000+  [PML4 511] 内核 ELF 镜像</text>
@@ -286,7 +286,7 @@ VexelOS 零外部依赖实现了 Christoph Lameter SLUB 核心思想并注册为
 
 ### 4.1 20 KiB 受保护任务栈与 `switch_context` 锁交接
 
-VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idle`（采用原子 `sti; hlt` 防止唤醒丢失）并以 TID `1` 运行交互式 `shell`（或 `smoke-init`），全部核心数据结构均在 `start_multitasking()` 中按 `MAX_TASKS = 256` 预分配容量，避免调度热路径堆扩容。经 Astra Review 2 加固后，任务表升级为可失败预分配 `TaskTable`、`try_box`、`RawTaskSlot` 与运行队列 `try_reserve(1)`，任何任务派生遇 OOM 均安全清理栈/槽位返回 `Err(VmmError::OutOfMemory)`。
+VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idle`（采用原子 `sti; hlt` 防止唤醒丢失）并以 TID `1` 运行交互式 `shell`（或 `smoke-init`），全部核心数据结构均在 `start_multitasking()` 中按 `MAX_TASKS = 256` 预分配容量，避免调度热路径堆扩容。经 Astra Review 2 加固后，调度器任务表升级为可失败预分配 `TaskTable`、`try_box`、`RawTaskSlot` 与运行队列 `try_reserve(1)`，调度器自身数据结构及受保护物理页分配遇 OOM 时可安全清理栈/槽位并返回 `Err(VmmError::OutOfMemory)`；**但需如实指出既有 M1 边界**：派生任务期间向全局内核 VMA 管理器 `KERNEL_VMAS`（`VmaMap`，底层为 `alloc::collections::BTreeMap`）插入 `"task.guard"` / `"task.stack"` 区间仍调用不可失败的 `BTreeMap::insert`，在极端堆 OOM 下属于既有的不可恢复边界（详见第 8.4 节收敛边界声明）。
 
 - **20 KiB `GuardedStack`（`sched/task.rs`）**：位于独立高半核虚拟池 `TASK_STACK_REGION_BASE = 0xffff_f000_1000_0000`（256 槽位，每槽 32 KiB 步长），每任务映射底端 1 页原生未映射 Guard Page + 4 页 Buddy `RW+NX` 可用栈（16 KiB）并登记 VMA。任务退出时经 `finish_task_switch_locked` 在切入任务侧将其移入 `reap_queue`（用户态地址空间单独入 `user_reap_queue`），于开中断、无调度锁的安全点解除映射并归还 Buddy，彻底避免“在自身栈上释放自身栈”的悬垂故障（若 `unmap_4k` 异常失败则永久隔离该 VA 槽位）。
 - **`naked_asm!` `switch_context` 与跨栈锁守恒（`sched/switch.rs`、`sched/mod.rs`）**：`CpuContext`（`rbx, rbp, r12..r15, rsp, rip`）经编译期 `offset_of!` 断言锁定偏移；切换前同步更新 `CR3`/PCID、`TSS.RSP0`（`gdt::set_kernel_stack`）、`PER_CPU.kernel_rsp0` 与 `CURRENT_USER_PROC_PTR`；切出任务在自身栈保存进入 `SCHED.lock_raw()` 前的 `OUTERMOST_IRQ_ENABLED` 标志，由切入任务对称 `finish_task_switch_locked` 并 `SCHED.unlock_raw()`，精确守恒 `IRQ_DISABLE_DEPTH`。在 PIT IRQ0 中严格先 `pit::on_tick()` + `pic::send_eoi(0)` 再调用 `sched::on_timer_tick()`，外层已持其他 `IrqSpinLock` 时经 `NEED_RESCHED` 延迟重调度而不 Panic。
@@ -308,7 +308,7 @@ VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idl
 <div class="diagram-box">
 <svg viewBox="0 0 920 265" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="火星探路者优先级反转与 PIP 优先级继承对比图">
   <rect x="0" y="0" width="920" height="265" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="460" y="25" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, sans-serif">有界 20-Tick「火星探路者」优先级反转 (PIP OFF) vs 优先级继承 (PIP ON) 实测时序对比</text>
+  <text x="460" y="25" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">有界 20-Tick「火星探路者」优先级反转 (PIP OFF) vs 优先级继承 (PIP ON) 实测时序对比</text>
   <text x="26" y="54" fill="#f87171" font-size="11.5" font-weight="700">A. PIP OFF（无优先级继承：mpf-high 被中等优先级 mpf-mid 阻塞 22 ticks / 220 ms）</text>
   <text x="26" y="76" fill="#cbd5e1" font-size="10">mpf-high (P60)</text>
   <rect x="135" y="64" width="750" height="16" rx="2" fill="#1e293b"/>
@@ -351,7 +351,7 @@ VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idl
 </div>
 
 - **`Semaphore`（`sync/semaphore.rs`）与 `RtMutex<T>`（`sync/rt_mutex.rs`）**：两者均在 `SCHED` 锁保护下实现显式令牌授信（`SemInner::granted`）与显式所有权移交，免疫任意伪唤醒；`RtMutexGuard<'a, T>` 显式标记 `!Send + !Sync`；`RtMutex::lock` 在插入等待边前遍历 `owner -> waiting_on -> owner` 等待图（有界上限 `MAX_TASKS`）检测自锁与 AB-BA 死锁环路，遇环立即返回 `Err(RtMutexError::Deadlock)`。
-- **独立 RT/PIP 优先级带与传递性继承**：凡 `effective_prio > PRIO_NORMAL (10)` 的任务归属独立 RT/PIP 调度带，立即按最高有效优先级抢占普通任务；`RtMutex` 阻塞时沿无环等待链（上限 16 跳）传递性提升持锁者有效优先级并记录 `PipInherit`，解锁时综合 `base_prio` 与剩余持锁的最大等待者优先级精确恢复并记录 `PipRestore`。动态切换 `set_pip_enabled` 在 `SCHED` 锁内零分配不动点重算全部活跃互斥锁的捐赠状态。
+- **独立 RT/PIP 优先级带与传递性继承**：凡 `effective_prio > PRIO_NORMAL (10)` 的任务归属独立 RT/PIP 调度带，立即按最高有效优先级抢占普通任务；`RtMutex` 阻塞时沿无环等待链（上限 `MAX_PI_CHAIN_DEPTH = MAX_TASKS = 256` 跳）传递性提升持锁者有效优先级并记录 `PipInherit`，解锁时综合 `base_prio` 与剩余持锁的最大等待者优先级精确恢复并记录 `PipRestore`。动态切换 `set_pip_enabled` 在 `SCHED` 锁内零分配不动点重算全部活跃互斥锁的捐赠状态。
 - **确定性有界 20-Tick 试验（`sched/demo.rs`）**：采用原子相位屏障（`low_locked`/`high_waiting`/`contenders_ready`）与 `low_release_gate` 信号量精准对齐相位（`mpf-low` P25、`mpf-mid` P40 忙等 20 ticks、`mpf-high` P60），消除脆弱休眠对齐带来的宿主机抖动，稳定复现 `22 ticks (220 ms) -> 2 ticks (20 ms)`（**11.0x** 加速）。
 
 ---
@@ -375,7 +375,7 @@ VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idl
 `kernel/src/fs/ext4.rs`（3,429 行）完整实现了与 Linux `mkfs.ext4` 和 `e2fsck -fn` 100% 磁盘互操作的标准 `ext4` 读写驱动：
 
 - **严格 RW 特性白名单与受检几何**：仅对 `block_size == 4096`、`first_data_block == 0`、`inode_size ∈ {128, 256}`、32-bit BGDT、`EXTENTS + FILETYPE`、允许的 `ro_compat` 子集、线性目录及已初始化位图开放 RW；含未支持 `incompat` 或脏日志不支持卷直接拒绝挂载且绝不修改 `s_start`。64-bit 物理块释放校验边界与元数据保护区。
-- **Extent Tree（`EXT4_EXT_MAGIC = 0xF30A`）**：约束 `eh_max <= phys_max`（Inode 4 / 外部块 340）、`child.depth == parent.depth - 1`、键有序无重叠与 1024 节点访问预算；完整支持相邻 Extent 合并、未写入区间（`ee_len > 32768`，读零/写零转已初始化）、满叶 340 条内部逻辑空洞对称分裂（支持 depth `0 -> 1 -> 2` 升级）与原地 `truncate` 回收。
+- **Extent Tree（inode flag `EXT4_EXTENTS_FL = 0x0008_0000`，extent header magic `EXT4_EXT_MAGIC = 0xF30A`）**：约束 `eh_max <= phys_max`（Inode 4 / 外部块 340）、`child.depth == parent.depth - 1`、键有序无重叠与 1024 节点访问预算；完整支持相邻 Extent 合并、未写入区间（`ee_len > 32768`，读零/写零转已初始化）、满叶 340 条内部逻辑空洞对称分裂（支持 depth `0 -> 1 -> 2` 升级）与原地 `truncate` 回收。
 - **严格 JBD2 WAL 持久化顺序与双阶段重放（`inode 8`，魔数 `0xC03B3998`）**：
 
 ```text
@@ -406,7 +406,7 @@ VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idl
 <div class="diagram-box">
 <svg viewBox="0 0 920 300" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Ring 3 SYSCALL/SYSRET、CoW fork 与 Capsicum 能力安全模型图">
   <rect x="0" y="0" width="920" height="300" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="460" y="25" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, sans-serif">Ring 3 特权切换 (SYSCALL/SYSRET + swapgs)、CoW fork() 与 Capsicum 能力派生/吊销架构</text>
+  <text x="460" y="25" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">Ring 3 特权切换 (SYSCALL/SYSRET + swapgs)、CoW fork() 与 Capsicum 能力派生/吊销架构</text>
   <rect x="24" y="44" width="424" height="238" rx="7" fill="#1e293b" stroke="#38bdf8" stroke-width="1.3"/>
   <text x="38" y="64" fill="#38bdf8" font-size="11.5" font-weight="700">1. SYSCALL/SYSRET 特权边界与安全返回校验</text>
   <rect x="38" y="75" width="396" height="44" rx="5" fill="#172554" stroke="#60a5fa"/>
@@ -472,7 +472,7 @@ VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idl
 1. **无内部锁快照预采集**：在获取 `CONSOLE` 锁之前，HUD 先分别通过只读快照接口采集 Buddy/SLUB、VMM `walk_va`/VMA、Scheduler 跟踪环 `GanttPrep` 或 Page Cache/Btrfs/Capsicum 审计数据，**持 `CONSOLE` 锁渲染阶段零堆分配、绝不嵌套获取任何子系统锁**。
 2. **开中断 (`IF=1`) 双缓冲与提交前采样**：全局 `CONSOLE` 锁采用开中断阻塞锁 `TaskMutex`；进入 HUD 时按需分配独立 RAM 后备缓冲 `hud_backbuf`（上限 4 MiB），同时保留 `vexel>` 控制台后备缓冲历史与 `CONSOLE_WRITE_SEQ` 后台写入计数。`console::render_hud` 在 `draw_fn` 完成之后、紧贴 `surface.commit()` 提交 MMIO 前后采样 `RFLAGS.IF`，在页面右下角如实显示 `~5Hz | 2xBUF (IF=1)`。无 GOP、无双缓冲或视口小于 `640×400` 时显式拒绝进入隐形 HUD 并维持正常 Shell 交互。
 3. **统一单调 TSC 时间轴**：`GanttPrep` 对采样窗口内的 CPU 切换切片与 `PipInherit`/`PipRestore`/`Boost` 标记执行单趟单调 TSC 归一并提取唯一 `(t_min, t_max)`，使 F3 面板的 CPU 执行条与垂直事件线在真实硬件时间尺度上精确对齐。
-4. **退出瞬间 PS/2 清队防回流与 `640×480` 窄屏适配**：HUD 忽略按键长按 typematic 重复；退出收敛点 `HudController::exit_interactive()` 同步释放临时 `hud_backbuf` 与 2 MiB 演示页，调用 `ps2::drain_pending_events()` 清排截至退出时刻的全部残留键码，杜绝常规 `Esc`/`F5`/`q` 或 PIP 试验中途按键回流至 `shell::readline`。针对 `640×480` 窄屏（`cw < 840`），采用紧凑顶栏/底栏与零堆分配定宽 `CompactU64` + `NarrowTaskRow`（严格定宽 `72 <= 74` 字符），确保 `TICKS` 与最右侧 `SWITCHES` 即使在 `u64::MAX` 极值下也绝不截断。
+4. **退出瞬间 PS/2 清队防回流与 `640×480` 窄屏适配**：HUD 忽略按键长按 typematic 重复；退出收敛点 `HudController::exit_interactive()` 同步释放临时 `hud_backbuf` 与 2 MiB 演示页，调用 `ps2::drain_pending_events()` 清排截至退出时刻的全部残留键码，杜绝常规 `Esc`/`F5`/`q` 或 PIP 试验中途按键回流至 `shell::run()` 主循环的输入处理路径（`dispatch_key_event()` / `handle_key_event()`）。针对 `640×480` 窄屏（`cw < 840`），采用紧凑顶栏/底栏与零堆分配定宽 `CompactU64` + `NarrowTaskRow`（严格定宽 `72 <= 74` 字符），确保 `TICKS` 与最右侧 `SWITCHES` 即使在 `u64::MAX` 极值下也绝不截断。
 
 ### 7.2 4 个实时遥测面板实机截图与原理剖析
 
@@ -504,7 +504,7 @@ VexelOS 多任务调度器（`kernel/src/sched/`）默认以 TID `0` 运行 `idl
 ![F4 FS/Audit HUD：Page Cache LRU/Clock、VFS/Btrfs 子卷与 Capsicum 安全审计环实机截图](./assets/m4-hud-fs-sec.png)
 
 - **存储与页缓存**：左上卡片实时展示 4 KiB Page Cache 命中/失效率条、页占用率与 `Evictions`/`Writebacks`/`Dirty`，按 **`[C]`** 可瞬时热切 `LRU` / `Clock`；右上卡片列出 4 个 VFS 挂载点（含真实 `RW`/`RO` 与后端来源）及原生 Btrfs 3 个子卷（`id=5 FS_TREE`、`id=256 subvol_rw [rw]`、`id=257 snap_ro [ro]`）与已校验 CRC32C 节点数。
-- **64 条 Capsicum 安全审计环**：底部实时呈现最近发生的 `CAP_DERIVE`、`CAP_DENIED (EACCES)`、`CAP_REVOKE`、`CAP_REVOKED (EREVOKED)` 与 `USER_FAULT (va=0xffff800000000000 rip=0x400020)` 结构化事件流，直观展现能力单调衰减、级联吊销与用户态故障隔离闭环。
+- **64 条 Capsicum 安全审计环**：底层环形缓冲保留最近 `AUDIT_RING_CAP = 64` 条事件，顶栏实时汇总全量事件计数，底部按当前视口高度渲染最新可见记录（`1280×800` 下同屏最多显示最新 `20` 条、`640×480` 下显示最新 `6` 条；完整保留记录可由 Shell `audit` 命令查看），清晰呈现 `CAP_DERIVE`、`CAP_DENIED (EACCES)`、`CAP_REVOKE`、`CAP_REVOKED (EREVOKED)` 与 `USER_FAULT (va=0xffff800000000000 rip=0x400020)` 结构化事件流，直观展现能力单调衰减、级联吊销与用户态故障隔离闭环。
 
 ---
 
@@ -535,7 +535,7 @@ VexelOS 通过 `scripts/build-iso.sh` 对生产镜像（`build/vexel-os.iso`，`
 | :--- | :--- | :--- | :--- | :--- |
 | **1. BIOS + ATA** | Legacy BIOS (`X86BIOS`) | 一次性可写 `ata-pio` `ext4` + 只读 `snapshot=on` `btrfs` | `-serial stdio` | 65/65 串口标记 + 退出码 `33` + 变更 ATA `ext4` 盘 `e2fsck -fn` 退出码 `0` + `debugfs` 5 个持久化文件全核验 |
 | **2. UEFI + ATA** | UEFI OVMF (`UEFI64`) | 一次性可写 `ata-pio` `ext4` + 只读 `snapshot=on` `btrfs` | `-serial stdio` | 65/65 串口标记 + 退出码 `33` + 变更 ATA `ext4` 盘 `e2fsck -fn` 退出码 `0` + `debugfs` 全核验 |
-| **3. UEFI ISO-Only** | UEFI OVMF (`UEFI64`) | 零外挂 ATA 盘 -> `limine-ramdisk` 回退 | `-serial stdio` | 65/65 串口标记 + 退出码 `33`（验证单 ISO 零配置 VMware 路径） |
+| **3. UEFI ISO-Only** | UEFI OVMF (`UEFI64`) | 零外挂 ATA 盘 -> `limine-ramdisk` 回退 | `-serial stdio` | 65/65 串口标记 + 退出码 `33`（验证单 ISO 零外挂盘回退路径，模拟 VMware 零配置光驱场景；VMware 实机 8 项终验待按 `VMWARE_CHECKLIST.md` 执行） |
 | **4. BIOS `-serial none`** | Legacy BIOS | `limine-ramdisk` | `-serial none` | 退出码 `33` / 无卡死验证（UART 禁用降级，不适用串口标记） |
 | **5. UEFI `-serial none`** | UEFI OVMF | `limine-ramdisk` | `-serial none` | 退出码 `33` / 无卡死验证（UART 禁用降级，不适用串口标记） |
 
@@ -560,7 +560,7 @@ VexelOS 通过 `scripts/build-iso.sh` 对生产镜像（`build/vexel-os.iso`，`
 
 #### Suite 2：调度策略对比（RR / MLFQ / EEVDF）与有界 20-Tick PIP
 
-| 策略 | 稳态切换次数 | 稳态上下文切换 (`cyc/sw`) | 唤醒样本数 | `Wake -> Dispatch` 均值 (`cyc`) | 唤醒等待 (`ticks`) |
+| 策略 | 稳态切换次数 | 稳态上下文切换 (`cyc/sw`) | 唤醒样本数 | `Wake -> Dispatch` 均值 (`cyc`) | 唤醒总等待 (`3 样本合计 ticks`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **RR** | 200 | 353 | 3 | 149,696,333 | 18 |
 | **MLFQ** | 200 | 269 | 3 | **600** | 0 |
@@ -571,7 +571,7 @@ VexelOS 通过 `scripts/build-iso.sh` 对生产镜像（`build/vexel-os.iso`，`
 | **PIP OFF** | 22 ticks (220 ms) | 548,853,199 | 0 / 0 | 发生确定性优先级反转 |
 | **PIP ON** | 2 ticks (20 ms) | 49,892,325 | 1 / 1 | **11.0×** ticks / **11.00×** cycles 加速 |
 
-- **原理分析**：在 2 个 CPU 密集型后台竞争任务存在时，RR 因固定 FIFO 轮转使交互唤醒任务排队等待 `18 ticks`（约 150M 周期）；而 MLFQ（交互任务保留高优先级队列 `Q0`）与 EEVDF（唤醒任务具备正 `vlag` 与更早虚拟截止时间）均在 **0 ticks（600 ~ 1,241 周期，亚微秒级）** 内完成调度派发，相比 RR 降低 5 个数量级。火星探路者试验中，PIP 将 `mpf-high` 阻塞时间精确压缩 **11.0×**。
+- **原理分析**：在 2 个 CPU 密集型后台竞争任务存在时，RR 因固定 FIFO 轮转使交互唤醒任务在 3 次唤醒样本中累计等待 `18 ticks`（单次均值 **`6 ticks`**，平均约 `149.7M` 周期）；而 MLFQ（交互任务保留高优先级队列 `Q0`）与 EEVDF（唤醒任务具备正 `vlag` 与更早虚拟截止时间）均在 **0 ticks（600 ~ 1,241 周期，亚微秒级）** 内完成调度派发，相比 RR 降低 5 个数量级。火星探路者试验中，PIP 将 `mpf-high` 阻塞时间精确压缩 **11.0×**。
 
 #### Suite 3：存储与页缓存（严格隔离 `LRU` vs `Clock` + `ext4` 128 KiB 顺序 I/O）
 
@@ -588,7 +588,7 @@ VexelOS 通过 `scripts/build-iso.sh` 对生产镜像（`build/vexel-os.iso`，`
 | **Cached VFS/ext4 Read (incl. verify)** | 128 KiB | 279,550 | 112 | **1,142,534 KiB/s** | `verified=true`（页缓存命中 + 逐块标签校验） |
 | **ext4 Unlink + `sync_all`** | 1 独占临时 inode | 652,699,769 | 261,574 | — | `cleaned=true`（`Err(NotFound)` 核验，`e2fsck -fn = 0`） |
 
-- **原理分析**：在 KVM 下使用遗留 `ata-pio` 逐 16-bit 字 `outw` 每次产生硬件 VM-Exit，叠加严格 JBD2 WAL 多次 `CACHE FLUSH`，使 128 KiB 顺序落盘耗时约 5.0 s（`26 KiB/s`）；而命中 4 KiB 页缓存后的 `Cached VFS/ext4 Read (incl. verify)` 仅耗时 `112 us`（**1.14 GiB/s**），在教学场景中以超过 4 万倍的量级差距极其直观地呈现了页缓存的价值。
+- **原理分析**：在 KVM 下使用遗留 `ata-pio` 逐 16-bit 字 `outw` 每次产生硬件 VM-Exit，叠加严格 JBD2 WAL 多次 `CACHE FLUSH`，使 128 KiB 顺序落盘耗时约 5.0 s（`26 KiB/s`）；而命中 4 KiB 页缓存后的 `Cached VFS/ext4 Read (incl. verify)` 仅耗时 `112 us`（实测 **`1,142,534 KiB/s` ≈ `1.09 GiB/s`**，按 `1,142,534 / (1024 × 1024)` 精确换算），在教学场景中以超过 4 万倍的量级差距极其直观地呈现了页缓存的价值。
 
 #### Suite 4：Ring 3 隔离（`SYSCALL`）、CoW `fork()` 与零泄漏核验
 
@@ -608,7 +608,7 @@ VexelOS 通过 `scripts/build-iso.sh` 对生产镜像（`build/vexel-os.iso`，`
 经 M0–M4 多轮独立跨模型审查（含 M4 三轮 Astra 审阅闭环），VexelOS 明确界定并客观披露以下当前版本工程收敛边界：
 
 1. **单核教学环境下的 `ext4` 唯一路径 + 原子 `unlink_bound` 模型**：基准临时文件采用 `TID + 序号 + TSC` 唯一路径与 `O_CREAT|O_EXCL` 排他创建，并在 `Ext4Inner` 单锁内通过 `unlink_bound(rel_path, expected_ino)` 核验 Inode 与常规文件类型后原子删除，未额外修改磁盘 `i_generation` 字段；同时在无 CMOS/RTC 驱动前采用合成非零删除时间戳 `i_dtime = 1_765_200_000`（适用于当前教学/实验镜像 `s_inodes_count` 范围）。
-2. **内核 `VmaRegistry` 结构保持 M1 既定设计**：内核态 VMA 管理沿用 `BTreeMap` 结构（用户进程已实施 `MAX_USER_VMAS=64` 与 `KERNEL_BUDDY_HEADROOM_FRAMES=256` 强配额保护），M4 阶段不扩改核心 VMM 底层容器，将极端派生 OOM 下的 VMA 容器改造界定为未来架构扩展项。
+2. **内核 `VmaMap`（`KERNEL_VMAS`）结构保持 M1 既定设计**：内核态 VMA 管理器 `VmaMap`（全局实例 `KERNEL_VMAS: IrqSpinLock<VmaMap>`，位于 `kernel/src/mm/vma.rs`）继续沿用 `alloc::collections::BTreeMap` 容器（用户进程侧已实施 `MAX_USER_VMAS = 64`、`MAX_USER_RESIDENT_PAGES = 2048` 与 `KERNEL_BUDDY_HEADROOM_FRAMES = 256` 强配额保护）；`BTreeMap::insert` 在极端堆 OOM（如任务派生登记栈区间）下属于既有的不可恢复边界，按 M4 收敛原则不扩改核心 VMM 底层容器，将可失败 VMA 容器改造界定为未来架构扩展项。
 3. **HUD 退出清排与后续物理长按边界**：`HudController::exit_interactive()` 在退出收敛点原子清排截至退出时刻已入队的全部历史与同批 PS/2 键码，彻底消除快捷键回流；用户退出 HUD 后继续物理按住键盘触发的新硬件 typematic 键码则按标准终端语义归属正常 Shell 处理。
 4. **单核 BSP 与文件系统支持子集边界**：当前内核为单核 BSP 设计（保留 `PerCpuScratch` 与 `TaskMutex` 以平滑演进 SMP）；`ext4` RW 与 `Btrfs` RO 均执行严格特性白名单（详见第 5 章与 [DEVLOG.md](./DEVLOG.md)），超出白名单的磁盘卷以 fail-closed 只读或回退 RAMDisk 处理，绝不损坏未知格式介质。
 
@@ -643,9 +643,9 @@ make screenshot
 make run
 ```
 
-### 9.2 VMware 实机部署要点与验收清单
+### 9.2 VMware 兼容部署要点与实机点验清单
 
-默认构建产物 `build/vexel-os.iso` 不含任何 QEMU 专属 `0xf4` 调试退出指令与 VirtIO 依赖，可直接挂载于 VMware Workstation / Fusion / ESXi：
+默认构建产物 `build/vexel-os.iso` 不含任何 QEMU 专属 `0xf4` 调试退出指令与 VirtIO 依赖，已围绕 **VMware Workstation、Intel x86_64 宿主 VMware Fusion（注：Apple Silicon / ARM 宿主 Fusion 不适用于直接运行 x86_64 客户机）与 VMware ESXi** 硬件规范完成兼容设计与 QEMU 全模式冒烟验证，**待车主按《VMWARE_CHECKLIST.md》完成 8 项实机点验**：
 
 - 客户机类型选择 **Other 64-bit**（或 Linux 64-bit），内存 **256 MB ~ 1024 MB**，固件支持 **UEFI（推荐）与 Legacy BIOS**，CD/DVD 挂载 `build/vexel-os.iso`；
 - 默认 GOP 分辨率建议 `1280×800`（HUD 同时完整兼容 `1024×768`、`800×600` 与 `640×480` 窄屏）；无需配置 VirtIO 或串口即可零卡死启动，亦可选挂 COM1 串口记录日志或挂 IDE/ATA 磁盘持久化测试 `ext4`。
@@ -676,12 +676,16 @@ VexelOS 将抽象内核机制拆解为 6 个独立、可重复、可量化的课
 本仓库实行**源代码与文档分协议许可**，清晰界定代码再分发与文档署名共享的法律边界：
 
 - **源代码与构建工程（MIT License）**：适用于 `kernel/`、`user/`、`boot/`、`scripts/`、`Makefile`、`Dockerfile`、`Cargo.toml` 等全部源码与构建脚本，协议全文见 [LICENSE](../LICENSE)。
-- **设计/教学文档与配图（CC BY-SA 4.0）**：适用于 `docs/` 下全部 Markdown/PDF 文档、架构图、截图（`docs/assets/`）与 `README.md` 正文，详见 [LICENSE-DOCS.md](./LICENSE-DOCS.md)。
-- **第三方开源组件清单**（完整版权声明与 BSD-2-Clause / MIT 原文见 [THIRD_PARTY.md](./THIRD_PARTY.md) 并随 ISO 打包至 `/notices/`）：
+- **设计/教学文档与配图（CC BY-SA 4.0）**：适用于 `docs/` 下全部 Markdown/PDF 文档、架构图、截图（`docs/assets/`）与 `README.md` 正文，详见 [LICENSE-DOCS.md](./LICENSE-DOCS.md)。其中 `docs/VexelOS-系统设计文档.pdf` 由 [`scripts/build-docs-pdf.sh`](../scripts/build-docs-pdf.sh) 离线排版生成，因 Chromium/Skia PDF 导出含渲染器版本与时间元数据，单次产出的 SHA-256 仅作为当次构建参考指纹，**不承诺跨构建或跨宿主环境字节级确定性全等**。
+- **第三方开源组件与 PDF 排版开源字体清单**（内核与 ISO 随附组件的完整版权声明及 BSD-2-Clause / MIT 原文见 [THIRD_PARTY.md](./THIRD_PARTY.md) 并随生产 ISO 打包至 `/notices/`）：
   1. **Limine Bootloader** `v9.6.7-binary`（commit `ee5d29cd0a8034612dcd1df3f00052480db785c5`，BSD-2-Clause）；
   2. **Spleen 8×16 Bitmap Font** `v2.3.0`（BSD-2-Clause，静态嵌入 `kernel/src/font.rs`）；
   3. **`limine` Rust Crate** `0.5.0`（MIT OR Apache-2.0，直接依赖）与 **`bitflags` Rust Crate** `2.13.2`（MIT OR Apache-2.0，传递依赖）；
-  4. **参考模板**：`limine-rust-template`（BSD-0-Clause / Public Domain，参考 Higher-Half 链接脚本段布局）。
+  4. **参考模板**：`limine-rust-template`（BSD-0-Clause / Public Domain，参考 Higher-Half 链接脚本段布局）；
+  5. **PDF 离线排版嵌入开源字体**（经 `pdffonts` 实测确认零专有字体、无 `TimesNewRomanPSMT` 等闭源回退，仅用于离线生成 `docs/VexelOS-系统设计文档.pdf`，不静态链接或打包进内核 ISO）：
+     - **Source Han Sans SC（思源黑体）**（`SourceHanSansSC-Regular` / `Medium` / `Bold`，SIL Open Font License 1.1）；
+     - **Noto Sans & Noto Sans Math**（`NotoSans-Italic` / `MediumItalic`、`NotoSansMath-Regular`，SIL Open Font License 1.1）；
+     - **DejaVu Sans Mono**（`DejaVuSansMono` / `Bold` / `Oblique`，Bitstream Vera / DejaVu Fonts License）。
 
 ### 10.3 主要技术参考文献与工业标准规范
 

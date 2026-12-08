@@ -322,7 +322,7 @@
   1. **`scripts/verify-iso.sh`**：在 `scan_objdump_asm` 指令前缀跳过列表中补充 x86 段覆盖前缀 `cs`/`ds`/`es`/`fs`/`gs`/`ss`，并在清白负例自测夹具中添加 `fs nop` 与 `gs mov rax,QWORD PTR gs:0x0` 验证 `clean[incl. fs nop/gs mov]=0`。
   2. **`kernel/src/drivers/ps2.rs` & `kernel/src/hud.rs`**：新增 `ps2::drain_pending_events()` 与 `HudController::exit_interactive()`，确保无论常规 `Esc`/`F5`/`q` 还是 PIP 试验中途退出 HUD，均在退出收敛点同步清排截至退出时刻已入队的全部残留 PS/2 事件；为 640px 窄屏 F3 Live Task Table 引入定宽紧凑 `CompactU64`（`k`/`M`/`G`/`T`/`P`/`E` 自动缩放）与 `NarrowTaskRow`，保证数据行宽严格定长 `72 <= 74` 字符且 `SWITCHES` 列绝不截断。
   3. **`kernel/src/selftest.rs`**：为 `/mnt/ext4/m4_bench.tmp` 已存在前置哨兵补全 `nlink`、`fs_type` 及完整 `Metadata` 等值校验，并增加 `hud::verify_narrow_task_row_bounds()` 极值（`u32::MAX`/`u64::MAX`/`u8::MAX`）与实机行宽断言。
-  4. **`docs/DEVLOG.md` & `docs/AI_USAGE.md`**：修正 `ext4` 合成 `i_dtime` 与前置哨兵描述口径，客观归档 3 项已接受的 M4 收敛工程边界（单核唯一路径 + 锁内 `unlink_bound` 不改盘面 `i_generation`、沿用 M1 `VmaRegistry` `BTreeMap`、HUD 退出清排积压事件而退出后物理长按 typematic 归属正常 Shell）。
+  4. **`docs/DEVLOG.md` & `docs/AI_USAGE.md`**：修正 `ext4` 合成 `i_dtime` 与前置哨兵描述口径，客观归档 3 项已接受的 M4 收敛工程边界（单核唯一路径 + 锁内 `unlink_bound` 不改盘面 `i_generation`、沿用 M1 `VmaMap`（`KERNEL_VMAS`）`BTreeMap`、HUD 退出清排积压事件而退出后物理长按 typematic 归属正常 Shell）。
 - **第三方来源与依赖核验**：
   - 零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
 - **人工审查与实测验证**：
@@ -339,11 +339,37 @@
 - **工具与模型**：Antigravity Agent（Gemini 大语言模型）
 - **使用场景与采纳决策**：
   1. **事实核验先行**：逐一读取冻结基线 `eda2213` 的核心源码（`shell.rs`、`hud.rs`、`main.rs`、`mm/*`、`sched/*`、`sync/*`、`fs/*`、`user/*`、`arch/*`、`scripts/*`）、`docs/BENCHMARKS.md`、`docs/DEVLOG.md`、`docs/THIRD_PARTY.md`、`docs/LICENSE-DOCS.md` 及 4 张 M4 HUD 实机截图，确保全部符号、命令、快捷键、配额常量与基准数值 100% 源自实机与源码。
-  2. **文档与离线 PDF 流水线编写**：撰写 10 章参赛设计文档 `docs/DESIGN.md`（含 4 张离线内联矢量 SVG 与 4 张 M4 HUD 截图）、6 单元本科教学实验指导书 `docs/TEACHING_MANUAL.md`、VMware 实机验收与希冀 GitLab 提交核查手册 `docs/VMWARE_CHECKLIST.md`，升级根目录 `README.md`，并编写离线确定性 PDF 构建脚本 `scripts/build-docs-pdf.sh` 生成 `docs/VexelOS-系统设计文档.pdf`。
+  2. **文档与离线 PDF 流水线编写**：撰写 10 章参赛设计文档 `docs/DESIGN.md`（含 4 张离线内联矢量 SVG 与 4 张 M4 HUD 截图）、6 单元本科教学实验指导书 `docs/TEACHING_MANUAL.md`、VMware 实机验收与希冀 GitLab 提交核查手册 `docs/VMWARE_CHECKLIST.md`，升级根目录 `README.md`，并编写离线 PDF 构建脚本 `scripts/build-docs-pdf.sh` 生成 `docs/VexelOS-系统设计文档.pdf`（注：单次产出 SHA-256 仅作参考，不承诺跨环境字节级确定性全等）。
   3. **多轮 PDF 视觉检视与版式精修**：经 `pdftoppm -png` 逐页渲染目检，发现并修复 CommonMark HTML 块内空行导致 SVG 截断、Pandoc 重复标题、窄列数字折行、深色表头内联代码底色、暗色代码块命令低对比度及两处 SVG 边框贴边问题，最终确认 16 页 PDF 中文/代码/矢量图/表格/截图全部渲染精准。
 - **第三方来源与依赖核验**：
   - 零代码与零 Cargo 依赖变更（`kernel/`、`user/`、`Cargo.*`、`Dockerfile`、`Makefile` 及原有脚本严格零改动）；新增 PDF 生成脚本仅调用宿主机本地 `pandoc` 与 `chromium` 及本地中文字体（思源黑体 + JetBrainsMono），零外网请求。
 - **人工审查与实测验证**：
   - 全仓自动化校验 `README.md` 与 `docs/*.md` 全部相对 Markdown 链接与图片路径 100% 有效、无未闭合链接、无硬编码密码/Token；
   - 逐页目检 `docs/VexelOS-系统设计文档.pdf`（16 页，`2,756,946` 字节）封面/目录、4 张矢量架构图、4 张 HUD 截图、全部基准表与第 10 章 AI 合规声明，并验证 `git diff --name-only main` 严格限定于 `README.md`、`docs/*` 与 `scripts/build-docs-pdf.sh`。
-- **对应 Commit**：见 `ycyc/m5-docs-release` 分支 M5 阶段一文档交付提交记录。
+- **对应 Commit**：`5b007a8`（`ycyc/m5-docs-release` 分支 M5 阶段一文档交付提交）。
+
+---
+
+### [M5-02] Astra M5 终审 P1/P2 全量修复、PDF 安全加固与纯开源字体重排
+
+- **阶段 / 里程碑**：`M5`（阶段二：依据独立终审全面修订文档精确性、PDF 安全性与纯开源字体合规，内核基线继续 100% 冻结）
+- **日期**：`2026-12-09`
+- **工具与模型**：
+  - 独立交叉审查：`Astra`（M5 阶段一文档与 PDF 流水线只读终审）
+  - 源码核验、全量修复、PDF 重出与视觉核验：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **逐项源码核验后修复文档精确性（`docs/TEACHING_MANUAL.md`、`docs/DESIGN.md`、`docs/VMWARE_CHECKLIST.md`、`README.md`、`docs/DEVLOG.md`）**：
+     - 补充 `make docker-image` 首次构建前置步骤与无图形窗口/串口模式下无法渲染 GOP HUD 说明；更正 `RR` `wake_ticks=18` 为 3 次唤醒样本合计（均值 `6 ticks`）；更正 `ext4` 写入在接口返回前已完成同步 JBD2 `commit_tx()` 刷盘；明确区分 `EXT4_EXTENTS_FL` (`0x0008_0000`) 与 `EXT4_EXT_MAGIC` (`0xF30A`)；
+     - 统一 VMware 诚实状态表述（兼容设计与 QEMU 全模式验证完成，限定 VMware Workstation 与 Intel x86_64 宿主 Fusion，待车主按 `VMWARE_CHECKLIST.md` 完成 8 项实机点验）；
+     - 将不存在的 `VmaRegistry` 替换为真实 `VmaMap`（`KERNEL_VMAS`）并明确披露 M1 `BTreeMap::insert` 极端 OOM 不可恢复边界；将 PIP 传播上限修正为源码常量 `MAX_PI_CHAIN_DEPTH = MAX_TASKS = 256`；将不存在的 `shell::readline` 替换为真实 `shell::run()`（`dispatch_key_event()` / `handle_key_event()`）；将 `1,142,534 KiB/s` 精确换算为 `1.09 GiB/s`；
+     - 修正 `VMWARE_CHECKLIST.md` `bench-all` 输出顺序（`[BENCH][EXT4]` 先于 `[BENCH][CACHE]`）与零泄漏字段（`buddy_leaked=0 pc_delta=0 slub_leaked=0 slub_large_leaked=0`），如实描述 F4 审计看板按视口高度显示最新可见条数（`1280×800` 最新 20 条、`640×480` 最新 6 条，不分页），并将第 4.3 节改标为发布前构建与静态卫生检查同时修复 `grep`/`git grep` 退出码判别（区分 `exit 0/1/>=2`）。
+  2. **PDF 安全加固与纯开源字体合规（`scripts/build-docs-pdf.sh`、`docs/VexelOS-系统设计文档.pdf`、`docs/DESIGN.md`）**：
+     - 临时文件全部迁入私有 `TMP_DIR="$(mktemp -d)"` + `trap` 自动清理；本地截图内嵌为 `data:image/png;base64,...`、14 处仓内相对链接改为无跳转样式文本，彻底清除 PDF 内全部 `file://` URI（实测 `0` 个）；
+     - 去除 `--allow-file-access-from-files` 与默认 `--no-sandbox`（沙箱模式实测通过），增加 `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost"` 与 `raw_html`/SVG 外部资源拦截；
+     - CSS/SVG/MathML 全面指定纯开源字体栈（`Source Han Sans SC`、`Noto Sans` / `Noto Sans Math`、`DejaVu Sans Mono`）并在脚本内置 `pdffonts` 白名单门禁，彻底消除 `TimesNewRomanPSMT` 等专有字体，于 `docs/DESIGN.md` 第 10.2 节精确披露全部嵌入字体与非跨构建确定性 SHA-256 说明。
+- **第三方来源与依赖核验**：
+  - 内核、用户态、`Cargo.*`、`Dockerfile`、`Makefile` 与原有构建/冒烟/跑分脚本及 `docs/THIRD_PARTY.md`（冻结 ISO `/notices/` 成员）严格零改动；PDF 离线排版嵌入字体 100% 为 SIL OFL 1.1 / Bitstream Vera 开源字体。
+- **人工审查与实测验证**：
+  - `pdffonts` 实测确认 0 专有/未披露字体（仅 `SourceHanSansSC`、`NotoSans`/`NotoSansMath`、`DejaVuSansMono`）；Python 字节与解压流全扫确认 `0` 个 `file://` URI（仅保留 2 条合法 `https://` 参考文献链接）；
+  - `pdftoppm -png` 渲染关键页人工目检通过并清理 `/tmp` 预览图；全仓 Markdown 相对链接/图片/锚点、零凭据检查及 `git diff --name-only main` 全部通过。
+- **对应 Commit**：见 `ycyc/m5-docs-release` 分支 M5 阶段二 Astra 终审修复提交。

@@ -1,7 +1,7 @@
 # VexelOS 操作系统原理教学实验指导书
 
 > **适用对象**：本科《操作系统原理》《系统级编程》《计算机系统能力综合实验》课程实验与课堂现场演示  
-> **配套系统版本**：VexelOS `v0.6.0-m4`（`build/vexel-os.iso`，UEFI + Legacy BIOS 双模，VMware / QEMU 开箱即用）  
+> **配套系统版本**：VexelOS `v0.6.0-m4`（`build/vexel-os.iso`，UEFI + Legacy BIOS 双模；已完成 QEMU 全模式自动化验证，围绕 VMware Workstation / x86_64 宿主 Fusion 规范设计）  
 > **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)  
 > **前置参考文档**：[VexelOS 系统设计文档](./DESIGN.md) · [VMware 实机验收手册](./VMWARE_CHECKLIST.md) · [量化微基准报告](./BENCHMARKS.md)
 
@@ -11,12 +11,14 @@
 
 本指导书全部 6 个实验均基于统一的 **VexelOS 生产镜像 `build/vexel-os.iso`** 完成，无需修改内核源码或安装特殊宿主机驱动：
 
-1. **QEMU 一键启动（Linux / macOS / WSL2）**：
+1. **Docker 构建与 QEMU 一键启动（Linux / macOS / WSL2）**：
    ```bash
-   make build     # 首次构建 build/vexel-os.iso（需 Docker 与 Make）
-   make run       # UEFI/OVMF 模式启动（推荐）；或 make run-bios 使用 Legacy BIOS
+   make docker-image  # 首次使用前构建固定工具链与 QEMU/OVMF 容器镜像（仅需执行一次）
+   make build         # 编译并打包 build/vexel-os.iso（需 Docker 与 Make）
+   make run           # UEFI/OVMF 模式启动（推荐）；或 make run-bios 使用 Legacy BIOS
    ```
-2. **VMware Workstation / Fusion 实机启动**：直接新建 64 位虚拟机挂载 `build/vexel-os.iso`（详细配置见 [VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)）。
+   > **图形显示与 HUD 前提说明**：`make run` / `make run-bios` 在宿主机已安装图形版 QEMU（及 OVMF）时会以 `-vga std` 弹出图形窗口；**若宿主机无图形窗口环境、经由 Docker 回退至无头串口模式（`-display none -serial stdio`）或未启用 `-vga std` 仅进入 COM1 串口控制台，将无法渲染 GOP 帧缓冲与 `F1`–`F4` 遥测 HUD**（此时 `vexel>` 文本 Shell 命令仍可正常使用）。如需体验 4 面板 GOP HUD，请在具备图形帧缓冲的宿主机图形 QEMU（`-vga std`）或 VMware 虚拟机图形控制台中运行。
+2. **VMware Workstation / Intel x86_64 宿主 Fusion 实机启动**：直接新建 64 位虚拟机挂载 `build/vexel-os.iso`（注：Apple Silicon / ARM 宿主 VMware Fusion 不适用 x86_64 客户机；详细参数与 8 项实机点验见 [VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)）。
 3. **全局交互快捷键速查**：
    - 在 `vexel>` Shell 中随时按 **`F1` / `F2` / `F3` / `F4`**（或输入 `hud 1` ~ `hud 4`）进入 4 面板实时遥测 HUD；
    - 按 **`Esc` / `F5` / `q`** 瞬时退出 HUD 返回 `vexel>` 提示符；
@@ -163,9 +165,9 @@
 ### 3.4 预期观察现象
 - `demo lock` 完成 128 项有界缓冲生产者-消费者同步且总和与异或校验和 100% 匹配；
 - `bench-sched` 呈现极显著的唤醒派发延迟分化（参考 KVM 实测）：
-  - **RR**：`Wake2Dispatch` 约 `18 ticks`（约 `149.7M cycles`）；
-  - **MLFQ**：`Wake2Dispatch` `0 ticks`（约 `600 ~ 2,100 cycles`）；
-  - **EEVDF**：`Wake2Dispatch` `0 ticks`（约 `1,200 ~ 19,000 cycles`）；
+  - **RR**：`3` 次唤醒样本合计 `wake_ticks = 18 ticks`（单次均值 **`6 ticks`**，平均约 `149.7M cycles`）；
+  - **MLFQ**：`3` 次唤醒样本合计 `wake_ticks = 0 ticks`（单次均值约 `600 ~ 2,100 cycles`）；
+  - **EEVDF**：`3` 次唤醒样本合计 `wake_ticks = 0 ticks`（单次均值约 `1,200 ~ 19,000 cycles`）；
 - `demo pip compare` 与 F3 HUD `[P]` 稳定复现：
   - **PIP OFF**：`mpf-high` 等待 **`22 ticks (220 ms)`**，`PipInherit=0 / PipRestore=0`；
   - **PIP ON**：`mpf-high` 等待 **`2 ticks (20 ms)`**，`PipInherit=1 / PipRestore=1`，延迟缩短约 **`11.0x`**。
@@ -197,7 +199,7 @@
    ```text
    cache bench
    ```
-3. **热切换全局页缓存策略并触发脏页写回观测**：
+3. **热切换全局页缓存策略并观测 `ext4` 同步写回（JBD2 提交）与 `sync`**：
    ```text
    cache clock
    write /mnt/ext4/lab4_note.txt PageCache-Clock-Writeback-Test
@@ -215,7 +217,7 @@
 - `cache bench` 在任意平台稳定复现以下精确数学结果（满足 `hits + misses == 160` 且 `evictions == misses - 16`）：
   - **LRU**：`hits=96, misses=64, hit_rate=60.0%, evictions=48`；
   - **Clock**：`hits=72, misses=88, hit_rate=45.0%, evictions=72`；
-- 执行 `write` 后 `cache status` 中 `Dirty` 增至 `>= 1`；执行 `sync` 后 `Dirty` 归零且 `Writebacks` 递增。
+- 由于 VexelOS 当前 `ext4` 写入路径（`write_at` / `write_bound` -> `commit_tx()`）在接口返回前即同步执行 `data=ordered` 数据写回、JBD2 日志提交与元数据主页刷盘，因此 `write` 返回后即可在 `cache status` 中观察到 `Writebacks` 已立即递增且 `Dirty` 已归零（不会像延迟写回系统那样将脏页滞留至后续 `sync` 才落盘）；随后执行 `sync` 可确认全局块设备无残留脏页（`Dirty == 0`）。
 
 ### 4.5 思考题
 1. 为什么在“8 页热工作集 + 8 页顺序冷扫描”的 16 页缓存负载下，Clock 算法的命中率（45.0%）显著低于精确 LRU（60.0%）？提示：追踪刚换入的冷页引用位（Reference Bit）与时钟指针扫描位置。
@@ -232,7 +234,7 @@
 4. 验证 VexelOS 写入的真实 `ext4` 磁盘镜像可被宿主机标准 `e2fsck -fn` 零错误校验。
 
 ### 5.2 前置原理
-- **`ext4`**：采用 4 KiB 块与 `EXT4_EXTENTS_FL (0xF30A)` Extent 树替代传统间接块指针；所有元数据修改经 `inode 8` JBD2 日志严格按 `data=ordered -> 日志块+flush -> Commit+flush -> s_start+flush -> 主页 Checkpoint+flush -> 清零 s_start` 顺序落盘。
+- **`ext4`**：采用 4 KiB 块与 Extent 树替代传统间接块指针——在 inode 标志字段置位 **inode flag `EXT4_EXTENTS_FL` (`0x0008_0000`)** 表明该 inode 启用 Extent 布局，在 `i_block` 及外部树节点的 Extent 头部写入 **extent header magic `EXT4_EXT_MAGIC` (`0xF30A`)** 校验结构合法性（两者分别位于 inode flags 与 extent header，不可混淆）；所有元数据修改经 `inode 8` JBD2 日志严格按 `data=ordered -> 日志块+flush -> Commit+flush -> s_start+flush -> 主页 Checkpoint+flush -> 清零 s_start` 顺序落盘。
 - **`Btrfs`**：一切元数据组织为写时复制 B-Tree，Superblock 位于 `0x10000` (`_BHRfS_M`)，每个 B-Tree 节点均带 Castagnoli CRC32C 校验和；逻辑地址经 Chunk Tree 翻译为物理地址，子卷与只读快照通过 `ROOT_ITEM` + `ROOT_REF` 挂载。
 
 ### 5.3 操作步骤与精确指令
@@ -330,7 +332,7 @@
 - `demo cow` 输出子进程 CoW 写入值 `0x4348494c445f4f4b`（`"CHILD_OK"`）而父进程保留原值 `0x564558454c5f434f`（`"VEXEL_CO"`），底部报告 `demand_pf=+2 cow_pf=+3` 且以状态 `0` 退出；
 - `demo cap` 演示父 FD 写入 `18B`（`VEXEL-CAPSICUM-OK`）成功 -> `CAP_DERIVE(READ|STAT)` 派生只读子 FD -> 子 FD 写被拒绝 (`EACCES=-13`) -> 父 FD 执行 `CAP_REVOKE` -> 子 FD 随后 `read` 与 `stat` 均被级联拒绝 (`EREVOKED=-128`)，以状态 `0` 退出；
 - `demo fault` 精确在 `rip=0x400020` 触发非法访存，内核将其安全终止为 `-11 (SIGSEGV)` 且立即返回健康的 `vexel>` 提示符；
-- `audit` 与 `F4` 面板完整列出 `CAP_DERIVE`、`CAP_DENIED`、`CAP_REVOKE`、`CAP_REVOKED`、`USER_FAULT` 全部审计记录；
+- `audit` 完整列出 64 条安全审计环内的保留记录（含 `CAP_DERIVE`、`CAP_DENIED`、`CAP_REVOKE`、`CAP_REVOKED`、`USER_FAULT`），`F4` 面板顶栏同步汇总各类计数并在底部按当前视口高度实时显示最新若干条审计事件（`1280×800` 下同屏显示最新 `20` 条，`640×480` 下显示最新 `6` 条）；
 - `exec /bin/bench_syscall.elf` 实测 `1000` 次 `SYS_GETPID` 平均约 `103 ~ 110 cyc/call`（KVM 下），4 页 CoW `#PF` 约 `1,650 ~ 2,700 cyc/page`。
 
 ### 6.5 思考题

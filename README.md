@@ -8,7 +8,7 @@
 - **参赛队伍 ID / Team ID**：`T2026102699913644`
 - **架构与语言 / Arch & Lang**：`x86_64` Higher-Half 内核（`0xffffffff80000000`） · Rust `no_std + alloc`（Edition 2024，`nightly-2026-12-08`，共 59 个源码文件 / 34,702 行代码）
 - **极简依赖 / Minimal Deps**：强制 `cargo build --locked`，全仓仅 1 个直接外部 Crate（`limine 0.5.0`），零第三方堆/FS/ELF 库；内核与全部 5 个用户态 ELF 经自动化扫描与 `CR0.TS/EM` 验证**零 XMM/AVX、零 x87、零硬件 `crc32`**
-- **双模混合引导与 VMware 开箱即用**：Limine `v9.6.7-binary` UEFI + Legacy BIOS 混合 ISO（`build/vexel-os.iso`），**零 VirtIO 依赖**，GOP 帧缓冲 + COM1 浮空总线安全降级 + 加固 `i8042` PS/2 + ATA PIO / Limine RAMDisk 自动回退
+- **双模混合引导与 VMware 硬件兼容设计**：Limine `v9.6.7-binary` UEFI + Legacy BIOS 混合 ISO（`build/vexel-os.iso`），**零 VirtIO 依赖**，GOP 帧缓冲 + COM1 浮空总线安全降级 + 加固 `i8042` PS/2 + ATA PIO / Limine RAMDisk 自动回退；已完成 QEMU（UEFI/OVMF + BIOS + ATA + PS/2 + GOP + `-serial none`）全模式自动化验证，围绕 VMware Workstation / Intel x86_64 宿主 Fusion 规范设计，待按 [docs/VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md) 完成 8 项实机点验
 
 ---
 
@@ -45,7 +45,7 @@
 | :--- | :--- | :--- | :--- |
 | **Suite 1 · 内存** | 4 KiB vs 2 MiB 16 轮指针追逐（512 页冷 TLB） | 中位数 `20,362` (`39 cyc/op`, IQR `25`) vs `17,850` (`34 cyc/op`, IQR `0`) → **1.14×** | `buddy_leaked = 0`（最长单轮追逐 `~17.3 us`） |
 | **Suite 1 · 分配器** | Buddy `O0`/`O9` & SLUB `64B`/`512B` | Buddy `59` / `61 cyc/op`；SLUB `123` / `122 cyc/op` | 精确合并无泄漏 |
-| **Suite 2 · 调度** | `RR` / `MLFQ` / `EEVDF` 切换 & `Wake2Dispatch` | 切换 `353` / `269` / `302 cyc/sw`；唤醒 **`18t (149.7M)`** vs **`0t (600 cyc)`** vs **`0t (1,241 cyc)`** | 3 策略均 `200 sw` / `3 wake` |
+| **Suite 2 · 调度** | `RR` / `MLFQ` / `EEVDF` 切换 & `Wake2Dispatch` | 切换 `353` / `269` / `302 cyc/sw`；3 样本唤醒等待 **`合计 18t / 均值 6t (149.7M cyc)`** vs **`0t (600 cyc)`** vs **`0t (1,241 cyc)`** | 3 策略均 `200 sw` / `3 wake` |
 | **Suite 2 · PIP** | 有界 20-Tick 火星探路者 `PIP OFF` vs `PIP ON` | `22 ticks (220 ms)` → `2 ticks (20 ms)`（`548.9M` → `49.9M cyc`）→ **11.0×** | `PipInherit=1 / PipRestore=1` |
 | **Suite 3 · 存储** | 隔离 Page Cache (`cap=16, 160 ops`) & `ext4` 128 KiB | **LRU `60.0%`** (`96/64`) vs **Clock `45.0%`** (`72/88`)；`ext4` 写 `26 KiB/s` / 缓存读 **`1,142,534 KiB/s`** | `verified=true`, `e2fsck -fn = 0`, `btrfs check = 0` |
 | **Suite 4 · Ring 3** | `/bin/bench_syscall.elf`（`SYS_GETPID` + CoW `fork`） | `SYS_GETPID` **`106 cyc/call`**（1000 次）；`fork()` `16,575 cyc`；4 页 CoW `#PF` **`1,693 cyc/page`** | `buddy_leaked=0`, `pc_delta=0`, `slub_leaked=0` |
@@ -83,7 +83,9 @@ make run        # 默认 UEFI (OVMF) 模式启动（自动检测宿主机 KVM �
 make run-bios   # Legacy BIOS 模式启动
 ```
 
-### 3. 在 VMware Workstation / Fusion 中实机启动
+### 3. 在 VMware Workstation / Intel x86_64 宿主 Fusion 中实机启动（待 8 项实机点验）
+
+> 注：Apple Silicon / ARM 宿主 VMware Fusion 不适用于直接运行 x86_64 客户机；当前单 ISO 已在 QEMU 全模式完成验证，以下为 VMware 实机点验步骤：
 
 1. 新建虚拟机 -> **稍后安装操作系统** -> **Other / Other 64-bit**，内存 **512 MB**（256~1024 MB 均可），固件选择 **UEFI（请关闭 Secure Boot）** 或 **Legacy BIOS**。
 2. CD/DVD 挂载 `build/vexel-os.iso` 并勾选「启动时连接」，无需添加 VirtIO 网卡/硬盘或串口。

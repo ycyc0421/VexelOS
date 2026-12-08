@@ -5,9 +5,9 @@
 
 ---
 
-## 一、VMware Workstation / Fusion 标准虚拟机推荐配置
+## 一、VMware Workstation / Intel x86_64 宿主 Fusion 标准虚拟机推荐配置
 
-VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 VirtIO 设备，亦不含 `0xf4` 调试退出指令**，可在 VMware Workstation Pro / Player、VMware Fusion 与 VMware ESXi 上直接通过单 ISO 开箱启动。
+VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 VirtIO 设备，亦不含 `0xf4` 调试退出指令**，围绕 **VMware Workstation Pro / Player、Intel x86_64 宿主 VMware Fusion（注：Apple Silicon / ARM 宿主 Fusion 不适用于直接运行 x86_64 客户机）与 VMware ESXi** 硬件规范完成兼容设计，并已在 QEMU（UEFI/OVMF + Legacy BIOS + ATA PIO + PS/2 + GOP + `-serial none` 无串口降级）全模式完成自动化冒烟验证；**VMware 实机兼容性待车主按本文第二节完成全部 8 项实机逐条点验**。
 
 ### 1.1 虚拟机硬件参数表
 
@@ -38,8 +38,8 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
 | **2** | **PS/2 键盘输入与基础 Shell** | 在 `vexel> ` 下依次键入 `help`、`sysinfo`、`buddyinfo`、`slabinfo`、`mount`、`btrfs subvols`、`ext4-journal-demo`，并测试 `↑`/`↓` 历史与 `Backspace` | 键盘即时响应无丢键无连击，鼠标晃动不卡死键盘；`sysinfo` 显示真实 CPU 厂商与 `PS/2_irqs > 0`；`btrfs subvols` 列出 3 项（含 `subvol_rw [rw]` 与 `snap_ro [ro]`）；`ext4-journal-demo` 全绿通过 | `[ ]` |
 | **3** | **4 个 GOP HUD 面板切换与渲染** | 依次按 **`F1`** -> **`F2`**（按 4 次 `[Space]` 轮换 5 个预设 VA） -> **`F3`** -> **`F4`**（按 `[C]` 切换 `LRU`/`Clock`） | 全屏零闪烁切换，右下角显示 `~5Hz \| 2xBUF (IF=1)`；F1 显示 Buddy Order 0..10 与 SLUB 表；F2 显示 3 级 `2M HugeDemo` (`PS=1`) 与 `IST1 Guard (UNMAPPED)`；F4 显示 Page Cache、Btrfs 子卷与审计环 | `[ ]` |
 | **4** | **F3 策略热切换 `[1/2/3]` 与 PIP `[P]`** | 在 `F3:Sched/PIP` 面板依次按 **`1`**（RR）、**`2`**（MLFQ）、**`3`**（EEVDF），再按 **`P`** 触发 Mars Pathfinder PIP 对比 | 顶部 `Active Policy` 实时切换；按 `P` 后右上角卡片显示 `PIP OFF: wait=22 ticks (220ms)` vs `PIP ON: wait=2 ticks (20ms) \| ~11.0x faster`，中部甘特图同步出现琥珀色 `PipInherit` 与绿色 `PipRestore` 竖线 | `[ ]` |
-| **5** | **全栈微基准 `bench-all`** | 按 `Esc` 返回 Shell，输入 `bench-all` 等待 4 个 Suite 执行完毕 | 顺序输出 `[BENCH][MEM]`（4K vs 2M 16 轮指针追逐 + Buddy/SLUB）、`[BENCH][SCHED_POL]`（RR/MLFQ/EEVDF）、`[BENCH][PIP]`、`[BENCH][CACHE]`（LRU `60.0%` vs Clock `45.0%`）、`[BENCH][EXT4]`、`[BENCH][RING3]`，末行必须打印 **`[BENCH][END] status=ok`** 且 **`buddy_leaked=0 slub_leaked=0`** | `[ ]` |
-| **6** | **Ring 3 CoW / Capsicum / 故障隔离** | 在 Shell 依次输入 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault`、`audit`，再按 **`F4`** 查看审计环 | `hello.elf` 返回 `0`；`demo cow` 显示父子值隔离与 `cow_pf=+3`；`demo cap` 验证 `EACCES` 与 `EREVOKED`；`demo fault` 以 `-11 (SIGSEGV)` 终止违规进程且内核保持健康；`audit` 与 F4 同步列出全部审计记录 | `[ ]` |
+| **5** | **全栈微基准 `bench-all`** | 按 `Esc` 返回 Shell，输入 `bench-all` 等待 4 个 Suite 执行完毕 | 严格按序输出 `[BENCH][MEM]`（4K vs 2M 16 轮指针追逐 + Buddy/SLUB，`buddy_leaked=0`）、`[BENCH][SCHED_POL]`（RR/MLFQ/EEVDF，各 `wake_samples=3`）、`[BENCH][PIP]`、`[BENCH][EXT4]`（128 KiB 顺序写/缓存读/删除，`verified=true cleaned=true`）、`[BENCH][CACHE]`（隔离对比 LRU `60.0%` vs Clock `45.0%`）、`[BENCH][RING3]`（`exit=0 buddy_leaked=0 pc_delta=0 slub_leaked=0 slub_large_leaked=0`），末行必须打印 **`[BENCH][END] status=ok`** | `[ ]` |
+| **6** | **Ring 3 CoW / Capsicum / 故障隔离** | 在 Shell 依次输入 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault`、`audit`，再按 **`F4`** 查看审计环 | `hello.elf` 返回 `0`；`demo cow` 显示父子值隔离与 `cow_pf=+3`；`demo cap` 验证 `EACCES` 与 `EREVOKED`；`demo fault` 以 `-11 (SIGSEGV)` 终止违规进程且内核保持健康；Shell `audit` 完整输出 64 条环形缓冲中的保留记录，`F4` 看板顶栏汇总全量事件计数并在底部按视口高度渲染最新可见记录（`1280×800` 单屏显示最新 `20` 条、`640×480` 显示最新 `6` 条，不分页） | `[ ]` |
 | **7** | **无串口 (`COM1` 缺失) 与窄屏降级** | 在虚拟机设置中确认**不添加 Serial Port** 开机启动；可选在启动/显示设置切至 `640×480` 后按 `F1`–`F4` 检查界面 | 无串口时 `sysinfo` / 横幅显示 `COM1: Absent (Safe)`，全程零卡死无延迟；`640×480` 下 4 个 Tab、`[Esc/q] Exit` 与 F3 定宽 72 列任务表（含 `TICKS`/`SWITCHES`）无重叠无溢出 | `[ ]` |
 | **8** | **HUD 退出零泄漏与无键码回流** | 在 `F1`–`F4` 面板或 `F3` 按 `[P]` 试验过程中按 **`Esc`** 或 **`q`** 退出，随即检查 `buddyinfo` 并输入 `sysinfo` | 退出后 `hud_backbuf` 与临时 2 MiB 演示页全部释放回 Buddy；`vexel> ` 提示符完整恢复且**无残留 `'q'` 或历史按键回流**进命令行；`sysinfo` 正常执行 | `[ ]` |
 
@@ -52,7 +52,7 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
 1. **0:00 – 0:35 · 引导与平台能力**：展示 VMware UEFI（无 VirtIO、单 ISO）开机 -> Limine 菜单 -> VexelOS 控制台启动横幅 -> 输入 `sysinfo` 与 `mount`（说明双模混合 ISO、COM1 安全降级、统一 VFS 四大挂载点）。
 2. **0:35 – 1:30 · 内存与多级页表可视化 (`F1` / `F2`)**：按 **`F1`** 讲解 Buddy Order `0..10` 与 SLUB `kmalloc-16..2048`；切 **`F2`** 按 `[Space]` 切换 `Kernel .text` -> `2M HugeDemo`（展示 `PD.PS=1` 3 级直跳与 `PAT/NX` 标志） -> `IST1 Guard`（未映射保护页）。
 3. **1:30 – 2:30 · 调度策略热切换与火星探路者 PIP (`F3`)**：切 **`F3`** 按 `[1]`/`[2]`/`[3]` 演示 RR/MLFQ/EEVDF 热切换，按 **`[P]`** 现场运行有界 20-tick 火星探路者试验，指出 `22t -> 2t (11.0x)` 与统一 TSC 甘特图上的 `PipInherit`/`PipRestore` 竖线。
-4. **2:30 – 3:30 · 标准文件系统与 Ring 3 能力安全 (`F4` + Shell)**：按 `Esc` 返回 Shell，运行 `ext4-journal-demo`、`btrfs inspect /docs/large-extent.txt`、`demo cow`、`demo cap`、`demo fault`；按 **`F4`** 展示 Page Cache `[C]` 切换、Btrfs 真实 RW/RO 子卷与底部 64 条 Capsicum/Fault 安全审计环。
+4. **2:30 – 3:30 · 标准文件系统与 Ring 3 能力安全 (`F4` + Shell)**：按 `Esc` 返回 Shell，运行 `ext4-journal-demo`、`btrfs inspect /docs/large-extent.txt`、`demo cow`、`demo cap`、`demo fault`；按 **`F4`** 展示 Page Cache `[C]` 切换、Btrfs 真实 RW/RO 子卷与底部 Capsicum/Fault 安全审计看板（底层 64 条环形缓冲，`1280×800` 单屏展示最新 20 条及顶栏全量统计）。
 5. **3:30 – 4:30 · 量化微基准闭环 (`bench-all`)**：返回 Shell 执行 `bench-all`（可适度加速展示），定格 `[BENCH][END] status=ok` 及全栈零泄漏指标，收尾展示 `docs/BENCHMARKS.md` 与 `e2fsck -fn = 0` / `btrfs check --readonly = 0` 验证结果。
 
 ---
@@ -79,9 +79,9 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
   - `docs/assets/m4-hud-{mem,vmm,sched,fs-sec}.png` 全部清晰完整。
 - [ ] 仓库无大体积临时构建残留（`build/`、`target/` 已在 `.gitignore` 中排除，不在版本追踪中）。
 
-### 4.3 推送前安全与洁净自检命令（纯 HTTPS，严禁写入密码或 Token）
+### 4.3 推送前发布构建与静态卫生检查命令（纯 HTTPS，严禁写入密码或 Token）
 
-在准备推送的本地主仓目录运行以下只读自检命令（切勿在任何命令、脚本或 `.git/config` URL 中硬编码明文密码或私人 Access Token）：
+在准备推送的本地主仓目录运行以下**发布前构建与静态卫生检查命令**（其中第 5 步 `make verify-iso` / `make test-smoke` 会按需构建或覆盖 `build/` 下的 ISO 与冒烟产物，切勿在任何命令、脚本或 `.git/config` URL 中硬编码明文密码或私人 Access Token）：
 
 ```bash
 # 1. 确认工作区干净且处于 main 分支
@@ -91,14 +91,36 @@ git branch --show-current
 # 2. 确认所有近期提交均携带 3 个标准 AI 合规 Trailer
 git log -n 10 --format="%h %s%n%(trailers:only)"
 
-# 3. 检查工作区与追踪文件不含敏感凭据字样或大体积构建产物
-git ls-files | grep -E '^(build|target)/' && echo "FAIL: build artifacts tracked!" || echo "OK: clean tree"
-git grep -nEi '(password\s*[:=]|private_token|glpat-|ghp_|BEGIN (RSA|OPENSSH) PRIVATE KEY)' -- ':!docs/VMWARE_CHECKLIST.md' || echo "OK: no secrets found"
+# 3. 检查工作区与追踪文件不含大体积构建产物或敏感凭据字样
+#    严格区分 grep exit 0（命中异常）、exit 1（无匹配=通过）与 exit >= 2（命令/路径错误）
+rc=0
+git ls-files | grep -Eq '^(build|target)/' || rc=$?
+if [ "$rc" -eq 0 ]; then
+  echo "FAIL: build/target artifacts are tracked!" >&2
+  exit 1
+elif [ "$rc" -eq 1 ]; then
+  echo "OK: clean tree (no build/target tracked)"
+else
+  echo "ERROR: grep failed with exit code $rc" >&2
+  exit "$rc"
+fi
+
+rc=0
+git grep -nEi '(password[[:space:]]*[:=]|private_token|glpat-|ghp_|BEGIN (RSA|OPENSSH) PRIVATE KEY)' -- ':!docs/VMWARE_CHECKLIST.md' || rc=$?
+if [ "$rc" -eq 0 ]; then
+  echo "FAIL: potential secret matched above!" >&2
+  exit 1
+elif [ "$rc" -eq 1 ]; then
+  echo "OK: no secrets found"
+else
+  echo "ERROR: git grep failed with exit code $rc" >&2
+  exit "$rc"
+fi
 
 # 4. 确认远程地址为纯 HTTPS 且不包含内嵌凭据（推送时由交互提示或本地 credential helper 提供认证）
 git remote -v
 
-# 5. 最终构建与验证（确认冻结内核零警告且全检通过）
+# 5. 发布前构建与全量验证（会按需构建/刷新 build/ 产物，确认冻结内核零警告且全检通过）
 make verify-iso
 make test-smoke
 ```
