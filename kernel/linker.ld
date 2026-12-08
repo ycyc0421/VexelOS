@@ -1,0 +1,54 @@
+/* VexelOS x86_64 Higher-Half 内核链接脚本（适配 Limine v9 协议） */
+
+OUTPUT_FORMAT(elf64-x86-64)
+ENTRY(_start)
+
+/* 按页权限划分独立段，确保 W^X 安全并向 Limine 暴露读写请求段 */
+PHDRS
+{
+    text            PT_LOAD FLAGS((1 << 0) | (1 << 2)); /* RX */
+    rodata          PT_LOAD FLAGS((1 << 2));            /* R  */
+    limine_requests PT_LOAD FLAGS((1 << 1) | (1 << 2)); /* RW */
+    data            PT_LOAD FLAGS((1 << 1) | (1 << 2)); /* RW */
+}
+
+SECTIONS
+{
+    /* Higher-Half 内核基址：顶部 2 GiB 起始处（满足 -C code-model=kernel） */
+    . = 0xffffffff80000000;
+
+    .text : {
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    /* 显式保留 .limine_requests 及起止标记段，防止链接器 GC 丢弃 */
+    .limine_requests : {
+        KEEP(*(.limine_requests_start_marker))
+        KEEP(*(.limine_requests))
+        KEEP(*(.limine_requests_end_marker))
+    } :limine_requests
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data : {
+        *(.data .data.*)
+    } :data
+
+    .bss : {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+    }
+}

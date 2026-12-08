@@ -1,0 +1,15 @@
+[package]
+name = "vexel-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "VexelOS minimal x86_64 no_std kernel (26OS_HDK M0)"
+
+[features]
+default = []
+# 仅在 QEMU 自动化冒烟测试时启用，允许向 isa-debug-exit (0xf4) 写入退出码。
+# 默认构建绝不触碰该端口，确保 VMware 实机兼容性。
+qemu-test = []
+
+[dependencies]
+limine = "0.5.0"
