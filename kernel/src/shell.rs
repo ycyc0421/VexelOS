@@ -62,11 +62,12 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
         // 1. 主动非阻塞轮询 i8042（兼容 VMware UEFI/PIC 丢边沿场景并自动丢弃辅口鼠标字节）
         ps2::poll();
 
-        // 2. 消费 PS/2 键盘事件（来自 IRQ1 或 100 Hz 轮询兜底）
-        while let Some(ev) = ps2::pop_event() {
+        // 2. 消费 PS/2 键盘事件（来自 IRQ1 或 100 Hz 轮询兜底，携带自动重复标记供 HUD 防抖）
+        while let Some((ev, is_repeat)) = ps2::pop_event_ex() {
             got_event = true;
             dispatch_key_event(
                 ev,
+                is_repeat,
                 &mut line,
                 &mut history,
                 &mut hist_pos,
@@ -82,6 +83,7 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
             if let Some(ev) = serial_byte_to_key(byte) {
                 dispatch_key_event(
                     ev,
+                    false,
                     &mut line,
                     &mut history,
                     &mut hist_pos,
@@ -157,6 +159,7 @@ fn replace_input_line(line: &mut String, new_text: &str) {
 
 fn dispatch_key_event(
     ev: KeyEvent,
+    is_repeat: bool,
     line: &mut String,
     history: &mut Vec<String>,
     hist_pos: &mut Option<usize>,
@@ -165,11 +168,17 @@ fn dispatch_key_event(
     prompt_after_hud_exit: &mut bool,
 ) {
     if hud.is_active() {
-        let still_active = hud.handle_key(ev);
+        let dirty_before_close = hud.console_dirty_since_enter();
+        let still_active = hud.handle_key_ex(ev, is_repeat);
         if !still_active {
             if *prompt_after_hud_exit {
                 *prompt_after_hud_exit = false;
                 print_prompt();
+            } else if dirty_before_close {
+                // HUD 期间若有后台日志写入后备缓冲，退出后重绘提示符与尚未提交的输入行
+                kprintln!();
+                print_prompt();
+                kprint!("{}", line);
             }
             console::set_cursor_visible(true);
         }
@@ -177,10 +186,17 @@ fn dispatch_key_event(
     }
 
     if let KeyEvent::Function(n @ 1..=4) = ev
+        && !is_repeat
         && let Some(panel) = HudPanel::from_num(n)
     {
         console::set_cursor_visible(false);
-        let _ = hud.open(panel);
+        if let Err(reason) = hud.open(panel) {
+            kprintln!();
+            kprintln!("\x1b[33m[HUD]\x1b[0m Cannot open HUD: {}", reason);
+            print_prompt();
+            kprint!("{}", line);
+            console::set_cursor_visible(true);
+        }
         return;
     }
 
@@ -1236,25 +1252,24 @@ fn cmd_audit() {
 }
 
 fn cmd_hud(arg: Option<&str>, hud: &mut HudController) {
-    match arg {
-        Some("1") | Some("mem") => {
-            let _ = hud.open(HudPanel::Memory);
-        }
-        Some("2") | Some("vmm") => {
-            let _ = hud.open(HudPanel::Vmm);
-        }
-        Some("3") | Some("sched") => {
-            let _ = hud.open(HudPanel::Sched);
-        }
-        Some("4") | Some("fs") | Some("sec") => {
-            let _ = hud.open(HudPanel::FsSec);
-        }
+    let target = match arg {
+        Some("1") | Some("mem") => Some(HudPanel::Memory),
+        Some("2") | Some("vmm") => Some(HudPanel::Vmm),
+        Some("3") | Some("sched") => Some(HudPanel::Sched),
+        Some("4") | Some("fs") | Some("sec") => Some(HudPanel::FsSec),
         Some("off") => {
             hud.close();
             kprintln!("\x1b[32m[HUD]\x1b[0m Returned to interactive vexel> console.");
+            return;
         }
         _ => {
             kprintln!("\x1b[33mUsage:\x1b[0m hud <1|2|3|4|off>  (or press F1-F4 anytime; Esc/F5/q returns)");
+            return;
         }
+    };
+    if let Some(panel) = target
+        && let Err(reason) = hud.open(panel)
+    {
+        kprintln!("\x1b[33m[HUD]\x1b[0m Cannot open HUD: {}", reason);
     }
 }

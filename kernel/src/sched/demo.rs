@@ -28,11 +28,11 @@ pub struct PipTrialResult {
     pub pip_restores: u64,
 }
 
-/// 执行单次火星探路者优先级反转实验（`enable_pip = false` 演示饥饿，`true` 演示 PIP 消除反转）。
+/// 执行单次火星探路者优先级反转实验（`enable_pip = false` 演示有界 20-tick 饥饿，`true` 演示 PIP 消除反转）。
 ///
 /// 全程采用确定性原子相位屏障 + 信号量门控（零 `sleep_ticks` 脆弱时序对齐），
-/// 即使在慢速 TCG / 嵌套虚拟化宿主机上亦 100% 确定性复现 `low -> high -> mid` 竞争窗口。
-pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
+/// 任何任务创建失败均会安全中止并回收已派生子任务、恢复原 PIP 开关后返回 `Err`，绝不 Panic。
+pub fn run_pip_trial(enable_pip: bool) -> Result<PipTrialResult, &'static str> {
     let prev_pip = pip_enabled();
     set_pip_enabled(enable_pip);
 
@@ -41,6 +41,7 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
     struct Shared {
         bus_mutex: RtMutex<u64>,
         low_release_gate: Semaphore,
+        abort_trial: AtomicBool,
         low_locked: AtomicBool,
         high_waiting: AtomicBool,
         contenders_ready: AtomicBool,
@@ -55,6 +56,7 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
     let shared = Arc::new(Shared {
         bus_mutex: RtMutex::new(0),
         low_release_gate: Semaphore::new(0),
+        abort_trial: AtomicBool::new(false),
         low_locked: AtomicBool::new(false),
         high_waiting: AtomicBool::new(false),
         contenders_ready: AtomicBool::new(false),
@@ -68,7 +70,7 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
 
     // 相位 1：派生低优先级任务 low (prio 25) 获取共享总线互斥锁并在 `low_release_gate` 处等待竞争者就位
     let s_low = Arc::clone(&shared);
-    let low_tid = sched::spawn_with_config(
+    let low_tid = match sched::spawn_with_config(
         "mpf-low",
         SpawnConfig {
             base_prio: PRIO_RT_LOW,
@@ -76,18 +78,22 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
             slice_ticks: 4,
         },
         move || {
-            let mut guard = s_low
-                .bus_mutex
-                .lock()
-                .expect("demo pip: mpf-low bus_mutex deadlock");
+            let Ok(mut guard) = s_low.bus_mutex.lock() else {
+                s_low.low_locked.store(true, Ordering::Release);
+                return;
+            };
             s_low.low_locked.store(true, Ordering::Release);
 
             // 持锁阻塞等待所有竞争者就位信号（释放 CPU 令协调者有序拉起 high 与 mid）
             s_low.low_release_gate.down();
-            assert!(
-                s_low.contenders_ready.load(Ordering::Acquire),
-                "demo pip: contenders_ready barrier violated"
-            );
+            if s_low.abort_trial.load(Ordering::Acquire) {
+                drop(guard);
+                return;
+            }
+            if !s_low.contenders_ready.load(Ordering::Acquire) {
+                drop(guard);
+                return;
+            }
 
             // 确定性临界区计算负载（累计执行 2 ticks）
             let target = sched::current_ticks_run().saturating_add(2);
@@ -102,8 +108,13 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
                 .store(sched::current_ticks_run(), Ordering::Release);
             drop(guard);
         },
-    )
-    .expect("demo pip: failed to spawn mpf-low");
+    ) {
+        Ok(tid) => tid,
+        Err(_) => {
+            set_pip_enabled(prev_pip);
+            return Err("demo pip: failed to spawn mpf-low (task limit or OOM)");
+        }
+    };
 
     // 确认 low 已完成加锁并阻塞于 gate（因 25 > PRIO_NORMAL，low 必已抢占执行至此）
     while !shared.low_locked.load(Ordering::Acquire) {
@@ -112,7 +123,7 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
 
     // 相位 2：派生高优先级任务 high (prio 60) 尝试获取同一互斥锁并阻塞于 RtMutex（若 PIP ON 则立即提权 low->60）
     let s_high = Arc::clone(&shared);
-    let high_tid = sched::spawn_with_config(
+    let high_tid = match sched::spawn_with_config(
         "mpf-high",
         SpawnConfig {
             base_prio: PRIO_RT_HIGH,
@@ -121,12 +132,15 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
         },
         move || {
             s_high.high_waiting.store(true, Ordering::Release);
-            let mut guard = s_high
-                .bus_mutex
-                .lock()
-                .expect("demo pip: mpf-high bus_mutex deadlock");
+            let Ok(mut guard) = s_high.bus_mutex.lock() else {
+                return;
+            };
+            if s_high.abort_trial.load(Ordering::Acquire) {
+                drop(guard);
+                return;
+            }
             let t1 = pit::ticks();
-            let c1 = cpu::rdtsc_ordered();
+            let c1 = cpu::rdtsc_end();
             let t0 = s_high.race_start_tick.load(Ordering::Acquire);
             let c0 = s_high.race_start_tsc.load(Ordering::Acquire);
             *guard = guard.wrapping_add(0x1000);
@@ -138,8 +152,16 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
                 .store(c1.saturating_sub(c0), Ordering::Release);
             drop(guard);
         },
-    )
-    .expect("demo pip: failed to spawn mpf-high");
+    ) {
+        Ok(tid) => tid,
+        Err(_) => {
+            shared.abort_trial.store(true, Ordering::Release);
+            shared.low_release_gate.up();
+            sched::join(low_tid);
+            set_pip_enabled(prev_pip);
+            return Err("demo pip: failed to spawn mpf-high (task limit or OOM)");
+        }
+    };
 
     // 确认 high 已进入等待互斥锁（60 > 10，协调者仅在 high 阻塞于 RtMutex 后才会恢复执行）
     while !shared.high_waiting.load(Ordering::Acquire) {
@@ -149,9 +171,9 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
     // 相位 3：派生中等优先级 CPU 独占任务 mid (prio 40)：
     // 就位后置位 `contenders_ready`、记下竞赛起点时间戳并释放 `low_release_gate`：
     // - PIP ON : low 有效优先级已提升为 60 > mid (40)，up() 即刻触发 low 抢占 mid，~2 ticks 完成并移交 high！
-    // - PIP OFF: low 有效优先级仍为 25 < mid (40)，mid 继续独占 20 ticks CPU 饿死 low，high 被迫等待 ~22 ticks！
+    // - PIP OFF: low 有效优先级仍为 25 < mid (40)，mid 独占 20 ticks CPU 饿死 low，high 被迫等待 ~22 ticks！
     let s_mid = Arc::clone(&shared);
-    let mid_tid = sched::spawn_with_config(
+    let mid_tid = match sched::spawn_with_config(
         "mpf-mid",
         SpawnConfig {
             base_prio: PRIO_RT_MID,
@@ -163,7 +185,7 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
             s_mid.race_start_tick.store(pit::ticks(), Ordering::Release);
             s_mid
                 .race_start_tsc
-                .store(cpu::rdtsc_ordered(), Ordering::Release);
+                .store(cpu::rdtsc_start(), Ordering::Release);
             s_mid.low_release_gate.up();
 
             let target = sched::current_ticks_run().saturating_add(20);
@@ -176,8 +198,17 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
                 .mid_ticks
                 .store(sched::current_ticks_run(), Ordering::Release);
         },
-    )
-    .expect("demo pip: failed to spawn mpf-mid");
+    ) {
+        Ok(tid) => tid,
+        Err(_) => {
+            shared.abort_trial.store(true, Ordering::Release);
+            shared.low_release_gate.up();
+            sched::join(high_tid);
+            sched::join(low_tid);
+            set_pip_enabled(prev_pip);
+            return Err("demo pip: failed to spawn mpf-mid (task limit or OOM)");
+        }
+    };
 
     sched::join(high_tid);
     sched::join(mid_tid);
@@ -186,7 +217,7 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
     let trace_after = trace::stats();
     set_pip_enabled(prev_pip);
 
-    PipTrialResult {
+    Ok(PipTrialResult {
         pip_on: enable_pip,
         high_wait_ticks: shared.high_wait_ticks.load(Ordering::Acquire),
         high_wait_cycles: shared.high_wait_cycles.load(Ordering::Acquire),
@@ -198,7 +229,7 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
         pip_restores: trace_after
             .pip_restores
             .saturating_sub(trace_before.pip_restores),
-    }
+    })
 }
 
 /// 交互式 `demo pip [off|on|compare]` 命令实现。
@@ -211,25 +242,37 @@ pub fn cmd_demo_pip(arg: Option<&str>) {
         return;
     }
     match arg.unwrap_or("compare") {
-        "off" => {
-            let r = run_pip_trial(false);
-            print_single_pip_result(&r);
-        }
-        "on" => {
-            let r = run_pip_trial(true);
-            print_single_pip_result(&r);
-        }
+        "off" => match run_pip_trial(false) {
+            Ok(r) => print_single_pip_result(&r),
+            Err(e) => kprintln!("\x1b[31m[DEMO PIP] Failed:\x1b[0m {}", e),
+        },
+        "on" => match run_pip_trial(true) {
+            Ok(r) => print_single_pip_result(&r),
+            Err(e) => kprintln!("\x1b[31m[DEMO PIP] Failed:\x1b[0m {}", e),
+        },
         "compare" => {
             kprintln!(
-                "\x1b[1;36m=== Mars Pathfinder Priority Inversion Demo (Policy: {}) ===\x1b[0m",
+                "\x1b[1;36m=== Mars Pathfinder Priority Inversion Demo (Bounded 20-Tick Trial, Policy: {}) ===\x1b[0m",
                 sched::current_policy()
             );
             kprintln!("  Tasks: mpf-low(prio=25, lock holder) | mpf-mid(prio=40, 20t CPU hog) | mpf-high(prio=60, waiter)");
-            let off = run_pip_trial(false);
-            let on = run_pip_trial(true);
+            let off = match run_pip_trial(false) {
+                Ok(r) => r,
+                Err(e) => {
+                    kprintln!("\x1b[31m[DEMO PIP] PIP OFF failed:\x1b[0m {}", e);
+                    return;
+                }
+            };
+            let on = match run_pip_trial(true) {
+                Ok(r) => r,
+                Err(e) => {
+                    kprintln!("\x1b[31m[DEMO PIP] PIP ON failed:\x1b[0m {}", e);
+                    return;
+                }
+            };
             kprintln!("  Mode      HighWaitTicks  HighWaitCycles     PipInherit  PipRestore  Status");
             kprintln!(
-                "  \x1b[31mPIP OFF\x1b[0m   {:9} ({:3}ms) {:14}  {:10}  {:10}  \x1b[31mINVERSION (mid starved low)\x1b[0m",
+                "  \x1b[31mPIP OFF\x1b[0m   {:9} ({:3}ms) {:14}  {:10}  {:10}  \x1b[31mINVERSION (20t mid starved low)\x1b[0m",
                 off.high_wait_ticks,
                 off.high_wait_ticks * 10,
                 off.high_wait_cycles,
@@ -493,7 +536,10 @@ pub struct PolicyBenchResult {
 }
 
 /// 评测单个调度策略的**稳态**上下文切换开销与基于跟踪时间戳的真实 runnable-to-dispatch 唤醒延迟。
-pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
+///
+/// 任何任务创建失败都会安全回收已派生子任务并恢复原始调度策略后返回 `Err`，绝不 Panic。
+pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'static str> {
+    let orig_policy = sched::current_policy();
     let _ = sched::set_policy(policy);
 
     // 1. 稳态 Ping-pong 自愿切换延迟测量（RDTSC 严格仅包裹稳态切换循环，完全排除 spawn/join/reap）
@@ -504,13 +550,18 @@ pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
 
     let pr = Arc::clone(&partner_ready);
     let sp = Arc::clone(&stop_partner);
-    let partner = sched::spawn("bench-pp", move || {
+    let partner = match sched::spawn("bench-pp", move || {
         pr.store(true, Ordering::Release);
         while !sp.load(Ordering::Acquire) {
             sched::yield_now();
         }
-    })
-    .expect("bench-sched: spawn ping-pong failed");
+    }) {
+        Ok(tid) => tid,
+        Err(_) => {
+            let _ = sched::set_policy(orig_policy);
+            return Err("bench-sched: failed to spawn ping-pong partner");
+        }
+    };
 
     while !partner_ready.load(Ordering::Acquire) {
         sched::yield_now();
@@ -520,11 +571,11 @@ pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
     }
 
     let sw_before = sched::total_switches();
-    let c0 = cpu::rdtsc_ordered();
+    let c0 = cpu::rdtsc_start();
     for _ in 0..ROUNDS {
         sched::yield_now();
     }
-    let c1 = cpu::rdtsc_ordered();
+    let c1 = cpu::rdtsc_end();
     let sw_after = sched::total_switches();
 
     stop_partner.store(true, Ordering::Release);
@@ -542,7 +593,7 @@ pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
     for i in 0..2usize {
         let stop = Arc::clone(&stop_bg);
         let name = format!("bg-cpu-{}", i);
-        let tid = sched::spawn_with_config(
+        let tid = match sched::spawn_with_config(
             &name,
             SpawnConfig {
                 base_prio: PRIO_NORMAL,
@@ -556,14 +607,23 @@ pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
                     core::hint::black_box(acc);
                 }
             },
-        )
-        .expect("bench-sched: spawn bg failed");
+        ) {
+            Ok(tid) => tid,
+            Err(_) => {
+                stop_bg.store(true, Ordering::Release);
+                for prev in bg_tids {
+                    sched::join(prev);
+                }
+                let _ = sched::set_policy(orig_policy);
+                return Err("bench-sched: failed to spawn bg-cpu worker");
+            }
+        };
         bg_tids.push(tid);
     }
 
     let measure_start_tsc = Arc::new(AtomicU64::new(0));
     let ms = Arc::clone(&measure_start_tsc);
-    let interactive_tid = sched::spawn_with_config(
+    let interactive_tid = match sched::spawn_with_config(
         "interactive",
         SpawnConfig {
             base_prio: PRIO_NORMAL,
@@ -572,7 +632,7 @@ pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
         },
         move || {
             // 记录进入首轮 sleep 前的基准 TSC，确保只统计真实 sleep->wake->dispatch 窗口
-            ms.store(cpu::rdtsc_ordered(), Ordering::Release);
+            ms.store(cpu::rdtsc_start(), Ordering::Release);
             for _ in 0..BURSTS {
                 sched::sleep_ticks(2);
                 // 模拟极短交互响应处理后再次休眠
@@ -583,14 +643,24 @@ pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
                 }
             }
         },
-    )
-    .expect("bench-sched: spawn interactive failed");
+    ) {
+        Ok(tid) => tid,
+        Err(_) => {
+            stop_bg.store(true, Ordering::Release);
+            for prev in bg_tids {
+                sched::join(prev);
+            }
+            let _ = sched::set_policy(orig_policy);
+            return Err("bench-sched: failed to spawn interactive worker");
+        }
+    };
 
     sched::join(interactive_tid);
     stop_bg.store(true, Ordering::Release);
     for tid in bg_tids {
         sched::join(tid);
     }
+    let _ = sched::set_policy(orig_policy);
 
     // 从调度器跟踪环精确配对 `Wake (!is_switch)` 与后续 `Dispatch (is_switch)`
     let start_tsc = measure_start_tsc.load(Ordering::Acquire);
@@ -621,14 +691,14 @@ pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
         0
     };
 
-    PolicyBenchResult {
+    Ok(PolicyBenchResult {
         policy,
         steady_switches,
         steady_cycles_per_switch,
         wake_samples,
         wake_avg_cycles,
         wake_total_ticks: wake_ticks_sum,
-    }
+    })
 }
 
 /// 交互式 `bench-sched` 命令：对比 `RR` / `MLFQ` / `EEVDF` 稳态切换延迟与真实唤醒派发延迟。
@@ -642,13 +712,33 @@ pub fn cmd_bench_sched() {
     }
     let orig = sched::current_policy();
     kprintln!("\x1b[1;36m=== Scheduler Comparative Benchmark (Steady-State Switch & Trace Wake Latency) ===\x1b[0m");
-    let results = [
-        bench_one_policy(SchedPolicy::Rr),
-        bench_one_policy(SchedPolicy::Mlfq),
-        bench_one_policy(SchedPolicy::Eevdf),
-    ];
+    let rr = match bench_one_policy(SchedPolicy::Rr) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = sched::set_policy(orig);
+            kprintln!("\x1b[31m[BENCH-SCHED] Failed (RR):\x1b[0m {}", e);
+            return;
+        }
+    };
+    let mlfq = match bench_one_policy(SchedPolicy::Mlfq) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = sched::set_policy(orig);
+            kprintln!("\x1b[31m[BENCH-SCHED] Failed (MLFQ):\x1b[0m {}", e);
+            return;
+        }
+    };
+    let eevdf = match bench_one_policy(SchedPolicy::Eevdf) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = sched::set_policy(orig);
+            kprintln!("\x1b[31m[BENCH-SCHED] Failed (EEVDF):\x1b[0m {}", e);
+            return;
+        }
+    };
     let _ = sched::set_policy(orig);
 
+    let results = [rr, mlfq, eevdf];
     kprintln!("  Policy   SteadySw   Switch(cyc/sw)   WakeSamples   Wake2Dispatch(cyc)   WakeTicks");
     for r in &results {
         kprintln!(

@@ -183,7 +183,7 @@ fn record_inner(
 
     let ev = SchedEvent {
         tick: pit::ticks(),
-        tsc: cpu::rdtsc(),
+        tsc: cpu::rdtsc_ordered(),
         from_tid,
         to_tid,
         policy,

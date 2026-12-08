@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 use core::fmt::Arguments;
 
 use crate::arch::{cpu, idt, pit};
-use crate::console::{self, HudSurface};
-use crate::drivers::ps2::KeyEvent;
+use crate::console::{self, HUD_MIN_HEIGHT, HUD_MIN_WIDTH, HudSurface};
+use crate::drivers::ps2::{self, KeyEvent};
 use crate::fb::Color;
 use crate::font::FONT_WIDTH;
 use crate::fs::btrfs::BtrfsSubvolInfo;
@@ -75,6 +75,9 @@ const GANTT_PALETTE: [Color; 6] = [
 /// HUD 刷新周期（20 ticks = 200 ms ≈ 5 Hz）。
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
 pub const HUD_REFRESH_TICKS: u64 = 20;
+/// F3 面板 `[P]` Mars Pathfinder PIP 现场对比触发冷却周期（30 ticks = 300 ms），防止长按连发阻塞退出。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+const HUD_PIP_COOLDOWN_TICKS: u64 = 30;
 
 /// 4 个核心操作系统遥测面板枚举。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,12 +112,30 @@ impl HudPanel {
         }
     }
 
+    pub const fn key_label_compact(self) -> &'static str {
+        match self {
+            Self::Memory => "F1:Mem",
+            Self::Vmm => "F2:VMM",
+            Self::Sched => "F3:Sched",
+            Self::FsSec => "F4:FS",
+        }
+    }
+
     pub const fn footer_hint(self) -> &'static str {
         match self {
             Self::Memory => "[F1-F4] Switch Panel  |  [Esc/F5/q] Return to vexel> Shell",
             Self::Vmm => "[Space/Tab] Cycle Preset VA  |  [F1-F4] Switch Panel  |  [Esc/F5/q] Exit HUD",
             Self::Sched => "[1] RR  [2] MLFQ  [3] EEVDF  |  [P] Run Mars Pathfinder PIP  |  [Esc/F5/q] Exit",
             Self::FsSec => "[C] Toggle Page Cache (LRU/Clock)  |  [F1-F4] Switch Panel  |  [Esc/F5/q] Exit",
+        }
+    }
+
+    pub const fn footer_hint_compact(self) -> &'static str {
+        match self {
+            Self::Memory => "[F1-F4] Panel | [Esc/q] Exit",
+            Self::Vmm => "[Spc] VA | [F1-F4] Panel | [Esc/q] Exit",
+            Self::Sched => "[1/2/3] Pol | [P] PIP | [Esc/q] Exit",
+            Self::FsSec => "[C] LRU/Clk | [F1-F4] Panel | [Esc/q] Exit",
         }
     }
 }
@@ -144,7 +165,10 @@ pub struct HudController {
     vmm_preset_idx: usize,
     huge_demo_pa: Option<PhysAddr>,
     last_pip: Option<PipCompareRecord>,
+    last_pip_err: Option<&'static str>,
+    last_pip_tick: u64,
     last_render_tick: u64,
+    console_seq_at_enter: u64,
 }
 
 impl HudController {
@@ -155,7 +179,10 @@ impl HudController {
             vmm_preset_idx: 0,
             huge_demo_pa: None,
             last_pip: None,
+            last_pip_err: None,
+            last_pip_tick: 0,
             last_render_tick: 0,
+            console_seq_at_enter: 0,
         }
     }
 
@@ -165,19 +192,29 @@ impl HudController {
         self.active_panel.is_some()
     }
 
+    /// 检查 HUD 激活期间是否有后台常规控制台输出写入了后备缓冲。
+    #[inline]
+    #[cfg_attr(feature = "qemu-test", allow(dead_code))]
+    pub fn console_dirty_since_enter(&self) -> bool {
+        console::write_seq() != self.console_seq_at_enter
+    }
+
     /// 切换并激活指定 HUD 面板，立即同步渲染一帧。
-    pub fn open(&mut self, panel: HudPanel) -> (bool, bool, bool) {
+    ///
+    /// 若无 GOP 帧缓冲、无控制台后备缓冲或视口小于 `640x400`，直接返回 `Err` 且绝不进入隐形模态 HUD。
+    pub fn open(&mut self, panel: HudPanel) -> Result<(bool, bool, bool), &'static str> {
         let was_active = self.active_panel.is_some();
+        if !was_active {
+            console::enter_hud()?;
+            self.console_seq_at_enter = console::write_seq();
+        }
         self.active_panel = Some(panel);
         if panel == HudPanel::Vmm {
             self.ensure_huge_demo_mapped();
         } else {
             self.release_huge_demo();
         }
-        if !was_active {
-            console::enter_hud();
-        }
-        self.render_now()
+        Ok(self.render_now())
     }
 
     /// 退出 HUD 并零闪烁恢复 `vexel>` 控制台与释放临时 2 MiB 演示页。
@@ -205,12 +242,18 @@ impl HudController {
         }
     }
 
-    /// 处理 HUD 前台模式下的键盘事件。返回 `true` 表示仍在 HUD 中，`false` 表示已退出至 Shell。
+    /// 处理 HUD 前台模式下的键盘事件（带长按自动重复过滤与 `P` 冷却防抖）。
+    /// 返回 `true` 表示仍在 HUD 中，`false` 表示已退出至 Shell。
     #[cfg_attr(feature = "qemu-test", allow(dead_code))]
-    pub fn handle_key(&mut self, ev: KeyEvent) -> bool {
+    pub fn handle_key_ex(&mut self, ev: KeyEvent, is_repeat: bool) -> bool {
         let Some(panel) = self.active_panel else {
             return false;
         };
+
+        // 模态 HUD 内所有快捷键均为离散状态切换/动作触发，直接忽略长按自动重复防止事件积压
+        if is_repeat {
+            return true;
+        }
 
         match ev {
             KeyEvent::Escape | KeyEvent::Function(5) => {
@@ -248,13 +291,45 @@ impl HudController {
                 return true;
             }
             KeyEvent::Char('p') | KeyEvent::Char('P') if panel == HudPanel::Sched => {
-                if pit::is_calibrated() {
-                    let policy = sched::current_policy();
-                    let off = demo::run_pip_trial(false);
-                    let on = demo::run_pip_trial(true);
-                    self.last_pip = Some(PipCompareRecord { off, on, policy });
-                    let _ = self.render_now();
+                let now = pit::ticks();
+                if self.last_pip_tick != 0
+                    && now.saturating_sub(self.last_pip_tick) < HUD_PIP_COOLDOWN_TICKS
+                {
+                    return true;
                 }
+                if !pit::is_calibrated() {
+                    self.last_pip_err = Some("PIT 100Hz unavailable");
+                    let _ = self.render_now();
+                    return true;
+                }
+                let policy = sched::current_policy();
+                match demo::run_pip_trial(false) {
+                    Ok(off) => {
+                        // 在两轮试验间隙主动检查退出键，保证 Esc/q/F5 即时响应不被同步试验阻塞
+                        ps2::poll();
+                        if ps2::has_hud_exit_pending() {
+                            self.last_pip_tick = pit::ticks();
+                            ps2::discard_pending_char_ci('p');
+                            self.close();
+                            return false;
+                        }
+                        match demo::run_pip_trial(true) {
+                            Ok(on) => {
+                                self.last_pip = Some(PipCompareRecord { off, on, policy });
+                                self.last_pip_err = None;
+                            }
+                            Err(e) => {
+                                self.last_pip_err = Some(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.last_pip_err = Some(e);
+                    }
+                }
+                self.last_pip_tick = pit::ticks();
+                ps2::discard_pending_char_ci('p');
+                let _ = self.render_now();
                 return true;
             }
             KeyEvent::Char('c') | KeyEvent::Char('C') if panel == HudPanel::FsSec => {
@@ -385,10 +460,13 @@ impl HudController {
                 let st = sched::status();
                 let tasks = sched::task_snapshots();
                 let events = trace::snapshot_recent(512);
+                // 全部开关切片过滤、泳道归并与时间轴范围均在 CONSOLE 锁外预采集完成（锁内零堆分配）
+                let gantt = GanttPrep::from_events(&events);
                 let pip = self.last_pip;
+                let pip_err = self.last_pip_err;
                 console::render_hud(|fb| {
                     draw_frame_chrome(fb, &header);
-                    draw_panel_sched(fb, &st, &tasks, &events, pip);
+                    draw_panel_sched(fb, &st, &tasks, &gantt, pip, pip_err);
                 })
             }
             HudPanel::FsSec => {
@@ -457,6 +535,77 @@ struct FsSecSnap {
     btrfs_subvols: Vec<BtrfsSubvolInfo>,
     audit_st: AuditStats,
     audit_events: Vec<CapAuditEvent>,
+}
+
+/// 锁外预采集的调度器统一单调 TSC 甘特图数据（供 `draw_gantt_body` 零堆分配渲染）。
+struct GanttPrep {
+    total_events: usize,
+    switches: Vec<SchedEvent>,
+    markers: Vec<SchedEvent>,
+    lane_tids: [Tid; 6],
+    lane_count: usize,
+    t_min: u64,
+    t_max: u64,
+}
+
+impl GanttPrep {
+    fn from_events(events: &[SchedEvent]) -> Self {
+        let mut all_switches: Vec<SchedEvent> = Vec::new();
+        for ev in events {
+            if ev.is_switch {
+                all_switches.push(*ev);
+            }
+        }
+        let start_idx = all_switches.len().saturating_sub(160);
+        let mut switches = Vec::with_capacity(all_switches.len().saturating_sub(start_idx));
+        let mut mono_tsc = 0u64;
+        for &ev in &all_switches[start_idx..] {
+            let mut fixed = ev;
+            if fixed.tsc < mono_tsc {
+                fixed.tsc = mono_tsc;
+            }
+            mono_tsc = fixed.tsc;
+            switches.push(fixed);
+        }
+
+        let mut lane_tids: [Tid; 6] = [0; 6];
+        let mut lane_count = 0usize;
+        for ev in switches.iter().rev() {
+            let tid = ev.to_tid;
+            if !lane_tids[..lane_count].contains(&tid) && lane_count < 6 {
+                lane_tids[lane_count] = tid;
+                lane_count += 1;
+            }
+        }
+        lane_tids[..lane_count].sort_unstable();
+
+        let t_min = switches.first().map(|e| e.tsc).unwrap_or(0);
+        let last_ev_tsc = events.last().map(|e| e.tsc).unwrap_or(t_min);
+        let last_sw_tsc = switches.last().map(|e| e.tsc).unwrap_or(t_min);
+        let t_max = last_ev_tsc.max(last_sw_tsc).max(t_min.saturating_add(1));
+
+        let mut markers: Vec<SchedEvent> = Vec::new();
+        for &ev in events {
+            if matches!(
+                ev.reason,
+                SchedReason::PipInherit | SchedReason::PipRestore | SchedReason::Boost
+            ) && ev.tsc >= t_min
+                && ev.tsc <= t_max
+            {
+                markers.push(ev);
+            }
+        }
+
+        Self {
+            total_events: events.len(),
+            switches,
+            markers,
+            lane_tids,
+            lane_count,
+            t_min,
+            t_max,
+        }
+    }
 }
 
 // ============================================================================
@@ -536,24 +685,43 @@ fn draw_frame_chrome(fb: &mut HudSurface<'_>, hdr: &HeaderSnap) {
     // 整屏清底
     fb.fill_rect(0, 0, w, h, BG_CANVAS);
 
+    if w < HUD_MIN_WIDTH || h < HUD_MIN_HEIGHT {
+        fb.draw_str_clipped(
+            8,
+            8,
+            w.saturating_sub(16),
+            "HUD requires >= 640x400 viewport [Esc/q]",
+            ACCENT_RED,
+            Some(BG_CANVAS),
+        );
+        return;
+    }
+
+    let narrow = w < 840;
+
     // 顶部栏
     fb.fill_rect(0, 0, w, 2, ACCENT_CYAN);
-    fb.fill_rect(0, 2, w, TOP_BAR_H - 3, BG_HEADER);
-    fb.draw_hline(0, TOP_BAR_H - 1, w, BORDER_CARD);
+    fb.fill_rect(0, 2, w, TOP_BAR_H.saturating_sub(3), BG_HEADER);
+    fb.draw_hline(0, TOP_BAR_H.saturating_sub(1), w, BORDER_CARD);
 
-    fb.draw_str_clipped(12, 10, 176, "VexelOS v0.6.0-m4 HUD", ACCENT_CYAN, Some(BG_HEADER));
+    let (brand_str, brand_x, brand_w, mut tab_x, tab_w, tab_gap) = if narrow {
+        ("VexelOS HUD", 8usize, 92usize, 104usize, 78usize, 6usize)
+    } else if w >= 1100 {
+        ("VexelOS v0.6.0-m4 HUD", 12usize, 176usize, 196usize, 126usize, 8usize)
+    } else {
+        ("VexelOS v0.6.0-m4 HUD", 12usize, 176usize, 196usize, 104usize, 6usize)
+    };
+    fb.draw_str_clipped(brand_x, 10, brand_w, brand_str, ACCENT_CYAN, Some(BG_HEADER));
 
-    // 4 个面板标签页
+    // 4 个面板标签页（在 640x480 窄屏下亦完整呈现全部 4 个 Tab）
     let panels = [
         HudPanel::Memory,
         HudPanel::Vmm,
         HudPanel::Sched,
         HudPanel::FsSec,
     ];
-    let mut tab_x = 196usize;
-    let tab_w = if w >= 1100 { 126 } else { 104 };
     for &p in &panels {
-        if tab_x + tab_w > w.saturating_sub(140) {
+        if tab_x.saturating_add(tab_w) > w.saturating_sub(8) {
             break;
         }
         let active = p == hdr.panel;
@@ -567,49 +735,74 @@ fn draw_frame_chrome(fb: &mut HudSurface<'_>, hdr: &HeaderSnap) {
             24,
             if active { BORDER_ACCENT } else { BORDER_CARD },
         );
-        fb.draw_str_clipped(tab_x + 8, 10, tab_w - 14, p.key_label(), fg, Some(bg));
-        tab_x += tab_w + 8;
+        let label = if narrow { p.key_label_compact() } else { p.key_label() };
+        fb.draw_str_clipped(
+            tab_x + 6,
+            10,
+            tab_w.saturating_sub(10),
+            label,
+            fg,
+            Some(bg),
+        );
+        tab_x = tab_x.saturating_add(tab_w + tab_gap);
     }
 
     // 右侧精炼系统指标
     let secs = hdr.ticks / 100;
     let tenths = (hdr.ticks % 100) / 10;
-    let right_x = tab_x + 12;
-    if right_x + 120 < w {
-        fb.draw_fmt_clipped(
-            right_x,
-            10,
-            w.saturating_sub(right_x + 10),
-            FG_PRIMARY,
-            Some(BG_HEADER),
-            format_args!(
-                "{} | MEM {}/{}M | UP {}.{}s",
-                hdr.policy_name, hdr.free_mib, hdr.total_mib, secs, tenths
-            ),
-        );
+    let right_x = tab_x + 8;
+    let right_avail = w.saturating_sub(right_x + 8);
+    if right_avail >= 96 {
+        if narrow {
+            fb.draw_fmt_clipped(
+                right_x,
+                10,
+                right_avail,
+                FG_PRIMARY,
+                Some(BG_HEADER),
+                format_args!("{}|{}M|{}s", hdr.policy_name, hdr.free_mib, secs),
+            );
+        } else {
+            fb.draw_fmt_clipped(
+                right_x,
+                10,
+                right_avail,
+                FG_PRIMARY,
+                Some(BG_HEADER),
+                format_args!(
+                    "{} | MEM {}/{}M | UP {}.{}s",
+                    hdr.policy_name, hdr.free_mib, hdr.total_mib, secs, tenths
+                ),
+            );
+        }
     }
 
-    // 底部快捷键提示条
+    // 底部快捷键提示条（窄屏自动切换紧凑文案，确保 [Esc/q] Exit 始终完整可见）
     let fy = h.saturating_sub(FOOTER_H);
     fb.draw_hline(0, fy, w, BORDER_CARD);
     fb.fill_rect(0, fy + 1, w, FOOTER_H.saturating_sub(1), BG_HEADER);
-    fb.draw_str_clipped(
-        12,
-        fy + 5,
-        w.saturating_sub(240),
-        hdr.panel.footer_hint(),
-        FG_MUTED,
-        Some(BG_HEADER),
-    );
-    let mode_str = if fb.is_double_buffered() {
+    let mode_str = if narrow {
+        if fb.is_double_buffered() {
+            "5Hz|2xBUF"
+        } else {
+            "5Hz|DIR"
+        }
+    } else if fb.is_double_buffered() {
         "~5Hz | 2xBUF (IF=1)"
     } else {
         "~5Hz | DIRECT (IF=1)"
     };
     let mode_w = mode_str.len() * FONT_WIDTH + 12;
+    let hint_max_w = w.saturating_sub(mode_w + 20);
+    let hint_str = if narrow {
+        hdr.panel.footer_hint_compact()
+    } else {
+        hdr.panel.footer_hint()
+    };
+    fb.draw_str_clipped(12, fy + 5, hint_max_w, hint_str, FG_MUTED, Some(BG_HEADER));
     if w > mode_w + 16 {
         fb.draw_str_clipped(
-            w - mode_w,
+            w.saturating_sub(mode_w),
             fy + 5,
             mode_w,
             mode_str,
@@ -626,6 +819,9 @@ fn draw_frame_chrome(fb: &mut HudSurface<'_>, hdr: &HeaderSnap) {
 fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) {
     let w = fb.width();
     let h = fb.height();
+    if w < HUD_MIN_WIDTH || h < HUD_MIN_HEIGHT {
+        return;
+    }
     let pad = 12usize;
     let content_x = pad;
     let content_w = w.saturating_sub(pad * 2);
@@ -652,10 +848,11 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
         fb.fill_rect(bx, content_top, box_w, kpi_h, BG_CARD);
         fb.draw_rect_outline(bx, content_top, box_w, kpi_h, BORDER_CARD);
         fb.fill_rect(bx, content_top, box_w, 2, accent);
-        fb.draw_str_clipped(bx + 10, content_top + 6, box_w - 16, label, FG_MUTED, Some(BG_CARD));
-        fb.draw_fmt_clipped(bx + 10, content_top + 23, box_w - 16, FG_BRIGHT, Some(BG_CARD), val);
+        let text_w = box_w.saturating_sub(16);
+        fb.draw_str_clipped(bx + 10, content_top + 6, text_w, label, FG_MUTED, Some(BG_CARD));
+        fb.draw_fmt_clipped(bx + 10, content_top + 23, text_w, FG_BRIGHT, Some(BG_CARD), val);
         if kpi_h >= 58 {
-            fb.draw_fmt_clipped(bx + 10, content_top + 42, box_w - 16, FG_DIM, Some(BG_CARD), sub);
+            fb.draw_fmt_clipped(bx + 10, content_top + 42, text_w, FG_DIM, Some(BG_CARD), sub);
         }
     };
 
@@ -813,12 +1010,12 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
     fb.draw_str_clipped(
         content_x + 12,
         th_y,
-        content_w - 24,
+        content_w.saturating_sub(24),
         "CACHE          OBJSZ   ACTIVE / TOTAL   UTILIZATION                   SLABS(A/P/F)   PAGES    ALLOCS / FREES",
         ACCENT_CYAN,
         Some(BG_CARD),
     );
-    fb.draw_hline(content_x + 10, th_y + 18, content_w - 20, BORDER_CARD);
+    fb.draw_hline(content_x + 10, th_y + 18, content_w.saturating_sub(20), BORDER_CARD);
 
     let slub_row_h = if compact { 18 } else { 23 };
     let util_bar_x = content_x + 12 + 40 * FONT_WIDTH;
@@ -826,7 +1023,7 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
 
     for (idx, c) in s.caches.iter().enumerate() {
         let ry = th_y + 22 + idx * slub_row_h;
-        if ry + 16 > y_slub + slub_h - 6 {
+        if ry + 16 > y_slub.saturating_add(slub_h).saturating_sub(6) {
             break;
         }
         let util_pct = if c.total_objects > 0 {
@@ -903,6 +1100,9 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
 fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
     let w = fb.width();
     let h = fb.height();
+    if w < HUD_MIN_WIDTH || h < HUD_MIN_HEIGHT {
+        return;
+    }
     let pad = 12usize;
     let cx = pad;
     let cw = w.saturating_sub(pad * 2);
@@ -919,7 +1119,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
     let mut px = cx + 164;
     for (i, preset) in v.presets.iter().enumerate() {
         let bw = (preset.short_label.len() * FONT_WIDTH + 14).min(120);
-        if px + bw > cx + cw - 8 {
+        if px.saturating_add(bw) > cx.saturating_add(cw).saturating_sub(8) {
             break;
         }
         let active = i == v.sel_idx;
@@ -927,14 +1127,14 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
         let fg = if active { FG_BRIGHT } else { FG_MUTED };
         fb.fill_rect(px, top + 4, bw, 20, bg);
         fb.draw_rect_outline(px, top + 4, bw, 20, if active { BORDER_ACCENT } else { BORDER_CARD });
-        fb.draw_str_clipped(px + 6, top + 6, bw - 10, preset.short_label, fg, Some(bg));
+        fb.draw_str_clipped(px + 6, top + 6, bw.saturating_sub(10), preset.short_label, fg, Some(bg));
         px += bw + 6;
     }
 
     fb.draw_fmt_clipped(
         cx + 10,
         top + 32,
-        cw - 20,
+        cw.saturating_sub(20),
         FG_PRIMARY,
         Some(BG_CARD),
         format_args!(
@@ -981,7 +1181,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
     fb.draw_fmt_clipped(
         cx + 12,
         diag_y + 32,
-        cw - 24,
+        cw.saturating_sub(24),
         FG_BRIGHT,
         Some(BG_CARD),
         format_args!(
@@ -993,7 +1193,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
     // 绘制 5 级横向流水框图：PML4 -> PDPT -> PD -> PT -> PHYS
     let box_y = diag_y + 56;
     let box_h = 88usize;
-    let arrow_w = 24usize;
+    let arrow_w = if cw < 760 { 12usize } else { 24usize };
     let total_arrows = arrow_w * 4;
     let stage_w = cw.saturating_sub(24 + total_arrows) / 5;
 
@@ -1089,16 +1289,17 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
 
     for (i, (title, idx_opt, val_opt, status, col)) in stages.iter().enumerate() {
         let sx = cx + 12 + i * (stage_w + arrow_w);
+        let stage_text_w = stage_w.saturating_sub(14);
         fb.fill_rect(sx, box_y, stage_w, box_h, BG_HEADER);
         fb.draw_rect_outline(sx, box_y, stage_w, box_h, *col);
         fb.fill_rect(sx, box_y, stage_w, 3, *col);
 
-        fb.draw_str_clipped(sx + 8, box_y + 8, stage_w - 14, title, *col, Some(BG_HEADER));
+        fb.draw_str_clipped(sx + 8, box_y + 8, stage_text_w, title, *col, Some(BG_HEADER));
         if let Some(idx) = idx_opt {
             fb.draw_fmt_clipped(
                 sx + 8,
                 box_y + 27,
-                stage_w - 14,
+                stage_text_w,
                 FG_MUTED,
                 Some(BG_HEADER),
                 format_args!("index = {}", idx),
@@ -1107,7 +1308,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
             fb.draw_str_clipped(
                 sx + 8,
                 box_y + 27,
-                stage_w - 14,
+                stage_text_w,
                 "translated PA:",
                 FG_MUTED,
                 Some(BG_HEADER),
@@ -1117,7 +1318,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
             fb.draw_fmt_clipped(
                 sx + 8,
                 box_y + 45,
-                stage_w - 14,
+                stage_text_w,
                 FG_BRIGHT,
                 Some(BG_HEADER),
                 format_args!("{:#018x}", raw),
@@ -1126,13 +1327,13 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
             fb.draw_str_clipped(
                 sx + 8,
                 box_y + 45,
-                stage_w - 14,
+                stage_text_w,
                 "------------------",
                 FG_DIM,
                 Some(BG_HEADER),
             );
         }
-        fb.draw_str_clipped(sx + 8, box_y + 65, stage_w - 14, status, *col, Some(BG_HEADER));
+        fb.draw_str_clipped(sx + 8, box_y + 65, stage_text_w, status, *col, Some(BG_HEADER));
 
         // 级间箭头
         if i < 4 {
@@ -1173,7 +1374,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
     let mut bx = cx + 166;
     for &(name, on, col) in &badges {
         let bw = name.len() * FONT_WIDTH + 16;
-        if bx + bw > cx + cw - 12 {
+        if bx.saturating_add(bw) > cx.saturating_add(cw).saturating_sub(12) {
             break;
         }
         let bg = if on { BG_HEADER } else { BG_BADGE_OFF };
@@ -1181,7 +1382,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
         let fg = if on { col } else { FG_DIM };
         fb.fill_rect(bx, flags_y, bw, 22, bg);
         fb.draw_rect_outline(bx, flags_y, bw, 22, bdr);
-        fb.draw_str_clipped(bx + 8, flags_y + 3, bw - 10, name, fg, Some(bg));
+        fb.draw_str_clipped(bx + 8, flags_y + 3, bw.saturating_sub(10), name, fg, Some(bg));
         bx += bw + 8;
     }
 
@@ -1192,7 +1393,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
             fb.draw_fmt_clipped(
                 cx + 12,
                 res_y,
-                cw - 24,
+                cw.saturating_sub(24),
                 ACCENT_GREEN,
                 Some(BG_CARD),
                 format_args!(
@@ -1206,7 +1407,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
             fb.draw_fmt_clipped(
                 cx + 12,
                 res_y,
-                cw - 24,
+                cw.saturating_sub(24),
                 ACCENT_RED,
                 Some(BG_CARD),
                 format_args!(
@@ -1238,17 +1439,17 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
     fb.draw_str_clipped(
         cx + 12,
         th_y,
-        cw - 24,
+        cw.saturating_sub(24),
         "START VA             END VA               SIZE(KiB)   FLAGS     KIND           NAME",
         ACCENT_CYAN,
         Some(BG_CARD),
     );
-    fb.draw_hline(cx + 10, th_y + 18, cw - 20, BORDER_CARD);
+    fb.draw_hline(cx + 10, th_y + 18, cw.saturating_sub(20), BORDER_CARD);
 
     let row_h = 20usize;
     for (idx, a) in v.vmas.iter().enumerate() {
         let ry = th_y + 22 + idx * row_h;
-        if ry + 16 > vma_y + vma_h - 6 {
+        if ry + 16 > vma_y.saturating_add(vma_h).saturating_sub(6) {
             break;
         }
         let col = if a.name.contains("guard") {
@@ -1261,7 +1462,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
         fb.draw_fmt_clipped(
             cx + 12,
             ry,
-            cw - 24,
+            cw.saturating_sub(24),
             col,
             Some(BG_CARD),
             format_args!(
@@ -1285,11 +1486,15 @@ fn draw_panel_sched(
     fb: &mut HudSurface<'_>,
     st: &SchedStatus,
     tasks: &[TaskSnapshot],
-    events: &[SchedEvent],
+    gantt: &GanttPrep,
     pip: Option<PipCompareRecord>,
+    pip_err: Option<&'static str>,
 ) {
     let w = fb.width();
     let h = fb.height();
+    if w < HUD_MIN_WIDTH || h < HUD_MIN_HEIGHT {
+        return;
+    }
     let pad = 12usize;
     let cx = pad;
     let cw = w.saturating_sub(pad * 2);
@@ -1309,7 +1514,7 @@ fn draw_panel_sched(
     fb.draw_fmt_clipped(
         cx + 10,
         top + 6,
-        left_w - 20,
+        left_w.saturating_sub(20),
         FG_BRIGHT,
         Some(BG_CARD),
         format_args!(
@@ -1326,18 +1531,21 @@ fn draw_panel_sched(
     let mut bx = cx + 10;
     for &(label, p) in &pols {
         let bw = label.len() * FONT_WIDTH + 16;
+        if bx.saturating_add(bw) > cx.saturating_add(left_w).saturating_sub(6) {
+            break;
+        }
         let active = st.policy == p;
         let bg = if active { BG_TAB_ACTIVE } else { BG_TAB_IDLE };
         let fg = if active { FG_BRIGHT } else { FG_MUTED };
         fb.fill_rect(bx, top + 28, bw, 20, bg);
         fb.draw_rect_outline(bx, top + 28, bw, 20, if active { BORDER_ACCENT } else { BORDER_CARD });
-        fb.draw_str_clipped(bx + 8, top + 30, bw - 10, label, fg, Some(bg));
+        fb.draw_str_clipped(bx + 8, top + 30, bw.saturating_sub(10), label, fg, Some(bg));
         bx += bw + 8;
     }
     fb.draw_fmt_clipped(
         cx + 10,
         top + 53,
-        left_w - 20,
+        left_w.saturating_sub(20),
         FG_MUTED,
         Some(BG_CARD),
         format_args!(
@@ -1359,12 +1567,29 @@ fn draw_panel_sched(
     fb.draw_str_clipped(
         right_x + 10,
         top + 6,
-        right_w - 20,
-        "Mars Pathfinder PIP Compare  [Press P to Run]",
+        right_w.saturating_sub(20),
+        "Mars Pathfinder PIP Compare (20t Trial)  [Press P]",
         ACCENT_AMBER,
         Some(BG_CARD),
     );
-    if let Some(rec) = pip {
+    if let Some(err_msg) = pip_err {
+        fb.draw_fmt_clipped(
+            right_x + 10,
+            top + 30,
+            right_w.saturating_sub(20),
+            ACCENT_RED,
+            Some(BG_CARD),
+            format_args!("PIP trial skipped: {}", err_msg),
+        );
+        fb.draw_str_clipped(
+            right_x + 10,
+            top + 50,
+            right_w.saturating_sub(20),
+            "Scheduler state & priority restored safely",
+            FG_MUTED,
+            Some(BG_CARD),
+        );
+    } else if let Some(rec) = pip {
         let ratio_x10 = if rec.on.high_wait_ticks > 0 {
             (rec.off.high_wait_ticks * 10) / rec.on.high_wait_ticks
         } else {
@@ -1373,7 +1598,7 @@ fn draw_panel_sched(
         fb.draw_fmt_clipped(
             right_x + 10,
             top + 28,
-            right_w - 20,
+            right_w.saturating_sub(20),
             ACCENT_RED,
             Some(BG_CARD),
             format_args!(
@@ -1386,7 +1611,7 @@ fn draw_panel_sched(
         fb.draw_fmt_clipped(
             right_x + 10,
             top + 50,
-            right_w - 20,
+            right_w.saturating_sub(20),
             ACCENT_GREEN,
             Some(BG_CARD),
             format_args!(
@@ -1402,7 +1627,7 @@ fn draw_panel_sched(
         fb.draw_str_clipped(
             right_x + 10,
             top + 30,
-            right_w - 20,
+            right_w.saturating_sub(20),
             "Press [P] to trigger live PIP OFF vs ON trial",
             FG_MUTED,
             Some(BG_CARD),
@@ -1410,7 +1635,7 @@ fn draw_panel_sched(
         fb.draw_fmt_clipped(
             right_x + 10,
             top + 50,
-            right_w - 20,
+            right_w.saturating_sub(20),
             FG_DIM,
             Some(BG_CARD),
             format_args!(
@@ -1422,20 +1647,32 @@ fn draw_panel_sched(
         );
     }
 
-    // 2. 中部卡片：直接消费 1024-entry 跟踪环绘制横向多泳道调度甘特图
+    // 2. 中部卡片：直接消费锁外预采集的跟踪环数据，在统一单调 TSC 坐标轴上绘制 CPU 切片与 PIP/Boost 事件
     let gantt_y = top + top_h + 10;
-    let gantt_h = if bottom.saturating_sub(gantt_y) >= 460 { 268 } else { 200 };
+    let gantt_h = if bottom.saturating_sub(gantt_y) >= 460 { 268 } else { 196 };
     draw_card(
         fb,
         cx,
         gantt_y,
         cw,
         gantt_h,
-        "Scheduler Timeline Gantt Chart (Live 1024-Entry Zero-Alloc Trace Ring)",
-        Some(format_args!("Recent {} events | Color = Active TID | Markers = PIP/Boost", events.len())),
+        "Scheduler Timeline Gantt (Unified Monotonic TSC Axis)",
+        Some(format_args!(
+            "{} events / {} switches | Slices & PIP/Boost aligned on TSC",
+            gantt.total_events,
+            gantt.switches.len()
+        )),
     );
 
-    draw_gantt_body(fb, cx + 12, gantt_y + 32, cw - 24, gantt_h - 40, tasks, events);
+    draw_gantt_body(
+        fb,
+        cx + 12,
+        gantt_y + 32,
+        cw.saturating_sub(24),
+        gantt_h.saturating_sub(40),
+        tasks,
+        gantt,
+    );
 
     // 3. 底部卡片：实时任务表 (`sched::task_snapshots()`)
     let tbl_y = gantt_y + gantt_h + 10;
@@ -1460,17 +1697,17 @@ fn draw_panel_sched(
     fb.draw_str_clipped(
         cx + 12,
         th_y,
-        cw - 24,
+        cw.saturating_sub(24),
         "TID   NAME             STATE      PRIO(B/E)  MLFQ   VRUNTIME       VDEADLINE      TICKS    SWITCHES",
         ACCENT_CYAN,
         Some(BG_CARD),
     );
-    fb.draw_hline(cx + 10, th_y + 18, cw - 20, BORDER_CARD);
+    fb.draw_hline(cx + 10, th_y + 18, cw.saturating_sub(20), BORDER_CARD);
 
     let row_h = 20usize;
     for (idx, t) in tasks.iter().enumerate() {
         let ry = th_y + 22 + idx * row_h;
-        if ry + 16 > tbl_y + tbl_h - 6 {
+        if ry + 16 > tbl_y.saturating_add(tbl_h).saturating_sub(6) {
             break;
         }
         let col = if t.tid == st.current_tid {
@@ -1483,7 +1720,7 @@ fn draw_panel_sched(
         fb.draw_fmt_clipped(
             cx + 12,
             ry,
-            cw - 24,
+            cw.saturating_sub(24),
             col,
             Some(BG_CARD),
             format_args!(
@@ -1503,6 +1740,14 @@ fn draw_panel_sched(
     }
 }
 
+/// 将单调 TSC 时间戳精确映射至甘特图横轴像素坐标（128 位无溢出定点运算）。
+#[inline]
+fn tsc_to_x(tsc: u64, t_min: u64, tsc_span: u64, chart_x: usize, chart_w: usize) -> usize {
+    let rel = tsc.saturating_sub(t_min).min(tsc_span);
+    let px = (((rel as u128).saturating_mul(chart_w as u128)) / (tsc_span.max(1) as u128)) as usize;
+    chart_x.saturating_add(px.min(chart_w))
+}
+
 fn draw_gantt_body(
     fb: &mut HudSurface<'_>,
     x: usize,
@@ -1510,61 +1755,56 @@ fn draw_gantt_body(
     w: usize,
     h: usize,
     tasks: &[TaskSnapshot],
-    events: &[SchedEvent],
+    gantt: &GanttPrep,
 ) {
-    // 收集最近发生实际切换的事件，提取至多 6 个唯一 TID 泳道
-    let mut switches: Vec<SchedEvent> = Vec::new();
-    for ev in events {
-        if ev.is_switch {
-            switches.push(*ev);
-        }
-    }
-    if switches.is_empty() {
-        fb.draw_str_clipped(x, y + 12, w, "(no switch events recorded in trace ring yet)", FG_MUTED, Some(BG_CARD));
+    if gantt.switches.is_empty() {
+        fb.draw_str_clipped(
+            x,
+            y + 12,
+            w,
+            "(no switch events recorded in trace ring yet)",
+            FG_MUTED,
+            Some(BG_CARD),
+        );
         return;
     }
 
-    // 保留最近 160 次切换，既能完整保留刚刚完成的 PIP 爆发泳道又保持切片清晰可辨
-    let start_idx = switches.len().saturating_sub(160);
-    let window = &switches[start_idx..];
+    let window = &gantt.switches;
+    let n = window.len();
+    let lane_count = gantt.lane_count;
+    let lane_tids = &gantt.lane_tids[..lane_count];
 
-    let mut lane_tids: [Tid; 6] = [0; 6];
-    let mut lane_count = 0usize;
-    // 从最新往前挑选出现过的唯一 TID，再按 TID 升序排列保证泳道稳定
-    for ev in window.iter().rev() {
-        let tid = ev.to_tid;
-        if !lane_tids[..lane_count].contains(&tid) {
-            if lane_count < 6 {
-                lane_tids[lane_count] = tid;
-                lane_count += 1;
-            }
-        }
-    }
-    lane_tids[..lane_count].sort_unstable();
-
-    let label_w = 132usize;
+    let label_w = if w < 640 { 112usize } else { 132usize };
     let chart_x = x + label_w;
     let chart_w = w.saturating_sub(label_w + 8);
     if chart_w < 64 {
         return;
     }
 
-    let t_min = window.first().map(|e| e.tsc).unwrap_or(0);
-    let t_max = window.last().map(|e| e.tsc).unwrap_or(t_min + 1);
+    let t_min = gantt.t_min;
+    let t_max = gantt.t_max;
     let tsc_span = t_max.saturating_sub(t_min).max(1);
+    let chart_end = chart_x.saturating_add(chart_w);
 
     // 顶部聚合总览时间轴（18px 高）
-    fb.draw_str_clipped(x, y + 1, label_w - 6, "ALL CPU SLICES", ACCENT_CYAN, Some(BG_CARD));
+    fb.draw_str_clipped(
+        x,
+        y + 1,
+        label_w.saturating_sub(6),
+        "ALL CPU SLICES",
+        ACCENT_CYAN,
+        Some(BG_CARD),
+    );
     fb.fill_rect(chart_x, y, chart_w, 18, BG_TRACK);
     fb.draw_rect_outline(chart_x, y, chart_w, 18, BORDER_CARD);
 
     // 泳道参数
     let lanes_top = y + 26;
     let avail_lanes_h = h.saturating_sub(50);
-    let lane_h = (avail_lanes_h / lane_count.max(1)).clamp(18, 28);
+    let lane_h = (avail_lanes_h / lane_count.max(1)).clamp(16, 28);
 
     // 画每个泳道底轨和标签
-    for (li, &tid) in lane_tids[..lane_count].iter().enumerate() {
+    for (li, &tid) in lane_tids.iter().enumerate() {
         let ly = lanes_top + li * lane_h;
         let col = GANTT_PALETTE[li % GANTT_PALETTE.len()];
         let name = tasks
@@ -1576,53 +1816,65 @@ fn draw_gantt_body(
         fb.draw_fmt_clipped(
             x + 10,
             ly + 1,
-            label_w - 14,
+            label_w.saturating_sub(14),
             FG_PRIMARY,
             Some(BG_CARD),
             format_args!("T{:<2} {:.9}", tid, name),
         );
-        fb.fill_rect(chart_x, ly + 2, chart_w, lane_h.saturating_sub(6).max(10), BG_TRACK);
+        fb.fill_rect(
+            chart_x,
+            ly + 2,
+            chart_w,
+            lane_h.saturating_sub(6).max(8),
+            BG_TRACK,
+        );
     }
 
-    // 渲染时间片：优先按均匀事件槽与 TSC 比例混合防极短切片不可见
-    let n = window.len();
+    // 严格按统一单调 TSC 时间轴渲染每次派发的实际运行区间 [ev[i].tsc, ev[i+1].tsc]
     for i in 0..n {
         let ev = window[i];
-        let x0 = chart_x + (i * chart_w) / n;
-        let x1 = chart_x + ((i + 1) * chart_w) / n;
-        let seg_w = x1.saturating_sub(x0).max(2);
+        let seg_t0 = ev.tsc;
+        let seg_t1 = if i + 1 < n {
+            window[i + 1].tsc.max(seg_t0)
+        } else {
+            t_max.max(seg_t0)
+        };
+        let x0 = tsc_to_x(seg_t0, t_min, tsc_span, chart_x, chart_w);
+        let x1 = tsc_to_x(seg_t1, t_min, tsc_span, chart_x, chart_w);
+        let max_seg = chart_end.saturating_sub(x0);
+        if max_seg == 0 {
+            continue;
+        }
+        let seg_w = x1.saturating_sub(x0).max(1).min(max_seg);
 
-        if let Some(li) = lane_tids[..lane_count].iter().position(|&t| t == ev.to_tid) {
+        if let Some(li) = lane_tids.iter().position(|&t| t == ev.to_tid) {
             let col = GANTT_PALETTE[li % GANTT_PALETTE.len()];
             // 聚合总览条
-            fb.fill_rect(x0, y + 2, seg_w.saturating_sub(1).max(1), 14, col);
+            fb.fill_rect(x0, y + 2, seg_w, 14, col);
             // 对应 TID 泳道条
             let ly = lanes_top + li * lane_h;
-            let bar_h = lane_h.saturating_sub(6).max(10);
-            fb.fill_rect(x0, ly + 2, seg_w.saturating_sub(1).max(1), bar_h, col);
+            let bar_h = lane_h.saturating_sub(6).max(8);
+            fb.fill_rect(x0, ly + 2, seg_w, bar_h, col);
         }
     }
 
-    // 在时间轴上标注 PIP 继承/恢复与 MLFQ Boost 事件竖线
-    for ev in events {
-        if matches!(ev.reason, SchedReason::PipInherit | SchedReason::PipRestore | SchedReason::Boost)
-            && ev.tsc >= t_min
-            && ev.tsc <= t_max
-        {
-            let rel = ev.tsc.saturating_sub(t_min);
-            let mx = chart_x + ((rel.saturating_mul(chart_w as u64)) / tsc_span) as usize;
-            let mcol = match ev.reason {
-                SchedReason::PipInherit => ACCENT_AMBER,
-                SchedReason::PipRestore => ACCENT_GREEN,
-                _ => ACCENT_VIOLET,
-            };
-            fb.draw_vline(mx.min(chart_x + chart_w - 1), y, 18, mcol);
-        }
+    // 在完全相同的单调 TSC 时间轴上标注 PIP 继承/恢复与 MLFQ Boost 事件竖线（贯穿总览与泳道区）
+    let lanes_bottom = lanes_top.saturating_add(lane_count * lane_h);
+    let marker_h = lanes_bottom.saturating_sub(y).max(18);
+    for ev in &gantt.markers {
+        let mx = tsc_to_x(ev.tsc, t_min, tsc_span, chart_x, chart_w)
+            .min(chart_end.saturating_sub(1));
+        let mcol = match ev.reason {
+            SchedReason::PipInherit => ACCENT_AMBER,
+            SchedReason::PipRestore => ACCENT_GREEN,
+            _ => ACCENT_VIOLET,
+        };
+        fb.draw_vline(mx, y, marker_h, mcol);
     }
 
-    // 底部时间跨度与事件轴注记
-    let axis_y = lanes_top + lane_count * lane_h + 6;
-    if axis_y + 16 <= y + h {
+    // 底部时间跨度与统一 TSC 轴注记
+    let axis_y = lanes_bottom + 6;
+    if axis_y + 16 <= y.saturating_add(h) {
         let tick0 = window.first().map(|e| e.tick).unwrap_or(0);
         let tick1 = window.last().map(|e| e.tick).unwrap_or(tick0);
         fb.draw_fmt_clipped(
@@ -1632,13 +1884,13 @@ fn draw_gantt_body(
             FG_MUTED,
             Some(BG_CARD),
             format_args!(
-                "Window: {} switches | Tick {} -> {} ({} ticks, {} kcyc) | Lanes: {} TIDs",
+                "TSC Axis: 0 -> +{} kcyc | {} switches | Tick {} -> {} ({}t) | Markers: {} (Amber=PipInh Grn=PipRest)",
+                tsc_span / 1000,
                 n,
                 tick0,
                 tick1,
                 tick1.saturating_sub(tick0),
-                tsc_span / 1000,
-                lane_count
+                gantt.markers.len()
             ),
         );
     }
@@ -1651,6 +1903,9 @@ fn draw_gantt_body(
 fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     let w = fb.width();
     let h = fb.height();
+    if w < HUD_MIN_WIDTH || h < HUD_MIN_HEIGHT {
+        return;
+    }
     let pad = 12usize;
     let cx = pad;
     let cw = w.saturating_sub(pad * 2);
@@ -1658,7 +1913,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     let bottom = h.saturating_sub(FOOTER_H + 8);
 
     // 1. 顶部双列：左 = Page Cache (LRU/Clock)，右 = VFS Mounts & Btrfs Subvolumes
-    let top_h = if bottom.saturating_sub(top) >= 620 { 252 } else { 210 };
+    let top_h = if bottom.saturating_sub(top) >= 620 { 252 } else { 204 };
     let left_w = (cw * 46) / 100;
     let right_x = cx + left_w + 10;
     let right_w = cw.saturating_sub(left_w + 10);
@@ -1681,7 +1936,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     fb.draw_fmt_clipped(
         cx + 12,
         py,
-        left_w - 24,
+        left_w.saturating_sub(24),
         FG_BRIGHT,
         Some(BG_CARD),
         format_args!(
@@ -1773,17 +2028,20 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     fb.draw_str_clipped(
         right_x + 12,
         my,
-        right_w - 24,
+        right_w.saturating_sub(24),
         "MOUNTPOINT   TYPE     MODE  SOURCE",
         ACCENT_CYAN,
         Some(BG_CARD),
     );
     my += 20;
     for m in f.mounts.iter().take(4) {
+        if my + 16 > top.saturating_add(top_h).saturating_sub(4) {
+            break;
+        }
         fb.draw_fmt_clipped(
             right_x + 12,
             my,
-            right_w - 24,
+            right_w.saturating_sub(24),
             if m.read_only { FG_PRIMARY } else { ACCENT_GREEN },
             Some(BG_CARD),
             format_args!(
@@ -1798,38 +2056,40 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     }
 
     my += 6;
-    fb.draw_hline(right_x + 10, my, right_w - 20, BORDER_CARD);
-    my += 8;
-    fb.draw_fmt_clipped(
-        right_x + 12,
-        my,
-        right_w - 24,
-        ACCENT_AMBER,
-        Some(BG_CARD),
-        format_args!("Btrfs Subvolumes ({} ROOT_ITEM/ROOT_REF entries):", f.btrfs_subvols.len()),
-    );
-    my += 20;
-    for sv in f.btrfs_subvols.iter().take(4) {
-        if my + 16 > top + top_h - 4 {
-            break;
-        }
+    if my + 24 < top.saturating_add(top_h) {
+        fb.draw_hline(right_x + 10, my, right_w.saturating_sub(20), BORDER_CARD);
+        my += 8;
         fb.draw_fmt_clipped(
             right_x + 12,
             my,
-            right_w - 24,
-            if sv.read_only { ACCENT_CYAN } else { ACCENT_GREEN },
+            right_w.saturating_sub(24),
+            ACCENT_AMBER,
             Some(BG_CARD),
-            format_args!(
-                "id={:<3} {:<14} [{}] gen={} lvl={} phys={:#x}",
-                sv.tree_id,
-                sv.name,
-                if sv.read_only { "ro" } else { "rw" },
-                sv.generation,
-                sv.level,
-                sv.root_phys
-            ),
+            format_args!("Btrfs Subvolumes ({} ROOT_ITEM/ROOT_REF entries):", f.btrfs_subvols.len()),
         );
-        my += 18;
+        my += 20;
+        for sv in f.btrfs_subvols.iter().take(4) {
+            if my + 16 > top.saturating_add(top_h).saturating_sub(4) {
+                break;
+            }
+            fb.draw_fmt_clipped(
+                right_x + 12,
+                my,
+                right_w.saturating_sub(24),
+                if sv.read_only { ACCENT_CYAN } else { ACCENT_GREEN },
+                Some(BG_CARD),
+                format_args!(
+                    "id={:<3} {:<14} [{}] gen={} lvl={} phys={:#x}",
+                    sv.tree_id,
+                    sv.name,
+                    if sv.read_only { "ro" } else { "rw" },
+                    sv.generation,
+                    sv.level,
+                    sv.root_phys
+                ),
+            );
+            my += 18;
+        }
     }
 
     // 2. 底部卡片：64-Entry Capsicum & Ring 3 User-Fault 安全审计环形缓冲
@@ -1861,18 +2121,18 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     fb.draw_str_clipped(
         cx + 12,
         th_y,
-        cw - 24,
+        cw.saturating_sub(24),
         "SEQ   TICK    PID   EVENT         FD   RIGHTS   DETAIL",
         ACCENT_CYAN,
         Some(BG_CARD),
     );
-    fb.draw_hline(cx + 10, th_y + 18, cw - 20, BORDER_CARD);
+    fb.draw_hline(cx + 10, th_y + 18, cw.saturating_sub(20), BORDER_CARD);
 
     if f.audit_events.is_empty() {
         fb.draw_str_clipped(
             cx + 12,
             th_y + 28,
-            cw - 24,
+            cw.saturating_sub(24),
             "(No security audit events yet — run 'demo cap' or 'demo fault' in shell to populate live Capsicum & fault events)",
             FG_MUTED,
             Some(BG_CARD),
@@ -1885,7 +2145,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     let start = f.audit_events.len().saturating_sub(max_rows);
     for (idx, ev) in f.audit_events[start..].iter().enumerate() {
         let ry = th_y + 22 + idx * row_h;
-        if ry + 16 > aud_y + aud_h - 4 {
+        if ry + 16 > aud_y.saturating_add(aud_h).saturating_sub(4) {
             break;
         }
         let col = match ev.kind {
@@ -1900,7 +2160,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             fb.draw_fmt_clipped(
                 cx + 12,
                 ry,
-                cw - 24,
+                cw.saturating_sub(24),
                 col,
                 Some(BG_CARD),
                 format_args!(
@@ -1912,7 +2172,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             fb.draw_fmt_clipped(
                 cx + 12,
                 ry,
-                cw - 24,
+                cw.saturating_sub(24),
                 col,
                 Some(BG_CARD),
                 format_args!(

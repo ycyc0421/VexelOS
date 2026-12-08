@@ -3294,8 +3294,9 @@ impl Filesystem for Ext4Fs {
         g.begin_tx();
         let _ = g.dir_remove_entry(&parent, name)?;
 
-        // 删除时间戳必须为真实 Unix 纪元秒（远大于 s_inodes_count），避免 e2fsck 将极小非零 i_dtime 误判为损坏的孤儿链表指针
-        const EXT4_DELETE_DTIME: u32 = 1_765_200_000;
+        // 在尚无 CMOS/RTC 墙钟驱动前使用的确定性合成非零删除时间戳（Unix 纪元秒，远大于 `s_inodes_count`），
+        // 用以合法标记已删除 inode 而避免 `e2fsck` 将极小非零 `i_dtime` 误判为损坏的孤儿链表（orphan list）next-inode 指针。
+        const EXT4_SYNTHETIC_DELETE_DTIME: u32 = 1_765_200_000;
 
         if is_dir {
             parent.links_count = parent.links_count.saturating_sub(1);
@@ -3303,7 +3304,8 @@ impl Filesystem for Ext4Fs {
             g.extent_free_all(&mut target)?;
             target.links_count = 0;
             target.size = 0;
-            target.dtime = EXT4_DELETE_DTIME;
+            // 无 CMOS/RTC 前的确定性合成非零删除时间戳（详见上方 EXT4_SYNTHETIC_DELETE_DTIME 说明）
+            target.dtime = EXT4_SYNTHETIC_DELETE_DTIME;
             g.write_inode(&target)?;
             g.free_inode(target_ino_num, true)?;
         } else {
@@ -3316,7 +3318,8 @@ impl Filesystem for Ext4Fs {
                     target.blocks_512 = 0;
                 }
                 target.size = 0;
-                target.dtime = EXT4_DELETE_DTIME;
+                // 无 CMOS/RTC 前的确定性合成非零删除时间戳（详见上方 EXT4_SYNTHETIC_DELETE_DTIME 说明）
+                target.dtime = EXT4_SYNTHETIC_DELETE_DTIME;
                 g.write_inode(&target)?;
                 g.free_inode(target_ino_num, false)?;
             } else {

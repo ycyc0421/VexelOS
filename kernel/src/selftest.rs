@@ -931,8 +931,8 @@ pub fn test_sync_prod_cons() {
 /// M2-3. 验证火星探路者优先级反转（PIP OFF 饥饿 vs PIP ON 提权恢复与显著降延，确定性相位屏障）。
 #[cfg(feature = "qemu-test")]
 pub fn test_mars_pathfinder_pip() {
-    let off = demo::run_pip_trial(false);
-    let on = demo::run_pip_trial(true);
+    let off = demo::run_pip_trial(false).expect("Mars Pathfinder PIP OFF trial");
+    let on = demo::run_pip_trial(true).expect("Mars Pathfinder PIP ON trial");
 
     assert!(
         on.pip_inherits > 0,
@@ -1616,7 +1616,7 @@ pub fn test_tss_rsp0_tracking() {
 #[cfg(feature = "qemu-test")]
 pub fn test_bench_sched_steady_state() {
     let orig = sched::current_policy();
-    let r = demo::bench_one_policy(SchedPolicy::Eevdf);
+    let r = demo::bench_one_policy(SchedPolicy::Eevdf).expect("Steady-State Bench-Sched (EEVDF)");
     let _ = sched::set_policy(orig);
 
     assert!(
@@ -2852,7 +2852,7 @@ pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
     // 预热一次使 SLUB 小对象缓存稳定，随后严格断言 Buddy 空闲帧与 SLUB 大页/活跃对象 0 泄露
     {
         let mut warm = HudController::new(kernel_virt_base);
-        let _ = warm.open(HudPanel::Memory);
+        let _ = warm.open(HudPanel::Memory).expect("HUD warmup open must succeed on GOP");
         warm.close();
     }
     sched::reap_exited();
@@ -2861,10 +2861,10 @@ pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
     let slub_before = slub::snapshot();
 
     let mut hud = HudController::new(kernel_virt_base);
-    let (r1, db1, if1) = hud.open(HudPanel::Memory);
-    assert!(r1 && db1 && if1, "HUD F1 must render double-buffered with IF=1");
+    let (r1, db1, if1) = hud.open(HudPanel::Memory).expect("HUD F1 open");
+    assert!(r1 && db1 && if1, "HUD F1 must render double-buffered with IF=1 under CONSOLE lock");
 
-    let (r2a, db2a, if2a) = hud.open(HudPanel::Vmm);
+    let (r2a, db2a, if2a) = hud.open(HudPanel::Vmm).expect("HUD F2 open");
     assert!(r2a && db2a && if2a, "HUD F2 preset 0 must render double-buffered with IF=1");
     hud.set_vmm_preset(1); // 2M HugeDemo
     let (r2b, db2b, if2b) = hud.render_now();
@@ -2873,10 +2873,10 @@ pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
     let (r2c, db2c, if2c) = hud.render_now();
     assert!(r2c && db2c && if2c, "HUD F2 Guard preset must render double-buffered with IF=1");
 
-    let (r3, db3, if3) = hud.open(HudPanel::Sched);
+    let (r3, db3, if3) = hud.open(HudPanel::Sched).expect("HUD F3 open");
     assert!(r3 && db3 && if3, "HUD F3 must render double-buffered with IF=1");
 
-    let (r4, db4, if4) = hud.open(HudPanel::FsSec);
+    let (r4, db4, if4) = hud.open(HudPanel::FsSec).expect("HUD F4 open");
     assert!(r4 && db4 && if4, "HUD F4 must render double-buffered with IF=1");
 
     hud.close();
@@ -2907,14 +2907,38 @@ pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
     );
 }
 
-/// M4-2. 验证完整 M4 `bench-all` 定量微基准套件（4 大套件、零泄露、ext4 临时文件彻底清理）。
+/// M4-2. 验证完整 M4 `bench-all` 定量微基准套件（4 大套件、防生产文件误删、隔离缓存对比、零泄露、ext4 临时文件彻底清理）。
 #[cfg(feature = "qemu-test")]
 pub fn test_m4_bench_all() {
+    use crate::fs::vfs;
+
+    // P0-1 回归验证：预先在旧固定路径放置哨兵文件，断言 `bench-all` 绝不误删或覆写已有用户文件！
+    const SENTINEL_PATH: &str = "/mnt/ext4/m4_bench.tmp";
+    const SENTINEL_BYTES: &[u8] = b"VEXEL_M4_SENTINEL_KEEP";
+    let _ = vfs::unlink(SENTINEL_PATH);
+    vfs::create(SENTINEL_PATH, 0o644).expect("create P0-1 sentinel file");
+    let wn = vfs::write_at(SENTINEL_PATH, 0, SENTINEL_BYTES).expect("write P0-1 sentinel");
+    assert_eq!(wn, SENTINEL_BYTES.len());
+    vfs::sync_all().expect("sync P0-1 sentinel");
+
     let rep = crate::bench::run_all_benchmarks();
+
+    // 确认哨兵文件毫发无损，再自行清理测试哨兵
+    let mut check_buf = [0u8; 32];
+    let rn = vfs::read_at(SENTINEL_PATH, 0, &mut check_buf).expect("P0-1 sentinel must survive bench-all");
+    assert_eq!(
+        &check_buf[..rn],
+        SENTINEL_BYTES,
+        "bench-all corrupted pre-existing user file at legacy scratch path!"
+    );
+    vfs::unlink(SENTINEL_PATH).expect("cleanup P0-1 sentinel");
+    vfs::sync_all().expect("sync cleanup P0-1 sentinel");
+
+    assert!(rep.all_ok, "M4 bench-all fail-closed all_ok gate must pass");
 
     let mem = rep.mem.expect("M4 bench-all Memory Suite must succeed");
     assert_eq!(mem.buddy_leaked_frames, 0, "Memory Suite leaked Buddy frames");
-    assert!(mem.paging.cycles_4k_total > 0 && mem.paging.cycles_2m_total > 0);
+    assert!(mem.paging.cycles_4k_median > 0 && mem.paging.cycles_2m_median > 0);
     assert!(mem.buddy_o0_cyc_per_op > 0 && mem.buddy_o9_cyc_per_op > 0);
 
     let sc = rep.sched.expect("M4 bench-all Scheduler Suite must succeed");
@@ -2930,7 +2954,21 @@ pub fn test_m4_bench_all() {
     let st = rep.storage.expect("M4 bench-all Storage Suite must succeed");
     assert!(st.ext4_verified, "ext4 sequential 4K read/write verification failed");
     assert!(st.ext4_cleaned, "ext4 temporary bench file was not cleaned up");
-    assert!(st.ext4_write_cycles > 0 && st.ext4_read_cycles > 0);
+    assert!(st.ext4_write_cycles > 0 && st.ext4_read_cycles > 0 && st.ext4_unlink_cycles > 0);
+    assert_eq!(
+        st.cache.lru_evictions,
+        st.cache.lru_misses.saturating_sub(st.cache.cache_pages as u64),
+        "LRU isolated cache benchmark eviction invariant mismatch"
+    );
+    assert_eq!(
+        st.cache.clock_evictions,
+        st.cache.clock_misses.saturating_sub(st.cache.cache_pages as u64),
+        "Clock isolated cache benchmark eviction invariant mismatch"
+    );
+    assert_ne!(
+        st.cache.lru_hits, st.cache.clock_hits,
+        "Isolated LRU vs Clock workload must distinguish recency vs 1-bit second-chance"
+    );
 
     let r3 = rep.ring3.expect("M4 bench-all Ring 3 Suite must succeed");
     assert_eq!(r3.exit_code, 0, "/bin/bench_syscall.elf exited non-zero");
@@ -2941,7 +2979,7 @@ pub fn test_m4_bench_all() {
     assert_eq!(r3.slub_leaked_large_pages, 0, "Ring 3 bench leaked SLUB large pages");
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m M4 Benchmark Suite (bench-all): 4 suites verified (mem+sched+storage+ring3, zero-leak=ok, ext4-clean=ok)"
+        "\x1b[32m[PASS]\x1b[0m M4 Benchmark Suite (bench-all): 4 suites verified (mem+sched+storage+ring3, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
     );
 }
 

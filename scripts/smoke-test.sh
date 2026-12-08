@@ -62,7 +62,7 @@ trap cleanup EXIT
 echo "==> [smoke-test] Generating clean baseline ext4 & Btrfs test disk fixtures..."
 bash scripts/gen-disk-images.sh "${WORK_DIR}/base"
 
-echo "==> [smoke-test] Verifying clean baseline fixtures (e2fsck -fn + btrfs check --readonly + ROOT_REF)..."
+echo "==> [smoke-test] Verifying clean baseline fixtures (e2fsck -fn + base-fixture read-only btrfs check --readonly + ROOT_REF)..."
 e2fsck -fn "${WORK_DIR}/base/ext4.img"
 btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
 btrfs inspect-internal dump-tree -t root "${WORK_DIR}/base/btrfs.img" | grep -Fq "ROOT_REF"
@@ -186,7 +186,7 @@ run_case() {
         "[BENCH][RING3_ELF] cow_fault pages=4"
         "[BENCH][RING3]"
         "[BENCH][END] status=ok"
-        "[PASS] M4 Benchmark Suite (bench-all):"
+        "[PASS] M4 Benchmark Suite (bench-all): 4 suites verified (mem+sched+storage+ring3, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -242,7 +242,7 @@ run_serial_none_case() {
         echo "FAIL [${mode}-serial-none]: unexpected QEMU exit code ${rc} (expected ${EXPECTED_EXIT_CODE})" >&2
         return 1
     fi
-    echo "PASS [${mode^^} -serial none]: exit code ${rc} verified."
+    echo "PASS [${mode^^} -serial none]: exit code ${rc} / no-hang verified (UART disabled; serial markers not applicable)."
 }
 
 run_case "bios" "X86BIOS" "ata" -boot d
@@ -255,5 +255,5 @@ run_serial_none_case "uefi" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL M4 SMOKE TESTS PASSED (BIOS+ATA, UEFI+ATA, UEFI ISO-Only, BIOS/UEFI -serial none, M1-M3b + M4 HUD/Bench, e2fsck=0, btrfs check=0)"
+echo "==> ALL M4 SMOKE TESTS PASSED: 3 full-serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 65/65 markers + exit 33, mutated ATA ext4 e2fsck -fn=0, base-fixture RO btrfs check=0) + 2 -serial none modes (BIOS, UEFI: exit 33 / no-hang)"
 echo "============================================================"

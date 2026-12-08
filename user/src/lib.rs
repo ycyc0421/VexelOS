@@ -201,21 +201,47 @@ pub fn sys_cap_rights(fd: u64) -> i64 {
     unsafe { syscall1(SYS_CAP_RIGHTS, fd) }
 }
 
-/// 在 Ring 3 读取串行化硬件时间戳计数器 (`lfence; rdtsc`，零 XMM/x87，供微基准使用)。
+/// 在 Ring 3 读取串行化硬件时间戳起始边界 (`lfence; rdtsc; lfence`，无 `nomem`，零 XMM/x87)。
 #[inline(always)]
-pub fn rdtsc_ordered() -> u64 {
+pub fn rdtsc_start() -> u64 {
     let low: u32;
     let high: u32;
     unsafe {
         asm!(
             "lfence",
             "rdtsc",
+            "lfence",
             out("eax") low,
             out("edx") high,
-            options(nomem, nostack, preserves_flags)
+            options(nostack, preserves_flags)
         );
     }
     ((high as u64) << 32) | (low as u64)
+}
+
+/// 在 Ring 3 读取串行化硬件时间戳结束边界 (`lfence; rdtsc; lfence`，无 `nomem`，零 XMM/x87)。
+#[inline(always)]
+pub fn rdtsc_end() -> u64 {
+    let low: u32;
+    let high: u32;
+    unsafe {
+        asm!(
+            "lfence",
+            "rdtsc",
+            "lfence",
+            out("eax") low,
+            out("edx") high,
+            options(nostack, preserves_flags)
+        );
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
+/// 在 Ring 3 读取串行化硬件时间戳计数器（兼容入口，等价于 [`rdtsc_start`]）。
+#[inline(always)]
+#[allow(dead_code)]
+pub fn rdtsc_ordered() -> u64 {
+    rdtsc_start()
 }
 
 /// 向标准输出 (`fd 1`) 打印字符串。

@@ -465,6 +465,7 @@ pub fn set_policy(policy: CachePolicy) {
 }
 
 /// 调整页缓存最大页数容量（最小 4 页，最大 512 页），必要时解锁刷盘并归还多余 Buddy 物理帧。
+#[allow(dead_code)]
 pub fn set_capacity(cap: usize) -> Result<(), BlockError> {
     let _io = PAGE_CACHE_IO.lock();
     let clamped = cap.clamp(4, 512);
@@ -875,62 +876,118 @@ pub struct CacheBenchResult {
     pub clock_evictions: u64,
 }
 
-/// 在隔离临时 RAMDisk 上执行确定性热工作集 + 顺序扫描混合负载，对比 `LRU` 与 `Clock` 策略表现。
+/// 在完全隔离的独立 [`PageCache`] 实例与临时 RAMDisk 上执行确定性“热工作集 + 顺序冷扫描”混合负载，
+/// 严格公平地对比 `LRU` 与 `Clock (Second-Chance)` 替换策略表现。
 ///
-/// 基准结束后自动释放临时缓存页与临时设备，并无损恢复原有策略与容量。
+/// 隔离保证：
+/// - `LRU` 与 `Clock` 各自从**完全空白、容量相同 (`cap = 16`)、零无关设备页面占用**的独立 `PageCache` 实例启动，
+///   使用与全局页缓存完全一致的 `PageCache::pick_unpinned_victim` / `remove_slot_swap` 算法与真实 Buddy 4 KiB 物理页帧；
+/// - 绝不淘汰或污染已挂载 `ext4`/`btrfs` 的实时全局页缓存状态；
+/// - 每轮结束后无论成功或出错均归还全部分配的 Buddy 物理帧，保证零页帧泄漏且 `evictions == misses - capacity`。
 pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
-    use crate::drivers::block::{RamDisk, register_device, unregister_device};
+    use crate::drivers::block::RamDisk;
 
     const BENCH_CAP: usize = 16;
     const TOTAL_BLOCKS: usize = 64;
-    let saved_policy = current_policy();
-    let saved_cap = stats().capacity;
+    const BENCH_DEV_ID: u32 = u32::MAX;
 
     let bench_dev: Arc<dyn BlockDevice> = Arc::new(RamDisk::new_zeroed(
         "bench-cache",
         TOTAL_BLOCKS * BLOCK_SIZE_4K,
     ));
-    let dev_id = register_device(Arc::clone(&bench_dev), "bench-ram", "raw");
 
-    // 混合负载：热点工作集 (0..8) 反复访问，中间穿插冷扫描 (16..48)
-    let run_workload = |policy: CachePolicy| -> Result<(u64, u64, u64), BlockError> {
-        discard_device(dev_id);
-        set_capacity(BENCH_CAP)?;
-        set_policy(policy);
-        let before = stats();
+    let run_isolated = |policy: CachePolicy| -> Result<(u64, u64, u64), BlockError> {
+        let mut pc = PageCache::new();
+        pc.policy = policy;
+        pc.capacity = BENCH_CAP;
+
         let mut buf = alloc::vec![0u8; BLOCK_SIZE_4K];
-        for round in 0..6u64 {
-            for hot in 0..8u64 {
-                read_block(dev_id, &bench_dev, hot, &mut buf)?;
-                read_block(dev_id, &bench_dev, hot, &mut buf)?;
+        let mut access_block = |block_no: u64| -> Result<(), BlockError> {
+            let _ = validate_full_block(bench_dev.as_ref(), block_no)?;
+            let key = PageKey {
+                dev_id: BENCH_DEV_ID,
+                block_no,
+            };
+            if let Some(&slot) = pc.index.get(&key) {
+                pc.hits = pc.hits.saturating_add(1);
+                let seq = pc.next_seq();
+                let entry = &mut pc.entries[slot];
+                entry.last_access = seq;
+                entry.referenced = true;
+                buf.copy_from_slice(entry.as_slice());
+                return Ok(());
             }
-            let cold_base = 16 + (round % 3) * 10;
-            for cold in cold_base..cold_base + 12 {
-                read_block(dev_id, &bench_dev, cold, &mut buf)?;
+
+            pc.misses = pc.misses.saturating_add(1);
+            let frame_pa = if pc.entries.len() >= pc.capacity {
+                let victim = pc.pick_unpinned_victim().ok_or(BlockError::IoError)?;
+                let old_key = pc.entries[victim].key;
+                let pa = pc.entries[victim].frame_pa;
+                pc.index.remove(&old_key);
+                pc.remove_slot_swap(victim);
+                pc.evictions = pc.evictions.saturating_add(1);
+                pa
+            } else {
+                buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?
+            };
+
+            if let Err(e) = load_block_into_frame_unlocked(bench_dev.as_ref(), block_no, frame_pa) {
+                buddy::free_frame(frame_pa);
+                return Err(e);
             }
-            for hot in 0..8u64 {
-                read_block(dev_id, &bench_dev, hot, &mut buf)?;
+
+            let seq = pc.next_seq();
+            let slot = pc.entries.len();
+            pc.entries.push(CacheEntry {
+                key,
+                dev: Arc::clone(&bench_dev),
+                frame_pa,
+                dirty: false,
+                referenced: true,
+                last_access: seq,
+                io_pinned: 0,
+                wal_pinned: false,
+            });
+            pc.index.insert(key, slot);
+            buf.copy_from_slice(pc.entries[slot].as_slice());
+            Ok(())
+        };
+
+        // 确定性混合访问序列（160 ops，cap=16）：
+        // 1) 初始填满 16 页 (0..16)；
+        // 2) 6 轮循环：复访 8 页热工作集 (0..8) 确立精确 MRU 顺序 -> 顺序扫描 8 页冷块 (16 + round*8 .. +8) -> 再读热工作集 (0..8)。
+        //    精确 LRU 淘汰最老页保留热集 0..8；1-bit Clock 无法区分刚载入 ref=1 页与近期复用热页而产生额外淘汰。
+        let res = (|| -> Result<(), BlockError> {
+            for b in 0..16u64 {
+                access_block(b)?;
             }
+            for round in 0..6u64 {
+                for hot in 0..8u64 {
+                    access_block(hot)?;
+                }
+                let cold_base = 16 + round * 8;
+                for cold in cold_base..cold_base + 8 {
+                    access_block(cold)?;
+                }
+                for hot in 0..8u64 {
+                    access_block(hot)?;
+                }
+            }
+            Ok(())
+        })();
+
+        let out = (pc.hits, pc.misses, pc.evictions);
+        for entry in pc.entries.drain(..) {
+            buddy::free_frame(entry.frame_pa);
         }
-        let after = stats();
-        Ok((
-            after.hits.saturating_sub(before.hits),
-            after.misses.saturating_sub(before.misses),
-            after.evictions.saturating_sub(before.evictions),
-        ))
+        pc.index.clear();
+
+        res?;
+        Ok(out)
     };
 
-    let lru_res = run_workload(CachePolicy::Lru);
-    let clock_res = run_workload(CachePolicy::Clock);
-
-    // 清理临时设备与缓存页并恢复原设置
-    discard_device(dev_id);
-    unregister_device(dev_id);
-    let _ = set_capacity(saved_cap);
-    set_policy(saved_policy);
-
-    let (lru_hits, lru_misses, lru_evictions) = lru_res?;
-    let (clock_hits, clock_misses, clock_evictions) = clock_res?;
+    let (lru_hits, lru_misses, lru_evictions) = run_isolated(CachePolicy::Lru)?;
+    let (clock_hits, clock_misses, clock_evictions) = run_isolated(CachePolicy::Clock)?;
 
     Ok(CacheBenchResult {
         cache_pages: BENCH_CAP,

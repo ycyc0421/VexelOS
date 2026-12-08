@@ -11,7 +11,7 @@
 
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::{self, cpu, pit};
 use crate::fb::{Color, FramebufferCanvas};
@@ -42,6 +42,10 @@ const CELL_H: usize = FONT_HEIGHT + 2;
 
 /// 单块连续 RAM 后备缓冲允许的最大字节数（4 MiB，对应 Buddy Order 10 上限）。
 const MAX_CONTIGUOUS_BACKBUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// M4 Telemetry HUD 最小安全视口尺寸（低于此分辨率将显式拒绝进入模态 HUD）。
+pub const HUD_MIN_WIDTH: usize = 640;
+pub const HUD_MIN_HEIGHT: usize = 400;
 
 /// 标准 16 色 ANSI 调色板（针对深石板底色优化高对比度）。
 const ANSI_NORMAL: [Color; 8] = [
@@ -552,6 +556,10 @@ impl GfxConsole {
     }
 
     fn write_str(&mut self, s: &str, flush_mmio: bool) {
+        // HUD 激活期间禁止无后备缓冲的直写模式穿透覆盖前台画面
+        if !flush_mmio && self.backbuf.is_none() {
+            return;
+        }
         let had_cursor = self.cursor_visible;
         if had_cursor {
             self.erase_cursor();
@@ -857,6 +865,7 @@ static CONSOLE: TaskMutex<Option<GfxConsole>> = TaskMutex::new(None);
 static GFX_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOUBLE_BUFFERED: AtomicBool = AtomicBool::new(false);
 static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONSOLE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 初始化双缓冲 GOP 图形控制台（应在 Buddy/SLUB 就绪后调用以启用 RAM 后备缓冲）。
 ///
@@ -895,23 +904,53 @@ pub fn is_hud_active() -> bool {
     HUD_ACTIVE.load(Ordering::Acquire)
 }
 
-/// 切换进入 M4 HUD 前台模式（分配独立 HUD 双缓冲并暂停控制台 MMIO 刷新，但完整保留控制台后备缓冲历史）。
-pub fn enter_hud() {
+/// 返回 GOP 控制台文本写入序列号（用于检测 HUD 期间是否有后台日志写入后备缓冲，以便退出时精准恢复提示符与输入行）。
+#[inline]
+pub fn write_seq() -> u64 {
+    CONSOLE_WRITE_SEQ.load(Ordering::Acquire)
+}
+
+/// 切换进入 M4 HUD 前台模式（分配独立 HUD 双缓冲并暂停控制台 MMIO 刷新，完整保留控制台后备缓冲历史）。
+///
+/// 严格前置校验：
+/// - 若无 GOP 帧缓冲、无控制台 RAM 后备缓冲（无法无损恢复终端与提示符）或视口小于 `640x400`，
+///   显式拒绝进入模态 HUD 并返回错误原因（绝不静默进入隐形 HUD）；
+/// - 调度器启动后必须在开中断 (`IF=1`) 任务上下文调用，绝不在关中断状态下阻塞于 [`TaskMutex`]。
+pub fn enter_hud() -> Result<(), &'static str> {
     if !is_gfx_active() {
-        HUD_ACTIVE.store(true, Ordering::Release);
-        return;
+        return Err("GOP framebuffer unavailable (serial-only mode)");
+    }
+    if !is_double_buffered() {
+        return Err("console backbuffer unavailable (cannot preserve/restore shell screen)");
+    }
+    if sched::is_active() && !arch::are_interrupts_enabled() {
+        return Err("HUD entry requires IF=1 task context");
     }
     let mut guard = CONSOLE.lock();
-    if let Some(ref mut gfx) = *guard {
-        gfx.ensure_hud_backbuf();
+    if sched::is_active() && !arch::are_interrupts_enabled() {
+        return Err("IF=0 while holding CONSOLE lock during HUD entry");
     }
+    let Some(ref mut gfx) = *guard else {
+        return Err("GOP console not initialized");
+    };
+    if gfx.backbuf.is_none() {
+        return Err("console backbuffer unavailable (cannot preserve/restore shell screen)");
+    }
+    if gfx.canvas.width() < HUD_MIN_WIDTH || gfx.canvas.height() < HUD_MIN_HEIGHT {
+        return Err("GOP viewport smaller than minimum 640x400 required for HUD");
+    }
+    gfx.ensure_hud_backbuf();
     HUD_ACTIVE.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// 退出 M4 HUD 前台模式：立即释放 HUD 后备缓冲并将完整控制台画面零闪烁恢复至 GOP MMIO。
 pub fn exit_hud() {
-    HUD_ACTIVE.store(false, Ordering::Release);
-    if !is_gfx_active() {
+    let was_active = HUD_ACTIVE.swap(false, Ordering::AcqRel);
+    if !was_active || !is_gfx_active() {
+        return;
+    }
+    if sched::is_active() && !arch::are_interrupts_enabled() {
         return;
     }
     {
@@ -926,19 +965,29 @@ pub fn exit_hud() {
 
 /// 在任务态开中断 (`IF=1`) [`TaskMutex`] 序列化下渲染一帧 M4 HUD 并单次提交至 GOP MMIO。
 ///
-/// 返回 `(rendered, double_buffered, irqs_enabled)` 供自检核验绝未持关中断锁刷屏。
+/// 返回 `(rendered, double_buffered, irqs_enabled_under_lock)`：
+/// 严格在**持锁提交 MMIO 前后**采样 `IF` 位（消除锁前采样的竞态），供自检核验绝未持关中断锁刷屏。
 pub fn render_hud<F>(draw_fn: F) -> (bool, bool, bool)
 where
     F: FnOnce(&mut HudSurface<'_>),
 {
-    if !is_gfx_active() {
+    if !is_gfx_active() || !is_hud_active() {
         return (false, false, arch::are_interrupts_enabled());
     }
-    let irqs_on = arch::are_interrupts_enabled();
+    if sched::is_active() && !arch::are_interrupts_enabled() {
+        return (false, false, false);
+    }
     let mut guard = CONSOLE.lock();
+    let irqs_before_commit = arch::are_interrupts_enabled();
+    if sched::is_active() && !irqs_before_commit {
+        return (false, false, false);
+    }
     let Some(ref mut gfx) = *guard else {
-        return (false, false, irqs_on);
+        return (false, false, irqs_before_commit);
     };
+    if gfx.canvas.width() < HUD_MIN_WIDTH || gfx.canvas.height() < HUD_MIN_HEIGHT {
+        return (false, false, irqs_before_commit);
+    }
     gfx.ensure_hud_backbuf();
     let mut surface = HudSurface {
         canvas: &mut gfx.canvas,
@@ -947,7 +996,8 @@ where
     let db = surface.is_double_buffered();
     draw_fn(&mut surface);
     surface.commit();
-    (true, db, irqs_on)
+    let irqs_after_commit = arch::are_interrupts_enabled();
+    (true, db, irqs_before_commit && irqs_after_commit)
 }
 
 /// 采集最新硬件与内存遥测快照并刷新顶部实时状态栏。
@@ -1031,6 +1081,7 @@ pub fn write_str(s: &str) {
     if let Some(ref mut gfx) = *guard {
         let flush_mmio = !is_hud_active();
         gfx.write_str(s, flush_mmio);
+        CONSOLE_WRITE_SEQ.fetch_add(1, Ordering::Release);
     }
 }
 

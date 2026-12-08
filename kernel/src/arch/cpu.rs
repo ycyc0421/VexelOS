@@ -220,21 +220,46 @@ pub fn rdtsc() -> u64 {
     ((high as u64) << 32) | (low as u64)
 }
 
-/// 串行化读取时间戳计数器（前置 `lfence` 防止乱序提前执行，适合微基准计时）。
+/// 串行化读取时间戳计数器起始边界（`lfence; rdtsc; lfence`，无 `nomem` 充当完整编译器与 CPU 内存/指令屏障）。
 #[inline]
-pub fn rdtsc_ordered() -> u64 {
+pub fn rdtsc_start() -> u64 {
     let low: u32;
     let high: u32;
     unsafe {
         asm!(
             "lfence",
             "rdtsc",
+            "lfence",
             out("eax") low,
             out("edx") high,
-            options(nomem, nostack, preserves_flags)
+            options(nostack, preserves_flags)
         );
     }
     ((high as u64) << 32) | (low as u64)
+}
+
+/// 串行化读取时间戳计数器结束边界（`lfence; rdtsc; lfence`，无 `nomem` 防止编译器或 CPU 越界重排访存）。
+#[inline]
+pub fn rdtsc_end() -> u64 {
+    let low: u32;
+    let high: u32;
+    unsafe {
+        asm!(
+            "lfence",
+            "rdtsc",
+            "lfence",
+            out("eax") low,
+            out("edx") high,
+            options(nostack, preserves_flags)
+        );
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
+/// 串行化读取时间戳计数器（兼容入口，等价于 [`rdtsc_start`]）。
+#[inline]
+pub fn rdtsc_ordered() -> u64 {
+    rdtsc_start()
 }
 
 /// 通过 CPUID 探测 CPU 厂商字符串与关键硬件特性。

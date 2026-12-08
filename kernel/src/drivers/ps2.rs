@@ -58,7 +58,9 @@ struct Ps2State {
     ctrl: bool,
     caps_lock: bool,
     e0_prefix: bool,
-    ring: [Option<KeyEvent>; RING_CAPACITY],
+    pressed: [bool; 128],
+    pressed_e0: [bool; 128],
+    ring: [Option<(KeyEvent, bool)>; RING_CAPACITY],
     head: usize,
     tail: usize,
     count: usize,
@@ -72,6 +74,8 @@ impl Ps2State {
             ctrl: false,
             caps_lock: false,
             e0_prefix: false,
+            pressed: [false; 128],
+            pressed_e0: [false; 128],
             ring: [None; RING_CAPACITY],
             head: 0,
             tail: 0,
@@ -84,26 +88,69 @@ impl Ps2State {
         self.left_shift || self.right_shift
     }
 
-    fn push_event(&mut self, ev: KeyEvent) {
+    fn push_event(&mut self, ev: KeyEvent, is_repeat: bool) {
+        // 对非文本编辑控制键（F1-F5 / Esc）直接忽略长按自动重复，避免积压无效动作
+        if is_repeat && matches!(ev, KeyEvent::Escape | KeyEvent::Function(_)) {
+            return;
+        }
         if self.count == RING_CAPACITY {
             // 缓冲区满时丢弃最旧事件以保留最新输入
             self.tail = (self.tail + 1) % RING_CAPACITY;
             self.count -= 1;
         }
-        self.ring[self.head] = Some(ev);
+        self.ring[self.head] = Some((ev, is_repeat));
         self.head = (self.head + 1) % RING_CAPACITY;
         self.count += 1;
     }
 
     #[cfg_attr(feature = "qemu-test", allow(dead_code))]
-    fn pop_event(&mut self) -> Option<KeyEvent> {
+    fn pop_event_ex(&mut self) -> Option<(KeyEvent, bool)> {
         if self.count == 0 {
             return None;
         }
-        let ev = self.ring[self.tail].take();
+        let item = self.ring[self.tail].take();
         self.tail = (self.tail + 1) % RING_CAPACITY;
         self.count -= 1;
-        ev
+        item
+    }
+
+    #[cfg_attr(feature = "qemu-test", allow(dead_code))]
+    fn has_hud_exit_pending(&self) -> bool {
+        for i in 0..self.count {
+            let idx = (self.tail + i) % RING_CAPACITY;
+            if let Some((ev, _)) = self.ring[idx]
+                && matches!(
+                    ev,
+                    KeyEvent::Escape | KeyEvent::Function(5) | KeyEvent::Char('q') | KeyEvent::Char('Q')
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg_attr(feature = "qemu-test", allow(dead_code))]
+    fn discard_pending_char_ci(&mut self, target: char) {
+        let lower = target.to_ascii_lowercase();
+        let mut kept: [Option<(KeyEvent, bool)>; RING_CAPACITY] = [None; RING_CAPACITY];
+        let mut new_count = 0usize;
+        for i in 0..self.count {
+            let idx = (self.tail + i) % RING_CAPACITY;
+            if let Some((ev, rep)) = self.ring[idx].take() {
+                if let KeyEvent::Char(ch) = ev
+                    && ch.to_ascii_lowercase() == lower
+                {
+                    continue;
+                }
+                kept[new_count] = Some((ev, rep));
+                new_count += 1;
+            }
+        }
+        self.ring = kept;
+        self.tail = 0;
+        self.head = new_count % RING_CAPACITY;
+        self.count = new_count;
     }
 
     fn handle_scancode(&mut self, sc: u8) {
@@ -115,23 +162,40 @@ impl Ps2State {
         if self.e0_prefix {
             self.e0_prefix = false;
             let released = (sc & 0x80) != 0;
-            let code = sc & 0x7F;
-            match code {
+            let code = (sc & 0x7F) as usize;
+            let is_repeat = if released {
+                self.pressed_e0[code] = false;
+                false
+            } else {
+                let was = self.pressed_e0[code];
+                self.pressed_e0[code] = true;
+                was
+            };
+            match code as u8 {
                 0x1D => self.ctrl = !released,
-                0x48 if !released => self.push_event(KeyEvent::Up),
-                0x50 if !released => self.push_event(KeyEvent::Down),
-                0x4B if !released => self.push_event(KeyEvent::Left),
-                0x4D if !released => self.push_event(KeyEvent::Right),
-                0x1C if !released => self.push_event(KeyEvent::Enter),
+                0x48 if !released => self.push_event(KeyEvent::Up, is_repeat),
+                0x50 if !released => self.push_event(KeyEvent::Down, is_repeat),
+                0x4B if !released => self.push_event(KeyEvent::Left, is_repeat),
+                0x4D if !released => self.push_event(KeyEvent::Right, is_repeat),
+                0x1C if !released => self.push_event(KeyEvent::Enter, is_repeat),
                 _ => {}
             }
             return;
         }
 
         let released = (sc & 0x80) != 0;
-        let code = sc & 0x7F;
+        let code_u8 = sc & 0x7F;
+        let code = code_u8 as usize;
+        let is_repeat = if released {
+            self.pressed[code] = false;
+            false
+        } else {
+            let was = self.pressed[code];
+            self.pressed[code] = true;
+            was
+        };
 
-        match code {
+        match code_u8 {
             0x2A => {
                 self.left_shift = !released;
                 return;
@@ -145,7 +209,7 @@ impl Ps2State {
                 return;
             }
             0x3A => {
-                if !released {
+                if !released && !is_repeat {
                     self.caps_lock = !self.caps_lock;
                 }
                 return;
@@ -157,21 +221,21 @@ impl Ps2State {
             return;
         }
 
-        match code {
-            0x01 => self.push_event(KeyEvent::Escape),
-            0x0E => self.push_event(KeyEvent::Backspace),
-            0x1C => self.push_event(KeyEvent::Enter),
-            0x3B => self.push_event(KeyEvent::Function(1)),
-            0x3C => self.push_event(KeyEvent::Function(2)),
-            0x3D => self.push_event(KeyEvent::Function(3)),
-            0x3E => self.push_event(KeyEvent::Function(4)),
-            0x3F => self.push_event(KeyEvent::Function(5)),
+        match code_u8 {
+            0x01 => self.push_event(KeyEvent::Escape, is_repeat),
+            0x0E => self.push_event(KeyEvent::Backspace, is_repeat),
+            0x1C => self.push_event(KeyEvent::Enter, is_repeat),
+            0x3B => self.push_event(KeyEvent::Function(1), is_repeat),
+            0x3C => self.push_event(KeyEvent::Function(2), is_repeat),
+            0x3D => self.push_event(KeyEvent::Function(3), is_repeat),
+            0x3E => self.push_event(KeyEvent::Function(4), is_repeat),
+            0x3F => self.push_event(KeyEvent::Function(5), is_repeat),
             _ => {
-                if let Some(ch) = decode_set1_ascii(code, self.shift_active(), self.caps_lock) {
+                if let Some(ch) = decode_set1_ascii(code_u8, self.shift_active(), self.caps_lock) {
                     if self.ctrl && ch.is_ascii_alphabetic() {
-                        self.push_event(KeyEvent::Ctrl(ch.to_ascii_lowercase()));
+                        self.push_event(KeyEvent::Ctrl(ch.to_ascii_lowercase()), is_repeat);
                     } else {
-                        self.push_event(KeyEvent::Char(ch));
+                        self.push_event(KeyEvent::Char(ch), is_repeat);
                     }
                 }
             }
@@ -591,8 +655,20 @@ pub fn has_pending_event() -> bool {
     PS2.lock().count > 0
 }
 
-/// 非阻塞从键盘事件环形缓冲弹出一个 [`KeyEvent`]。
+/// 非阻塞从键盘事件环形缓冲弹出一个 `(KeyEvent, is_repeat)`。
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
-pub fn pop_event() -> Option<KeyEvent> {
-    PS2.lock().pop_event()
+pub fn pop_event_ex() -> Option<(KeyEvent, bool)> {
+    PS2.lock().pop_event_ex()
+}
+
+/// 查询缓冲队列中是否存在待处理的 HUD 退出键（`Esc`/`F5`/`q`），确保长耗时动作中可即时让路退出。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub fn has_hud_exit_pending() -> bool {
+    PS2.lock().has_hud_exit_pending()
+}
+
+/// 清除缓冲队列中残留的指定字符按键（不区分大小写），保留 `Esc`/`F1-F5` 等控制键。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub fn discard_pending_char_ci(target: char) {
+    PS2.lock().discard_pending_char_ci(target);
 }

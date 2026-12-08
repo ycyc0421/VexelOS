@@ -264,6 +264,28 @@
   - 零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
 - **人工审查与实测验证**：
   - `vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 通过（`build/vexel-os.iso` `30,414,848` 字节，SHA-256 `1a641b3bca5675d6d593df9f6c3192e2d5aae8887b8364d1f97117eaff3a2299`，`xmm=0 crc32=0 out_f4=0 mov_f4=0 smoke=0`，全部 5 个用户 ELF `xmm=0 x87=0`），`make test-smoke` 前后生产 ISO SHA-256 严格一致。
-  - `make test-smoke` 五模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none`）全部以退出码 `33` 通过 65/65 标记，post-QEMU `e2fsck -fn` 与 `btrfs check --readonly` 均退出码 `0`。
+  - `make test-smoke` 3 组全串口模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only）通过 65/65 串口标记并退出码 `33`（变更 ATA `ext4` `e2fsck -fn` 退出码 `0`、只读 base-fixture `btrfs check --readonly` 退出码 `0`），另 2 组 `-serial none` 模式（BIOS、UEFI）通过退出码 `33`/无卡死校验。
   - `make bench` 在 UEFI/OVMF + KVM (`-cpu host`) 下完整跑通并生成 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)；`make screenshot` 验证实时 `F1`/`F2`/`F3`/`F4`/`Esc` 切换并人工目检 4 张 1280×800 HUD 截图（首轮目检发现 F1 `Ord 10` 右端 `)` 轻微裁剪与 F3 甘特窗偏短，修正后复抓复检确认 4 图零重叠零裁剪）。
-- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 交付提交记录。
+- **对应 Commit**：`29105f7`（`feat(m4)`）、`2bca46d`（`docs(m4)`）。
+
+---
+
+### [M4-02] Astra M4 跨模型只读严审与全面收口加固（1 P0 + 9 P1 + 4 P2）
+
+- **阶段 / 里程碑**：`M4`（HUD 安全性/布局/统一时间轴、微基准统计严谨性与 Fail-Closed 自动化门禁收口）
+- **日期**：`2026-12-09`
+- **工具与模型**：
+  - 独立交叉审查：`Astra`（M4 只读代码/安全/统计方法/HUD 并发与布局/产物脚本审查）
+  - 加固实现、回归测试、全量基准重跑与截图视觉复核：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **P0-1（独占安全临时文件防生产误删，`kernel/src/bench.rs`、`kernel/src/selftest.rs`）**：移除固定 `/mnt/ext4/m4_bench.tmp` 预先 `unlink`；改为唯一文件名 `O_CREAT | O_EXCL` 排他创建与 inode 校验后清理，并在冒烟中增加前置哨兵保护断言（`sentinel-safe=ok`）。
+  2. **P1-1 ~ P1-5（基准正确性与 Fail-Closed 门禁，`kernel/src/bench.rs`、`kernel/src/fs/page_cache.rs`、`kernel/src/arch/cpu.rs`、`user/src/lib.rs`、`user/src/bin/bench_syscall.rs`、`kernel/src/sched/trace.rs`、`scripts/run-bench.sh`）**：统一错误收敛清理与精确 `Err(NotFound)` 核验、受控 Page Cache 增量净核算零泄露与 Fail-Closed `[BENCH][END]` / `run-bench.sh` 门禁；严格独立校验 `ext4=RW(ata-pio)` 与 `btrfs=RO(ata-pio)` 并准确标注 base-fixture `btrfs check --readonly`；将缓存读精确命名为 `Cached VFS/ext4 Read (incl. verify)` 并采用 128 位直接 TSC 吞吐计算与 PIT 标定门控；Page Cache `LRU` vs `Clock` 改为独立空白实例严格隔离对比（`60.0%` vs `45.0%`）；4K vs 2M 改为 16 轮交替配对指针追逐（中位数 + min/max/IQR），全栈补齐无 `nomem` 的 `lfence; rdtsc; lfence` 串行化屏障并同步对齐 `sched/trace.rs`。
+  3. **P1-6 ~ P1-8 & P2-1 ~ P2-2（HUD 安全、防抖、统一时间轴与锁纪律，`kernel/src/console.rs`、`kernel/src/hud.rs`、`kernel/src/shell.rs`、`kernel/src/sched/demo.rs`、`kernel/src/drivers/ps2.rs`）**：无 GOP / 无控制台 backbuffer / `< 640x400` 显式拒绝进入隐形 HUD 并完整恢复 Shell 提示符与输入行；调度演示移除 `.expect` Panic 改为 `Result` 并清理半成品任务/恢复策略；PS/2 增加按下态重复检测与 HUD 防抖冷却确保 `Esc` 即时响应；Scheduler HUD 预采集 `GanttPrep` 实现锁内零堆分配并将 CPU 切片与 PIP/Boost 竖线统一映射至单调 TSC 坐标轴；`console::render_hud` 改为持锁提交 MMIO 前后采样 `IF` 位；全量 `saturating_sub` 与 `640x480` 窄屏紧凑排布。
+  4. **P1-9 & P2-3 ~ P2-4（`scripts/verify-iso.sh`、`kernel/src/fs/ext4.rs`、`scripts/smoke-test.sh`、`docs/`）**：重写 `verify-iso.sh` 为 `awk -F'\t'` 指令助记词解析器并内置正/反例自测夹具（覆盖 XMM/AVX/带后缀 x87/`crc32`/`0xf4` 及 prod/smoke/user ELF）；明确文档化 `ext4` 确定性合成 `i_dtime=1765200000`、实际 `CPUID.PCID`/`CR4.PCIDE` 状态、有界 20-tick PIP 试验以及冒烟 3 组全串口 vs 2 组 `-serial none` 校验口径。
+- **第三方来源与依赖核验**：
+  - 本次加固零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
+- **人工审查与实测验证**：
+  - `vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 全部通过（含 `awk` 扫描器自测 `clean=0, xmm=2/2, x87=5/5, crc32=1/1, f4=2/2`，prod ISO `30,427,136` 字节，SHA-256 `3d42bbd4cea09bfd72bfb8c8c47fc01cefcdb009fc60743ea73e3e23e3b08e04`，prod/smoke/5 用户 ELF 零 XMM/x87/crc32），`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+  - `make test-smoke` 全通过：3 组全串口模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only）65/65 标记 + 退出码 `33` + 变更 ATA `ext4` `e2fsck -fn=0` + 只读 base-fixture `btrfs check --readonly=0`，2 组 `-serial none` 模式（BIOS、UEFI）退出码 `33`/无卡死。
+  - `make bench` 重跑通过并生成最新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)；`make screenshot` 重抓并人工目检 4 张 1280×800 HUD 截图，额外实测 `-vga none` 拒绝进入隐形 HUD 与 `640x480` 窄屏 4 Tab / `[Esc/q] Exit` 完整可见。
+- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 收口加固提交记录。

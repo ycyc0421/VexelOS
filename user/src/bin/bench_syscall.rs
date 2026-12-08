@@ -1,12 +1,12 @@
 //! `/bin/bench_syscall.elf`: M4 Ring 3 `SYSCALL` (`SYS_GETPID`) 往返延迟与 CoW `fork()` 写缺页微基准。
 //!
-//! 全程零外部依赖、零 XMM/x87 指令，直接于 Ring 3 使用 `lfence; rdtsc` 采集精确周期数。
+//! 全程零外部依赖、零 XMM/x87 指令，直接于 Ring 3 使用 `lfence; rdtsc; lfence` 采集精确周期数。
 
 #![no_std]
 #![no_main]
 
 use vexel_user::{
-    PROT_READ, PROT_WRITE, print, print_i64, print_u64, rdtsc_ordered, sys_exit, sys_fork,
+    PROT_READ, PROT_WRITE, print, print_i64, print_u64, rdtsc_end, rdtsc_start, sys_exit, sys_fork,
     sys_getpid, sys_mmap_anon, sys_waitpid,
 };
 
@@ -23,11 +23,11 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..WARMUP_ITERS {
         pid_acc = pid_acc.wrapping_add(sys_getpid());
     }
-    let t0 = rdtsc_ordered();
+    let t0 = rdtsc_start();
     for _ in 0..SYSCALL_ITERS {
         pid_acc = pid_acc.wrapping_add(sys_getpid());
     }
-    let t1 = rdtsc_ordered();
+    let t1 = rdtsc_end();
     core::hint::black_box(pid_acc);
 
     let sc_total = t1.saturating_sub(t0).max(1);
@@ -59,9 +59,9 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    let f0 = rdtsc_ordered();
+    let f0 = rdtsc_start();
     let child = sys_fork();
-    let f1 = rdtsc_ordered();
+    let f1 = rdtsc_end();
     if child < 0 {
         print("[BENCH][RING3_ELF] FAIL fork rc=");
         print_i64(child);
@@ -71,14 +71,14 @@ pub extern "C" fn _start() -> ! {
 
     if child == 0 {
         // 子进程逐页写入 4 页，触发 4 次真实 Ring 3 Copy-on-Write #PF
-        let c0 = rdtsc_ordered();
+        let c0 = rdtsc_start();
         for p in 0..COW_PAGES {
             let ptr = (base as usize + p * PAGE_SIZE) as *mut u64;
             unsafe {
                 ptr.write_volatile(0x434F_575F_4F4B_0000u64 | (p as u64));
             }
         }
-        let c1 = rdtsc_ordered();
+        let c1 = rdtsc_end();
         let cow_total = c1.saturating_sub(c0).max(1);
         let cow_avg = cow_total / (COW_PAGES as u64);
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Automated reproducible M4 quantitative microbenchmark runner (`make bench`).
 # Boots the exact production VexelOS ISO under UEFI/OVMF with disposable ATA PIO ext4+Btrfs
-# fixtures, drives `bench-all` via PS/2 sendkey, verifies post-QEMU `e2fsck -fn == 0`,
-# and writes verified measured tables + environment metadata into `docs/BENCHMARKS.md`.
+# fixtures, drives `bench-all` via PS/2 sendkey, enforces fail-closed backend/integrity/leak
+# gates, verifies post-QEMU `e2fsck -fn == 0`, and writes verified measured tables + metadata
+# atomically into `docs/BENCHMARKS.md`.
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
@@ -116,6 +117,7 @@ echo "==> [bench] Dispatching 'bench-all' inside VexelOS shell..."
 
 python3 - "${MON_SOCK}" "${SERIAL_LOG}" "${TIMEOUT_SECS}" <<'PY'
 import os
+import re
 import socket
 import sys
 import time
@@ -148,29 +150,32 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     send_text(s, "bench-all\n")
 
     deadline = time.time() + timeout_s
-    done = False
+    end_status = None
     while time.time() < deadline:
         if os.path.exists(serial_log):
             with open(serial_log, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
-            if "[BENCH][END] status=ok" in content:
-                done = True
+            m = re.search(r"^\[BENCH\]\[END\]\s+status=([a-z]+)", content, flags=re.MULTILINE)
+            if m:
+                end_status = m.group(1)
                 break
         time.sleep(0.4)
 
     s.sendall(b"quit\n")
     time.sleep(0.3)
 
-if not done:
-    raise SystemExit("ERROR: Timed out waiting for '[BENCH][END] status=ok'")
+if end_status is None:
+    raise SystemExit("ERROR: Timed out waiting for '[BENCH][END] status=...'")
+if end_status != "ok":
+    raise SystemExit(f"ERROR: Benchmark suite reported fail-closed end status={end_status}")
 PY
 
 wait "${QEMU_PID}" 2>/dev/null || true
 QEMU_PID=""
 
-echo "==> [bench] Verifying post-benchmark disposable ATA ext4 with 'e2fsck -fn'..."
+echo "==> [bench] Verifying post-benchmark mutated ATA ext4 with 'e2fsck -fn'..."
 e2fsck -fn "${EXT4_WORK}"
-echo "==> [bench] Verifying Btrfs fixture with 'btrfs check --readonly'..."
+echo "==> [bench] Verifying base-fixture read-only Btrfs image consistency with 'btrfs check --readonly'..."
 btrfs check --readonly "${BTRFS_WORK}" >/dev/null
 
 echo "==> [bench] Raw benchmark markers from serial log:"
@@ -180,6 +185,7 @@ mkdir -p "$(dirname "${OUT_MD}")"
 
 python3 - "${SERIAL_LOG}" "${OUT_MD}" "${QEMU_VER}" "${OVMF_CODE}" "${ACCEL_MODE}" "${ISO_PATH}" "${ISO_SHA256}" <<'PY'
 import datetime
+import os
 import re
 import sys
 
@@ -204,14 +210,23 @@ ring3 = {}
 ring3_syscall = {}
 ring3_cow = {}
 ring3_fork = {}
-storage_src = "ata-pio"
+end_kv = {}
+
+# P1-2: Strict independent storage backend verification (no fallback defaults!)
+ext4_mode = None
+ext4_backend = None
+btrfs_mode = None
+btrfs_backend = None
 
 in_measured_ring3 = False
 for line in raw_lines:
-    if "Storage  :" in line and "ext4=RW(" in line:
-        m = re.search(r"ext4=RW\(([^)]+)\)", line)
-        if m:
-            storage_src = m.group(1)
+    if "Storage" in line and "ext4=" in line and "btrfs=" in line:
+        m_ext4 = re.search(r"ext4=([A-Z]+)\(([^)]+)\)", line)
+        m_btrfs = re.search(r"btrfs=([A-Z]+)\(([^)]+)\)", line)
+        if m_ext4:
+            ext4_mode, ext4_backend = m_ext4.group(1), m_ext4.group(2)
+        if m_btrfs:
+            btrfs_mode, btrfs_backend = m_btrfs.group(1), m_btrfs.group(2)
     if line.startswith("[BENCH][BEGIN]"):
         begin = parse_kv(line)
     elif line.startswith("[BENCH][MEM]"):
@@ -238,6 +253,18 @@ for line in raw_lines:
             ring3_fork = kv
     elif line.startswith("[BENCH][RING3]"):
         ring3 = parse_kv(line)
+    elif line.startswith("[BENCH][END]"):
+        end_kv = parse_kv(line)
+
+# Strict fail-closed storage backend verification (P1-2)
+if ext4_mode != "RW" or ext4_backend != "ata-pio":
+    raise SystemExit(
+        f"ERROR: Expected ext4=RW(ata-pio) in boot log, got ext4={ext4_mode}({ext4_backend}); refusing to write {out_md}"
+    )
+if btrfs_mode != "RO" or btrfs_backend != "ata-pio":
+    raise SystemExit(
+        f"ERROR: Expected btrfs=RO(ata-pio) in boot log, got btrfs={btrfs_mode}({btrfs_backend}); refusing to write {out_md}"
+    )
 
 required = [
     ("BEGIN", begin),
@@ -252,10 +279,56 @@ required = [
     ("RING3_ELF.cow_fault", ring3_cow),
     ("RING3_ELF.fork_clone", ring3_fork),
     ("RING3", ring3),
+    ("END", end_kv),
 ]
 missing = [name for name, val in required if not val]
 if missing:
     raise SystemExit(f"ERROR: Missing required benchmark sections in serial output: {missing}")
+
+# Strict fail-closed invariant & zero-leak gates (P1-1)
+failures = []
+if end_kv.get("status") != "ok":
+    failures.append(f"END status={end_kv.get('status')} (expected ok)")
+if int(mem.get("buddy_leaked", "1")) != 0:
+    failures.append(f"MEM buddy_leaked={mem.get('buddy_leaked')} (expected 0)")
+if int(mem.get("cyc4k_med", "0")) <= 0 or int(mem.get("cyc2m_med", "0")) <= 0:
+    failures.append("MEM 4K/2M median cycles must be > 0")
+for pol in ("RR", "MLFQ", "EEVDF"):
+    if int(sched_pols[pol].get("steady_sw", "0")) <= 0:
+        failures.append(f"SCHED_POL.{pol} steady_sw <= 0")
+if int(pip.get("off_ticks", "0")) <= int(pip.get("on_ticks", "0")):
+    failures.append(f"PIP off_ticks={pip.get('off_ticks')} must exceed on_ticks={pip.get('on_ticks')}")
+if int(pip.get("on_inherits", "0")) < 1 or int(pip.get("on_restores", "0")) < 1:
+    failures.append("PIP ON must record >= 1 inherit and >= 1 restore")
+
+cap_p = int(cache.get("cap", "0"))
+if int(cache.get("lru_evict", "-1")) != max(0, int(cache.get("lru_misses", "0")) - cap_p):
+    failures.append("CACHE LRU eviction count violates isolated empty-baseline invariant (evict == misses - cap)")
+if int(cache.get("clock_evict", "-1")) != max(0, int(cache.get("clock_misses", "0")) - cap_p):
+    failures.append("CACHE Clock eviction count violates isolated empty-baseline invariant (evict == misses - cap)")
+
+if ext4.get("verified") != "true":
+    failures.append(f"EXT4 verified={ext4.get('verified')} (expected true)")
+if ext4.get("cleaned") != "true":
+    failures.append(f"EXT4 cleaned={ext4.get('cleaned')} (expected true)")
+
+if int(ring3.get("exit", "-1")) != 0:
+    failures.append(f"RING3 exit={ring3.get('exit')} (expected 0)")
+if int(ring3.get("syscalls_delta", "0")) < 1000:
+    failures.append(f"RING3 syscalls_delta={ring3.get('syscalls_delta')} (< 1000)")
+if int(ring3.get("cow_pf_delta", "0")) < 4:
+    failures.append(f"RING3 cow_pf_delta={ring3.get('cow_pf_delta')} (< 4)")
+if int(ring3.get("buddy_leaked", "1")) != 0:
+    failures.append(f"RING3 buddy_leaked={ring3.get('buddy_leaked')} (expected 0)")
+if int(ring3.get("slub_leaked", "1")) != 0:
+    failures.append(f"RING3 slub_leaked={ring3.get('slub_leaked')} (expected 0)")
+if int(ring3.get("slub_large_leaked", "1")) != 0:
+    failures.append(f"RING3 slub_large_leaked={ring3.get('slub_large_leaked')} (expected 0)")
+if ring3_fork.get("isolated") != "ok":
+    failures.append(f"RING3 fork isolated={ring3_fork.get('isolated')} (expected ok)")
+
+if failures:
+    raise SystemExit("ERROR: Benchmark fail-closed gate rejected run:\n  - " + "\n  - ".join(failures))
 
 def fmt_x100(val_str):
     v = int(val_str)
@@ -269,13 +342,39 @@ def fmt_pm(val_str):
     v = int(val_str)
     return f"{v // 10}.{v % 10}%"
 
-now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+pit_cal = begin.get("pit_cal") == "true" and ext4.get("pit_cal") == "true"
+pcid_cap = begin.get("pcid_cap", "unknown")
+pcide_active = begin.get("pcide_active", "unknown")
+if pcide_active == "true":
+    pcid_suite4_note = "isolated per-process PML4 with hardware 12-bit `CR4.PCIDE=true` active"
+else:
+    pcid_suite4_note = f"isolated per-process PML4 (`CPUID.PCID={pcid_cap}`, runtime `CR4.PCIDE={pcide_active}` — full `CR3` TLB flush fallback on this host CPU/vCPU)"
 
+if pit_cal:
+    tsc_telemetry = (
+        f"`vendor={begin.get('cpu_vendor', 'unknown')}`, `pit_cal=true`, "
+        f"`est_mhz={begin.get('est_mhz', '?')} MHz`, `tsc_per_tick={begin.get('tsc_per_tick', '?')}`, "
+        f"`tsc_hz={begin.get('tsc_hz', '?')} Hz`"
+    )
+    wr_us_str = ext4["wr_us"]
+    wr_kibs_str = f"**{ext4['wr_kibs']} KiB/s**"
+    rd_us_str = ext4["rd_us"]
+    rd_kibs_str = f"**{ext4['rd_kibs']} KiB/s**"
+    unlink_us_str = ext4["unlink_us"]
+else:
+    tsc_telemetry = f"`vendor={begin.get('cpu_vendor', 'unknown')}`, `pit_cal=false` (uncalibrated; wall-clock `us` & `KiB/s` omitted)"
+    wr_us_str = "— (uncalibrated)"
+    wr_kibs_str = "— (cycles only)"
+    rd_us_str = "— (uncalibrated)"
+    rd_kibs_str = "— (cycles only)"
+    unlink_us_str = "— (uncalibrated)"
+
+now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 bench_lines = [l for l in raw_lines if l.startswith("[BENCH]")]
 
 md = f"""# VexelOS M4 Quantitative Microbenchmark Report
 
-> Automatically generated by `make bench` (`scripts/run-bench.sh`) executing `bench-all` inside the **production** VexelOS ISO (`build/vexel-os.iso`) under UEFI/OVMF. Zero synthetic or mocked numbers — every cycle count is measured directly via serialized hardware `lfence; rdtsc`.
+> Automatically generated by `make bench` (`scripts/run-bench.sh`) executing `bench-all` inside the **production** VexelOS ISO (`build/vexel-os.iso`) under UEFI/OVMF. Zero synthetic or mocked numbers — every kernel, trace-ring, and Ring 3 cycle count is measured directly via fully serialized hardware `lfence; rdtsc; lfence` (without `nomem` memory reordering).
 
 ## 1. Benchmark Environment & Reproducibility
 
@@ -286,34 +385,34 @@ md = f"""# VexelOS M4 Quantitative Microbenchmark Report
 | **Machine / RAM / Video** | `q35` / `256 MiB` / `-vga std` (GOP 1280×800) |
 | **Firmware** | `UEFI (OVMF: {ovmf_code})` |
 | **Acceleration** | `{accel_mode}` |
-| **Storage Backend** | `ext4={storage_src}` (post-bench `e2fsck -fn` exit `0`), `btrfs={storage_src}` (`btrfs check --readonly` exit `0`) |
-| **Guest CPU Telemetry** | `vendor={begin.get('cpu_vendor', 'unknown')}`, `est_mhz={begin.get('est_mhz', '?')} MHz`, `tsc_per_tick={begin.get('tsc_per_tick', '?')}` |
-| **Active Hardware Protections** | `NXE={begin.get('nx', '?')}`, `PCIDE={begin.get('pcid', '?')}`, `SMEP={begin.get('smep', '?')}` |
+| **Storage Backend** | `ext4={ext4_mode}({ext4_backend})` (post-bench mutated image `e2fsck -fn` exit `0`), `btrfs={btrfs_mode}({btrfs_backend})` (base-fixture read-only image consistency check `btrfs check --readonly` exit `0`) |
+| **Guest CPU Telemetry** | {tsc_telemetry} |
+| **Active Hardware Protections** | `NXE={begin.get('nx', '?')}`, `CPUID.PCID={pcid_cap}` / `CR4.PCIDE={pcide_active}`, `SMEP={begin.get('smep', '?')}` |
 | **Production ISO** | `{iso_path}` (`sha256={iso_sha}`) |
 | **Exact Reproducible Command** | `make bench` (or inside VexelOS shell: `bench-all`) |
 
 ---
 
-## 2. Suite 1 — Memory Subsystem (4 KiB vs 2 MiB Huge Pages, Buddy & SLUB)
+## 2. Suite 1 — Memory Subsystem (Alternating Pointer-Chase 4 KiB vs 2 MiB, Buddy & SLUB)
 
-Measures TLB-miss impact across identical 2 MiB physical backing mapped via 512 × 4 KiB pages vs 1 × 2 MiB huge page (`{mem['touches']}` volatile touches after CR3 TLB flush), plus raw Buddy (`Order 0` / `Order 9`) and SLUB (`kmalloc-64` / `kmalloc-512`) alloc+free latencies.
+Measures TLB-miss impact across identical 2 MiB physical backing mapped via 512 × 4 KiB pages vs 1 × 2 MiB huge page using **{mem['rounds']} alternating paired rounds** (`4K -> 2M` / `2M -> 4K`) of a full-cycle 512-page pointer-chasing walk (`next = (cur * 21 + 37) mod 512`, defeating hardware prefetchers and out-of-order MLP) after `CR3` TLB flush in brief IRQ-masked single-pass windows, plus raw Buddy (`Order 0` / `Order 9`) and SLUB (`kmalloc-64` / `kmalloc-512`) alloc+free latencies.
 
-| Workload | Iterations / Touches | Total Cycles (`RDTSC`) | Latency (`cyc/op`) | Notes / Speedup |
-| :--- | ---: | ---: | ---: | :--- |
-| **4 KiB Paging Traversal** | {mem['touches']} touches | {mem['cyc4k_total']} | {mem['cyc4k_op']} | Baseline 4-level PT (`CR3` flushed) |
-| **2 MiB Huge-Page Traversal** | {mem['touches']} touches | {mem['cyc2m_total']} | {mem['cyc2m_op']} | **{fmt_x100(mem['speedup_x100'])}** vs 4 KiB paging |
-| **Buddy Order 0 (4 KiB)** | 512 alloc+free | — | {mem['buddy_o0_cyc']} | Single frame pop/coalesce |
-| **Buddy Order 9 (2 MiB)** | 64 alloc+free | — | {mem['buddy_o9_cyc']} | 2 MiB aligned block pop/coalesce |
-| **SLUB `kmalloc-64`** | 1024 alloc+free | — | {mem['slub64_cyc']} | Fast-path slab freelist |
-| **SLUB `kmalloc-512`** | 1024 alloc+free | — | {mem['slub512_cyc']} | Medium slab freelist |
+| Workload | Sample Size | Median (`TSC ticks`) | Spread (`min .. max`, `IQR`) | Latency (`cyc/op`) | Notes / Speedup |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **4 KiB Paging Pointer-Chase** | {mem['rounds']} × {mem['pages']} pages | {mem['cyc4k_med']} | {mem['cyc4k_min']} .. {mem['cyc4k_max']} (IQR {mem['cyc4k_iqr']}) | {mem['cyc4k_op']} | Baseline 4-level PT (`CR3` flushed) |
+| **2 MiB Huge-Page Pointer-Chase** | {mem['rounds']} × {mem['pages']} pages | {mem['cyc2m_med']} | {mem['cyc2m_min']} .. {mem['cyc2m_max']} (IQR {mem['cyc2m_iqr']}) | {mem['cyc2m_op']} | **{fmt_x100(mem['speedup_x100'])}** vs 4 KiB paging |
+| **Buddy Order 0 (4 KiB)** | 512 alloc+free | — | — | {mem['buddy_o0_cyc']} | Single frame pop/coalesce |
+| **Buddy Order 9 (2 MiB)** | 64 alloc+free | — | — | {mem['buddy_o9_cyc']} | 2 MiB aligned block pop/coalesce |
+| **SLUB `kmalloc-64`** | 1024 alloc+free | — | — | {mem['slub64_cyc']} | Fast-path slab freelist |
+| **SLUB `kmalloc-512`** | 1024 alloc+free | — | — | {mem['slub512_cyc']} | Medium slab freelist |
 
 - **Memory Leak Check**: `buddy_leaked_frames = {mem['buddy_leaked']}` (`PASS`, exact coalesce back to baseline).
 
 ---
 
-## 3. Suite 2 — Scheduler (`RR` / `MLFQ` / `EEVDF`) & Mars Pathfinder PIP
+## 3. Suite 2 — Scheduler (`RR` / `MLFQ` / `EEVDF`) & Bounded 20-Tick Mars Pathfinder PIP
 
-Compares steady-state voluntary ping-pong context switch latency (excluding task spawn/join/reap) and trace-ring `Wake -> Dispatch` latency under 2 CPU-bound background contenders, followed by a deterministic Mars Pathfinder Priority Inversion experiment (`mpf-low` prio 25, `mpf-mid` prio 40, `mpf-high` prio 60).
+Compares steady-state voluntary ping-pong context switch latency (excluding task spawn/join/reap) and trace-ring `Wake -> Dispatch` latency under 2 CPU-bound background contenders, followed by a deterministic **bounded 20-tick** Mars Pathfinder Priority Inversion experiment (`mpf-low` prio 25, `mpf-mid` prio 40 spinning 20 ticks, `mpf-high` prio 60).
 
 ### 3.1 Scheduler Policy Comparison
 
@@ -323,36 +422,41 @@ Compares steady-state voluntary ping-pong context switch latency (excluding task
 | **MLFQ** | {sched_pols['MLFQ']['steady_sw']} | {sched_pols['MLFQ']['cyc_per_sw']} | {sched_pols['MLFQ']['wake_samples']} | {sched_pols['MLFQ']['wake_avg_cyc']} | {sched_pols['MLFQ']['wake_ticks']} |
 | **EEVDF** | {sched_pols['EEVDF']['steady_sw']} | {sched_pols['EEVDF']['cyc_per_sw']} | {sched_pols['EEVDF']['wake_samples']} | {sched_pols['EEVDF']['wake_avg_cyc']} | {sched_pols['EEVDF']['wake_ticks']} |
 
-### 3.2 Mars Pathfinder Priority Inheritance Protocol (PIP)
+### 3.2 Mars Pathfinder Priority Inheritance Protocol (PIP — Bounded 20-Tick Trial)
 
 | Mode | `mpf-high` Wait (`ticks` / `ms`) | `mpf-high` Wait (`RDTSC` cycles) | `PipInherit` / `PipRestore` | Latency Reduction |
 | :--- | ---: | ---: | ---: | :--- |
-| **PIP OFF** | {pip['off_ticks']} ticks ({int(pip['off_ticks']) * 10} ms) | {pip['off_cycles']} | 0 / 0 | Unbounded priority inversion (`mpf-mid` starves `mpf-low`) |
+| **PIP OFF** | {pip['off_ticks']} ticks ({int(pip['off_ticks']) * 10} ms) | {pip['off_cycles']} | 0 / 0 | Priority inversion in bounded 20-tick trial (`mpf-mid` preempts `mpf-low` for 20 ticks) |
 | **PIP ON** | {pip['on_ticks']} ticks ({int(pip['on_ticks']) * 10} ms) | {pip['on_cycles']} | {pip['on_inherits']} / {pip['on_restores']} | **{fmt_x10(pip['tick_speedup_x10'])}** ticks / **{fmt_x100(pip['cyc_speedup_x100'])}** cycles faster |
 
 ---
 
-## 4. Suite 3 — Storage & Page Cache (`LRU` vs `Clock` + `ext4` Sequential 4 KiB I/O)
+## 4. Suite 3 — Storage & Page Cache (Isolated `LRU` vs `Clock` + `ext4` Sequential 4 KiB I/O)
 
-### 4.1 Page Cache Eviction Policy Comparison (`cap={cache['cap']}` pages, `{cache['ops']}` ops)
+### 4.1 Page Cache Eviction Policy Comparison (Strictly Isolated Empty Baseline, `cap={cache['cap']}` pages, `{cache['ops']}` ops)
 
-| Policy | Hits | Misses | Hit Rate | Evictions |
+Both `LRU` and `Clock (Second-Chance)` execute from identical empty isolated `PageCache` instances (`0` foreign pages, `evictions == misses - capacity`) over a hot working set (8 pages) interleaved with 8-page sequential cold scans.
+
+| Policy | Hits | Misses | Hit Rate | Evictions (`misses - cap`) |
 | :--- | ---: | ---: | ---: | ---: |
 | **LRU** | {cache['lru_hits']} | {cache['lru_misses']} | **{fmt_pm(cache['lru_pm'])}** | {cache['lru_evict']} |
 | **Clock (Second-Chance)** | {cache['clock_hits']} | {cache['clock_misses']} | **{fmt_pm(cache['clock_pm'])}** | {cache['clock_evict']} |
 
-### 4.2 `ext4` Sequential 4 KiB Throughput (`{ext4['blocks']} × 4 KiB = {int(ext4['bytes']) // 1024} KiB`)
+### 4.2 `ext4` Sequential 4 KiB I/O (`{ext4['blocks']} × 4 KiB = {int(ext4['bytes']) // 1024} KiB`, Exclusive Unique Scratch File)
+
+Throughput is calculated directly from `(total_bytes, cycles, tsc_hz)` via 128-bit integer arithmetic (no intermediate microsecond truncation). Scratch files use exclusive creation (`O_CREAT | O_EXCL` semantics) and inode-verified cleanup with `Err(NotFound)` confirmation.
 
 | Operation | Payload | Cycles (`RDTSC`) | Est. Time (`us`) | Throughput (`KiB/s`) | Integrity & Cleanup |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **ext4 Seq Write + `sync_all`** | {int(ext4['bytes']) // 1024} KiB | {ext4['wr_cycles']} | {ext4['wr_us']} | **{ext4['wr_kibs']} KiB/s** | WAL + extent tree committed |
-| **ext4 Seq Read (4 KiB chunks)** | {int(ext4['bytes']) // 1024} KiB | {ext4['rd_cycles']} | {ext4['rd_us']} | **{ext4['rd_kibs']} KiB/s** | `verified={ext4['verified']}`, `cleaned={ext4['cleaned']}` (`e2fsck -fn` = `0`) |
+| **ext4 Seq Write + `sync_all`** | {int(ext4['bytes']) // 1024} KiB | {ext4['wr_cycles']} | {wr_us_str} | {wr_kibs_str} | WAL + extent tree committed to `{ext4_backend}` |
+| **Cached VFS/ext4 Read (incl. verify)** | {int(ext4['bytes']) // 1024} KiB | {ext4['rd_cycles']} | {rd_us_str} | {rd_kibs_str} | `verified={ext4['verified']}` (Page Cache hit + per-block tag verify) |
+| **ext4 Unlink + `sync_all`** | 1 owned scratch inode | {ext4['unlink_cycles']} | {unlink_us_str} | — | `cleaned={ext4['cleaned']}` (`Err(NotFound)`, post-bench `e2fsck -fn` = `0`) |
 
 ---
 
 ## 5. Suite 4 — Ring 3 Isolation (`SYSCALL`), CoW `fork()` & Zero-Leak Verification
 
-Executed inside an unprivileged Ring 3 `no_std` ELF64 binary (`/bin/bench_syscall.elf`, statically verified `xmm=0 x87=0 W^X=ok`) running in an isolated per-process PML4 + PCID address space.
+Executed inside an unprivileged Ring 3 `no_std` ELF64 binary (`/bin/bench_syscall.elf`, statically verified `xmm=0 x87=0 crc32=0 W^X=ok`) running in an {pcid_suite4_note}.
 
 | Metric | Sample Size | Total Cycles (`RDTSC`) | Average (`cyc/op`) | Verification |
 | :--- | ---: | ---: | ---: | :--- |
@@ -361,7 +465,7 @@ Executed inside an unprivileged Ring 3 `no_std` ELF64 binary (`/bin/bench_syscal
 | **Ring 3 CoW Write `#PF` Fault** | {ring3_cow['pages']} pages | {ring3_cow['total_cycles']} | **{ring3_cow['avg_cycles']} cyc/page** | Kernel `cow_pf_delta=+{ring3['cow_pf_delta']}` |
 | **End-to-End ELF Wall & Accounting** | `syscalls=+{ring3['syscalls_delta']}` | {ring3['wall_cycles']} | — | `exit={ring3['exit']}` |
 
-- **Zero-Leak Verification**: `buddy_leaked_frames = {ring3['buddy_leaked']}`, `slub_leaked_objs = {ring3['slub_leaked']}`, `slub_leaked_large_pages = {ring3['slub_large_leaked']}` (`PASS`).
+- **Zero-Leak Verification**: `buddy_leaked_frames = {ring3['buddy_leaked']}` (`page_cache_delta = {ring3.get('pc_delta', '0')}`), `slub_leaked_objs = {ring3['slub_leaked']}`, `slub_leaked_large_pages = {ring3['slub_large_leaked']}` (`PASS`).
 
 ---
 
@@ -372,8 +476,10 @@ Executed inside an unprivileged Ring 3 `no_std` ELF64 binary (`/bin/bench_syscal
 ```
 """
 
-with open(out_md, "w", encoding="utf-8") as f:
+tmp_out = f"{out_md}.tmp.{os.getpid()}"
+with open(tmp_out, "w", encoding="utf-8") as f:
     f.write(md)
+os.replace(tmp_out, out_md)
 
-print(f"==> [bench] Successfully generated {out_md} ({len(bench_lines)} structured markers verified)")
+print(f"==> [bench] Successfully generated {out_md} ({len(bench_lines)} structured markers verified, all fail-closed gates passed)")
 PY
