@@ -17,18 +17,23 @@ SECTIONS
     /* Higher-Half 内核基址：顶部 2 GiB 起始处（满足 -C code-model=kernel） */
     . = 0xffffffff80000000;
 
+    __text_start = .;
     .text : {
         *(.text .text.*)
     } :text
+    __text_end = .;
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
+    __rodata_start = .;
     .rodata : {
         *(.rodata .rodata.*)
     } :rodata
+    __rodata_end = .;
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
+    __data_start = .;
     /* 显式保留 .limine_requests 及起止标记段，防止链接器 GC 丢弃 */
     .limine_requests : {
         KEEP(*(.limine_requests_start_marker))
@@ -46,6 +51,9 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     } :data
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __kernel_end = .;
 
     /DISCARD/ : {
         *(.eh_frame*)

@@ -39,12 +39,14 @@ enum PixelWriteMode {
 
 /// 帧缓冲绘屏上下文封装。
 pub struct FramebufferCanvas<'a> {
+    #[allow(dead_code)]
     fb: Framebuffer<'a>,
     base_ptr: *mut u8,
     width: usize,
     height: usize,
     pitch: usize,
     bytes_per_pixel: usize,
+    total_bytes: usize,
     write_mode: PixelWriteMode,
     red_shift: u8,
     red_size: u8,
@@ -53,6 +55,9 @@ pub struct FramebufferCanvas<'a> {
     blue_shift: u8,
     blue_size: u8,
 }
+
+// SAFETY: `FramebufferCanvas` 仅经由 `IrqSpinLock` 独占访问，底层 GOP MMIO 映射生命周期覆盖整个内核运行期。
+unsafe impl Send for FramebufferCanvas<'_> {}
 
 impl<'a> FramebufferCanvas<'a> {
     /// 由 Limine [`Framebuffer`] 校验并构造绘屏上下文。
@@ -127,6 +132,7 @@ impl<'a> FramebufferCanvas<'a> {
             height,
             pitch,
             bytes_per_pixel,
+            total_bytes,
             write_mode,
             red_shift,
             red_size,
@@ -155,14 +161,34 @@ impl<'a> FramebufferCanvas<'a> {
         self.pitch
     }
 
+    /// 返回每像素字节数（2 / 3 / 4）。
+    #[inline]
+    pub fn bytes_per_pixel(&self) -> usize {
+        self.bytes_per_pixel
+    }
+
+    /// 返回帧缓冲总字节大小（`pitch * height`）。
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// 返回 GOP 帧缓冲 MMIO 起始虚拟地址。
+    #[inline]
+    pub fn base_addr(&self) -> u64 {
+        self.base_ptr as u64
+    }
+
     /// 返回每像素位数（bpp）。
     #[inline]
+    #[allow(dead_code)]
     pub fn bpp(&self) -> u16 {
         self.fb.bpp()
     }
 
     /// 返回 `(red_shift, green_shift, blue_shift)` 通道位偏移。
     #[inline]
+    #[allow(dead_code)]
     pub fn channel_shifts(&self) -> (u8, u8, u8) {
         (self.red_shift, self.green_shift, self.blue_shift)
     }
@@ -174,6 +200,60 @@ impl<'a> FramebufferCanvas<'a> {
         let g = scale_channel(color.g, self.green_size) << (self.green_shift as u32);
         let b = scale_channel(color.b, self.blue_size) << (self.blue_shift as u32);
         r | g | b
+    }
+
+    /// 将打包后的像素值写入 RAM 后备缓冲区的 `(x, y)` 处（供双缓冲控制台零闪烁绘屏使用）。
+    #[inline]
+    pub fn write_pixel_to_backbuf(&self, backbuf: &mut [u8], x: usize, y: usize, packed: u32) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let offset = y * self.pitch + x * self.bytes_per_pixel;
+        let bytes = packed.to_le_bytes();
+        let end = offset + self.bytes_per_pixel;
+        if end <= backbuf.len() {
+            backbuf[offset..end].copy_from_slice(&bytes[..self.bytes_per_pixel]);
+        }
+    }
+
+    /// 将后备缓冲区中 `[y_start, y_end)` 扫描行安全、对齐地批量提交至 GOP MMIO。
+    pub fn blit_scanlines(&mut self, backbuf: &[u8], y_start: usize, y_end: usize) {
+        let y0 = y_start.min(self.height);
+        let y1 = y_end.min(self.height);
+        if y0 >= y1 || backbuf.len() < self.total_bytes {
+            return;
+        }
+        let row_bytes = self.width * self.bytes_per_pixel;
+        let back_ptr = backbuf.as_ptr();
+
+        for y in y0..y1 {
+            let row_off = y * self.pitch;
+            unsafe {
+                let dst = self.base_ptr.add(row_off);
+                let src = back_ptr.add(row_off);
+                match self.write_mode {
+                    PixelWriteMode::AlignedU32 if (src as usize).is_multiple_of(4) => {
+                        let d32 = dst.cast::<u32>();
+                        let s32 = src.cast::<u32>();
+                        for x in 0..self.width {
+                            d32.add(x).write_volatile(s32.add(x).read());
+                        }
+                    }
+                    PixelWriteMode::AlignedU16 if (src as usize).is_multiple_of(2) => {
+                        let d16 = dst.cast::<u16>();
+                        let s16 = src.cast::<u16>();
+                        for x in 0..self.width {
+                            d16.add(x).write_volatile(s16.add(x).read());
+                        }
+                    }
+                    _ => {
+                        for b in 0..row_bytes {
+                            dst.add(b).write_volatile(src.add(b).read());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 写入单个像素（自动执行边界裁剪，并保证绝对不发生未对齐 volatile 写）。
@@ -205,11 +285,13 @@ impl<'a> FramebufferCanvas<'a> {
     }
 
     /// 使用指定颜色清空整个屏幕。
+    #[allow(dead_code)]
     pub fn clear(&mut self, color: Color) {
         self.fill_rect(0, 0, self.width, self.height, color);
     }
 
     /// 绘制实心矩形（自动裁剪超出屏幕的部分）。
+    #[allow(dead_code)]
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
         let x_end = x.saturating_add(w).min(self.width);
         let y_end = y.saturating_add(h).min(self.height);
@@ -225,6 +307,7 @@ impl<'a> FramebufferCanvas<'a> {
     }
 
     /// 绘制 1 像素宽的矩形边框。
+    #[allow(dead_code)]
     pub fn draw_rect_outline(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
         if w == 0 || h == 0 {
             return;
@@ -236,11 +319,13 @@ impl<'a> FramebufferCanvas<'a> {
     }
 
     /// 绘制单行水平分割线。
+    #[allow(dead_code)]
     pub fn draw_hline(&mut self, x: usize, y: usize, w: usize, color: Color) {
         self.fill_rect(x, y, w, 1, color);
     }
 
     /// 在 `(x, y)` 处以整数倍缩放比例绘制单个 ASCII 字符。
+    #[allow(dead_code)]
     pub fn draw_char_scaled(
         &mut self,
         x: usize,
@@ -277,6 +362,7 @@ impl<'a> FramebufferCanvas<'a> {
     }
 
     /// 在 `(x, y)` 处绘制单行字符串（支持整数倍缩放）。
+    #[allow(dead_code)]
     pub fn draw_str_scaled(
         &mut self,
         x: usize,
@@ -303,11 +389,13 @@ impl<'a> FramebufferCanvas<'a> {
 
     /// 在 `(x, y)` 处以 1x 比例绘制标准 8x16 字符串。
     #[inline]
+    #[allow(dead_code)]
     pub fn draw_str(&mut self, x: usize, y: usize, text: &str, fg: Color, bg: Option<Color>) {
         self.draw_str_scaled(x, y, text, fg, bg, 1);
     }
 
     /// 使用栈上固定缓冲区格式化并绘制单行文本，避免任何堆分配。
+    #[allow(dead_code)]
     pub fn draw_fmt(
         &mut self,
         x: usize,
@@ -323,6 +411,7 @@ impl<'a> FramebufferCanvas<'a> {
 
     /// 返回标准单行文本建议行高（字高 + 行距）。
     #[inline]
+    #[allow(dead_code)]
     pub const fn line_height() -> usize {
         FONT_HEIGHT + 6
     }

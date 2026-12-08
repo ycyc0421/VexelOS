@@ -1,0 +1,502 @@
+//! x86_64 中断描述符表（256 项 64-bit IDT）、统一 `TrapFrame` 裸汇编桩与异常/中断分发模块。
+//!
+//! 关键工程特性：
+//! - 全部 256 个中断/异常向量经由 `core::arch::naked_asm!` 统一压入标准 [`TrapFrame`]，
+//!   帧布局与 System V AMD64 16 字节栈对齐严格兼容，可直接服务于 M2 抢占式上下文切换；
+//! - 硬件严重异常绑定独立 TSS IST 栈：`#DF` -> `IST1`（带 Guard Page）、`#NMI` -> `IST2`、`#MC` -> `IST3`；
+//! - `#BP` (Vector 3) 干净记录并返回，支持启动自检；
+//! - `#PF` (Vector 14) 读取 `CR2`、解码 `P/W/U/R/I` 错误码并查询 [`crate::mm::vma`]：
+//!   命中未映射的按需调页匿名 VMA 且权限合法时，自动分配清零 4 KiB 物理帧、建立映射、刷新 `invlpg`
+//!   并递增按需缺页计数后无损恢复执行；否则输出完整页表 walk 与 VMA 诊断信息后安全停机。
+
+use core::arch::{asm, naked_asm};
+use core::mem::size_of;
+use core::ptr::addr_of;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::arch::{cpu, gdt, pic, pit};
+use crate::{drivers, mm, serial_println};
+
+/// 64-bit 中断门类型属性字节：`P=1, DPL=0, S=0, Type=0xE (64-bit Interrupt Gate)`。
+const IDT_ATTR_INTERRUPT_GATE: u8 = 0x8E;
+
+/// 统一中断/异常上下文保存帧（按栈顶从低地址到高地址排列，兼容 M2 任务切换）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TrapFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error_code: u64,
+    // 以下 5 项由 x86_64 硬件自动压栈
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+/// 单个 16 字节 64-bit IDT 门描述符。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+impl IdtEntry {
+    const fn missing() -> Self {
+        Self {
+            offset_low: 0,
+            selector: 0,
+            ist: 0,
+            type_attr: 0,
+            offset_mid: 0,
+            offset_high: 0,
+            zero: 0,
+        }
+    }
+
+    const fn new(handler: u64, selector: u16, ist: u8, type_attr: u8) -> Self {
+        Self {
+            offset_low: handler as u16,
+            selector,
+            ist: ist & 0x07,
+            type_attr,
+            offset_mid: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            zero: 0,
+        }
+    }
+}
+
+/// 256 项 64-bit IDT 表。
+#[repr(C, align(16))]
+struct IdtTable([IdtEntry; 256]);
+
+/// `lidt` 指令使用的 10 字节 IDTR 描述符。
+#[repr(C, packed)]
+struct IdtPointer {
+    limit: u16,
+    base: u64,
+}
+
+static mut IDT: IdtTable = IdtTable([IdtEntry::missing(); 256]);
+
+static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
+static DEMAND_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 公共汇编陷阱入口：保存全部 15 个通用寄存器，按 System V AMD64 ABI 传入 `&mut TrapFrame`
+/// 调用 [`trap_dispatch`]，返回后恢复上下文并执行 `iretq`。
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+extern "C" fn trap_common_stub() {
+    naked_asm!(
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rdi, rsp",
+        "cld",
+        "call {dispatch}",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "add rsp, 16",
+        "iretq",
+        dispatch = sym trap_dispatch,
+    );
+}
+
+/// 生成无硬件错误码的中断/异常桩（压入伪错误码 0 与向量号）。
+macro_rules! define_isr_no_err {
+    ($name:ident, $vec:expr) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            naked_asm!(
+                "push 0",
+                "push {vec}",
+                "jmp {common}",
+                vec = const $vec,
+                common = sym trap_common_stub,
+            );
+        }
+    };
+}
+
+/// 生成带硬件错误码的异常桩（硬件已压入错误码，仅压入向量号）。
+macro_rules! define_isr_err {
+    ($name:ident, $vec:expr) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            naked_asm!(
+                "push {vec}",
+                "jmp {common}",
+                vec = const $vec,
+                common = sym trap_common_stub,
+            );
+        }
+    };
+}
+
+// 0..31: x86_64 架构异常向量
+define_isr_no_err!(isr_0, 0);   // #DE Divide Error
+define_isr_no_err!(isr_1, 1);   // #DB Debug
+define_isr_no_err!(isr_2, 2);   // #NMI Non-Maskable Interrupt (IST2)
+define_isr_no_err!(isr_3, 3);   // #BP Breakpoint
+define_isr_no_err!(isr_4, 4);   // #OF Overflow
+define_isr_no_err!(isr_5, 5);   // #BR Bound Range Exceeded
+define_isr_no_err!(isr_6, 6);   // #UD Invalid Opcode
+define_isr_no_err!(isr_7, 7);   // #NM Device Not Available
+define_isr_err!(isr_8, 8);      // #DF Double Fault (IST1)
+define_isr_no_err!(isr_9, 9);   // Coprocessor Segment Overrun
+define_isr_err!(isr_10, 10);    // #TS Invalid TSS
+define_isr_err!(isr_11, 11);    // #NP Segment Not Present
+define_isr_err!(isr_12, 12);    // #SS Stack-Segment Fault
+define_isr_err!(isr_13, 13);    // #GP General Protection Fault
+define_isr_err!(isr_14, 14);    // #PF Page Fault
+define_isr_no_err!(isr_15, 15); // Reserved
+define_isr_no_err!(isr_16, 16); // #MF x87 FPU Floating-Point Error
+define_isr_err!(isr_17, 17);    // #AC Alignment Check
+define_isr_no_err!(isr_18, 18); // #MC Machine Check (IST3)
+define_isr_no_err!(isr_19, 19); // #XM SIMD Floating-Point Exception
+define_isr_no_err!(isr_20, 20); // #VE Virtualization Exception
+define_isr_err!(isr_21, 21);    // #CP Control Protection Exception
+define_isr_no_err!(isr_22, 22);
+define_isr_no_err!(isr_23, 23);
+define_isr_no_err!(isr_24, 24);
+define_isr_no_err!(isr_25, 25);
+define_isr_no_err!(isr_26, 26);
+define_isr_no_err!(isr_27, 27);
+define_isr_no_err!(isr_28, 28); // #HV Hypervisor Injection
+define_isr_err!(isr_29, 29);    // #VC VMM Communication
+define_isr_err!(isr_30, 30);    // #SX Security Exception
+define_isr_no_err!(isr_31, 31);
+
+// 32..47: 重映射后的双 8259A PIC 外部硬件中断 (IRQ0..IRQ15)
+define_isr_no_err!(isr_32, 32);
+define_isr_no_err!(isr_33, 33);
+define_isr_no_err!(isr_34, 34);
+define_isr_no_err!(isr_35, 35);
+define_isr_no_err!(isr_36, 36);
+define_isr_no_err!(isr_37, 37);
+define_isr_no_err!(isr_38, 38);
+define_isr_no_err!(isr_39, 39);
+define_isr_no_err!(isr_40, 40);
+define_isr_no_err!(isr_41, 41);
+define_isr_no_err!(isr_42, 42);
+define_isr_no_err!(isr_43, 43);
+define_isr_no_err!(isr_44, 44);
+define_isr_no_err!(isr_45, 45);
+define_isr_no_err!(isr_46, 46);
+define_isr_no_err!(isr_47, 47);
+
+// 48..255: 保留/未分配软件及 APIC 向量公共兜底桩
+define_isr_no_err!(isr_unhandled, 255);
+
+/// 全部 0..=47 号中断桩函数地址表。
+const ISR_STUBS_0_47: [extern "C" fn(); 48] = [
+    isr_0, isr_1, isr_2, isr_3, isr_4, isr_5, isr_6, isr_7,
+    isr_8, isr_9, isr_10, isr_11, isr_12, isr_13, isr_14, isr_15,
+    isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23,
+    isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31,
+    isr_32, isr_33, isr_34, isr_35, isr_36, isr_37, isr_38, isr_39,
+    isr_40, isr_41, isr_42, isr_43, isr_44, isr_45, isr_46, isr_47,
+];
+
+/// 初始化 256 项 64-bit IDT 并加载至 `IDTR`。
+pub fn init() {
+    unsafe {
+        for (vec, &stub) in ISR_STUBS_0_47.iter().enumerate() {
+            let ist = match vec {
+                2 => gdt::IST_NMI,
+                8 => gdt::IST_DOUBLE_FAULT,
+                18 => gdt::IST_MACHINE_CHECK,
+                _ => 0,
+            };
+            IDT.0[vec] = IdtEntry::new(
+                stub as *const () as usize as u64,
+                gdt::KERNEL_CS,
+                ist,
+                IDT_ATTR_INTERRUPT_GATE,
+            );
+        }
+
+        let fallback_addr = isr_unhandled as *const () as usize as u64;
+        for vec in 48..256 {
+            IDT.0[vec] = IdtEntry::new(
+                fallback_addr,
+                gdt::KERNEL_CS,
+                0,
+                IDT_ATTR_INTERRUPT_GATE,
+            );
+        }
+
+        let idtr = IdtPointer {
+            limit: (size_of::<IdtTable>() - 1) as u16,
+            base: addr_of!(IDT) as u64,
+        };
+
+        asm!(
+            "lidt [{}]",
+            in(reg) &idtr,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+}
+
+/// 触发一次软件断点 (`int3`)，用于验证 IDT 向量 3 (`#BP`) 分发与无损恢复。
+pub fn trigger_breakpoint() {
+    unsafe {
+        asm!("int3", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// 返回 `#BP` 断点异常成功处理的总次数。
+#[inline]
+pub fn breakpoint_count() -> u64 {
+    BREAKPOINT_COUNT.load(Ordering::Acquire)
+}
+
+/// 返回 `#PF` 按需调页自动补页成功的总次数。
+#[inline]
+pub fn demand_fault_count() -> u64 {
+    DEMAND_FAULT_COUNT.load(Ordering::Acquire)
+}
+
+/// 异常向量名称辅助映射。
+fn exception_name(vec: u64) -> &'static str {
+    match vec {
+        0 => "#DE Divide Error",
+        1 => "#DB Debug",
+        2 => "#NMI Non-Maskable Interrupt",
+        3 => "#BP Breakpoint",
+        4 => "#OF Overflow",
+        5 => "#BR Bound Range Exceeded",
+        6 => "#UD Invalid Opcode",
+        7 => "#NM Device Not Available",
+        8 => "#DF Double Fault",
+        10 => "#TS Invalid TSS",
+        11 => "#NP Segment Not Present",
+        12 => "#SS Stack-Segment Fault",
+        13 => "#GP General Protection Fault",
+        14 => "#PF Page Fault",
+        16 => "#MF x87 FPU Error",
+        17 => "#AC Alignment Check",
+        18 => "#MC Machine Check",
+        19 => "#XM SIMD Floating-Point",
+        20 => "#VE Virtualization",
+        21 => "#CP Control Protection",
+        _ => "Unknown/Reserved Exception",
+    }
+}
+
+/// Rust 顶层中断与异常统一分发入口。
+extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    match frame.vector {
+        // #BP Breakpoint: 记录计数并干净返回
+        3 => {
+            let count = BREAKPOINT_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+            serial_println!(
+                "[IDT] #BP Breakpoint handled cleanly (count={}, rip={:#018x}, rsp={:#018x})",
+                count,
+                frame.rip,
+                frame.rsp
+            );
+        }
+        // #PF Page Fault: 先尝试按需调页，否则输出完整诊断信息并停机
+        14 => handle_page_fault(frame),
+        // #DF Double Fault (IST1)
+        8 => {
+            serial_println!(
+                "[IDT] FATAL #DF Double Fault (IST1): err={:#x} rip={:#018x} rsp={:#018x} rflags={:#018x}",
+                frame.error_code,
+                frame.rip,
+                frame.rsp,
+                frame.rflags
+            );
+            fatal_exception_halt();
+        }
+        // 0..31 其余 CPU 异常
+        0..=31 => {
+            serial_println!(
+                "[IDT] FATAL CPU EXCEPTION [{}] (vec={}): err={:#x} rip={:#018x} cs={:#x} rsp={:#018x} ss={:#x} rflags={:#018x}",
+                exception_name(frame.vector),
+                frame.vector,
+                frame.error_code,
+                frame.rip,
+                frame.cs,
+                frame.rsp,
+                frame.ss,
+                frame.rflags
+            );
+            fatal_exception_halt();
+        }
+        // 32..47: 8259A PIC 硬件 IRQ0..IRQ15
+        32..=47 => {
+            let irq = (frame.vector - pic::PIC1_OFFSET as u64) as u8;
+            if pic::handle_spurious(irq) {
+                return;
+            }
+            match irq {
+                0 => pit::on_tick(),
+                1 => drivers::ps2::on_irq1(),
+                _ => {}
+            }
+            pic::send_eoi(irq);
+        }
+        // 其余未注册向量
+        _ => {
+            serial_println!(
+                "[IDT] WARNING: Unhandled interrupt vector {} at rip={:#018x}",
+                frame.vector,
+                frame.rip
+            );
+        }
+    }
+}
+
+/// `#PF` (Vector 14) 缺页异常处理程序：优先执行按需调页，失败则打印详尽诊断转储。
+fn handle_page_fault(frame: &TrapFrame) {
+    let cr2 = cpu::read_cr2();
+    let err = frame.error_code;
+
+    // 尝试查询 VMA 并自动补页（仅当 P=0、R=0 且命中合法 Anonymous+DEMAND VMA 时成功）
+    match mm::try_handle_demand_page_fault(cr2, err) {
+        Ok(true) => {
+            DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        Ok(false) => {
+            dump_page_fault_diagnostics(frame, cr2, "not eligible for demand paging");
+            fatal_exception_halt();
+        }
+        Err(reason) => {
+            dump_page_fault_diagnostics(frame, cr2, reason);
+            fatal_exception_halt();
+        }
+    }
+}
+
+/// 输出详尽的 `#PF` 诊断信息（CR2、解码的 P/W/U/R/I、VMA 查询、`walk_va` 四级跟踪与寄存器现场）。
+fn dump_page_fault_diagnostics(frame: &TrapFrame, cr2: u64, reason: &str) {
+    let err = frame.error_code;
+    let p = (err & (1 << 0)) != 0;
+    let w = (err & (1 << 1)) != 0;
+    let u = (err & (1 << 2)) != 0;
+    let r = (err & (1 << 3)) != 0;
+    let i = (err & (1 << 4)) != 0;
+
+    serial_println!("============================================================");
+    serial_println!("[IDT] FATAL #PF PAGE FAULT ({})", reason);
+    serial_println!("  Faulting VA (CR2): {:#018x}", cr2);
+    serial_println!(
+        "  Error Code:        {:#06x} [P={} W={} U={} R={} I={}] ({}, {}, {})",
+        err,
+        p as u8,
+        w as u8,
+        u as u8,
+        r as u8,
+        i as u8,
+        if p { "protection-violation" } else { "non-present" },
+        if i { "insn-fetch" } else if w { "write" } else { "read" },
+        if u { "user" } else { "kernel" },
+    );
+    serial_println!(
+        "  CPU Context:       RIP={:#018x} RSP={:#018x} CS={:#x} SS={:#x} RFLAGS={:#018x}",
+        frame.rip,
+        frame.rsp,
+        frame.cs,
+        frame.ss,
+        frame.rflags
+    );
+
+    if let Some(area) = mm::vma::find(cr2) {
+        serial_println!(
+            "  VMA Lookup:        MATCH [{:#018x}..{:#018x}) kind={:?} flags={} name={}",
+            area.start,
+            area.end,
+            area.kind,
+            area.flags,
+            area.name
+        );
+    } else {
+        serial_println!("  VMA Lookup:        NONE (untracked virtual address)");
+    }
+
+    let walk = mm::vmm::walk_va(mm::addr::VirtAddr::new(cr2));
+    serial_println!(
+        "  Page Walk:         mapped={} size={:?} phys={:?}",
+        walk.mapped,
+        walk.page_size,
+        walk.phys_addr
+    );
+    serial_println!(
+        "    PML4[{:3}]={:#018x}  PDPT[{:3}]={:?}",
+        walk.pml4_idx,
+        walk.pml4_entry,
+        walk.pdpt_idx,
+        walk.pdpt_entry
+    );
+    serial_println!(
+        "    PD  [{:3}]={:?}  PT  [{:3}]={:?}",
+        walk.pd_idx,
+        walk.pd_entry,
+        walk.pt_idx,
+        walk.pt_entry
+    );
+    serial_println!("============================================================");
+}
+
+/// 不可恢复异常的安全停机处理（`qemu-test` 下立即返回失败码 35，避免冒烟测试超时）。
+fn fatal_exception_halt() -> ! {
+    #[cfg(feature = "qemu-test")]
+    {
+        crate::qemu_exit(0x11);
+    }
+    #[cfg(not(feature = "qemu-test"))]
+    {
+        crate::hlt_loop();
+    }
+}

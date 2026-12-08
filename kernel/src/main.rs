@@ -1,39 +1,40 @@
-//! VexelOS M0 最小 `no_std` x86_64 内核入口。
+//! VexelOS M1 `no_std` + `alloc` x86_64 内核入口。
 //!
-//! 负责在 Limine 引导完成后执行最小早期初始化：
-//! 1. 关闭中断并探测/初始化标准 COM1 (`0x3F8`) 串口；
-//! 2. 解析并校验 Limine 启动协议响应（BaseRevision、Framebuffer、HHDM、完整 MemoryMap、KernelAddress）；
-//! 3. 向串口输出结构化启动日志；
-//! 4. 校验 GOP Framebuffer 参数并在其上绘制 VexelOS M0 系统信息看板（畸形格式时优雅降级）；
-//! 5. 默认构建进入低功耗 `hlt` 循环供 VMware 实机展示；仅在启用 `qemu-test` feature 时
-//!    执行冒烟断言并向 `0xf4` 写入 QEMU `isa-debug-exit` 退出码。
+//! 启动流水线严格遵循分层无环依赖顺序：
+//! 1. 关中断并初始化标准 COM1 (`0x3F8`) 串口（无 UART 自动静默降级）；
+//! 2. 解析并校验 Limine 启动协议响应（BaseRevision 3、Framebuffer、HHDM、完整 MemoryMap、KernelAddress）；
+//! 3. 初始化兼容 `SYSRET` 选择子排布的 64-bit GDT 与 IST1/IST2/IST3 TSS；
+//! 4. 探测 CPUID 特性并按序启用 `EFER.NXE`、`CR0.WP`、`CR4.PGE`、`CR4.SMEP`、`CR4.PCIDE`；
+//! 5. 建立 256 项 64-bit IDT（统一 `TrapFrame` 裸汇编入口、`#BP`、`#PF` 按需调页与 PIC 向量）；
+//! 6. 初始化内存管理全栈（HHDM -> Linux Buddy Order 0..10 -> Linux SLUB `#[global_allocator]`
+//!    -> 4 级 VMM 含 4K/2M 混合分页与 IST1 Guard Page 栈 -> Linux 风格 `VmaMap`）；
+//! 7. 在内存就绪后启动双缓冲 GOP 图形控制台（零闪烁滚动 + 顶部实时遥测状态栏 + ANSI 彩色）；
+//! 8. 初始化双 8259A PIC、100 Hz PIT Channel 0、i8042 PS/2 键盘驱动并执行 `sti` 开中断；
+//! 9. 运行 M1 全量自检套件；`qemu-test` 模式断言通过后经 `0xf4` 退出码 33 结束，
+//!    生产模式进入 `vexel> ` 交互式内核控制台。
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+mod arch;
 mod boot;
+mod console;
+mod drivers;
 mod fb;
 mod font;
+mod mm;
+mod selftest;
 mod serial;
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+mod shell;
+mod sync;
 
-use core::arch::asm;
 use core::panic::PanicInfo;
 
 use boot::BootInfo;
-use fb::{Color, FramebufferCanvas};
-
-/// M0 看板视觉配色方案（深石板底色 + 青/翠/琥珀工程高亮）。
-const COLOR_BG: Color = Color::rgb(11, 17, 32);
-const COLOR_PANEL: Color = Color::rgb(17, 28, 51);
-const COLOR_BORDER: Color = Color::rgb(35, 53, 84);
-const COLOR_ACCENT: Color = Color::rgb(56, 189, 248);
-const COLOR_OK: Color = Color::rgb(52, 211, 153);
-const COLOR_AMBER: Color = Color::rgb(251, 191, 36);
-const COLOR_TEXT: Color = Color::rgb(241, 245, 249);
-const COLOR_MUTED: Color = Color::rgb(148, 163, 184);
-
-/// 看板中最多展示的可用物理内存区域预览行数。
-const DASHBOARD_USABLE_PREVIEW_LIMIT: usize = 6;
+use fb::FramebufferCanvas;
 
 /// 预期的 Higher-Half 内核虚拟加载基址（与 `kernel/linker.ld` 一致）。
 #[cfg(feature = "qemu-test")]
@@ -42,19 +43,18 @@ const EXPECTED_KERNEL_VIRT_BASE: u64 = 0xffff_ffff_8000_0000;
 /// VexelOS 内核入口点（由 Limine 在 64-bit Long Mode + Higher-Half 分页下跳转进入）。
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    // 早期启动阶段保持关中断，待后续里程碑建立 IDT 后再开启
-    unsafe {
-        asm!("cli", options(nomem, nostack, preserves_flags));
-    }
+    arch::cli();
 
     serial::init();
-    serial_println!("[VexelOS] Booting VexelOS v0.1.0-m0 (26OS_HDK / T2026102699913644)");
+    serial_println!("[VexelOS] Booting VexelOS v0.2.0-m1 (26OS_HDK / T2026102699913644)");
 
     let mut info = boot::init();
     log_boot_info(&info);
 
-    let mut fb_rendered = false;
-    if let Some(fb_owned) = info.framebuffer.take() {
+    // 校验 GOP 帧缓冲参数（畸形或缺失时优雅降级为纯串口模式）
+    let mut fb_range: Option<(u64, u64)> = None;
+    let canvas: Option<FramebufferCanvas<'static>> = if let Some(fb_owned) = info.framebuffer.take()
+    {
         serial_println!(
             "[VexelOS] Framebuffer: {}x{} @ {}bpp (pitch={}B, masks R:{}/{} G:{}/{} B:{}/{})",
             fb_owned.width(),
@@ -69,33 +69,68 @@ pub extern "C" fn _start() -> ! {
             fb_owned.blue_mask_size(),
         );
         match FramebufferCanvas::new(fb_owned) {
-            Ok(mut canvas) => {
-                render_dashboard(&mut canvas, &info);
-                fb_rendered = true;
+            Ok(c) => {
+                fb_range = Some((c.base_addr(), c.total_bytes() as u64));
+                Some(c)
             }
             Err(reason) => {
                 serial_println!(
-                    "[VexelOS] Framebuffer: WARNING unsupported or malformed GOP format ({}); skipping framebuffer rendering",
+                    "[VexelOS] Framebuffer: WARNING unsupported or malformed GOP format ({}); falling back to serial-only",
                     reason
                 );
+                None
             }
         }
     } else {
-        serial_println!("[VexelOS] Framebuffer: unavailable");
-    }
+        serial_println!("[VexelOS] Framebuffer: unavailable (serial-only mode)");
+        None
+    };
+
+    // 1. 架构基础：64-bit GDT/TSS -> CPU 特性加固 -> 256 项 IDT
+    arch::gdt::init();
+    let (_cpu_feat, cpu_state) = arch::cpu::init();
+    arch::idt::init();
+
+    // 2. 内存管理全栈：HHDM -> Buddy -> SLUB -> VMM (含 IST1 Guard Page 栈) -> VMA
+    let mm_summary = mm::init(&info, fb_range);
+
+    // 3. 启动双缓冲 GOP 图形控制台
+    console::init(canvas);
+
+    // 打印结构化 M1 启动横幅与子系统摘要
+    print_m1_banner(&info, &mm_summary, &cpu_state);
+
+    // 4. 外部中断控制器、100 Hz PIT 时钟、PS/2 键盘驱动初始化并开启中断
+    arch::pic::init();
+    arch::pit::init();
+    let ps2_ok = drivers::ps2::init();
+    arch::sti();
+
+    serial_println!(
+        "[VexelOS] Interrupts enabled (PIC 0x20..0x2F, PIT 100Hz, PS/2 ready={})",
+        ps2_ok
+    );
+
+    // 5. 执行 M1 全栈自检与性能基线校验
+    selftest::run_all_boot_selftests(cfg!(feature = "qemu-test"));
+    console::refresh_status_bar();
 
     #[cfg(feature = "qemu-test")]
     {
-        run_qemu_smoke_checks(&info, fb_rendered);
+        run_qemu_smoke_assertions(&info);
     }
 
     #[cfg(not(feature = "qemu-test"))]
     {
-        let _ = fb_rendered;
-        serial_println!("[VexelOS] M0 ready; holding GOP dashboard in HLT loop.");
+        serial_println!("[VexelOS] M1 ready; launching interactive kernel shell.");
+        shell::run(
+            info.bootloader_name,
+            info.bootloader_version,
+            info.firmware_name,
+            info.kernel_phys_base,
+            info.kernel_virt_base,
+        );
     }
-
-    hlt_loop();
 }
 
 /// 将解析后的 Limine 关键信息以结构化格式输出到 COM1 串口。
@@ -127,217 +162,45 @@ fn log_boot_info(info: &BootInfo<'_>) {
     );
 }
 
-/// 在 GOP Framebuffer 上绘制 VexelOS M0 信息看板。
-fn render_dashboard(canvas: &mut FramebufferCanvas<'_>, info: &BootInfo<'_>) {
-    canvas.clear(COLOR_BG);
+/// 向双缓冲 GOP 控制台与串口输出 M1 工程摘要横幅。
+fn print_m1_banner(
+    info: &BootInfo<'_>,
+    mm_summary: &mm::MmInitSummary,
+    cpu_state: &arch::cpu::CpuActiveState,
+) {
+    let total_mib = (mm_summary.buddy.total_frames * 4) / 1024;
+    let free_mib = (mm_summary.buddy.free_frames * 4) / 1024;
 
-    let screen_w = canvas.width();
-    let screen_h = canvas.height();
-    let margin_x = if screen_w >= 800 { 40 } else { 16 };
-    let content_w = screen_w.saturating_sub(margin_x * 2).min(940);
-    let left_x = (screen_w.saturating_sub(content_w)) / 2;
-
-    // 顶部青色装饰条
-    canvas.fill_rect(0, 0, screen_w, 4, COLOR_ACCENT);
-
-    // 1. 标题横幅卡片
-    let header_y = 24;
-    let header_h = 84;
-    canvas.fill_rect(left_x, header_y, content_w, header_h, COLOR_PANEL);
-    canvas.draw_rect_outline(left_x, header_y, content_w, header_h, COLOR_BORDER);
-    canvas.fill_rect(left_x, header_y, 5, header_h, COLOR_ACCENT);
-
-    canvas.draw_str_scaled(
-        left_x + 22,
-        header_y + 14,
-        "VexelOS  v0.1.0-m0",
-        COLOR_TEXT,
-        None,
-        2,
+    kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
+    kprintln!("\x1b[1;37m  VexelOS v0.2.0-m1\x1b[0m  \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
+    kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
+    kprintln!(
+        "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",
+        info.bootloader_name,
+        info.bootloader_version,
+        info.firmware_name,
+        cpu_state.vendor_str().trim(),
+        if serial::is_available() { "0x3F8 Active" } else { "Absent (Safe)" }
     );
-    canvas.draw_str(
-        left_x + 22,
-        header_y + 54,
-        "26OS_HDK  |  Team T2026102699913644  |  x86_64 Rust no_std + Limine",
-        COLOR_MUTED,
-        None,
+    kprintln!(
+        "  \x1b[36mMemory\x1b[0m   : Buddy {} MiB free / {} MiB managed ({} meta pages)  |  VMA entries: {}",
+        free_mib,
+        total_mib,
+        mm_summary.buddy.metadata_frames,
+        mm_summary.registered_vmas
     );
-
-    // 2. 启动与硬件遥测卡片
-    let card1_y = header_y + header_h + 18;
-    let lh = FramebufferCanvas::line_height();
-    let card1_h = 44 + lh * 7 + 14;
-    canvas.fill_rect(left_x, card1_y, content_w, card1_h, COLOR_PANEL);
-    canvas.draw_rect_outline(left_x, card1_y, content_w, card1_h, COLOR_BORDER);
-    canvas.draw_str(
-        left_x + 20,
-        card1_y + 14,
-        "BOOT & PLATFORM TELEMETRY",
-        COLOR_ACCENT,
-        None,
+    kprintln!(
+        "  \x1b[36mPaging\x1b[0m   : PML4={:#018x}  HHDM={:#018x}  IST1_Guard={:#018x}",
+        mm::vmm::active_pml4_phys().as_u64(),
+        info.hhdm_offset,
+        mm_summary.ist1_guard_va.as_u64()
     );
-    canvas.draw_hline(
-        left_x + 20,
-        card1_y + 36,
-        content_w.saturating_sub(40),
-        COLOR_BORDER,
-    );
-
-    let (rs, gs, bs) = canvas.channel_shifts();
-    let usable_mib = info.usable_bytes() / (1024 * 1024);
-    let usable_kib = info.usable_bytes() / 1024;
-    let mut row_y = card1_y + 46;
-    let label_x = left_x + 20;
-    let val_x = left_x + 172;
-
-    canvas.draw_str(label_x, row_y, "Bootloader", COLOR_MUTED, None);
-    canvas.draw_fmt(
-        val_x,
-        row_y,
-        COLOR_TEXT,
-        None,
-        core::format_args!(
-            "{} {}  (BaseRevision 3 OK)",
-            info.bootloader_name,
-            info.bootloader_version
-        ),
-    );
-    row_y += lh;
-
-    canvas.draw_str(label_x, row_y, "Firmware", COLOR_MUTED, None);
-    canvas.draw_fmt(
-        val_x,
-        row_y,
-        COLOR_OK,
-        None,
-        core::format_args!("{}", info.firmware_name),
-    );
-    row_y += lh;
-
-    canvas.draw_str(label_x, row_y, "Framebuffer", COLOR_MUTED, None);
-    canvas.draw_fmt(
-        val_x,
-        row_y,
-        COLOR_TEXT,
-        None,
-        core::format_args!(
-            "{}x{} @ {}bpp  (pitch {} B, shifts R:{} G:{} B:{})",
-            canvas.width(),
-            canvas.height(),
-            canvas.bpp(),
-            canvas.pitch(),
-            rs,
-            gs,
-            bs
-        ),
-    );
-    row_y += lh;
-
-    canvas.draw_str(label_x, row_y, "HHDM Offset", COLOR_MUTED, None);
-    canvas.draw_fmt(
-        val_x,
-        row_y,
-        COLOR_AMBER,
-        None,
-        core::format_args!("{:#018x}", info.hhdm_offset),
-    );
-    row_y += lh;
-
-    canvas.draw_str(label_x, row_y, "Kernel Virt", COLOR_MUTED, None);
-    canvas.draw_fmt(
-        val_x,
-        row_y,
-        COLOR_AMBER,
-        None,
-        core::format_args!("{:#018x}", info.kernel_virt_base),
-    );
-    row_y += lh;
-
-    canvas.draw_str(label_x, row_y, "Kernel Phys", COLOR_MUTED, None);
-    canvas.draw_fmt(
-        val_x,
-        row_y,
-        COLOR_AMBER,
-        None,
-        core::format_args!("{:#018x}", info.kernel_phys_base),
-    );
-    row_y += lh;
-
-    canvas.draw_str(label_x, row_y, "Usable RAM", COLOR_MUTED, None);
-    canvas.draw_fmt(
-        val_x,
-        row_y,
-        COLOR_OK,
-        None,
-        core::format_args!(
-            "{} MiB ({} KiB)  |  {} usable / {} total regions",
-            usable_mib,
-            usable_kib,
-            info.usable_region_count(),
-            info.memory_map.total_entries
-        ),
-    );
-
-    // 3. 可用物理内存区域预览卡片（若屏幕高度允许）
-    let card2_y = card1_y + card1_h + 18;
-    let preview_rows = info.usable_region_count().min(DASHBOARD_USABLE_PREVIEW_LIMIT);
-    let card2_h = 44 + lh * preview_rows.max(1) + 12;
-    let status_h = 44;
-
-    if card2_y + card2_h + status_h + 28 <= screen_h {
-        canvas.fill_rect(left_x, card2_y, content_w, card2_h, COLOR_PANEL);
-        canvas.draw_rect_outline(left_x, card2_y, content_w, card2_h, COLOR_BORDER);
-        canvas.draw_str(
-            left_x + 20,
-            card2_y + 14,
-            "USABLE PHYSICAL MEMORY MAP (PREVIEW)",
-            COLOR_ACCENT,
-            None,
-        );
-        canvas.draw_hline(
-            left_x + 20,
-            card2_y + 36,
-            content_w.saturating_sub(40),
-            COLOR_BORDER,
-        );
-
-        let mut ry = card2_y + 46;
-        for (idx, seg) in info.usable_regions().take(preview_rows).enumerate() {
-            let end = seg.base.saturating_add(seg.length);
-            let kib = seg.length / 1024;
-            canvas.draw_fmt(
-                left_x + 20,
-                ry,
-                COLOR_TEXT,
-                None,
-                core::format_args!(
-                    "[#{idx}]  {:#018x} .. {:#018x}   ({} KiB)",
-                    seg.base,
-                    end,
-                    kib
-                ),
-            );
-            ry += lh;
-        }
-    }
-
-    // 4. 底部状态栏
-    let status_y = screen_h.saturating_sub(status_h + 16);
-    canvas.fill_rect(left_x, status_y, content_w, status_h, COLOR_PANEL);
-    canvas.draw_rect_outline(left_x, status_y, content_w, status_h, COLOR_BORDER);
-    canvas.fill_rect(left_x, status_y, 5, status_h, COLOR_OK);
-    let status_text = if serial::is_available() {
-        "[OK] M0 Bootstrap Complete  |  COM1 0x3F8 Active  |  VMware-Ready (No VirtIO)  |  HLT"
-    } else {
-        "[OK] M0 Bootstrap Complete  |  COM1 Absent (Safe)  |  VMware-Ready (No VirtIO)  |  HLT"
-    };
-    canvas.draw_str(left_x + 20, status_y + 14, status_text, COLOR_OK, None);
+    kprintln!();
 }
 
-/// 仅在 `qemu-test` feature 下启用：执行 M0 冒烟自检并通过 `isa-debug-exit` 优雅退出。
+/// 仅在 `qemu-test` feature 下启用：最终断言并向 `0xf4` 写入 QEMU `isa-debug-exit` 成功码。
 #[cfg(feature = "qemu-test")]
-fn run_qemu_smoke_checks(info: &BootInfo<'_>, fb_rendered: bool) {
-    assert!(fb_rendered, "GOP framebuffer was not rendered");
+fn run_qemu_smoke_assertions(info: &BootInfo<'_>) -> ! {
     assert!(info.hhdm_offset != 0, "HHDM offset must be non-zero");
     assert_eq!(
         info.kernel_virt_base, EXPECTED_KERNEL_VIRT_BASE,
@@ -356,26 +219,26 @@ fn run_qemu_smoke_checks(info: &BootInfo<'_>, fb_rendered: bool) {
         info.memory_map.total_entries,
         "Stored memory map length must match total Limine entries when untruncated"
     );
-    assert_eq!(
-        info.usable_regions().count(),
-        info.usable_region_count(),
-        "Usable region iterator count must match usable_region_count"
-    );
 
+    let b = mm::buddy::stats();
+    let s = mm::slub::snapshot();
     serial_println!(
-        "[SMOKE] PASS: M0 assertions verified (fb_rendered=true, regions={}/{}, truncated={})",
-        info.usable_region_count(),
-        info.memory_map.total_entries,
-        info.memory_map.truncated
+        "[SMOKE] PASS: M1 assertions verified (ticks={}, buddy_free={}MiB, slub_objs={}, demand_pf={}, bp={}, db_gfx={})",
+        arch::pit::ticks(),
+        (b.free_frames * 4) / 1024,
+        s.total_active_objects,
+        arch::idt::demand_fault_count(),
+        arch::idt::breakpoint_count(),
+        console::is_double_buffered(),
     );
     qemu_exit(0x10); // QEMU exit code = (0x10 << 1) | 1 = 33
 }
 
 /// 仅在 `qemu-test` feature 下向 QEMU `isa-debug-exit` (`0xf4`) 端口写入退出状态。
 #[cfg(feature = "qemu-test")]
-fn qemu_exit(code: u32) -> ! {
+pub fn qemu_exit(code: u32) -> ! {
     unsafe {
-        asm!(
+        core::arch::asm!(
             "out dx, eax",
             in("dx") 0xf4u16,
             in("eax") code,
@@ -386,17 +249,18 @@ fn qemu_exit(code: u32) -> ! {
 }
 
 /// 永久关中断并进入 `hlt` 低功耗空闲循环。
-fn hlt_loop() -> ! {
+pub fn hlt_loop() -> ! {
     loop {
         unsafe {
-            asm!("cli; hlt", options(nomem, nostack));
+            core::arch::asm!("cli; hlt", options(nomem, nostack));
         }
     }
 }
 
-/// `no_std` 全局 Panic 处理器：向 COM1 串口输出诊断信息后停机（冒烟模式下返回错误码）。
+/// `no_std` 全局 Panic 处理器：向串口与控制台输出诊断信息后停机（冒烟模式下返回错误码 35）。
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
+    arch::cli();
     serial_println!("[VexelOS] KERNEL PANIC: {}", info);
     #[cfg(feature = "qemu-test")]
     {

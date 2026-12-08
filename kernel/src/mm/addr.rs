@@ -1,0 +1,230 @@
+//! 物理地址、虚拟地址、页尺寸常量与 HHDM 映射换算原语。
+//!
+//! 为 Buddy 物理帧分配器、SLUB 堆分配器、4 级页表管理器（4 KiB / 2 MiB）与 VMA 区间管理器
+//! 提供类型安全的地址抽象与标准内核虚拟空间布局定义。
+
+use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// 标准 4 KiB 基础页大小。
+pub const PAGE_SIZE_4K: u64 = 4096;
+/// 4 KiB 页移位位数 (`1 << 12 = 4096`)。
+pub const PAGE_SHIFT_4K: u32 = 12;
+/// 2 MiB 大页大小 (`512 * 4096`)。
+pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
+/// 2 MiB 大页移位位数 (`1 << 21 = 2 MiB`)。
+#[allow(dead_code)]
+pub const PAGE_SHIFT_2M: u32 = 21;
+/// 1 GiB 巨页大小。
+pub const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
+
+/// 内核动态虚拟地址空间基址（PML4 索引 480，远离 HHDM 索引 256 与内核 ELF 索引 511）。
+pub const KERNEL_VMALLOC_BASE: u64 = 0xffff_f000_0000_0000;
+/// `#DF` IST1 异常栈 5 页区域基址：首页为未映射 Guard Page，后 4 页为 16 KiB RW+NX 栈。
+pub const IST1_GUARD_REGION_VA: u64 = KERNEL_VMALLOC_BASE;
+/// IST1 栈页数（4 页 = 16 KiB）。
+pub const IST1_STACK_PAGES: u64 = 4;
+/// IST1 保护区域总页数（1 Guard Page + 4 Stack Pages = 5 页 = 20 KiB）。
+pub const IST1_TOTAL_PAGES: u64 = 1 + IST1_STACK_PAGES;
+
+/// `test-hugepage` 专用 2 MiB 对齐虚拟地址窗口。
+pub const TEST_HUGEPAGE_VA: u64 = 0xffff_f000_0020_0000;
+/// `test-demand` 专用按需调页测试虚拟地址窗口（64 KiB = 16 页）。
+pub const TEST_DEMAND_VA: u64 = 0xffff_f000_0100_0000;
+pub const TEST_DEMAND_SIZE: u64 = 16 * PAGE_SIZE_4K;
+/// `bench-mem` 专用 4 KiB 与 2 MiB 微基准测试虚拟地址窗口（均 2 MiB 对齐）。
+pub const BENCH_4K_VA: u64 = 0xffff_f000_0200_0000;
+pub const BENCH_2M_VA: u64 = 0xffff_f000_0220_0000;
+
+/// 全局记录的 Limine HHDM 偏移值（由 `mm::init` 在启动早期一次性写入）。
+static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
+
+/// 设置全局 HHDM 物理直映基址偏移。
+pub fn set_hhdm_offset(offset: u64) {
+    assert!(offset != 0, "HHDM offset must be non-zero");
+    HHDM_OFFSET.store(offset, Ordering::Release);
+}
+
+/// 读取全局 HHDM 物理直映基址偏移。
+#[inline]
+pub fn hhdm_offset() -> u64 {
+    HHDM_OFFSET.load(Ordering::Acquire)
+}
+
+/// 向下对齐至指定 2 的幂次边界。
+#[inline]
+pub const fn align_down(addr: u64, align: u64) -> u64 {
+    addr & !(align - 1)
+}
+
+/// 向上对齐至指定 2 的幂次边界（饱和防溢出）。
+#[inline]
+pub const fn align_up(addr: u64, align: u64) -> u64 {
+    (addr.saturating_add(align - 1)) & !(align - 1)
+}
+
+/// 物理地址强类型包装（x86_64 52-bit 物理地址空间）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
+#[repr(transparent)]
+pub struct PhysAddr(u64);
+
+impl PhysAddr {
+    #[inline]
+    pub const fn new(addr: u64) -> Self {
+        Self(addr)
+    }
+
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_aligned(self, align: u64) -> bool {
+        (self.0 & (align - 1)) == 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn align_down(self, align: u64) -> Self {
+        Self(align_down(self.0, align))
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn align_up(self, align: u64) -> Self {
+        Self(align_up(self.0, align))
+    }
+
+    /// 返回该物理地址对应的 4 KiB 物理页帧号（PFN）。
+    #[inline]
+    pub const fn pfn(self) -> usize {
+        (self.0 >> PAGE_SHIFT_4K) as usize
+    }
+
+    /// 通过全局 HHDM 偏移转换为内核直映虚拟地址。
+    #[inline]
+    pub fn to_virt(self) -> VirtAddr {
+        VirtAddr::new(self.0.wrapping_add(hhdm_offset()))
+    }
+
+    /// 转换为 HHDM 直映原始可变指针。
+    #[inline]
+    pub fn as_mut_ptr<T>(self) -> *mut T {
+        self.to_virt().as_u64() as *mut T
+    }
+}
+
+impl fmt::Debug for PhysAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PhysAddr({:#018x})", self.0)
+    }
+}
+
+impl fmt::Display for PhysAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#018x}", self.0)
+    }
+}
+
+/// 虚拟地址强类型包装（x86_64 48-bit 规范地址）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
+#[repr(transparent)]
+pub struct VirtAddr(u64);
+
+impl VirtAddr {
+    #[inline]
+    pub const fn new(addr: u64) -> Self {
+        Self(addr)
+    }
+
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    /// 校验是否为合法的 48-bit 规范地址（bits `[63:48]` 全为 bit 47 的符号扩展）。
+    #[inline]
+    pub const fn is_canonical(self) -> bool {
+        let top = self.0 >> 47;
+        top == 0 || top == 0x1FFFF
+    }
+
+    #[inline]
+    pub const fn is_aligned(self, align: u64) -> bool {
+        (self.0 & (align - 1)) == 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn align_down(self, align: u64) -> Self {
+        Self(align_down(self.0, align))
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn align_up(self, align: u64) -> Self {
+        Self(align_up(self.0, align))
+    }
+
+    #[inline]
+    pub const fn pml4_index(self) -> usize {
+        ((self.0 >> 39) & 0x1FF) as usize
+    }
+
+    #[inline]
+    pub const fn pdpt_index(self) -> usize {
+        ((self.0 >> 30) & 0x1FF) as usize
+    }
+
+    #[inline]
+    pub const fn pd_index(self) -> usize {
+        ((self.0 >> 21) & 0x1FF) as usize
+    }
+
+    #[inline]
+    pub const fn pt_index(self) -> usize {
+        ((self.0 >> 12) & 0x1FF) as usize
+    }
+
+    #[inline]
+    pub const fn page_offset_4k(self) -> u64 {
+        self.0 & 0xFFF
+    }
+
+    #[inline]
+    pub const fn page_offset_2m(self) -> u64 {
+        self.0 & 0x1F_FFFF
+    }
+
+    #[inline]
+    pub const fn page_offset_1g(self) -> u64 {
+        self.0 & 0x3FFF_FFFF
+    }
+
+    /// 将 HHDM 直映虚拟地址还原为物理地址（要求 `self >= hhdm_offset`）。
+    #[inline]
+    pub fn hhdm_to_phys(self) -> PhysAddr {
+        let offset = hhdm_offset();
+        debug_assert!(self.0 >= offset, "VirtAddr is below HHDM offset");
+        PhysAddr::new(self.0 - offset)
+    }
+}
+
+impl fmt::Debug for VirtAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VirtAddr({:#018x})", self.0)
+    }
+}
+
+impl fmt::Display for VirtAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#018x}", self.0)
+    }
+}

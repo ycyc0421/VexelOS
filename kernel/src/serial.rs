@@ -1,18 +1,21 @@
 //! 标准 16550 UART COM1 (`0x3F8`) 串口驱动模块。
 //!
-//! 该模块通过 x86 I/O 端口直接操作标准 COM1 串口控制器，提供无堆分配的
-//! `core::fmt::Write` 实现与 `serial_print!` / `serial_println!` 宏。
+//! 该模块通过 x86 I/O 端口直接操作标准 COM1 串口控制器，提供中断安全（[`IrqSpinLock`]）、
+//! 无堆分配的 `core::fmt::Write` 实现、`serial_print!` / `serial_println!` 宏，以及
+//! 非阻塞串口接收轮询 [`try_read_byte`]（供 M1 Shell 作为 PS/2 键盘之外的辅助输入）。
 //!
 //! 兼容性与 VMware 安全说明：
 //! - 仅依赖 PC 兼容标准 COM1 端口 (`0x3F8..=0x3FF`)，不依赖 VirtIO。
 //! - 初始化阶段主动检测浮空总线（`LSR == 0xFF`）、Scratch 寄存器（`0x3FF`）读写
-//!   以及 16550 Loopback 自检；若未检测到可用 UART（例如未挂载虚拟串口的 VMware），
-//!   后续所有串口输出立即零延迟返回，绝不阻塞启动。
+//!   以及 16550 Loopback 自检；若未检测到可用 UART（例如未挂载虚拟串口的 VMware 或 `-serial none`），
+//!   后续所有串口输出与接收轮询立即零延迟返回，绝不阻塞启动。
 //! - 发送等待 LSR THRE 标志时显式拒绝 `0xFF` 浮空总线并设置有限自旋上限，超时直接丢弃该字节。
 
-use core::arch::asm;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::arch::{inb, outb};
+use crate::sync::IrqSpinLock;
 
 /// COM1 串口基址。
 const COM1_PORT: u16 = 0x3F8;
@@ -23,38 +26,13 @@ const TX_WAIT_LIMIT: usize = 10_000;
 /// 标记 COM1 UART 是否已通过硬件探测并处于可用状态。
 static SERIAL_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
-/// 向指定 x86 I/O 端口写入 1 字节。
-#[inline]
-unsafe fn outb(port: u16, value: u8) {
-    unsafe {
-        asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
-/// 从指定 x86 I/O 端口读取 1 字节。
-#[inline]
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        asm!(
-            "in al, dx",
-            out("al") value,
-            in("dx") port,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    value
-}
+/// 串口输出互斥锁（保存并屏蔽中断，避免中断上下文与主循环日志交错或死锁）。
+static SERIAL_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
 /// 探测并初始化标准 COM1 (`0x3F8`) 16550 UART 为 115200 bps、8N1、FIFO 启用模式。
 ///
 /// 若检测到浮空总线、Scratch 寄存器不可读写或 Loopback 自检失败，则将串口标记为不可用，
-/// 后续写入操作将零延迟静默跳过。
+/// 后续写入与接收操作将零延迟静默跳过。
 pub fn init() {
     SERIAL_AVAILABLE.store(false, Ordering::Release);
 
@@ -121,16 +99,26 @@ pub fn is_available() -> bool {
     SERIAL_AVAILABLE.load(Ordering::Acquire)
 }
 
-/// 通过 COM1 串口发送单个字节。
-///
-/// 若 COM1 未检测到，则立即返回；若等待发送缓冲区空闲超时或检测到浮空总线 (`0xFF`)，
-/// 则优雅丢弃该字节以避免卡死。
-pub fn write_byte(byte: u8) {
+/// 非阻塞读取一个 COM1 串口输入字节（若无 UART 或接收缓冲为空立即返回 `None`）。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub fn try_read_byte() -> Option<u8> {
     if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
-        return;
+        return None;
     }
+    let _guard = SERIAL_LOCK.lock();
     unsafe {
-        // 等待 LSR bit 5 (Transmitter Holding Register Empty) 置位，并拒绝 0xFF 浮空总线
+        let lsr = inb(COM1_PORT + 5);
+        if lsr == 0xFF || (lsr & 0x01) == 0 {
+            return None;
+        }
+        Some(inb(COM1_PORT))
+    }
+}
+
+/// 内部无锁发送单个字节（调用方须已持有 `SERIAL_LOCK` 或处于 Panic 兜底路径）。
+#[inline]
+fn write_byte_unlocked(byte: u8) {
+    unsafe {
         let mut ready = false;
         for _ in 0..TX_WAIT_LIMIT {
             let lsr = inb(COM1_PORT + 5);
@@ -146,19 +134,55 @@ pub fn write_byte(byte: u8) {
     }
 }
 
-/// 串口格式化写入器。
-pub struct SerialWriter;
+/// 通过 COM1 串口发送单个字节（中断安全）。
+#[allow(dead_code)]
+pub fn write_byte(byte: u8) {
+    if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = SERIAL_LOCK.lock();
+    write_byte_unlocked(byte);
+}
 
-impl Write for SerialWriter {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
-            return Ok(());
+/// 向 COM1 串口写入字符串，并自动剥离 ANSI CSI (`\x1b[...m`) 颜色转义序列，
+/// 保持自动化冒烟与串口日志纯文本可读。
+pub fn write_str_plain(s: &str) {
+    if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = SERIAL_LOCK.try_lock();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(bytes[i] >= 0x40 && bytes[i] <= 0x7E) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
         }
+        let b = bytes[i];
+        if b == b'\n' {
+            write_byte_unlocked(b'\r');
+        }
+        write_byte_unlocked(b);
+        i += 1;
+    }
+}
+
+/// 串口格式化写入器（供内部持锁路径使用）。
+struct SerialWriterUnlocked;
+
+impl Write for SerialWriterUnlocked {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
         for &b in s.as_bytes() {
             if b == b'\n' {
-                write_byte(b'\r');
+                write_byte_unlocked(b'\r');
             }
-            write_byte(b);
+            write_byte_unlocked(b);
         }
         Ok(())
     }
@@ -170,7 +194,9 @@ pub fn _print(args: fmt::Arguments<'_>) {
     if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
         return;
     }
-    let mut writer = SerialWriter;
+    // 使用 try_lock 防止在 Panic/异常路径中若恰巧在持锁点崩溃而发生自旋死锁
+    let _guard = SERIAL_LOCK.try_lock();
+    let mut writer = SerialWriterUnlocked;
     let _ = writer.write_fmt(args);
 }
 

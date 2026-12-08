@@ -92,7 +92,16 @@ run_case() {
         "HHDM:"
         "KernelAddr:"
         "MemoryMap:"
-        "[SMOKE] PASS"
+        "[PASS] GDT/TSS/IST1 + IDT #BP:"
+        "[PASS] CPU Features"
+        "[PASS] PIT 100Hz + TSC:"
+        "[PASS] Buddy Allocator:"
+        "[PASS] SLUB + alloc:"
+        "[PASS] HugePage 2M->4K Split:"
+        "[PASS] Demand Paging #PF:"
+        "[PASS] Bench-Mem RDTSC:"
+        "[PASS] Input & Console:"
+        "[SMOKE] PASS: M1 assertions verified"
     )
 
     for marker in "${required_markers[@]}"; do

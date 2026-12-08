@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
-OUT_PNG="${2:-docs/assets/m0-boot-preview.png}"
+OUT_PNG="${2:-docs/assets/m1-console-preview.png}"
 
 if [[ ! -f "${ISO_PATH}" ]]; then
     echo "ERROR: Default ISO not found: ${ISO_PATH}" >&2
@@ -63,10 +63,10 @@ qemu-system-x86_64 \
     -no-shutdown &
 QEMU_PID=$!
 
-# Wait for kernel to finish rendering the M0 dashboard
+# Wait for kernel to finish rendering the M1 console & prompt
 READY=0
 for _ in $(seq 1 60); do
-    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M0 ready" "${SERIAL_LOG}"; then
+    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M1 ready" "${SERIAL_LOG}"; then
         READY=1
         break
     fi
@@ -74,7 +74,7 @@ for _ in $(seq 1 60); do
 done
 
 if [[ "${READY}" -ne 1 ]]; then
-    echo "ERROR: Timed out waiting for VexelOS M0 boot readiness" >&2
+    echo "ERROR: Timed out waiting for VexelOS M1 boot readiness" >&2
     cat "${SERIAL_LOG}" 2>/dev/null || true
     exit 1
 fi

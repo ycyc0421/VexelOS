@@ -148,6 +148,7 @@ impl MemoryMap {
 
     /// 返回所有类型为 [`MemoryRegionKind::Usable`] 的物理内存区域迭代器。
     #[inline]
+    #[allow(dead_code)]
     pub fn usable_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
         self.memory_regions()
             .iter()
@@ -196,6 +197,7 @@ impl BootInfo<'_> {
 
     /// 返回全部 `Usable` 物理内存区域的迭代器。
     #[inline]
+    #[allow(dead_code)]
     pub fn usable_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
         self.memory_map.usable_regions()
     }
