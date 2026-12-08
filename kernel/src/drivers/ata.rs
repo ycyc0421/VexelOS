@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use crate::arch::{inb, inw, outb, outw};
 use crate::drivers::block::{BlockDevice, BlockError, SECTOR_SIZE, validate_sector_io};
 use crate::serial_println;
-use crate::sync::IrqSpinLock;
+use crate::sync::TaskMutex;
 
 const PRIMARY_IO: u16 = 0x1F0;
 const PRIMARY_CTRL: u16 = 0x3F6;
@@ -41,9 +41,13 @@ const CMD_CACHE_FLUSH_EXT: u8 = 0xEA;
 const MAX_POLL_ITERS: usize = 200_000;
 /// 单次 PIO 命令最大扇区数。
 const MAX_CHUNK_SECTORS: u64 = 64;
+/// LBA28 任务寄存器最大可寻址扇区数（合法 LBA 0..=0x0FFF_FFFE）。
+const MAX_LBA28_SECTORS: u64 = 0x0FFF_FFFF;
+/// LBA48 任务寄存器最大可寻址扇区数（合法 LBA 0..=0xFFFF_FFFF_FFFE）。
+const MAX_LBA48_SECTORS: u64 = (1u64 << 48) - 1;
 
-/// 通道级锁（Primary / Secondary 各自一把锁，防止同通道主从盘寄存器竞争）。
-static CHANNEL_LOCKS: [IrqSpinLock<()>; 2] = [IrqSpinLock::new(()), IrqSpinLock::new(())];
+/// 通道级任务互斥锁（Primary / Secondary 各自一把锁，运行于开中断任务态，防止同通道主从盘竞争且不阻塞 PIT/PS2）。
+static CHANNEL_LOCKS: [TaskMutex<()>; 2] = [TaskMutex::new(()), TaskMutex::new(())];
 
 /// 标准 ATA PIO 块设备句柄。
 pub struct AtaPioDevice {
@@ -90,17 +94,40 @@ unsafe fn wait_not_busy(io_base: u16) -> Result<u8, BlockError> {
     Err(BlockError::Timeout)
 }
 
-/// 等待 BSY==0 且 DRQ==1，同时检测 ERR/DF。
+/// 等待 BSY==0 且 DRDY==1；仅在 BSY 清零后检查状态，超时返回 `Timeout`。
+unsafe fn wait_drdy(io_base: u16) -> Result<u8, BlockError> {
+    for _ in 0..MAX_POLL_ITERS {
+        let st = unsafe { inb(io_base + 7) };
+        if st == 0xFF {
+            return Err(BlockError::IoError);
+        }
+        if (st & SR_BSY) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        if (st & SR_DRDY) != 0 {
+            return Ok(st);
+        }
+        core::hint::spin_loop();
+    }
+    Err(BlockError::Timeout)
+}
+
+/// 等待 BSY==0 且 DRQ==1；严格先确认 BSY==0 后才检查 ERR/DF（ATA 规范要求 BSY 置位期间其余位未定义）。
 unsafe fn wait_drq(io_base: u16) -> Result<(), BlockError> {
     for _ in 0..MAX_POLL_ITERS {
         let st = unsafe { inb(io_base + 7) };
         if st == 0xFF {
             return Err(BlockError::IoError);
         }
+        if (st & SR_BSY) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
         if (st & (SR_ERR | SR_DF)) != 0 {
             return Err(BlockError::IoError);
         }
-        if (st & SR_BSY) == 0 && (st & SR_DRQ) != 0 {
+        if (st & SR_DRQ) != 0 {
             return Ok(());
         }
         core::hint::spin_loop();
@@ -167,7 +194,29 @@ fn probe_slot(
             *word = inw(io_base);
         }
 
-        // 9. 解析型号字符串（words 27..47，每字高字节在前）
+        // 9. 校验 IDENTIFY 能力字与 512 字节逻辑扇区大小
+        // Word 0 bit 15 == 0 表示非 ATAPI 常规 ATA 设备
+        if (ident[0] & 0x8000) != 0 {
+            return None;
+        }
+        // Word 49 bit 9 == 1 表示支持 LBA 寻址（拒绝仅支持 CHS 的老旧设备）
+        if (ident[49] & (1 << 9)) == 0 {
+            return None;
+        }
+        // Word 106 校验逻辑扇区大小必须为 512 字节（256 words）
+        if (ident[106] & 0xC000) == 0x4000 && (ident[106] & (1 << 12)) != 0 {
+            let logical_words = (ident[117] as u32) | ((ident[118] as u32) << 16);
+            if logical_words != (SECTOR_SIZE / 2) as u32 {
+                serial_println!(
+                    "[VexelOS] ATA PIO skipping slot {}: unsupported logical sector size ({} words)",
+                    slot_idx,
+                    logical_words
+                );
+                return None;
+            }
+        }
+
+        // 解析型号字符串（words 27..47，每字高字节在前）
         let mut model_bytes = [0u8; 40];
         for i in 0..20 {
             let w = ident[27 + i];
@@ -183,12 +232,14 @@ fn probe_slot(
             model_str
         });
 
-        let lba28_sectors = (ident[60] as u64) | ((ident[61] as u64) << 16);
-        let supports_lba48 = (ident[83] & (1 << 10)) != 0;
-        let lba48_sectors = (ident[100] as u64)
+        let lba28_sectors = ((ident[60] as u64) | ((ident[61] as u64) << 16)).min(MAX_LBA28_SECTORS);
+        let word83_valid = (ident[83] & 0xC000) == 0x4000;
+        let supports_lba48 = word83_valid && (ident[83] & (1 << 10)) != 0;
+        let lba48_sectors = ((ident[100] as u64)
             | ((ident[101] as u64) << 16)
             | ((ident[102] as u64) << 32)
-            | ((ident[103] as u64) << 48);
+            | ((ident[103] as u64) << 48))
+            .min(MAX_LBA48_SECTORS);
 
         let (lba48, sectors) = if supports_lba48 && lba48_sectors > 0 {
             (true, lba48_sectors)
@@ -248,6 +299,18 @@ impl AtaPioDevice {
         use_lba48: bool,
         cmd: u8,
     ) -> Result<(), BlockError> {
+        if count == 0 {
+            return Err(BlockError::InvalidBuffer);
+        }
+        let end_lba = lba.checked_add(count as u64).ok_or(BlockError::OutOfRange)?;
+        if use_lba48 {
+            if !self.lba48 || end_lba > MAX_LBA48_SECTORS {
+                return Err(BlockError::OutOfRange);
+            }
+        } else if end_lba > MAX_LBA28_SECTORS || count > 255 {
+            return Err(BlockError::OutOfRange);
+        }
+
         unsafe {
             outb(self.ctrl_base, 0x02); // nIEN=1
             let _ = wait_not_busy(self.io_base)?;
@@ -256,6 +319,7 @@ impl AtaPioDevice {
                 let drive_sel = if self.is_slave { 0x50 } else { 0x40 };
                 outb(self.io_base + 6, drive_sel);
                 delay_400ns(self.ctrl_base);
+                let _ = wait_drdy(self.io_base)?;
 
                 // 高字节（先写）
                 outb(self.io_base + 2, ((count >> 8) & 0xFF) as u8);
@@ -269,18 +333,12 @@ impl AtaPioDevice {
                 outb(self.io_base + 5, ((lba >> 16) & 0xFF) as u8);
                 outb(self.io_base + 7, cmd);
             } else {
-                let drive_sel = (if self.is_slave { 0xF0 } else { 0xE0 }) | (((lba >> 24) & 0x0F) as u8);
+                let drive_sel =
+                    (if self.is_slave { 0xF0 } else { 0xE0 }) | (((lba >> 24) & 0x0F) as u8);
                 outb(self.io_base + 6, drive_sel);
                 delay_400ns(self.ctrl_base);
-
-                // 等待 DRDY 避免部分控制器丢命令
-                for _ in 0..MAX_POLL_ITERS {
-                    let st = inb(self.io_base + 7);
-                    if (st & SR_BSY) == 0 && (st & SR_DRDY) != 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
+                // 严格等待 DRDY 就绪，超时立即失败绝不盲发命令
+                let _ = wait_drdy(self.io_base)?;
 
                 outb(self.io_base + 2, (count & 0xFF) as u8);
                 outb(self.io_base + 3, (lba & 0xFF) as u8);
@@ -315,7 +373,7 @@ impl BlockDevice for AtaPioDevice {
         while done < total {
             let chunk = (total - done).min(MAX_CHUNK_SECTORS);
             let cur_lba = lba + done;
-            let use_lba48 = self.lba48 && (cur_lba + chunk > 0x0FFF_FFFF);
+            let use_lba48 = self.lba48 && (cur_lba + chunk > MAX_LBA28_SECTORS);
             let cmd = if use_lba48 {
                 CMD_READ_PIO_EXT
             } else {
@@ -335,6 +393,10 @@ impl BlockDevice for AtaPioDevice {
                     }
                     delay_400ns(self.ctrl_base);
                 }
+                let st = wait_not_busy(self.io_base)?;
+                if (st & (SR_ERR | SR_DF)) != 0 {
+                    return Err(BlockError::IoError);
+                }
             }
             done += chunk;
         }
@@ -349,7 +411,7 @@ impl BlockDevice for AtaPioDevice {
         while done < total {
             let chunk = (total - done).min(MAX_CHUNK_SECTORS);
             let cur_lba = lba + done;
-            let use_lba48 = self.lba48 && (cur_lba + chunk > 0x0FFF_FFFF);
+            let use_lba48 = self.lba48 && (cur_lba + chunk > MAX_LBA28_SECTORS);
             let cmd = if use_lba48 {
                 CMD_WRITE_PIO_EXT
             } else {
@@ -384,7 +446,7 @@ impl BlockDevice for AtaPioDevice {
             let drive_sel = if self.is_slave { 0xB0 } else { 0xA0 };
             outb(self.io_base + 6, drive_sel);
             delay_400ns(self.ctrl_base);
-            let _ = wait_not_busy(self.io_base)?;
+            let _ = wait_drdy(self.io_base)?;
             outb(
                 self.io_base + 7,
                 if self.lba48 {

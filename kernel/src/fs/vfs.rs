@@ -133,6 +133,7 @@ pub trait Filesystem: Send + Sync {
     /// 是否以只读模式挂载。
     fn read_only(&self) -> bool;
     /// 返回文件系统容量与 Inode 统计。
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     fn statfs(&self) -> Result<StatFs, VfsError>;
     /// 查询挂载点相对路径（如 `""` 表示根目录，`"docs/readme.txt"`）的元数据。
     fn lookup(&self, rel_path: &str) -> Result<Metadata, VfsError>;
@@ -250,16 +251,31 @@ pub fn mount(mountpoint: &str, source: &str, fs: Arc<dyn Filesystem>) -> Result<
     Ok(())
 }
 
-/// 获取当前所有挂载点快照（按路径字典序输出）。
+/// 经逐分量目录校验与挂载点匹配解析后的 VFS 路径结果（面向 M3b 受限命名空间根路径解析）。
+pub struct ResolvedVfsPath {
+    pub abs_path: String,
+    pub fs: Arc<dyn Filesystem>,
+    pub rel_path: String,
+    pub trailing_slash: bool,
+    pub leaf_is_dot_or_dotdot: bool,
+}
+
+/// 获取当前所有挂载点快照（先克隆句柄释放 `MOUNTS` 锁后再调用文件系统回调，严禁持自旋锁重入）。
 pub fn list_mounts() -> Vec<MountInfo> {
-    let mut list: Vec<MountInfo> = MOUNTS
-        .lock()
-        .iter()
-        .map(|m| MountInfo {
-            mountpoint: m.mountpoint.clone(),
-            source: m.source.clone(),
-            fs_type: m.fs.fs_type(),
-            read_only: m.fs.read_only(),
+    let snapshot: Vec<(String, String, Arc<dyn Filesystem>)> = {
+        MOUNTS
+            .lock()
+            .iter()
+            .map(|m| (m.mountpoint.clone(), m.source.clone(), Arc::clone(&m.fs)))
+            .collect()
+    };
+    let mut list: Vec<MountInfo> = snapshot
+        .into_iter()
+        .map(|(mountpoint, source, fs)| MountInfo {
+            mountpoint,
+            source,
+            fs_type: fs.fs_type(),
+            read_only: fs.read_only(),
         })
         .collect();
     list.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
@@ -313,13 +329,92 @@ fn child_mount_dirs(abs_dir: &str) -> Vec<String> {
     names
 }
 
+/// 校验规范化绝对路径 `abs_dir` 存在且为目录（兼容位于其下的虚拟挂载点前缀目录）。
+fn ensure_is_dir_abs(abs_dir: &str) -> Result<(), VfsError> {
+    let (fs, rel) = resolve_mount(abs_dir)?;
+    match fs.lookup(&rel) {
+        Ok(meta) => {
+            if meta.file_type == FileType::Dir {
+                Ok(())
+            } else {
+                Err(VfsError::NotDir)
+            }
+        }
+        Err(VfsError::NotFound) if !child_mount_dirs(abs_dir).is_empty() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn join_root_and_parts(root: &str, parts: &[&str]) -> String {
+    if parts.is_empty() {
+        return String::from(root);
+    }
+    let mut out = if root == "/" {
+        String::new()
+    } else {
+        String::from(root)
+    };
+    for p in parts {
+        out.push('/');
+        out.push_str(p);
+    }
+    out
+}
+
+/// 相对于受限命名空间根 `root`（如 `"/"` 或 M3b 隔离根）逐分量解析路径：
+/// - 校验每一个中间分量均存在且为目录（拒绝 `/file/../x` 与 `/missing/../x`）；
+/// - 将 `..` 严格钳制在 `root` 之内，防止路径穿越逃逸；
+/// - 保留末尾 `/` 与 `.`/`..` 原始末段标记，供 `unlink`/`rmdir`/`create` 严格校验。
+pub fn resolve_from(root: &str, path: &str) -> Result<ResolvedVfsPath, VfsError> {
+    let norm_root = normalize_path(root)?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0) {
+        return Err(VfsError::InvalidPath);
+    }
+    let trailing_slash = trimmed.len() > 1 && trimmed.ends_with('/');
+    let last_raw_seg = trimmed.split('/').rfind(|s| !s.is_empty());
+    let leaf_is_dot_or_dotdot = matches!(last_raw_seg, None | Some(".") | Some(".."));
+
+    let mut rel_parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        // 在越过当前路径进入下一分量（含 `.` / `..`）前，强制校验当前节点是真实目录
+        let cur_abs = join_root_and_parts(&norm_root, &rel_parts);
+        ensure_is_dir_abs(&cur_abs)?;
+
+        match seg {
+            "." => {}
+            ".." => {
+                let _ = rel_parts.pop();
+            }
+            other => rel_parts.push(other),
+        }
+    }
+
+    let abs_path = join_root_and_parts(&norm_root, &rel_parts);
+    let (fs, rel_path) = resolve_mount(&abs_path)?;
+    Ok(ResolvedVfsPath {
+        abs_path,
+        fs,
+        rel_path,
+        trailing_slash,
+        leaf_is_dot_or_dotdot,
+    })
+}
+
 /// 查询路径元数据。
 pub fn stat(path: &str) -> Result<Metadata, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    match fs.lookup(&rel) {
-        Ok(meta) => Ok(meta),
-        Err(VfsError::NotFound) if !child_mount_dirs(&norm).is_empty() => Ok(Metadata {
+    let r = resolve_from("/", path)?;
+    match r.fs.lookup(&r.rel_path) {
+        Ok(meta) => {
+            if r.trailing_slash && meta.file_type != FileType::Dir {
+                return Err(VfsError::NotDir);
+            }
+            Ok(meta)
+        }
+        Err(VfsError::NotFound) if !child_mount_dirs(&r.abs_path).is_empty() => Ok(Metadata {
             ino: 0,
             file_type: FileType::Dir,
             size: 0,
@@ -334,21 +429,23 @@ pub fn stat(path: &str) -> Result<Metadata, VfsError> {
 /// 打开并解析为 [`VfsNode`]。
 #[allow(dead_code)]
 pub fn open(path: &str) -> Result<VfsNode, VfsError> {
-    let norm = normalize_path(path)?;
-    let meta = stat(&norm)?;
-    Ok(VfsNode { path: norm, meta })
+    let r = resolve_from("/", path)?;
+    let meta = stat(path)?;
+    Ok(VfsNode {
+        path: r.abs_path,
+        meta,
+    })
 }
 
 /// 列举目录项（自动合并挂接于此目录之下的挂载点目录名）。
 pub fn readdir(path: &str) -> Result<Vec<DirEntry>, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    let mut entries = match fs.readdir(&rel) {
+    let r = resolve_from("/", path)?;
+    let mut entries = match r.fs.readdir(&r.rel_path) {
         Ok(list) => list,
-        Err(VfsError::NotFound) if !child_mount_dirs(&norm).is_empty() => Vec::new(),
+        Err(VfsError::NotFound) if !child_mount_dirs(&r.abs_path).is_empty() => Vec::new(),
         Err(e) => return Err(e),
     };
-    for mdir in child_mount_dirs(&norm) {
+    for mdir in child_mount_dirs(&r.abs_path) {
         if !entries.iter().any(|e| e.name == mdir) {
             entries.push(DirEntry {
                 name: mdir,
@@ -362,99 +459,120 @@ pub fn readdir(path: &str) -> Result<Vec<DirEntry>, VfsError> {
 }
 
 /// 查询挂载点所在文件系统的容量与 Inode 统计。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn statfs(path: &str) -> Result<StatFs, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, _) = resolve_mount(&norm)?;
-    fs.statfs()
+    let r = resolve_from("/", path)?;
+    r.fs.statfs()
 }
 
 /// 从文件指定偏移读取字节。
 pub fn read_at(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    fs.read_at(&rel, offset, buf)
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash {
+        return Err(VfsError::NotDir);
+    }
+    r.fs.read_at(&r.rel_path, offset, buf)
 }
 
-/// 读取完整文件内容到 `Vec<u8>`（支持 `/proc` 动态生成文件与常规磁盘文件）。
+/// 读取完整文件内容到 `Vec<u8>`（受限于内核单次 Buddy 连续分配上限，最大读取 2 MiB）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn read_to_vec(path: &str) -> Result<Vec<u8>, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    let meta = fs.lookup(&rel)?;
+    const MAX_READ_TO_VEC_BYTES: usize = 2 * 1024 * 1024;
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash {
+        return Err(VfsError::NotDir);
+    }
+    let meta = r.fs.lookup(&r.rel_path)?;
     if meta.file_type == FileType::Dir {
         return Err(VfsError::IsDir);
     }
-    let mut out = Vec::with_capacity(meta.size.min(1024 * 1024) as usize);
+    let mut out = Vec::with_capacity((meta.size as usize).min(64 * 1024));
     let mut chunk = alloc::vec![0u8; 4096];
     let mut off = 0u64;
     loop {
-        let n = fs.read_at(&rel, off, &mut chunk)?;
+        let n = r.fs.read_at(&r.rel_path, off, &mut chunk)?;
         if n == 0 {
             break;
         }
-        out.extend_from_slice(&chunk[..n]);
-        off += n as u64;
-        if out.len() >= 16 * 1024 * 1024 {
-            break;
+        if out.len().saturating_add(n) > MAX_READ_TO_VEC_BYTES {
+            return Err(VfsError::NoSpace);
         }
+        out.extend_from_slice(&chunk[..n]);
+        off = off.saturating_add(n as u64);
     }
     Ok(out)
 }
 
 /// 向文件指定偏移写入字节。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn write_at(path: &str, offset: u64, data: &[u8]) -> Result<usize, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    fs.write_at(&rel, offset, data)
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash {
+        return Err(VfsError::NotDir);
+    }
+    r.fs.write_at(&r.rel_path, offset, data)
 }
 
 /// 创建文件（若不存在）并覆写全部内容。
 pub fn write_all(path: &str, data: &[u8]) -> Result<usize, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    match fs.lookup(&rel) {
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash || r.leaf_is_dot_or_dotdot {
+        return Err(VfsError::InvalidPath);
+    }
+    match r.fs.lookup(&r.rel_path) {
         Ok(meta) => {
             if meta.file_type == FileType::Dir {
                 return Err(VfsError::IsDir);
             }
-            fs.truncate(&rel, 0)?;
+            r.fs.truncate(&r.rel_path, 0)?;
         }
         Err(VfsError::NotFound) => {
-            fs.create(&rel, 0o644)?;
+            r.fs.create(&r.rel_path, 0o644)?;
         }
         Err(e) => return Err(e),
     }
     if data.is_empty() {
         return Ok(0);
     }
-    fs.write_at(&rel, 0, data)
+    r.fs.write_at(&r.rel_path, 0, data)
 }
 
 /// 创建空文件。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn create(path: &str, mode: u16) -> Result<Metadata, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    fs.create(&rel, mode)
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash || r.leaf_is_dot_or_dotdot {
+        return Err(VfsError::InvalidPath);
+    }
+    r.fs.create(&r.rel_path, mode)
 }
 
 /// 创建目录。
 pub fn mkdir(path: &str, mode: u16) -> Result<Metadata, VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    fs.mkdir(&rel, mode)
+    let r = resolve_from("/", path)?;
+    if r.leaf_is_dot_or_dotdot {
+        return Err(VfsError::InvalidPath);
+    }
+    r.fs.mkdir(&r.rel_path, mode)
 }
 
-/// 删除文件或空目录。
+/// 删除文件或空目录（严格拒绝 `.`、`..` 与根目录作为删除目标）。
 pub fn unlink(path: &str) -> Result<(), VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    fs.unlink(&rel)
+    let r = resolve_from("/", path)?;
+    if r.leaf_is_dot_or_dotdot || r.rel_path.is_empty() {
+        return Err(VfsError::InvalidPath);
+    }
+    r.fs.unlink(&r.rel_path)
 }
 
 /// 截断文件大小。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn truncate(path: &str, new_size: u64) -> Result<(), VfsError> {
-    let norm = normalize_path(path)?;
-    let (fs, rel) = resolve_mount(&norm)?;
-    fs.truncate(&rel, new_size)
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash {
+        return Err(VfsError::NotDir);
+    }
+    r.fs.truncate(&r.rel_path, new_size)
 }
 
 /// 同步全部已挂载文件系统并刷回页缓存脏页。

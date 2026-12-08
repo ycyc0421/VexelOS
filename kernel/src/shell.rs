@@ -642,40 +642,93 @@ fn cmd_cat(path: Option<&str>) {
         kprintln!("\x1b[33mUsage:\x1b[0m cat <path>  (e.g. cat /proc/cacheinfo)");
         return;
     };
-    match vfs::read_to_vec(target) {
-        Ok(data) => {
-            const MAX_DISPLAY: usize = 4096;
-            let show_len = data.len().min(MAX_DISPLAY);
-            match core::str::from_utf8(&data[..show_len]) {
+    const CHUNK_BYTES: usize = 4096;
+    const MAX_DISPLAY: usize = 4096;
+
+    let meta = match vfs::stat(target) {
+        Ok(m) => m,
+        Err(e) => {
+            kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e);
+            return;
+        }
+    };
+    if meta.file_type == vfs::FileType::Dir {
+        kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, vfs::VfsError::IsDir);
+        return;
+    }
+
+    // 固定 4 KiB 流式分块读取，绝不一次性缓冲超大文件触发 SLUB 4 MiB 上限
+    let mut buf = alloc::vec![0u8; CHUNK_BYTES];
+    let mut offset = 0u64;
+    let mut total_read = 0u64;
+    let mut displayed = 0usize;
+    let mut ended_with_nl = true;
+    let mut printed_binary = false;
+
+    loop {
+        let n = match vfs::read_at(target, offset, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e);
+                return;
+            }
+        };
+        total_read = total_read.saturating_add(n as u64);
+        offset = offset.saturating_add(n as u64);
+
+        if displayed < MAX_DISPLAY && !printed_binary {
+            let take = n.min(MAX_DISPLAY - displayed);
+            let slice = &buf[..take];
+            match core::str::from_utf8(slice) {
                 Ok(text) => {
                     kprint!("{}", text);
-                    if !text.ends_with('\n') {
-                        kprintln!();
-                    }
+                    ended_with_nl = text.ends_with('\n');
+                    displayed += take;
                 }
-                Err(_) => {
-                    kprintln!(
-                        "\x1b[33m[binary file: {} bytes; showing hex prefix]\x1b[0m",
-                        data.len()
-                    );
-                    for (i, b) in data.iter().take(64).enumerate() {
-                        kprint!("{:02x} ", b);
-                        if (i + 1) % 16 == 0 {
-                            kprintln!();
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 && displayed > 0 {
+                        if let Ok(text) = core::str::from_utf8(&slice[..valid_len]) {
+                            kprint!("{}", text);
+                            ended_with_nl = text.ends_with('\n');
+                            displayed += valid_len;
                         }
+                    } else {
+                        printed_binary = true;
+                        kprintln!(
+                            "\x1b[33m[binary file: {} bytes; showing hex prefix]\x1b[0m",
+                            meta.size.max(total_read)
+                        );
+                        for (i, b) in slice.iter().take(64).enumerate() {
+                            kprint!("{:02x} ", b);
+                            if (i + 1) % 16 == 0 {
+                                kprintln!();
+                            }
+                        }
+                        kprintln!();
+                        ended_with_nl = true;
+                        displayed = MAX_DISPLAY;
                     }
-                    kprintln!();
                 }
-            }
-            if data.len() > MAX_DISPLAY {
-                kprintln!(
-                    "\x1b[90m... ({} more bytes omitted; total {} bytes)\x1b[0m",
-                    data.len() - MAX_DISPLAY,
-                    data.len()
-                );
             }
         }
-        Err(e) => kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e),
+        // 已读过完整显示窗口后无需继续全盘扫描超大文件
+        if displayed >= MAX_DISPLAY && meta.size > total_read {
+            break;
+        }
+    }
+
+    if !ended_with_nl {
+        kprintln!();
+    }
+    let full_size = meta.size.max(total_read);
+    if !printed_binary && full_size > displayed as u64 {
+        kprintln!(
+            "\x1b[90m... ({} more bytes omitted; total {} bytes, streamed in 4 KiB chunks)\x1b[0m",
+            full_size - displayed as u64,
+            full_size
+        );
     }
 }
 

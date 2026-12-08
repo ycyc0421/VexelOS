@@ -173,4 +173,30 @@
   - 在 16 KiB 受保护任务栈下通过 IST1 `#DF` 实战捕获 4 KiB 栈缓冲区溢出，将全部 4 KiB 块缓冲区重构为堆分配 `Vec<u8>` 消除栈压；修正 Btrfs `csum_type` 偏移（`0xC4`）并实测通过全部 95 个 B-Tree 节点 CRC32C 校验。
   - 全量验证通过：`prod` 与 `smoke` 均 `--locked` 零警告编译，`make verify-iso` 产出 `30,107,648` 字节生产 ISO（SHA-256 `d5f63bb5325af7795e7cc0b0851f838c1579bcfb693be84c930b04c0dfa4e3b6`），生产 ELF 零 `xmm`/`crc32` 指令且零 `0xf4`/`qemu_exit`/`[SMOKE]`，`make test-smoke` 前后生产 ISO SHA-256 严格一致；BIOS+ATA、UEFI+ATA 与 UEFI ISO-Only 三模式均以退出码 `33` 通过 35/35 标记，且 QEMU 退出后对被 VexelOS 写入的 ATA `ext4` 磁盘执行 `e2fsck -fn` 退出码 `0`、`btrfs check --readonly` 退出码 `0`，`-serial none`（BIOS + UEFI）均退出码 `33`。
   - 抓取并目检 [`docs/assets/m3a-fs-preview.png`](./assets/m3a-fs-preview.png)（`1280x800`）。
-- **对应 Commit**：见 `ycyc/m3-storage-fs` 分支 M3a 提交记录。
+- **对应 Commit**：`4f00fa3`（`feat(m3a)`）、`80fcc3c`（`docs(m3a)`）。
+
+---
+
+### [M3a-02] Astra M3a 跨模型只读审查与存储/文件系统全面安全加固（10 P0 + 6 P1 + 3 P2）
+
+- **阶段 / 里程碑**：`M3a`（存储驱动、页缓存、VFS、`ext4`/JBD2 与 `Btrfs` 安全加固收口，为 M3b Ring 3 命名空间铺路）
+- **日期**：`2026-12-08`
+- **工具与模型**：
+  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（M3a 只读代码/存储安全/文件系统崩溃一致性/锁纪律审查）
+  - 加固实现、真实子卷生成与全量验证：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **采纳并落地的 10 项 P0 级修复**：
+     - **P0 #1（生产启动防误改与 ATA 回退）**：`selftest.rs`/`main.rs` 将全部破坏性/样本依赖 FS 自检严格门控于 `qemu-test`；`drivers/block.rs` 与 `fs/mod.rs` 在物理 ATA 挂载失败（损坏或未支持特性）时自动回退至 Limine 模块 RAMDisk 而绝不中止启动或篡改宿主盘。
+     - **P0 #2/#5/#6/#7/#8/#9（`ext4` 与流式 `cat` 全面加固）**：实施严格 RW 特性白名单（拒绝未支持 `incompat`，对 `metadata_csum`/`dir_index`/未初始化位图拒绝 RW 与脏日志重放）；受检几何与 64 位物理块释放/元数据区保护；约束 Extent `eh_max`、深度递减、有序无重叠与访问预算；完整支持未写入区间（读零/写零转已初始化）与满叶（340 条）内部逻辑空洞对称分裂（支持 depth 0->1->2）；拒绝不可表示偏移、预检回滚防 `ENOSPC` 泄漏、原地 `truncate` 与固定 4 KiB 流式 `cmd_cat`；原始字节空目录验证、`unlink` 布局预检（含快速符号链接）与常规文件 `S_IFREG` 强约束。
+     - **P0 #3/#4（JBD2 严格 WAL 顺序与双阶段重放）**：页缓存新增 `wal_pinned` 元数据钉扎防止淘汰提前写回主页，按 `data=ordered -> 多描述符/日志数据+flush -> commit+flush -> s_start+flush -> checkpoint 主页+flush -> 清零 s_start/推进 seq+flush` 严格落盘；`replay_journal` 先校验日志环边界与特性白名单（绝不触碰不支持卷的 `s_start`），再双阶段全量校验多描述符与 `REVOKE` 块后安装重放。
+     - **P0 #10（`Btrfs` 节点与遍历加固）**：先验 `header + nritems * item_size <= nodesize` 与叶子载荷严格位于 item table 之外，强制 `child_level == parent_level - 1`、环路唯一性、`fsid` 与 512 节点访问预算。
+  2. **采纳并落地的 6 项 P1 与 3 项 P2 修复**：
+     - **P1 #1/#2/#3**：引入支持早期引导回退的开中断阻塞锁 `TaskMutex<T>` 替换 ATA/块设备/页缓存 I/O/`ext4` 锁，页缓存解锁开中断执行底层磁盘读写并钉扎目标帧；`ata.rs` 校验 `IDENTIFY` 能力与 512B 逻辑扇区、按 LBA28/LBA48 上限钳位、严格等待 `DRDY` 并在 `BSY=1` 期间绝不检 `ERR`/`DF`；`page_cache.rs` 先验范围边界、跨淘汰持久追踪 `pending_flush` 并分离 `invalidate_clean_device` 与 `discard_device`。
+     - **P1 #4/#5/#6**：`btrfs.rs` 仅白名单本地单盘 `SINGLE`/`DUP` Chunk 并校验全部 stripe 与全区间边界；`boot.rs` 私有化原始模块地址/长度仅在 Limine 边界构造校验切片；`vfs.rs` 逐分量校验中间目录、拒绝 `.`/`..` 删除目标、快照挂载表释放锁后再调回调、新增 `resolve_from` 隔离根解析器。
+     - **P2 #1/#2/#3**：`scripts/gen-disk-images.sh` 生成通过 `btrfs check --readonly` 的真实 `ROOT_ITEM` + `ROOT_REF` + `ROOT_BACKREF` RW/RO 双子卷（`subvol_rw` / `snap_ro`），`btrfs.rs` 排除内部树并如实解码 `BTRFS_ROOT_SUBVOL_RDONLY`；`initrd.rs` 原始字节解析八进制、校验 512B 填充/EOF 并拒绝 `..`；扩展 `selftest.rs` 与 `scripts/smoke-test.sh` 全量覆盖。
+- **第三方来源与依赖核验**：
+  - 本次加固零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
+- **人工审查与实测验证**：
+  - `prod` 与 `smoke` 均 `--locked` **0 warnings** 编译；`make verify-iso` 产出 `build/vexel-os.iso`（`30,154,752` 字节，SHA-256 `d2b8a8e9a1aa10a644d880dd6739fb8329ecce7ab58d72789eb7f84159067f6b`），BIOS+UEFI El Torito 与 `/notices/` 完整，生产 ELF 确认 `xmm=0, crc32=0, out_f4=0, mov_f4=0, smoke=0`，`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+  - `make test-smoke` 五模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none`）全部以退出码 `33` 通过 38/38 标记，一次性 ATA `ext4` 退出后 `e2fsck -fn` 退出码 `0`（含 340->341 满叶内部空洞分裂与未写入区间），`btrfs check --readonly` 退出码 `0`（真实 `ROOT_REF` RW+RO 子卷验证）；生产 ISO 挂载未支持 `64bit,metadata_csum` ATA 盘实测原盘哈希零变化并干净回退 RAMDisk 启动至 `vexel>`。
+- **对应 Commit**：见 `ycyc/m3-storage-fs` 分支 M3a 加固收口提交记录。

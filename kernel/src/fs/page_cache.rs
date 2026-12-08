@@ -1,22 +1,29 @@
-//! Linux 风格 4 KiB 页缓存（Page Cache），支持运行时热切换 `LRU` / `Clock (Second-Chance)` 淘汰策略。
+//! Linux 风格 4 KiB 页缓存（Page Cache），支持运行时热切换 `LRU` / `Clock (Second-Chance)` 淘汰策略、
+//! 开中断任务态 I/O 序列化、WAL 元数据页钉扎（Pinning）与跨淘汰 `pending_flush` 追踪。
 //!
 //! 关键工程设计：
 //! - 缓存页直接由内核 Buddy 物理页帧分配器分配 4 KiB 真实物理帧（经 HHDM 访问），
 //!   淘汰或释放时精准复用或归还 Buddy，零页帧泄漏；
-//! - 上界默认 128 页（512 KiB，可运行时调整），便于在交互终端与基准测试中清晰观测命中率与淘汰行为；
-//! - 完整支持脏页追踪（Dirty Tracking）、淘汰时自动脏页写回（Writeback）与显式 `sync` 持久化；
-//! - 暴露实时遥测计数器（`hits`, `misses`, `evictions`, `dirty_pages`, `cached_pages`, `writebacks`），
-//!   供 `/proc/cacheinfo`、`cache status` 与 M4 HUD 消费。
+//! - 严禁在持有 `IrqSpinLock`（关中断）状态下执行慢速块设备读写或刷盘：
+//!   任务上下文经 [`TaskMutex`]（开中断阻塞锁，早期引导自动回退）序列化 I/O 路径，
+//!   `IrqSpinLock` 仅用于纳秒级内存元数据查表与拷贝，所有磁盘读写/刷盘均在锁外开中断执行并对目标帧钉扎；
+//! - 支持 WAL 钉扎（`wal_pinned`）：被 `ext4` 当前事务钉扎的脏元数据主页绝不会被缓存淘汰或 `sync_all` 提前写回磁盘，
+//!   保障严格的 Write-Ahead Logging 持久化顺序；
+//! - 按设备持久追踪 `pending_flush`：即便脏页在淘汰时已写回块设备，该设备仍保持 `pending_flush` 标记，
+//!   直至 `dev.flush()` 真正返回 `Ok(())` 才清除；
+//! - 显式区分 `invalidate_clean_device`（拒绝丢弃脏页/钉扎页）与 `discard_device`（仅限临时/崩溃演练显式丢弃）。
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::drivers::block::{BLOCK_SIZE_4K, BlockDevice, BlockError, SECTORS_PER_4K};
+use crate::drivers::block::{
+    BLOCK_SIZE_4K, BlockDevice, BlockError, SECTOR_SIZE, SECTORS_PER_4K,
+};
 use crate::mm::addr::PhysAddr;
 use crate::mm::buddy;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, TaskMutex};
 
 /// 默认最大缓存页数（128 页 = 512 KiB）。
 pub const DEFAULT_CACHE_CAPACITY: usize = 128;
@@ -59,7 +66,7 @@ pub struct PageCacheStats {
 }
 
 impl PageCacheStats {
-    /// 命中率百分比整数（0..=100），避免任何浮点指令。
+    /// 命中率千分比整数（0..=1000），避免任何浮点指令。
     pub fn hit_rate_permille(&self) -> u64 {
         let total = self.hits.saturating_add(self.misses);
         if total == 0 {
@@ -83,22 +90,104 @@ struct CacheEntry {
     dirty: bool,
     referenced: bool,
     last_access: u64,
+    /// 解锁执行底层 I/O 期间的瞬时钉扎引用计数。
+    io_pinned: u32,
+    /// `ext4` WAL 事务提交前的持久化顺序钉扎标志（防止淘汰或 `sync_all` 提前写回主页）。
+    wal_pinned: bool,
 }
 
 impl CacheEntry {
     #[inline]
+    fn is_pinned(&self) -> bool {
+        self.io_pinned > 0 || self.wal_pinned
+    }
+
+    #[inline]
     fn as_slice(&self) -> &[u8; BLOCK_SIZE_4K] {
-        let ptr = self.frame_pa.to_virt().as_u64() as *const [u8; BLOCK_SIZE_4K];
-        // SAFETY: `frame_pa` 为本缓存独占持有的 4 KiB Buddy 页帧且通过 HHDM 线性映射。
-        unsafe { &*ptr }
+        frame_as_slice(self.frame_pa)
     }
 
     #[inline]
     fn as_mut_slice(&mut self) -> &mut [u8; BLOCK_SIZE_4K] {
-        let ptr = self.frame_pa.to_virt().as_u64() as *mut [u8; BLOCK_SIZE_4K];
-        // SAFETY: `frame_pa` 为本缓存独占持有的 4 KiB Buddy 页帧且持有全局 `PAGE_CACHE` 互斥锁。
-        unsafe { &mut *ptr }
+        frame_as_mut_slice(self.frame_pa)
     }
+}
+
+#[inline]
+fn frame_as_slice(frame_pa: PhysAddr) -> &'static [u8; BLOCK_SIZE_4K] {
+    let ptr = frame_pa.to_virt().as_u64() as *const [u8; BLOCK_SIZE_4K];
+    // SAFETY: `frame_pa` 为 Buddy 分配的 4 KiB 独占物理帧且经 HHDM 线性映射。
+    unsafe { &*ptr }
+}
+
+#[inline]
+fn frame_as_mut_slice(frame_pa: PhysAddr) -> &'static mut [u8; BLOCK_SIZE_4K] {
+    let ptr = frame_pa.to_virt().as_u64() as *mut [u8; BLOCK_SIZE_4K];
+    // SAFETY: 调用方持有互斥访问权（`PAGE_CACHE` 锁或已钉扎的独占 I/O 所有权）。
+    unsafe { &mut *ptr }
+}
+
+#[inline]
+fn dev_byte_len(dev: &dyn BlockDevice) -> Result<u64, BlockError> {
+    dev.sector_count()
+        .checked_mul(SECTOR_SIZE as u64)
+        .ok_or(BlockError::OutOfRange)
+}
+
+/// 校验整块 4 KiB 访问范围，返回起始 LBA。
+#[inline]
+fn validate_full_block(dev: &dyn BlockDevice, block_no: u64) -> Result<u64, BlockError> {
+    let lba = block_no
+        .checked_mul(SECTORS_PER_4K)
+        .ok_or(BlockError::OutOfRange)?;
+    let end = lba
+        .checked_add(SECTORS_PER_4K)
+        .ok_or(BlockError::OutOfRange)?;
+    if end > dev.sector_count() {
+        return Err(BlockError::OutOfRange);
+    }
+    Ok(lba)
+}
+
+/// 计算任意块（含末尾不足 4 KiB 的非对齐设备尾页）的有效扇区起始 LBA 与有效字节数。
+#[inline]
+fn block_io_span(dev: &dyn BlockDevice, block_no: u64) -> Result<(u64, usize), BlockError> {
+    let lba = block_no
+        .checked_mul(SECTORS_PER_4K)
+        .ok_or(BlockError::OutOfRange)?;
+    let avail = dev
+        .sector_count()
+        .checked_sub(lba)
+        .filter(|&s| s > 0)
+        .ok_or(BlockError::OutOfRange)?;
+    let secs = avail.min(SECTORS_PER_4K) as usize;
+    Ok((lba, secs * SECTOR_SIZE))
+}
+
+/// 在不持 `PAGE_CACHE` 自旋锁的开中断环境下从底层设备读取块至指定物理帧。
+fn load_block_into_frame_unlocked(
+    dev: &dyn BlockDevice,
+    block_no: u64,
+    frame_pa: PhysAddr,
+) -> Result<(), BlockError> {
+    let (lba, bytes) = block_io_span(dev, block_no)?;
+    let buf = frame_as_mut_slice(frame_pa);
+    buf.fill(0);
+    dev.read_sectors(lba, &mut buf[..bytes])
+}
+
+/// 在不持 `PAGE_CACHE` 自旋锁的开中断环境下将物理帧有效扇区写回底层设备。
+fn write_frame_to_disk_unlocked(
+    dev: &dyn BlockDevice,
+    block_no: u64,
+    frame_pa: PhysAddr,
+) -> Result<(), BlockError> {
+    if dev.read_only() {
+        return Err(BlockError::ReadOnly);
+    }
+    let (lba, bytes) = block_io_span(dev, block_no)?;
+    let buf = frame_as_slice(frame_pa);
+    dev.write_sectors(lba, &buf[..bytes])
 }
 
 struct PageCache {
@@ -106,6 +195,8 @@ struct PageCache {
     capacity: usize,
     entries: Vec<CacheEntry>,
     index: BTreeMap<PageKey, usize>,
+    /// 已向块设备写回扇区但尚未成功完成 `dev.flush()` 的设备表（跨缓存淘汰持久保持）。
+    pending_flush: BTreeMap<u32, Arc<dyn BlockDevice>>,
     clock_hand: usize,
     access_seq: u64,
     hits: u64,
@@ -121,6 +212,7 @@ impl PageCache {
             capacity: DEFAULT_CACHE_CAPACITY,
             entries: Vec::new(),
             index: BTreeMap::new(),
+            pending_flush: BTreeMap::new(),
             clock_hand: 0,
             access_seq: 0,
             hits: 0,
@@ -152,150 +244,51 @@ impl PageCache {
         }
     }
 
-    /// 将单个缓存槽位的脏页刷回底层块设备。
-    fn writeback_slot(&mut self, slot: usize) -> Result<(), BlockError> {
-        if !self.entries[slot].dirty {
-            return Ok(());
+    /// 从所有未钉扎槽位中按当前策略挑选待淘汰槽位（若全部槽位均被钉扎则返回 `None`）。
+    fn pick_unpinned_victim(&mut self) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
         }
-        let key = self.entries[slot].key;
-        let lba = key.block_no.saturating_mul(SECTORS_PER_4K);
-        let dev = Arc::clone(&self.entries[slot].dev);
-        let max_sectors = dev.sector_count().saturating_sub(lba);
-        if max_sectors == 0 {
-            return Err(BlockError::OutOfRange);
-        }
-        let secs = max_sectors.min(SECTORS_PER_4K) as usize;
-        let bytes = secs * 512;
-        dev.write_sectors(lba, &self.entries[slot].as_slice()[..bytes])?;
-        self.entries[slot].dirty = false;
-        self.writebacks = self.writebacks.saturating_add(1);
-        Ok(())
-    }
-
-    /// 从底层块设备加载 4 KiB 块内容到指定物理页帧。
-    fn load_block_into_frame(
-        dev: &dyn BlockDevice,
-        block_no: u64,
-        frame_pa: PhysAddr,
-    ) -> Result<(), BlockError> {
-        let ptr = frame_pa.to_virt().as_u64() as *mut [u8; BLOCK_SIZE_4K];
-        let buf = unsafe { &mut *ptr };
-        buf.fill(0);
-        let lba = block_no.saturating_mul(SECTORS_PER_4K);
-        let avail = dev.sector_count().saturating_sub(lba);
-        if avail == 0 {
-            return Err(BlockError::OutOfRange);
-        }
-        let secs = avail.min(SECTORS_PER_4K) as usize;
-        dev.read_sectors(lba, &mut buf[..secs * 512])
-    }
-
-    /// 选择待淘汰槽位下标（根据当前活跃策略：LRU 或 Clock）。
-    fn pick_victim(&mut self) -> usize {
-        assert!(!self.entries.is_empty());
         match self.policy {
             CachePolicy::Lru => {
-                let mut best_idx = 0usize;
-                let mut best_seq = self.entries[0].last_access;
-                for (i, e) in self.entries.iter().enumerate().skip(1) {
-                    if e.last_access < best_seq {
-                        best_seq = e.last_access;
-                        best_idx = i;
+                let mut best: Option<(usize, u64)> = None;
+                for (i, e) in self.entries.iter().enumerate() {
+                    if e.is_pinned() {
+                        continue;
+                    }
+                    match best {
+                        None => best = Some((i, e.last_access)),
+                        Some((_, best_seq)) if e.last_access < best_seq => {
+                            best = Some((i, e.last_access));
+                        }
+                        _ => {}
                     }
                 }
-                best_idx
+                best.map(|(idx, _)| idx)
             }
             CachePolicy::Clock => {
                 let n = self.entries.len();
                 if self.clock_hand >= n {
                     self.clock_hand = 0;
                 }
-                // 至多扫描两圈必然找到 `referenced == false` 的槽位
                 for _ in 0..(n * 2 + 1) {
                     let idx = self.clock_hand;
                     self.clock_hand = (self.clock_hand + 1) % n;
+                    if self.entries[idx].is_pinned() {
+                        continue;
+                    }
                     if self.entries[idx].referenced {
                         self.entries[idx].referenced = false;
                     } else {
-                        return idx;
+                        return Some(idx);
                     }
                 }
-                0
+                None
             }
         }
     }
 
-    /// 查找或加载 `(dev_id, block_no)` 对应的缓存槽位索引。
-    fn get_or_load(
-        &mut self,
-        dev_id: u32,
-        dev: &Arc<dyn BlockDevice>,
-        block_no: u64,
-        skip_disk_read: bool,
-    ) -> Result<usize, BlockError> {
-        let key = PageKey { dev_id, block_no };
-        if let Some(&slot) = self.index.get(&key) {
-            self.hits = self.hits.saturating_add(1);
-            let seq = self.next_seq();
-            self.entries[slot].last_access = seq;
-            self.entries[slot].referenced = true;
-            return Ok(slot);
-        }
-
-        self.misses = self.misses.saturating_add(1);
-
-        if self.entries.len() < self.capacity {
-            let frame_pa = buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?;
-            if !skip_disk_read
-                && let Err(e) = Self::load_block_into_frame(dev.as_ref(), block_no, frame_pa)
-            {
-                buddy::free_frame(frame_pa);
-                return Err(e);
-            }
-            let seq = self.next_seq();
-            let slot = self.entries.len();
-            self.entries.push(CacheEntry {
-                key,
-                dev: Arc::clone(dev),
-                frame_pa,
-                dirty: false,
-                referenced: true,
-                last_access: seq,
-            });
-            self.index.insert(key, slot);
-            Ok(slot)
-        } else {
-            // 淘汰一个槽位并原地复用其 Buddy 4 KiB 物理页帧
-            let victim = self.pick_victim();
-            if self.entries[victim].dirty {
-                self.writeback_slot(victim)?;
-            }
-            let old_key = self.entries[victim].key;
-            let frame_pa = self.entries[victim].frame_pa;
-            self.index.remove(&old_key);
-            self.evictions = self.evictions.saturating_add(1);
-
-            if skip_disk_read {
-                self.entries[victim].as_mut_slice().fill(0);
-            } else if let Err(e) = Self::load_block_into_frame(dev.as_ref(), block_no, frame_pa) {
-                // 加载失败时释放该帧并压缩向量保持索引一致
-                buddy::free_frame(frame_pa);
-                self.remove_slot_swap(victim);
-                return Err(e);
-            }
-
-            let seq = self.next_seq();
-            self.entries[victim].key = key;
-            self.entries[victim].dev = Arc::clone(dev);
-            self.entries[victim].dirty = false;
-            self.entries[victim].referenced = true;
-            self.entries[victim].last_access = seq;
-            self.index.insert(key, victim);
-            Ok(victim)
-        }
-    }
-
-    /// 将 `victim` 槽位以 `swap_remove` 方式移除并修复 `index` 映射。
+    /// 将 `slot` 以 `swap_remove` 方式移除并修复 `index` 映射与 `clock_hand`。
     fn remove_slot_swap(&mut self, slot: usize) {
         let last = self.entries.len() - 1;
         self.entries.swap_remove(slot);
@@ -309,94 +302,155 @@ impl PageCache {
             self.clock_hand %= self.entries.len();
         }
     }
+}
 
-    /// 调整最大缓存页数，必要时刷盘并释放多余 Buddy 物理页帧。
-    fn set_capacity(&mut self, new_cap: usize) -> Result<(), BlockError> {
-        let clamped = new_cap.clamp(4, 512);
-        self.capacity = clamped;
-        while self.entries.len() > self.capacity {
-            let victim = self.pick_victim();
-            if self.entries[victim].dirty {
-                self.writeback_slot(victim)?;
-            }
-            let old_key = self.entries[victim].key;
-            let frame_pa = self.entries[victim].frame_pa;
-            self.index.remove(&old_key);
-            buddy::free_frame(frame_pa);
-            self.remove_slot_swap(victim);
-            self.evictions = self.evictions.saturating_add(1);
-        }
-        Ok(())
-    }
+/// 外层任务态 I/O 序列化互斥锁（开中断运行，防止慢速 ATA PIO / flush 阻塞时钟与键盘中断）。
+static PAGE_CACHE_IO: TaskMutex<()> = TaskMutex::new(());
+/// 内层纳秒级自旋锁（仅保护内存元数据与页帧拷贝，绝不跨块设备 I/O 持有）。
+static PAGE_CACHE: IrqSpinLock<PageCache> = IrqSpinLock::new(PageCache::new());
 
-    /// 刷新指定设备的全部脏页并执行设备 `flush()`。
-    fn sync_device(&mut self, dev_id: u32, dev: &dyn BlockDevice) -> Result<usize, BlockError> {
-        let mut dirty_slots: Vec<(u64, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.key.dev_id == dev_id && e.dirty)
-            .map(|(idx, e)| (e.key.block_no, idx))
-            .collect();
-        dirty_slots.sort_unstable_by_key(|&(blk, _)| blk);
-        let mut flushed = 0usize;
-        for (_, slot) in dirty_slots {
-            self.writeback_slot(slot)?;
-            flushed += 1;
+/// 在持有 `PAGE_CACHE_IO` 的前提下，将单个脏槽位回写至底层设备（I/O 在解锁 `PAGE_CACHE` 后开中断执行）。
+fn writeback_key_under_io(key: PageKey, allow_wal_pinned: bool) -> Result<bool, BlockError> {
+    let (dev, frame_pa) = {
+        let mut pc = PAGE_CACHE.lock();
+        let Some(&slot) = pc.index.get(&key) else {
+            return Ok(false);
+        };
+        let entry = &mut pc.entries[slot];
+        if !entry.dirty || (entry.wal_pinned && !allow_wal_pinned) {
+            return Ok(false);
         }
-        if !dev.read_only() {
-            dev.flush()?;
-        }
-        Ok(flushed)
-    }
+        entry.io_pinned += 1;
+        (Arc::clone(&entry.dev), entry.frame_pa)
+    };
 
-    /// 刷新所有设备的全部脏页并逐一调用底层 `flush()`。
-    fn sync_all(&mut self) -> Result<usize, BlockError> {
-        let mut dirty_slots: Vec<(u32, u64, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.dirty)
-            .map(|(idx, e)| (e.key.dev_id, e.key.block_no, idx))
-            .collect();
-        dirty_slots.sort_unstable_by_key(|&(dev_id, blk, _)| (dev_id, blk));
+    let io_res = write_frame_to_disk_unlocked(dev.as_ref(), key.block_no, frame_pa);
 
-        let mut flushed = 0usize;
-        let mut touched_devs: Vec<(u32, Arc<dyn BlockDevice>)> = Vec::new();
-        for (dev_id, _, slot) in dirty_slots {
-            let dev = Arc::clone(&self.entries[slot].dev);
-            self.writeback_slot(slot)?;
-            flushed += 1;
-            if !touched_devs.iter().any(|(id, _)| *id == dev_id) {
-                touched_devs.push((dev_id, dev));
-            }
-        }
-        for (_, dev) in touched_devs {
+    let mut pc = PAGE_CACHE.lock();
+    if let Some(&slot) = pc.index.get(&key) {
+        pc.entries[slot].io_pinned = pc.entries[slot].io_pinned.saturating_sub(1);
+        if io_res.is_ok() {
+            pc.entries[slot].dirty = false;
+            pc.writebacks = pc.writebacks.saturating_add(1);
             if !dev.read_only() {
-                dev.flush()?;
+                pc.pending_flush.insert(key.dev_id, dev);
             }
         }
-        Ok(flushed)
     }
+    io_res.map(|()| true)
+}
 
-    /// 废弃指定设备的所有缓存页并归还 Buddy 物理页帧（用于日志重放/基准隔离）。
-    fn invalidate_device(&mut self, dev_id: u32) {
-        let mut i = 0usize;
-        while i < self.entries.len() {
-            if self.entries[i].key.dev_id == dev_id {
-                let key = self.entries[i].key;
-                let frame_pa = self.entries[i].frame_pa;
-                self.index.remove(&key);
-                buddy::free_frame(frame_pa);
-                self.remove_slot_swap(i);
+/// 在持有 `PAGE_CACHE_IO` 的前提下，淘汰一个未钉扎槽位以腾出空间并归还其 Buddy 帧（必要时先解锁写回脏页）。
+/// 若所有槽位均被钉扎，则返回 `Ok(None)`（允许弹性分配新帧避免 WAL 死锁）。
+fn evict_one_unpinned_under_io() -> Result<Option<PhysAddr>, BlockError> {
+    loop {
+        let picked = {
+            let mut pc = PAGE_CACHE.lock();
+            let Some(victim) = pc.pick_unpinned_victim() else {
+                return Ok(None);
+            };
+            let entry = &pc.entries[victim];
+            if entry.dirty {
+                (Some(entry.key), None)
             } else {
-                i += 1;
+                let old_key = entry.key;
+                let frame_pa = entry.frame_pa;
+                pc.index.remove(&old_key);
+                pc.remove_slot_swap(victim);
+                pc.evictions = pc.evictions.saturating_add(1);
+                (None, Some(frame_pa))
+            }
+        };
+
+        if let Some(frame_pa) = picked.1 {
+            return Ok(Some(frame_pa));
+        }
+        if let Some(dirty_key) = picked.0 {
+            let _ = writeback_key_under_io(dirty_key, false)?;
+            // 写回完成后再原子摘除该（现已干净且未钉扎的）槽位
+            let mut pc = PAGE_CACHE.lock();
+            if let Some(&slot) = pc.index.get(&dirty_key)
+                && !pc.entries[slot].dirty
+                && !pc.entries[slot].is_pinned()
+            {
+                let frame_pa = pc.entries[slot].frame_pa;
+                pc.index.remove(&dirty_key);
+                pc.remove_slot_swap(slot);
+                pc.evictions = pc.evictions.saturating_add(1);
+                return Ok(Some(frame_pa));
             }
         }
     }
 }
 
-static PAGE_CACHE: IrqSpinLock<PageCache> = IrqSpinLock::new(PageCache::new());
+/// 在持有 `PAGE_CACHE_IO` 的前提下，确保 `(dev_id, block_no)` 位于缓存中，并对其应用回调 `f`。
+fn with_cached_block_under_io<R, F>(
+    dev_id: u32,
+    dev: &Arc<dyn BlockDevice>,
+    block_no: u64,
+    skip_disk_read: bool,
+    f: F,
+) -> Result<R, BlockError>
+where
+    F: FnOnce(&mut CacheEntry) -> R,
+{
+    let key = PageKey { dev_id, block_no };
+
+    // 1. 快速命中路径（纳秒级内存操作）
+    {
+        let mut pc = PAGE_CACHE.lock();
+        if let Some(&slot) = pc.index.get(&key) {
+            pc.hits = pc.hits.saturating_add(1);
+            let seq = pc.next_seq();
+            let entry = &mut pc.entries[slot];
+            entry.last_access = seq;
+            entry.referenced = true;
+            return Ok(f(entry));
+        }
+        pc.misses = pc.misses.saturating_add(1);
+    }
+
+    // 2. 未命中：决定是否需要淘汰复用页帧，或直接从 Buddy 分配新页帧（均在锁外执行磁盘 I/O）
+    let need_evict = {
+        let pc = PAGE_CACHE.lock();
+        pc.entries.len() >= pc.capacity
+    };
+
+    let frame_pa = if need_evict {
+        if let Some(reused) = evict_one_unpinned_under_io()? {
+            reused
+        } else {
+            // 全部页帧均处于 WAL 钉扎态：临时弹性分配 Buddy 页帧以防死锁
+            buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?
+        }
+    } else {
+        buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?
+    };
+
+    if skip_disk_read {
+        frame_as_mut_slice(frame_pa).fill(0);
+    } else if let Err(e) = load_block_into_frame_unlocked(dev.as_ref(), block_no, frame_pa) {
+        buddy::free_frame(frame_pa);
+        return Err(e);
+    }
+
+    // 3. 将填充完毕的页帧登记入页缓存并执行用户读写回调
+    let mut pc = PAGE_CACHE.lock();
+    let seq = pc.next_seq();
+    let slot = pc.entries.len();
+    pc.entries.push(CacheEntry {
+        key,
+        dev: Arc::clone(dev),
+        frame_pa,
+        dirty: false,
+        referenced: true,
+        last_access: seq,
+        io_pinned: 0,
+        wal_pinned: false,
+    });
+    pc.index.insert(key, slot);
+    Ok(f(&mut pc.entries[slot]))
+}
 
 /// 获取当前页缓存策略。
 pub fn current_policy() -> CachePolicy {
@@ -410,17 +464,35 @@ pub fn set_policy(policy: CachePolicy) {
     pc.clock_hand = 0;
 }
 
-/// 调整页缓存最大页数容量（最小 4 页，最大 512 页）。
+/// 调整页缓存最大页数容量（最小 4 页，最大 512 页），必要时解锁刷盘并归还多余 Buddy 物理帧。
 pub fn set_capacity(cap: usize) -> Result<(), BlockError> {
-    PAGE_CACHE.lock().set_capacity(cap)
+    let _io = PAGE_CACHE_IO.lock();
+    let clamped = cap.clamp(4, 512);
+    {
+        PAGE_CACHE.lock().capacity = clamped;
+    }
+    loop {
+        let over = {
+            let pc = PAGE_CACHE.lock();
+            pc.entries.len() > pc.capacity
+        };
+        if !over {
+            break;
+        }
+        match evict_one_unpinned_under_io()? {
+            Some(frame_pa) => buddy::free_frame(frame_pa),
+            None => break, // 剩余全部为 WAL 钉扎页，待提交解钉后再收缩
+        }
+    }
+    Ok(())
 }
 
-/// 获取页缓存实时遥测快照。
+/// 获取页缓存实时遥测快照（无阻塞短锁）。
 pub fn stats() -> PageCacheStats {
     PAGE_CACHE.lock().stats()
 }
 
-/// 经由页缓存读取完整 4 KiB 块。
+/// 经由页缓存读取完整 4 KiB 块（先验边界校验）。
 pub fn read_block(
     dev_id: u32,
     dev: &Arc<dyn BlockDevice>,
@@ -430,13 +502,14 @@ pub fn read_block(
     if out.len() != BLOCK_SIZE_4K {
         return Err(BlockError::InvalidBuffer);
     }
-    let mut pc = PAGE_CACHE.lock();
-    let slot = pc.get_or_load(dev_id, dev, block_no, false)?;
-    out.copy_from_slice(pc.entries[slot].as_slice());
-    Ok(())
+    let _ = validate_full_block(dev.as_ref(), block_no)?;
+    let _io = PAGE_CACHE_IO.lock();
+    with_cached_block_under_io(dev_id, dev, block_no, false, |entry| {
+        out.copy_from_slice(entry.as_slice());
+    })
 }
 
-/// 经由页缓存写入完整 4 KiB 块（标记脏页，不跳过缓存）。
+/// 经由页缓存写入完整 4 KiB 块（标记脏页）。
 pub fn write_block(
     dev_id: u32,
     dev: &Arc<dyn BlockDevice>,
@@ -449,77 +522,344 @@ pub fn write_block(
     if data.len() != BLOCK_SIZE_4K {
         return Err(BlockError::InvalidBuffer);
     }
+    let _ = validate_full_block(dev.as_ref(), block_no)?;
+    let _io = PAGE_CACHE_IO.lock();
+    with_cached_block_under_io(dev_id, dev, block_no, true, |entry| {
+        entry.as_mut_slice().copy_from_slice(data);
+        entry.dirty = true;
+    })
+}
+
+/// 经由页缓存写入完整 4 KiB 元数据块并施加 WAL 钉扎（事务提交前禁止淘汰或提前刷回主页）。
+pub fn write_block_pinned(
+    dev_id: u32,
+    dev: &Arc<dyn BlockDevice>,
+    block_no: u64,
+    data: &[u8],
+) -> Result<(), BlockError> {
+    if dev.read_only() {
+        return Err(BlockError::ReadOnly);
+    }
+    if data.len() != BLOCK_SIZE_4K {
+        return Err(BlockError::InvalidBuffer);
+    }
+    let _ = validate_full_block(dev.as_ref(), block_no)?;
+    let _io = PAGE_CACHE_IO.lock();
+    with_cached_block_under_io(dev_id, dev, block_no, true, |entry| {
+        entry.as_mut_slice().copy_from_slice(data);
+        entry.dirty = true;
+        entry.wal_pinned = true;
+    })
+}
+
+/// 直接向底层块设备写入完整 4 KiB 块（专用于 JBD2 日志块严格落盘顺序），同时保持页缓存副本干净一致。
+pub fn write_block_direct(
+    dev_id: u32,
+    dev: &Arc<dyn BlockDevice>,
+    block_no: u64,
+    data: &[u8],
+) -> Result<(), BlockError> {
+    if dev.read_only() {
+        return Err(BlockError::ReadOnly);
+    }
+    if data.len() != BLOCK_SIZE_4K {
+        return Err(BlockError::InvalidBuffer);
+    }
+    let lba = validate_full_block(dev.as_ref(), block_no)?;
+    let _io = PAGE_CACHE_IO.lock();
+    dev.write_sectors(lba, data)?;
     let mut pc = PAGE_CACHE.lock();
-    let slot = pc.get_or_load(dev_id, dev, block_no, true)?;
-    pc.entries[slot].as_mut_slice().copy_from_slice(data);
-    pc.entries[slot].dirty = true;
+    pc.pending_flush.insert(dev_id, Arc::clone(dev));
+    let key = PageKey { dev_id, block_no };
+    if let Some(&slot) = pc.index.get(&key) {
+        pc.entries[slot].as_mut_slice().copy_from_slice(data);
+        pc.entries[slot].dirty = false;
+    }
+    pc.writebacks = pc.writebacks.saturating_add(1);
     Ok(())
 }
 
-/// 经由页缓存按任意字节偏移读取数据（自动跨越 4 KiB 页边界）。
+/// 显式执行底层硬件刷盘并仅在 `dev.flush()` 成功时清除 `pending_flush` 标记。
+pub fn flush_device_hw(dev_id: u32, dev: &dyn BlockDevice) -> Result<(), BlockError> {
+    if dev.read_only() {
+        return Ok(());
+    }
+    let _io = PAGE_CACHE_IO.lock();
+    dev.flush()?;
+    PAGE_CACHE.lock().pending_flush.remove(&dev_id);
+    Ok(())
+}
+
+/// 经由页缓存按任意字节偏移读取数据（先验全范围边界校验，自动跨越 4 KiB 页边界）。
 pub fn read_bytes(
     dev_id: u32,
     dev: &Arc<dyn BlockDevice>,
     byte_offset: u64,
     buf: &mut [u8],
 ) -> Result<(), BlockError> {
+    let dev_bytes = dev_byte_len(dev.as_ref())?;
+    let end = byte_offset
+        .checked_add(buf.len() as u64)
+        .ok_or(BlockError::OutOfRange)?;
+    if end > dev_bytes {
+        return Err(BlockError::OutOfRange);
+    }
+    if buf.is_empty() {
+        return Ok(());
+    }
+
+    let _io = PAGE_CACHE_IO.lock();
     let mut pos = 0usize;
     let mut cur_off = byte_offset;
-    let mut pc = PAGE_CACHE.lock();
     while pos < buf.len() {
         let block_no = cur_off / (BLOCK_SIZE_4K as u64);
         let in_block = (cur_off % (BLOCK_SIZE_4K as u64)) as usize;
         let to_copy = (buf.len() - pos).min(BLOCK_SIZE_4K - in_block);
-        let slot = pc.get_or_load(dev_id, dev, block_no, false)?;
-        buf[pos..pos + to_copy]
-            .copy_from_slice(&pc.entries[slot].as_slice()[in_block..in_block + to_copy]);
+        with_cached_block_under_io(dev_id, dev, block_no, false, |entry| {
+            buf[pos..pos + to_copy]
+                .copy_from_slice(&entry.as_slice()[in_block..in_block + to_copy]);
+        })?;
         pos += to_copy;
         cur_off += to_copy as u64;
     }
     Ok(())
 }
 
-/// 经由页缓存按任意字节偏移写入数据（支持非对齐写与跨页写，自动标记脏页）。
+/// 经由页缓存按任意字节偏移写入数据（先验全范围边界校验，部分尾页绝不越界设备扇区）。
+#[allow(dead_code)]
 pub fn write_bytes(
     dev_id: u32,
     dev: &Arc<dyn BlockDevice>,
     byte_offset: u64,
     data: &[u8],
 ) -> Result<(), BlockError> {
+    let _ = write_bytes_internal(dev_id, dev, byte_offset, data, false)?;
+    Ok(())
+}
+
+/// 经由页缓存按字节偏移写入元数据并施加 WAL 钉扎，返回受影响的 4 KiB 块号列表。
+pub fn write_bytes_pinned(
+    dev_id: u32,
+    dev: &Arc<dyn BlockDevice>,
+    byte_offset: u64,
+    data: &[u8],
+) -> Result<Vec<u64>, BlockError> {
+    write_bytes_internal(dev_id, dev, byte_offset, data, true)
+}
+
+fn write_bytes_internal(
+    dev_id: u32,
+    dev: &Arc<dyn BlockDevice>,
+    byte_offset: u64,
+    data: &[u8],
+    pin_wal: bool,
+) -> Result<Vec<u64>, BlockError> {
     if dev.read_only() {
         return Err(BlockError::ReadOnly);
     }
+    let dev_bytes = dev_byte_len(dev.as_ref())?;
+    let end = byte_offset
+        .checked_add(data.len() as u64)
+        .ok_or(BlockError::OutOfRange)?;
+    if end > dev_bytes {
+        return Err(BlockError::OutOfRange);
+    }
+    let mut touched = Vec::new();
+    if data.is_empty() {
+        return Ok(touched);
+    }
+
+    let _io = PAGE_CACHE_IO.lock();
     let mut pos = 0usize;
     let mut cur_off = byte_offset;
-    let mut pc = PAGE_CACHE.lock();
     while pos < data.len() {
         let block_no = cur_off / (BLOCK_SIZE_4K as u64);
         let in_block = (cur_off % (BLOCK_SIZE_4K as u64)) as usize;
         let to_copy = (data.len() - pos).min(BLOCK_SIZE_4K - in_block);
-        let full_overwrite = in_block == 0 && to_copy == BLOCK_SIZE_4K;
-        let slot = pc.get_or_load(dev_id, dev, block_no, full_overwrite)?;
-        pc.entries[slot].as_mut_slice()[in_block..in_block + to_copy]
-            .copy_from_slice(&data[pos..pos + to_copy]);
-        pc.entries[slot].dirty = true;
+        let (_, valid_bytes) = block_io_span(dev.as_ref(), block_no)?;
+        let full_overwrite = in_block == 0 && to_copy == valid_bytes;
+        with_cached_block_under_io(dev_id, dev, block_no, full_overwrite, |entry| {
+            entry.as_mut_slice()[in_block..in_block + to_copy]
+                .copy_from_slice(&data[pos..pos + to_copy]);
+            entry.dirty = true;
+            if pin_wal {
+                entry.wal_pinned = true;
+            }
+        })?;
+        touched.push(block_no);
         pos += to_copy;
         cur_off += to_copy as u64;
+    }
+    Ok(touched)
+}
+
+/// 解除指定元数据块集合的 WAL 钉扎（在 JBD2 提交落盘或事务中止后调用）。
+pub fn unpin_wal_blocks(dev_id: u32, blocks: &[u64]) {
+    let mut pc = PAGE_CACHE.lock();
+    for &block_no in blocks {
+        let key = PageKey { dev_id, block_no };
+        if let Some(&slot) = pc.index.get(&key) {
+            pc.entries[slot].wal_pinned = false;
+        }
+    }
+}
+
+/// 将指定块集合回写至底层设备并执行 `dev.flush()`（用于 WAL data=ordered 刷盘与 checkpoint 主页写回）。
+pub fn writeback_blocks_and_flush(
+    dev_id: u32,
+    dev: &dyn BlockDevice,
+    blocks: &[u64],
+) -> Result<usize, BlockError> {
+    if dev.read_only() {
+        return Ok(0);
+    }
+    let _io = PAGE_CACHE_IO.lock();
+    let mut sorted: Vec<u64> = blocks.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut flushed = 0usize;
+    for blk in sorted {
+        let key = PageKey {
+            dev_id,
+            block_no: blk,
+        };
+        if writeback_key_under_io(key, false)? {
+            flushed += 1;
+        }
+    }
+    dev.flush()?;
+    PAGE_CACHE.lock().pending_flush.remove(&dev_id);
+    Ok(flushed)
+}
+
+/// 将指定设备的全部未钉扎脏页回写到底层块设备并执行硬件刷盘（同步覆盖跨淘汰遗留的 `pending_flush`）。
+pub fn sync_device(dev_id: u32, dev: &dyn BlockDevice) -> Result<usize, BlockError> {
+    let _io = PAGE_CACHE_IO.lock();
+    let mut keys: Vec<PageKey> = {
+        let pc = PAGE_CACHE.lock();
+        pc.entries
+            .iter()
+            .filter(|e| e.key.dev_id == dev_id && e.dirty && !e.wal_pinned)
+            .map(|e| e.key)
+            .collect()
+    };
+    keys.sort_unstable();
+
+    let mut flushed = 0usize;
+    for key in keys {
+        if writeback_key_under_io(key, false)? {
+            flushed += 1;
+        }
+    }
+
+    let needs_hw_flush = !dev.read_only()
+        && (flushed > 0 || PAGE_CACHE.lock().pending_flush.contains_key(&dev_id));
+    if needs_hw_flush {
+        dev.flush()?;
+        PAGE_CACHE.lock().pending_flush.remove(&dev_id);
+    }
+    Ok(flushed)
+}
+
+/// 将页缓存中所有设备的未钉扎脏页回写并刷盘（含已淘汰但仍处于 `pending_flush` 状态的设备）。
+pub fn sync_all() -> Result<usize, BlockError> {
+    let _io = PAGE_CACHE_IO.lock();
+    let mut keys: Vec<PageKey> = {
+        let pc = PAGE_CACHE.lock();
+        pc.entries
+            .iter()
+            .filter(|e| e.dirty && !e.wal_pinned)
+            .map(|e| e.key)
+            .collect()
+    };
+    keys.sort_unstable();
+
+    let mut flushed = 0usize;
+    for key in keys {
+        if writeback_key_under_io(key, false)? {
+            flushed += 1;
+        }
+    }
+
+    let pending: Vec<(u32, Arc<dyn BlockDevice>)> = {
+        let pc = PAGE_CACHE.lock();
+        pc.pending_flush
+            .iter()
+            .map(|(&id, dev)| (id, Arc::clone(dev)))
+            .collect()
+    };
+    for (dev_id, dev) in pending {
+        if !dev.read_only() {
+            dev.flush()?;
+        }
+        PAGE_CACHE.lock().pending_flush.remove(&dev_id);
+    }
+    Ok(flushed)
+}
+
+/// 干净失效指定设备的所有缓存页：若存在任何未刷盘脏页或钉扎页则拒绝返回 `Err(BlockError::IoError)`。
+#[allow(dead_code)]
+pub fn invalidate_clean_device(dev_id: u32) -> Result<(), BlockError> {
+    let _io = PAGE_CACHE_IO.lock();
+    let frames_to_free: Vec<PhysAddr> = {
+        let mut pc = PAGE_CACHE.lock();
+        if pc
+            .entries
+            .iter()
+            .any(|e| e.key.dev_id == dev_id && (e.dirty || e.is_pinned()))
+        {
+            return Err(BlockError::IoError);
+        }
+        if pc.pending_flush.contains_key(&dev_id) {
+            return Err(BlockError::IoError);
+        }
+        let mut frames = Vec::new();
+        let mut i = 0usize;
+        while i < pc.entries.len() {
+            if pc.entries[i].key.dev_id == dev_id {
+                let key = pc.entries[i].key;
+                let frame_pa = pc.entries[i].frame_pa;
+                pc.index.remove(&key);
+                pc.remove_slot_swap(i);
+                frames.push(frame_pa);
+            } else {
+                i += 1;
+            }
+        }
+        frames
+    };
+    for pa in frames_to_free {
+        buddy::free_frame(pa);
     }
     Ok(())
 }
 
-/// 将指定设备的全部脏页回写到底层块设备并执行硬件刷盘。
-pub fn sync_device(dev_id: u32, dev: &dyn BlockDevice) -> Result<usize, BlockError> {
-    PAGE_CACHE.lock().sync_device(dev_id, dev)
-}
-
-/// 将页缓存中所有设备的脏页回写并刷盘。
-pub fn sync_all() -> Result<usize, BlockError> {
-    PAGE_CACHE.lock().sync_all()
-}
-
-/// 清空并释放指定设备在页缓存中占用的全部 Buddy 物理帧。
-pub fn invalidate_device(dev_id: u32) {
-    PAGE_CACHE.lock().invalidate_device(dev_id);
+/// 显式丢弃指定设备的全部缓存页（含脏页与 `pending_flush`）并归还 Buddy 物理帧。
+/// 仅限临时沙箱/基准设备卸载或掉电崩溃恢复演练显式调用。
+pub fn discard_device(dev_id: u32) {
+    let _io = PAGE_CACHE_IO.lock();
+    let frames_to_free: Vec<PhysAddr> = {
+        let mut pc = PAGE_CACHE.lock();
+        pc.pending_flush.remove(&dev_id);
+        let mut frames = Vec::new();
+        let mut i = 0usize;
+        while i < pc.entries.len() {
+            if pc.entries[i].key.dev_id == dev_id {
+                let key = pc.entries[i].key;
+                let frame_pa = pc.entries[i].frame_pa;
+                pc.index.remove(&key);
+                pc.remove_slot_swap(i);
+                frames.push(frame_pa);
+            } else {
+                i += 1;
+            }
+        }
+        frames
+    };
+    for pa in frames_to_free {
+        buddy::free_frame(pa);
+    }
 }
 
 /// `LRU` vs `Clock` 对比基准结果。
@@ -554,23 +894,20 @@ pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
 
     // 混合负载：热点工作集 (0..8) 反复访问，中间穿插冷扫描 (16..48)
     let run_workload = |policy: CachePolicy| -> Result<(u64, u64, u64), BlockError> {
-        invalidate_device(dev_id);
+        discard_device(dev_id);
         set_capacity(BENCH_CAP)?;
         set_policy(policy);
         let before = stats();
         let mut buf = alloc::vec![0u8; BLOCK_SIZE_4K];
         for round in 0..6u64 {
-            // 热点集多次命中
             for hot in 0..8u64 {
                 read_block(dev_id, &bench_dev, hot, &mut buf)?;
                 read_block(dev_id, &bench_dev, hot, &mut buf)?;
             }
-            // 冷数据扫描触发淘汰
             let cold_base = 16 + (round % 3) * 10;
             for cold in cold_base..cold_base + 12 {
                 read_block(dev_id, &bench_dev, cold, &mut buf)?;
             }
-            // 再次访问热点集验证抗污染留存
             for hot in 0..8u64 {
                 read_block(dev_id, &bench_dev, hot, &mut buf)?;
             }
@@ -587,7 +924,7 @@ pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
     let clock_res = run_workload(CachePolicy::Clock);
 
     // 清理临时设备与缓存页并恢复原设置
-    invalidate_device(dev_id);
+    discard_device(dev_id);
     unregister_device(dev_id);
     let _ = set_capacity(saved_cap);
     set_policy(saved_policy);

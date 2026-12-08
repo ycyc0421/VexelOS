@@ -23,6 +23,7 @@ struct InitrdNode {
 /// POSIX USTAR InitRD 根文件系统实例。
 pub struct InitrdFs {
     nodes: BTreeMap<String, InitrdNode>,
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     total_bytes: usize,
 }
 
@@ -43,11 +44,20 @@ impl InitrdFs {
         );
         next_ino += 1;
 
+        if raw.is_empty() || !raw.len().is_multiple_of(TAR_BLOCK) {
+            return Err(VfsError::Corrupt("USTAR archive length not a 512B multiple"));
+        }
+
         let mut offset = 0usize;
+        let mut saw_eof = false;
         while offset + TAR_BLOCK <= raw.len() {
             let hdr = &raw[offset..offset + TAR_BLOCK];
-            // 连续全零块标志 tar 归档结束
+            // 连续全零块标志 tar 归档结束，剩余全部尾部块也必须全零
             if hdr.iter().all(|&b| b == 0) {
+                if raw[offset..].iter().any(|&b| b != 0) {
+                    return Err(VfsError::Corrupt("USTAR non-zero trailing data after EOF"));
+                }
+                saw_eof = true;
                 break;
             }
 
@@ -71,8 +81,8 @@ impl InitrdFs {
                 return Err(VfsError::Corrupt("USTAR header checksum mismatch"));
             }
 
-            let name_part = cstr_from_field(&hdr[0..100]);
-            let prefix_part = cstr_from_field(&hdr[345..500]);
+            let name_part = cstr_from_field(&hdr[0..100])?;
+            let prefix_part = cstr_from_field(&hdr[345..500])?;
             let full_raw = if prefix_part.is_empty() {
                 String::from(name_part)
             } else {
@@ -83,18 +93,33 @@ impl InitrdFs {
             };
 
             let mode = (parse_octal(&hdr[100..108])? & 0o7777) as u16;
-            let size = parse_octal(&hdr[124..136])? as usize;
+            let size_u64 = parse_octal(&hdr[124..136])?;
+            let size = usize::try_from(size_u64)
+                .map_err(|_| VfsError::Corrupt("USTAR entry size overflow"))?;
             let typeflag = hdr[156];
 
-            let data_start = offset + TAR_BLOCK;
+            let data_start = offset
+                .checked_add(TAR_BLOCK)
+                .ok_or(VfsError::Corrupt("USTAR offset overflow"))?;
             let data_end = data_start
                 .checked_add(size)
                 .ok_or(VfsError::Corrupt("USTAR entry size overflow"))?;
-            if data_end > raw.len() {
-                return Err(VfsError::Corrupt("USTAR entry truncated"));
+            let padded = size
+                .checked_add(TAR_BLOCK - 1)
+                .map(|v| (v / TAR_BLOCK) * TAR_BLOCK)
+                .ok_or(VfsError::Corrupt("USTAR padded size overflow"))?;
+            let next_offset = data_start
+                .checked_add(padded)
+                .ok_or(VfsError::Corrupt("USTAR next offset overflow"))?;
+            if data_end > raw.len() || next_offset > raw.len() {
+                return Err(VfsError::Corrupt("USTAR entry or padding truncated"));
+            }
+            // 校验数据尾部的 512 字节块填充区（若有）均为零
+            if raw[data_end..next_offset].iter().any(|&b| b != 0) {
+                return Err(VfsError::Corrupt("USTAR non-zero data block padding"));
             }
 
-            let norm_rel = normalize_tar_path(&full_raw);
+            let norm_rel = normalize_tar_path(&full_raw)?;
             if !norm_rel.is_empty() {
                 // 确保所有父目录存在
                 ensure_parent_dirs(&mut nodes, &norm_rel, &mut next_ino);
@@ -103,8 +128,11 @@ impl InitrdFs {
                     b'5' => FileType::Dir,
                     b'2' => FileType::Symlink,
                     b'0' | 0 => FileType::File,
-                    _ => FileType::File,
+                    _ => return Err(VfsError::Corrupt("USTAR unsupported entry typeflag")),
                 };
+                if file_type == FileType::Dir && size != 0 {
+                    return Err(VfsError::Corrupt("USTAR directory with non-zero payload"));
+                }
                 let data: &'static [u8] = if file_type == FileType::File {
                     &raw[data_start..data_end]
                 } else {
@@ -126,8 +154,10 @@ impl InitrdFs {
                 );
             }
 
-            let padded = size.div_ceil(TAR_BLOCK) * TAR_BLOCK;
-            offset = data_start + padded;
+            offset = next_offset;
+        }
+        if !saw_eof && offset != raw.len() {
+            return Err(VfsError::Corrupt("USTAR archive missing clean end"));
         }
 
         Ok(Self {
@@ -160,20 +190,36 @@ impl InitrdFs {
     }
 }
 
-fn cstr_from_field(bytes: &[u8]) -> &str {
+fn cstr_from_field(bytes: &[u8]) -> Result<&str, VfsError> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    core::str::from_utf8(&bytes[..end]).unwrap_or("")
+    core::str::from_utf8(&bytes[..end])
+        .map_err(|_| VfsError::Corrupt("invalid UTF-8 in USTAR name field"))
 }
 
+/// 直接在原始 `&[u8]` 上严格解析 POSIX USTAR 八进制字段（拒绝非法字节与非 UTF-8 伪装）。
 fn parse_octal(field: &[u8]) -> Result<u64, VfsError> {
-    let s = cstr_from_field(field).trim();
-    if s.is_empty() {
+    let nul_pos = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    // NUL 终止符之后仅允许 NUL 或空格填充
+    if field[nul_pos..].iter().any(|&b| b != 0 && b != b' ') {
+        return Err(VfsError::Corrupt("garbage after NUL in USTAR octal field"));
+    }
+    let slice = &field[..nul_pos];
+    let mut start = 0usize;
+    while start < slice.len() && slice[start] == b' ' {
+        start += 1;
+    }
+    let mut end = slice.len();
+    while end > start && slice[end - 1] == b' ' {
+        end -= 1;
+    }
+    let digits = &slice[start..end];
+    if digits.is_empty() {
         return Ok(0);
     }
     let mut val = 0u64;
-    for b in s.bytes() {
+    for &b in digits {
         if !(b'0'..=b'7').contains(&b) {
-            return Err(VfsError::Corrupt("invalid octal field in USTAR header"));
+            return Err(VfsError::Corrupt("invalid octal byte in USTAR header"));
         }
         val = val
             .checked_mul(8)
@@ -183,18 +229,17 @@ fn parse_octal(field: &[u8]) -> Result<u64, VfsError> {
     Ok(val)
 }
 
-fn normalize_tar_path(raw: &str) -> String {
+/// 规范化 USTAR 成员路径并严禁包含 `..` 路径穿越分量。
+fn normalize_tar_path(raw: &str) -> Result<String, VfsError> {
     let mut parts: Vec<&str> = Vec::new();
     for seg in raw.split('/') {
         match seg {
             "" | "." => continue,
-            ".." => {
-                let _ = parts.pop();
-            }
+            ".." => return Err(VfsError::Corrupt("USTAR member path contains '..'")),
             s => parts.push(s),
         }
     }
-    parts.join("/")
+    Ok(parts.join("/"))
 }
 
 fn ensure_parent_dirs(nodes: &mut BTreeMap<String, InitrdNode>, rel: &str, next_ino: &mut u64) {

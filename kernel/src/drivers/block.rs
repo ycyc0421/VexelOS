@@ -17,7 +17,7 @@ use core::fmt;
 
 use crate::boot::BootModule;
 use crate::drivers::ata;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, TaskMutex};
 
 /// 标准磁盘扇区大小（512 字节）。
 pub const SECTOR_SIZE: usize = 512;
@@ -91,7 +91,7 @@ pub struct RamDisk {
     backing: Option<&'static [u8]>,
     total_sectors: u64,
     read_only: bool,
-    overrides: IrqSpinLock<BTreeMap<u64, Vec<u8>>>,
+    overrides: TaskMutex<BTreeMap<u64, Vec<u8>>>,
 }
 
 impl RamDisk {
@@ -103,7 +103,7 @@ impl RamDisk {
             backing: Some(backing),
             total_sectors,
             read_only,
-            overrides: IrqSpinLock::new(BTreeMap::new()),
+            overrides: TaskMutex::new(BTreeMap::new()),
         }
     }
 
@@ -116,7 +116,7 @@ impl RamDisk {
             backing: None,
             total_sectors,
             read_only: false,
-            overrides: IrqSpinLock::new(BTreeMap::new()),
+            overrides: TaskMutex::new(BTreeMap::new()),
         }
     }
 
@@ -201,7 +201,7 @@ impl BlockDevice for RamDisk {
 pub struct OverlayBlockDevice {
     name: String,
     lower: Arc<dyn BlockDevice>,
-    overrides: IrqSpinLock<BTreeMap<u64, Vec<u8>>>,
+    overrides: TaskMutex<BTreeMap<u64, Vec<u8>>>,
 }
 
 impl OverlayBlockDevice {
@@ -209,7 +209,7 @@ impl OverlayBlockDevice {
         Self {
             name: String::from(name),
             lower,
-            overrides: IrqSpinLock::new(BTreeMap::new()),
+            overrides: TaskMutex::new(BTreeMap::new()),
         }
     }
 }
@@ -294,9 +294,13 @@ struct RegisteredDevice {
 struct BlockRegistry {
     next_id: u32,
     devices: Vec<RegisteredDevice>,
-    ext4_dev: Option<u32>,
-    btrfs_dev: Option<u32>,
+    ext4_ata_ids: Vec<u32>,
+    btrfs_ata_ids: Vec<u32>,
+    ext4_fallback_id: Option<u32>,
+    btrfs_fallback_id: Option<u32>,
     initrd_bytes: Option<&'static [u8]>,
+    ext4_fallback_bytes: Option<&'static [u8]>,
+    btrfs_fallback_bytes: Option<&'static [u8]>,
 }
 
 impl BlockRegistry {
@@ -304,9 +308,13 @@ impl BlockRegistry {
         Self {
             next_id: 1,
             devices: Vec::new(),
-            ext4_dev: None,
-            btrfs_dev: None,
+            ext4_ata_ids: Vec::new(),
+            btrfs_ata_ids: Vec::new(),
+            ext4_fallback_id: None,
+            btrfs_fallback_id: None,
             initrd_bytes: None,
+            ext4_fallback_bytes: None,
+            btrfs_fallback_bytes: None,
         }
     }
 }
@@ -363,28 +371,32 @@ pub fn unregister_device(dev_id: u32) {
     reg.devices.retain(|d| d.dev_id != dev_id);
 }
 
-/// 探测全部物理 ATA PIO 硬盘，并与 Limine 启动模块集成（ATA 优先、RAMDisk 无缝回退）。
+/// 探测全部物理 ATA PIO 硬盘，并记录 Limine 启动模块作为无缝回退源（ATA 挂载失败时自动回退 RAMDisk）。
 pub fn init(boot_modules: &[BootModule]) {
-    // 1. 保存 InitRD 静态模块切片
+    // 1. 保存 InitRD 与 ext4/btrfs 回退静态模块切片
     let mut initrd_slice: Option<&'static [u8]> = None;
-    let mut mod_ext4: Option<&BootModule> = None;
-    let mut mod_btrfs: Option<&BootModule> = None;
+    let mut mod_ext4: Option<&'static [u8]> = None;
+    let mut mod_btrfs: Option<&'static [u8]> = None;
 
     for m in boot_modules {
+        let bytes = m.as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
         if initrd_slice.is_none() && module_matches(m, "initrd") {
-            initrd_slice = Some(m.as_bytes());
+            initrd_slice = Some(bytes);
         } else if mod_ext4.is_none() && module_matches(m, "ext4") {
-            mod_ext4 = Some(m);
+            mod_ext4 = Some(bytes);
         } else if mod_btrfs.is_none() && module_matches(m, "btrfs") {
-            mod_btrfs = Some(m);
+            mod_btrfs = Some(bytes);
         }
     }
 
-    // 2. 探测物理 ATA PIO 通道（Primary/Secondary Master/Slave），严格防浮点总线挂死
+    // 2. 探测物理 ATA PIO 通道（Primary/Secondary Master/Slave），严格防浮空总线挂死
     let ata_devs = ata::probe_all();
 
-    let mut ext4_id: Option<u32> = None;
-    let mut btrfs_id: Option<u32> = None;
+    let mut ext4_ata_ids: Vec<u32> = Vec::new();
+    let mut btrfs_ata_ids: Vec<u32> = Vec::new();
 
     for dev in ata_devs {
         let dev_arc: Arc<dyn BlockDevice> = Arc::new(dev);
@@ -396,43 +408,36 @@ pub fn init(boot_modules: &[BootModule]) {
             "raw"
         };
         let id = register_device(Arc::clone(&dev_arc), "ata-pio", fs_tag);
-        if fs_tag == "ext4" && ext4_id.is_none() {
-            ext4_id = Some(id);
-        } else if fs_tag == "btrfs" && btrfs_id.is_none() {
-            btrfs_id = Some(id);
-        }
-    }
-
-    // 3. 若未发现物理 ATA 上的 ext4/btrfs 磁盘，则无缝回退至 Limine 启动模块 RAMDisk（VMware 零配置单 ISO）
-    if ext4_id.is_none()
-        && let Some(m) = mod_ext4
-    {
-        let rd = Arc::new(RamDisk::from_static("ram-ext4", m.as_bytes(), false));
-        if probe_ext4_magic(rd.as_ref()) {
-            let id = register_device(rd, "limine-ramdisk", "ext4");
-            ext4_id = Some(id);
-        }
-    }
-
-    if btrfs_id.is_none()
-        && let Some(m) = mod_btrfs
-    {
-        let rd = Arc::new(RamDisk::from_static("ram-btrfs", m.as_bytes(), true));
-        if probe_btrfs_magic(rd.as_ref()) {
-            let id = register_device(rd, "limine-ramdisk", "btrfs");
-            btrfs_id = Some(id);
+        if fs_tag == "ext4" {
+            ext4_ata_ids.push(id);
+        } else if fs_tag == "btrfs" {
+            btrfs_ata_ids.push(id);
         }
     }
 
     let mut reg = REGISTRY.lock();
     reg.initrd_bytes = initrd_slice;
-    reg.ext4_dev = ext4_id;
-    reg.btrfs_dev = btrfs_id;
+    reg.ext4_fallback_bytes = mod_ext4;
+    reg.btrfs_fallback_bytes = mod_btrfs;
+    reg.ext4_ata_ids = ext4_ata_ids;
+    reg.btrfs_ata_ids = btrfs_ata_ids;
 }
 
 /// 返回 Limine 加载的 InitRD 静态字节切片（若存在）。
 pub fn initrd_bytes() -> Option<&'static [u8]> {
     REGISTRY.lock().initrd_bytes
+}
+
+/// 返回 Limine 加载的 `ext4` 回退镜像静态字节切片（若存在）。
+#[allow(dead_code)]
+pub fn ext4_fallback_bytes() -> Option<&'static [u8]> {
+    REGISTRY.lock().ext4_fallback_bytes
+}
+
+/// 返回 Limine 加载的 `btrfs` 回退镜像静态字节切片（若存在）。
+#[allow(dead_code)]
+pub fn btrfs_fallback_bytes() -> Option<&'static [u8]> {
+    REGISTRY.lock().btrfs_fallback_bytes
 }
 
 /// 按 `dev_id` 获取已注册块设备句柄。
@@ -446,20 +451,70 @@ pub fn get_device(dev_id: u32) -> Option<Arc<dyn BlockDevice>> {
         .map(|d| Arc::clone(&d.dev))
 }
 
-/// 获取当前选中的 `ext4` 块设备（物理 ATA 优先，否则 Limine RAMDisk）。
-pub fn ext4_device() -> Option<(u32, Arc<dyn BlockDevice>, &'static str)> {
+/// 返回按探测顺序排列的全部物理 ATA `ext4` 候选设备。
+pub fn ext4_ata_candidates() -> Vec<(u32, Arc<dyn BlockDevice>, &'static str)> {
     let reg = REGISTRY.lock();
-    let id = reg.ext4_dev?;
-    let entry = reg.devices.iter().find(|d| d.dev_id == id)?;
-    Some((entry.dev_id, Arc::clone(&entry.dev), entry.kind))
+    let mut out = Vec::with_capacity(reg.ext4_ata_ids.len());
+    for &id in &reg.ext4_ata_ids {
+        if let Some(entry) = reg.devices.iter().find(|d| d.dev_id == id) {
+            out.push((entry.dev_id, Arc::clone(&entry.dev), entry.kind));
+        }
+    }
+    out
 }
 
-/// 获取当前选中的 `btrfs` 块设备（物理 ATA 优先，否则 Limine RAMDisk）。
-pub fn btrfs_device() -> Option<(u32, Arc<dyn BlockDevice>, &'static str)> {
+/// 返回按探测顺序排列的全部物理 ATA `btrfs` 候选设备。
+pub fn btrfs_ata_candidates() -> Vec<(u32, Arc<dyn BlockDevice>, &'static str)> {
     let reg = REGISTRY.lock();
-    let id = reg.btrfs_dev?;
-    let entry = reg.devices.iter().find(|d| d.dev_id == id)?;
-    Some((entry.dev_id, Arc::clone(&entry.dev), entry.kind))
+    let mut out = Vec::with_capacity(reg.btrfs_ata_ids.len());
+    for &id in &reg.btrfs_ata_ids {
+        if let Some(entry) = reg.devices.iter().find(|d| d.dev_id == id) {
+            out.push((entry.dev_id, Arc::clone(&entry.dev), entry.kind));
+        }
+    }
+    out
+}
+
+/// 按需激活并返回 Limine `ext4` 模块 RAMDisk 回退设备（当无 ATA `ext4` 或 ATA 挂载失败时调用）。
+pub fn activate_ext4_ramdisk_fallback() -> Option<(u32, Arc<dyn BlockDevice>, &'static str)> {
+    let (existing_id, raw_opt) = {
+        let reg = REGISTRY.lock();
+        (reg.ext4_fallback_id, reg.ext4_fallback_bytes)
+    };
+    if let Some(id) = existing_id {
+        let reg = REGISTRY.lock();
+        let entry = reg.devices.iter().find(|d| d.dev_id == id)?;
+        return Some((entry.dev_id, Arc::clone(&entry.dev), entry.kind));
+    }
+    let raw = raw_opt?;
+    let rd: Arc<dyn BlockDevice> = Arc::new(RamDisk::from_static("ram-ext4", raw, false));
+    if !probe_ext4_magic(rd.as_ref()) {
+        return None;
+    }
+    let id = register_device(Arc::clone(&rd), "limine-ramdisk", "ext4");
+    REGISTRY.lock().ext4_fallback_id = Some(id);
+    Some((id, rd, "limine-ramdisk"))
+}
+
+/// 按需激活并返回 Limine `btrfs` 模块 RAMDisk 回退设备（当无 ATA `btrfs` 或 ATA 挂载失败时调用）。
+pub fn activate_btrfs_ramdisk_fallback() -> Option<(u32, Arc<dyn BlockDevice>, &'static str)> {
+    let (existing_id, raw_opt) = {
+        let reg = REGISTRY.lock();
+        (reg.btrfs_fallback_id, reg.btrfs_fallback_bytes)
+    };
+    if let Some(id) = existing_id {
+        let reg = REGISTRY.lock();
+        let entry = reg.devices.iter().find(|d| d.dev_id == id)?;
+        return Some((entry.dev_id, Arc::clone(&entry.dev), entry.kind));
+    }
+    let raw = raw_opt?;
+    let rd: Arc<dyn BlockDevice> = Arc::new(RamDisk::from_static("ram-btrfs", raw, true));
+    if !probe_btrfs_magic(rd.as_ref()) {
+        return None;
+    }
+    let id = register_device(Arc::clone(&rd), "limine-ramdisk", "btrfs");
+    REGISTRY.lock().btrfs_fallback_id = Some(id);
+    Some((id, rd, "limine-ramdisk"))
 }
 
 /// 返回所有已注册块设备的只读快照列表。

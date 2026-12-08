@@ -1,40 +1,73 @@
-//! 标准 Linux `ext4` 读写文件系统驱动（含 Extent Tree 与 JBD2 日志事务/崩溃恢复）。
+//! 标准 Linux `ext4` 读写文件系统驱动（含 Extent Tree、未写入区间、原地截断与严格 JBD2 WAL/恢复）。
 //!
 //! 严格遵循标准 Linux `ext4` 磁盘格式（与 `mkfs.ext4` 及 `e2fsck -fn` 100% 兼容）：
-//! - 全路径经由 [`crate::fs::page_cache`] 4 KiB 页缓存访问超级块、块组描述符表（BGDT）、
-//!   块/Inode 位图、Inode 表（128/256 字节）与数据块；
-//! - 完整支持 Extent Tree（`EXT4_EXTENTS_FL`，魔数 `0xF30A`）：支持深度 0 内联叶子与
-//!   深度 >= 1 外部索引/叶子节点，含写入自动合并、节点分裂升级（depth 0 -> depth 1）与截断回收；
-//! - 完整支持线性目录项（`ext4_dir_entry_2`）查找、遍历、空闲槽位复用、分裂插入与合并删除；
-//! - 完整支持 JBD2 日志（`inode 8`，大端魔数 `0xC03B3998`）：解析日志超级块、写入/提交元数据事务、
-//!   挂载时自动重放已提交事务并回滚忽略未提交撕裂事务；
-//! - 提供 `run_journal_recovery_demo`（通过 `OverlayBlockDevice` 无损演示已提交重放 vs 未提交回滚）。
+//! - **严格 RW 特性白名单**：4096B 块大小、128/256B Inode、必选 `EXTENTS`+`FILETYPE`；
+//!   拒绝未支持的 incompat 特性（如 `64bit`/`inline_data`/`encrypt`），对 `metadata_csum`/
+//!   `dir_index`(HTree)/未初始化位图拒绝 RW（仅在日志干净时以只读挂载，脏日志则拒绝挂载且绝不修改 `s_start`）；
+//! - **受检几何与 48-bit 算术**：校验设备容量、块组数、位图容量、Inode 表落点与保留块，
+//!   释放块前以 `u64` 范围与元数据保护区校验杜绝截断误释放；
+//! - **Extent Tree 加固**：约束 `eh_max` 不超过物理槽位（Inode 4 / 外部块 340）、校验 `child.depth == parent.depth - 1`、
+//!   键有序无重叠、物理块范围与严格遍历预算；完整处理未写入区间（`ee_len > 32768` 读零/写零转已初始化）、
+//!   满叶内部空洞对称分裂（严格两段不交键域，支持 depth 0 -> 1 -> 2）与原地截断回收；
+//! - **严格 JBD2 WAL 持久化顺序**：事务内所有脏元数据页均在 `page_cache` 钉扎防止淘汰提前写回主页，
+//!   先刷 `data=ordered` 数据块 -> 写多描述符/日志数据块+刷盘 -> 写提交块+刷盘 -> 置 `s_start`+刷盘
+//!   -> 解钉并写回主页+刷盘 -> 推进 `s_sequence` 并清零 `s_start`+刷盘；
+//! - **双阶段 JBD2 崩溃重放**：先完整扫描校验全部已提交事务与 `REVOKE` 撤销块（支持多描述符），
+//!   校验通过后再安装重放块并刷盘，最后才清理 `s_start`。
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::drivers::block::{BLOCK_SIZE_4K, BlockDevice, OverlayBlockDevice, register_device, unregister_device};
+use crate::drivers::block::{
+    BLOCK_SIZE_4K, BlockDevice, OverlayBlockDevice, SECTORS_PER_4K, register_device,
+    unregister_device,
+};
 use crate::fs::page_cache;
 use crate::fs::vfs::{
     DirEntry, FileType, Filesystem, Metadata, StatFs, VfsError, split_parent_name,
 };
-use crate::sync::IrqSpinLock;
+use crate::sync::TaskMutex;
 
 const EXT4_SUPER_OFFSET: u64 = 1024;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_ROOT_INO: u32 = 2;
 const EXT4_JOURNAL_INO: u32 = 8;
 
+const EXT4_INDEX_FL: u32 = 0x0000_1000;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const EXT4_EXT_MAGIC: u16 = 0xF30A;
+const EXT4_MAX_EXTENT_DEPTH: u16 = 5;
+const EXT4_MAX_EXTENT_VISITS: usize = 1024;
+const EXT4_MAX_GROUP_COUNT: u32 = 65536;
+const EXT4_MAX_FILE_BYTES: u64 = ((u32::MAX as u64) + 1) * (BLOCK_SIZE_4K as u64);
 
 const EXT4_BG_INODE_UNINIT: u16 = 0x0001;
 const EXT4_BG_BLOCK_UNINIT: u16 = 0x0002;
 
-const EXT4_INCOMPAT_64BIT: u32 = 0x0080;
+// ext4 特性标志位
+const EXT4_COMPAT_DIR_INDEX: u32 = 0x0020;
+const EXT4_COMPAT_ORPHAN_FILE: u32 = 0x1000;
+
+const EXT4_INCOMPAT_FILETYPE: u32 = 0x0002;
+const EXT4_INCOMPAT_RECOVER: u32 = 0x0004;
+const EXT4_INCOMPAT_EXTENTS: u32 = 0x0040;
+const EXT4_INCOMPAT_MOUNT_ALLOW: u32 =
+    EXT4_INCOMPAT_FILETYPE | EXT4_INCOMPAT_RECOVER | EXT4_INCOMPAT_EXTENTS;
+
+const EXT4_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
+const EXT4_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
+const EXT4_RO_COMPAT_HUGE_FILE: u32 = 0x0008;
+const EXT4_RO_COMPAT_DIR_NLINK: u32 = 0x0020;
+const EXT4_RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
+const EXT4_RO_COMPAT_RW_ALLOW: u32 = EXT4_RO_COMPAT_SPARSE_SUPER
+    | EXT4_RO_COMPAT_LARGE_FILE
+    | EXT4_RO_COMPAT_HUGE_FILE
+    | EXT4_RO_COMPAT_DIR_NLINK
+    | EXT4_RO_COMPAT_EXTRA_ISIZE;
 
 const S_IFMT: u16 = 0xF000;
 const S_IFREG: u16 = 0x8000;
@@ -51,13 +84,19 @@ const JBD2_DESCRIPTOR_BLOCK: u32 = 1;
 const JBD2_COMMIT_BLOCK: u32 = 2;
 const JBD2_SUPERBLOCK_V1: u32 = 3;
 const JBD2_SUPERBLOCK_V2: u32 = 4;
+const JBD2_REVOKE_BLOCK: u32 = 5;
 
+const JBD2_FEATURE_INCOMPAT_REVOKE: u32 = 0x01;
 const JBD2_FEATURE_INCOMPAT_64BIT: u32 = 0x02;
-const JBD2_FEATURE_INCOMPAT_CSUM_V3: u32 = 0x10;
+const JBD2_FEATURE_INCOMPAT_ALLOW: u32 =
+    JBD2_FEATURE_INCOMPAT_REVOKE | JBD2_FEATURE_INCOMPAT_64BIT;
 
 const JBD2_FLAG_ESCAPE: u32 = 1;
 const JBD2_FLAG_SAME_UUID: u32 = 2;
+const JBD2_FLAG_DELETED: u32 = 4;
 const JBD2_FLAG_LAST_TAG: u32 = 8;
+const JBD2_FLAG_KNOWN_MASK: u32 =
+    JBD2_FLAG_ESCAPE | JBD2_FLAG_SAME_UUID | JBD2_FLAG_DELETED | JBD2_FLAG_LAST_TAG;
 
 #[inline]
 fn le16(b: &[u8], off: usize) -> u16 {
@@ -84,12 +123,29 @@ fn be32(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 #[inline]
+fn be64(b: &[u8], off: usize) -> u64 {
+    u64::from_be_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+#[inline]
 fn put_be16(b: &mut [u8], off: usize, v: u16) {
     b[off..off + 2].copy_from_slice(&v.to_be_bytes());
 }
 #[inline]
 fn put_be32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+}
+#[inline]
+fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
 }
 
 #[derive(Clone, Debug)]
@@ -105,9 +161,14 @@ struct Superblock {
     first_ino: u32,
     inode_size: u16,
     desc_size: u16,
+    compat: u32,
+    incompat: u32,
+    ro_compat: u32,
     journal_inum: u32,
     volume_name: String,
     group_count: u32,
+    bgdt_blocks: u64,
+    itable_blocks_per_group: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,16 +203,39 @@ impl RawInode {
         match self.mode & S_IFMT {
             S_IFDIR => FileType::Dir,
             S_IFLNK => FileType::Symlink,
-            _ => FileType::File,
+            S_IFREG => FileType::File,
+            _ => FileType::CharDev,
         }
     }
 
+    #[inline]
+    fn is_reg(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFREG
+    }
+
+    #[inline]
     fn is_dir(&self) -> bool {
         (self.mode & S_IFMT) == S_IFDIR
     }
 
+    #[inline]
+    fn is_symlink(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFLNK
+    }
+
+    #[inline]
+    fn is_fast_symlink(&self) -> bool {
+        self.is_symlink() && self.blocks_512 == 0 && self.size <= 60
+    }
+
+    #[inline]
     fn uses_extents(&self) -> bool {
         (self.flags & EXT4_EXTENTS_FL) != 0
+    }
+
+    #[inline]
+    fn is_htree_dir(&self) -> bool {
+        (self.flags & EXT4_INDEX_FL) != 0
     }
 
     fn to_metadata(&self) -> Metadata {
@@ -166,17 +250,42 @@ impl RawInode {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExtentLeaf {
     ee_block: u32,
+    /// 真实块数：`1..=32768`（已初始化）或 `1..=32767`（未写入）。
     ee_len: u16,
+    /// `true` 表示磁盘原始 `ee_len > 32768`（unwritten/preallocated 区间）。
+    unwritten: bool,
     ee_start: u64,
+}
+
+impl ExtentLeaf {
+    #[inline]
+    fn raw_len(self) -> u16 {
+        if self.unwritten {
+            32768u16.saturating_add(self.ee_len)
+        } else {
+            self.ee_len
+        }
+    }
+
+    #[inline]
+    fn end_logical(self) -> u64 {
+        (self.ee_block as u64) + (self.ee_len as u64)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ExtentIdx {
     ei_block: u32,
     ei_leaf: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MappedBlock {
+    phys_blk: u64,
+    unwritten: bool,
 }
 
 /// JBD2 日志元数据状态（从 `inode 8` 的块 0 解析）。
@@ -235,6 +344,10 @@ struct Ext4Inner {
     groups: Vec<GroupDesc>,
     jbd2: Jbd2Info,
     read_only: bool,
+    /// 当前 WAL 事务已钉扎的脏元数据块列表（提交前绝不允许淘汰写回主页）。
+    tx_meta_blocks: Vec<u64>,
+    /// 当前 WAL 事务 `data=ordered` 待先行刷盘的数据块列表。
+    tx_data_blocks: Vec<u64>,
 }
 
 impl Ext4Inner {
@@ -242,19 +355,145 @@ impl Ext4Inner {
         page_cache::read_block(self.dev_id, &self.dev, blk, out).map_err(VfsError::from)
     }
 
-    fn write_block(&self, blk: u64, data: &[u8]) -> Result<(), VfsError> {
-        page_cache::write_block(self.dev_id, &self.dev, blk, data).map_err(VfsError::from)
+    fn write_data_block(&mut self, blk: u64, data: &[u8]) -> Result<(), VfsError> {
+        page_cache::write_block(self.dev_id, &self.dev, blk, data).map_err(VfsError::from)?;
+        if !self.tx_data_blocks.contains(&blk) {
+            self.tx_data_blocks.push(blk);
+        }
+        Ok(())
+    }
+
+    /// 写入元数据块并施加页缓存 WAL 钉扎（确保事务提交前主页永不提前落盘）。
+    fn write_meta_block(&mut self, blk: u64, data: &[u8]) -> Result<(), VfsError> {
+        page_cache::write_block_pinned(self.dev_id, &self.dev, blk, data)
+            .map_err(VfsError::from)?;
+        if !self.tx_meta_blocks.contains(&blk) {
+            self.tx_meta_blocks.push(blk);
+        }
+        Ok(())
     }
 
     fn read_bytes(&self, offset: u64, buf: &mut [u8]) -> Result<(), VfsError> {
         page_cache::read_bytes(self.dev_id, &self.dev, offset, buf).map_err(VfsError::from)
     }
 
-    fn write_bytes(&self, offset: u64, data: &[u8]) -> Result<(), VfsError> {
-        page_cache::write_bytes(self.dev_id, &self.dev, offset, data).map_err(VfsError::from)
+    /// 按字节偏移写入元数据并对涉及的 4 KiB 块施加页缓存 WAL 钉扎。
+    fn write_meta_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), VfsError> {
+        let touched = page_cache::write_bytes_pinned(self.dev_id, &self.dev, offset, data)
+            .map_err(VfsError::from)?;
+        for blk in touched {
+            if !self.tx_meta_blocks.contains(&blk) {
+                self.tx_meta_blocks.push(blk);
+            }
+        }
+        Ok(())
+    }
+
+    /// 开始一笔 WAL 元数据事务。
+    fn begin_tx(&mut self) {
+        self.tx_meta_blocks.clear();
+        self.tx_data_blocks.clear();
+    }
+
+    /// 中止事务时解除全部 WAL 页钉扎，防止钉扎帧滞留。
+    fn abort_tx(&mut self) {
+        if !self.tx_meta_blocks.is_empty() {
+            page_cache::unpin_wal_blocks(self.dev_id, &self.tx_meta_blocks);
+            self.tx_meta_blocks.clear();
+        }
+        self.tx_data_blocks.clear();
+    }
+
+    /// 严格按 WAL 持久化顺序提交当前事务：
+    /// 1. 刷盘 `data=ordered` 数据块 + 设备 flush；
+    /// 2. 读取所有被钉扎的脏元数据主页镜像，写入 JBD2 描述符块（支持多描述符）与日志数据块 + flush；
+    /// 3. 写入 JBD2 提交块 + flush；
+    /// 4. 更新 JBD2 超级块 `s_start` / `s_sequence` + flush（事务正式提交，主页尚未改写）；
+    /// 5. 解除元数据钉扎，将全部主页写回磁盘 + flush（checkpoint）；
+    /// 6. 推进 `s_sequence` 并清零 `s_start` + flush（恢复干净日志态供 `e2fsck -fn` 校验）。
+    fn commit_tx(&mut self) -> Result<(), VfsError> {
+        if self.read_only {
+            self.abort_tx();
+            return Ok(());
+        }
+
+        // 1. data=ordered：先保证新写数据块落盘，再提交引用它们的元数据事务
+        if !self.tx_data_blocks.is_empty() {
+            let data_blks = core::mem::take(&mut self.tx_data_blocks);
+            if let Err(e) = page_cache::writeback_blocks_and_flush(
+                self.dev_id,
+                self.dev.as_ref(),
+                &data_blks,
+            ) {
+                self.abort_tx();
+                return Err(VfsError::from(e));
+            }
+        }
+
+        if self.tx_meta_blocks.is_empty() {
+            return Ok(());
+        }
+
+        let mut meta_blks = core::mem::take(&mut self.tx_meta_blocks);
+        meta_blks.sort_unstable();
+        meta_blks.dedup();
+
+        if self.jbd2.present {
+            // 2. 快照当前仍在页缓存中钉扎的全部脏元数据块（此时主页尚未写回磁盘）
+            let mut staged: Vec<(u64, Vec<u8>)> = Vec::with_capacity(meta_blks.len());
+            for &blk in &meta_blks {
+                let mut buf = vec![0u8; BLOCK_SIZE_4K];
+                if let Err(e) = self.read_block(blk, &mut buf) {
+                    page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+                    return Err(e);
+                }
+                staged.push((blk, buf));
+            }
+
+            let seq = self.jbd2.sequence;
+            let start = self.jbd2.first_block;
+
+            // 2a+3. 直接写 JBD2 描述符块+日志数据块 -> flush -> 写提交块 -> flush
+            if let Err(e) = self.write_jbd2_txn_ordered(start, seq, &staged, true) {
+                page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+                return Err(e);
+            }
+
+            // 4. 发布 s_start -> flush（此后掉电均可由 replay_journal 完整重放）
+            self.jbd2.start = start;
+            if let Err(e) = self.write_jbd2_superblock_direct() {
+                page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+                return Err(e);
+            }
+            if let Err(e) = page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()) {
+                page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+                return Err(VfsError::from(e));
+            }
+
+            // 5. Checkpoint：解除钉扎并将全部元数据主页写回磁盘 + flush
+            page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+            page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
+                .map_err(VfsError::from)?;
+
+            // 6. 全部主页安全落盘后再推进 sequence 并清零 s_start + flush
+            self.jbd2.start = 0;
+            self.jbd2.sequence = seq.wrapping_add(1);
+            self.write_jbd2_superblock_direct()?;
+            page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
+        } else {
+            page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+            page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
+                .map_err(VfsError::from)?;
+        }
+        Ok(())
     }
 
     fn parse_superblock(dev_id: u32, dev: &Arc<dyn BlockDevice>) -> Result<Superblock, VfsError> {
+        let dev_blocks = dev.sector_count() / SECTORS_PER_4K;
+        if dev_blocks < 2 {
+            return Err(VfsError::Corrupt("ext4 device smaller than 2 blocks"));
+        }
+
         let mut raw = vec![0u8; 1024];
         page_cache::read_bytes(dev_id, dev, EXT4_SUPER_OFFSET, &mut raw)?;
         let magic = le16(&raw, 0x38);
@@ -262,14 +501,19 @@ impl Ext4Inner {
             return Err(VfsError::Corrupt("ext4 superblock magic mismatch"));
         }
         let log_block_size = le32(&raw, 0x18);
+        if log_block_size > 6 {
+            return Err(VfsError::Corrupt("ext4 invalid log_block_size"));
+        }
         let block_size = 1024u32
             .checked_shl(log_block_size)
             .ok_or(VfsError::Corrupt("ext4 invalid log_block_size"))?;
         if block_size != BLOCK_SIZE_4K as u32 {
             return Err(VfsError::Unsupported);
         }
+
         let inodes_count = le32(&raw, 0x00);
         let blocks_count = le32(&raw, 0x04);
+        let r_blocks_count = le32(&raw, 0x08);
         let free_blocks_count = le32(&raw, 0x0C);
         let free_inodes_count = le32(&raw, 0x10);
         let first_data_block = le32(&raw, 0x14);
@@ -278,14 +522,74 @@ impl Ext4Inner {
         let rev_level = le32(&raw, 0x4C);
         let first_ino = if rev_level >= 1 { le32(&raw, 0x54) } else { 11 };
         let inode_size = if rev_level >= 1 { le16(&raw, 0x58) } else { 128 };
+        let compat = le32(&raw, 0x5C);
         let incompat = le32(&raw, 0x60);
-        let desc_size = if (incompat & EXT4_INCOMPAT_64BIT) != 0 {
-            let ds = le16(&raw, 0xFE);
-            if ds >= 64 { ds } else { 64 }
-        } else {
-            32
-        };
+        let ro_compat = le32(&raw, 0x64);
         let journal_inum = le32(&raw, 0xE0);
+
+        // 严格拒绝任何未支持的 incompat 特性（含 64bit/flex_bg/inline_data/encrypt/meta_bg 等）
+        if (incompat & !EXT4_INCOMPAT_MOUNT_ALLOW) != 0 {
+            return Err(VfsError::Unsupported);
+        }
+
+        // 4 KiB 块大小下 first_data_block 必为 0
+        if first_data_block != 0 {
+            return Err(VfsError::Corrupt("ext4 non-zero first_data_block for 4K fs"));
+        }
+        // 严格限制 Inode 大小与布局
+        if inode_size != 128 && inode_size != 256 {
+            return Err(VfsError::Unsupported);
+        }
+        let max_bits_per_block = block_size.checked_mul(8).ok_or(VfsError::Corrupt("ext4 overflow"))?;
+        if blocks_count < 2
+            || (blocks_count as u64) > dev_blocks
+            || blocks_per_group == 0
+            || blocks_per_group > max_bits_per_block
+            || inodes_per_group == 0
+            || inodes_per_group > max_bits_per_block
+            || inodes_count == 0
+            || first_ino < 11
+            || first_ino > inodes_count
+            || r_blocks_count > blocks_count
+            || free_blocks_count > blocks_count
+            || free_inodes_count > inodes_count
+        {
+            return Err(VfsError::Corrupt("ext4 invalid superblock geometry"));
+        }
+
+        let span = blocks_count
+            .checked_sub(first_data_block)
+            .ok_or(VfsError::Corrupt("ext4 blocks_count underflow"))?;
+        let group_count = span.div_ceil(blocks_per_group);
+        if group_count == 0 || group_count > EXT4_MAX_GROUP_COUNT {
+            return Err(VfsError::Corrupt("ext4 group_count out of range"));
+        }
+        let max_inodes = group_count
+            .checked_mul(inodes_per_group)
+            .ok_or(VfsError::Corrupt("ext4 inode count overflow"))?;
+        if inodes_count > max_inodes {
+            return Err(VfsError::Corrupt("ext4 inodes_count exceeds group capacity"));
+        }
+
+        let desc_size: u16 = 32;
+        let bgdt_bytes = (group_count as u64)
+            .checked_mul(desc_size as u64)
+            .ok_or(VfsError::Corrupt("ext4 bgdt size overflow"))?;
+        let bgdt_blocks = bgdt_bytes.div_ceil(block_size as u64);
+        let bgdt_end = 1u64
+            .checked_add(bgdt_blocks)
+            .ok_or(VfsError::Corrupt("ext4 bgdt end overflow"))?;
+        if bgdt_end > blocks_count as u64 {
+            return Err(VfsError::Corrupt("ext4 BGDT exceeds filesystem blocks"));
+        }
+
+        let itable_bytes = (inodes_per_group as u64)
+            .checked_mul(inode_size as u64)
+            .ok_or(VfsError::Corrupt("ext4 itable size overflow"))?;
+        let itable_blocks_per_group = itable_bytes.div_ceil(block_size as u64);
+        if itable_blocks_per_group == 0 || itable_blocks_per_group >= blocks_count as u64 {
+            return Err(VfsError::Corrupt("ext4 invalid inode table size"));
+        }
 
         let name_slice = &raw[0x78..0x88];
         let name_end = name_slice
@@ -294,10 +598,6 @@ impl Ext4Inner {
             .unwrap_or(name_slice.len());
         let volume_name = String::from(core::str::from_utf8(&name_slice[..name_end]).unwrap_or(""));
 
-        if blocks_per_group == 0 || inodes_per_group == 0 || inode_size < 128 {
-            return Err(VfsError::Corrupt("ext4 invalid geometry"));
-        }
-        let group_count = blocks_count.div_ceil(blocks_per_group);
         Ok(Superblock {
             inodes_count,
             blocks_count,
@@ -310,9 +610,14 @@ impl Ext4Inner {
             first_ino,
             inode_size,
             desc_size,
+            compat,
+            incompat,
+            ro_compat,
             journal_inum,
             volume_name,
             group_count,
+            bgdt_blocks,
+            itable_blocks_per_group,
         })
     }
 
@@ -324,11 +629,15 @@ impl Ext4Inner {
         let mut groups = Vec::with_capacity(sb.group_count as usize);
         let table_base = (sb.first_data_block as u64 + 1) * (sb.block_size as u64);
         let desc_size = sb.desc_size as usize;
+        let bgdt_end = 1u64 + sb.bgdt_blocks;
         let mut raw = vec![0u8; desc_size];
+
         for g in 0..sb.group_count {
-            let off = table_base + (g as u64) * (desc_size as u64);
+            let off = table_base
+                .checked_add((g as u64) * (desc_size as u64))
+                .ok_or(VfsError::Corrupt("ext4 BGDT offset overflow"))?;
             page_cache::read_bytes(dev_id, dev, off, &mut raw)?;
-            groups.push(GroupDesc {
+            let gd = GroupDesc {
                 block_bitmap: le32(&raw, 0x00),
                 inode_bitmap: le32(&raw, 0x04),
                 inode_table: le32(&raw, 0x08),
@@ -337,25 +646,102 @@ impl Ext4Inner {
                 used_dirs_count: le16(&raw, 0x10),
                 flags: le16(&raw, 0x12),
                 itable_unused: le16(&raw, 0x1C),
-            });
+            };
+
+            let group_start = (sb.first_data_block as u64)
+                .checked_add((g as u64) * (sb.blocks_per_group as u64))
+                .ok_or(VfsError::Corrupt("ext4 group_start overflow"))?;
+            let group_blocks = (sb.blocks_per_group as u64)
+                .min((sb.blocks_count as u64).saturating_sub(group_start));
+
+            let bb = gd.block_bitmap as u64;
+            let ib = gd.inode_bitmap as u64;
+            let it = gd.inode_table as u64;
+            let it_end = it
+                .checked_add(sb.itable_blocks_per_group)
+                .ok_or(VfsError::Corrupt("ext4 inode_table end overflow"))?;
+
+            if bb < bgdt_end
+                || bb >= sb.blocks_count as u64
+                || ib < bgdt_end
+                || ib >= sb.blocks_count as u64
+                || it < bgdt_end
+                || it_end > sb.blocks_count as u64
+                || bb == ib
+                || (bb >= it && bb < it_end)
+                || (ib >= it && ib < it_end)
+                || (gd.free_blocks_count as u64) > group_blocks
+                || (gd.free_inodes_count as u32) > sb.inodes_per_group
+                || (gd.itable_unused as u32) > sb.inodes_per_group
+            {
+                return Err(VfsError::Corrupt("ext4 group descriptor bounds invalid"));
+            }
+            groups.push(gd);
         }
         Ok(groups)
     }
 
-    fn flush_superblock(&self) -> Result<(), VfsError> {
+    /// 评估该卷是否严格满足本驱动 RW 白名单约束。
+    fn rw_features_allowed(sb: &Superblock, groups: &[GroupDesc], dev_ro: bool) -> bool {
+        if dev_ro {
+            return false;
+        }
+        if (sb.incompat & EXT4_INCOMPAT_EXTENTS) == 0 || (sb.incompat & EXT4_INCOMPAT_FILETYPE) == 0
+        {
+            return false;
+        }
+        if (sb.ro_compat & !EXT4_RO_COMPAT_RW_ALLOW) != 0 {
+            return false;
+        }
+        if (sb.compat & (EXT4_COMPAT_DIR_INDEX | EXT4_COMPAT_ORPHAN_FILE)) != 0 {
+            return false;
+        }
+        if groups
+            .iter()
+            .any(|g| (g.flags & (EXT4_BG_INODE_UNINIT | EXT4_BG_BLOCK_UNINIT)) != 0)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// 判定物理块是否属于不可释放的固定文件系统元数据区（超级块、BGDT、位图、Inode 表、日志区）。
+    fn is_protected_metadata_block(&self, phys_blk: u64) -> bool {
+        if phys_blk < 1 + self.sb.bgdt_blocks {
+            return true;
+        }
+        for gd in &self.groups {
+            let it = gd.inode_table as u64;
+            let it_end = it.saturating_add(self.sb.itable_blocks_per_group);
+            if phys_blk == gd.block_bitmap as u64
+                || phys_blk == gd.inode_bitmap as u64
+                || (phys_blk >= it && phys_blk < it_end)
+            {
+                return true;
+            }
+        }
+        if self.jbd2.present && self.jbd2.journal_blocks.contains(&phys_blk) {
+            return true;
+        }
+        false
+    }
+
+    fn flush_superblock(&mut self) -> Result<(), VfsError> {
         let mut raw = vec![0u8; 1024];
         self.read_bytes(EXT4_SUPER_OFFSET, &mut raw)?;
         put_le32(&mut raw, 0x0C, self.sb.free_blocks_count);
         put_le32(&mut raw, 0x10, self.sb.free_inodes_count);
         // 保持干净状态标志 s_state = 1 (EXT4_VALID_FS)
         put_le16(&mut raw, 0x3A, 1);
-        self.write_bytes(EXT4_SUPER_OFFSET, &raw)
+        self.write_meta_bytes(EXT4_SUPER_OFFSET, &raw)
     }
 
-    fn flush_group_desc(&self, g: usize) -> Result<(), VfsError> {
+    fn flush_group_desc(&mut self, g: usize) -> Result<(), VfsError> {
         let table_base = (self.sb.first_data_block as u64 + 1) * (self.sb.block_size as u64);
         let desc_size = self.sb.desc_size as usize;
-        let off = table_base + (g as u64) * (desc_size as u64);
+        let off = table_base
+            .checked_add((g as u64) * (desc_size as u64))
+            .ok_or(VfsError::Corrupt("ext4 BGDT flush offset overflow"))?;
         let mut raw = vec![0u8; desc_size];
         self.read_bytes(off, &mut raw)?;
         let gd = self.groups[g];
@@ -364,7 +750,7 @@ impl Ext4Inner {
         put_le16(&mut raw, 0x10, gd.used_dirs_count);
         put_le16(&mut raw, 0x12, gd.flags);
         put_le16(&mut raw, 0x1C, gd.itable_unused);
-        self.write_bytes(off, &raw)
+        self.write_meta_bytes(off, &raw)
     }
 
     fn inode_disk_offset(&self, ino: u32) -> Result<u64, VfsError> {
@@ -374,9 +760,18 @@ impl Ext4Inner {
         let idx = ino - 1;
         let group = (idx / self.sb.inodes_per_group) as usize;
         let local = (idx % self.sb.inodes_per_group) as u64;
-        let gd = self.groups.get(group).ok_or(VfsError::Corrupt("ext4 group out of range"))?;
-        let base = (gd.inode_table as u64) * (self.sb.block_size as u64);
-        Ok(base + local * (self.sb.inode_size as u64))
+        let gd = self
+            .groups
+            .get(group)
+            .ok_or(VfsError::Corrupt("ext4 group out of range"))?;
+        let base = (gd.inode_table as u64)
+            .checked_mul(self.sb.block_size as u64)
+            .ok_or(VfsError::Corrupt("ext4 itable base overflow"))?;
+        let delta = local
+            .checked_mul(self.sb.inode_size as u64)
+            .ok_or(VfsError::Corrupt("ext4 inode offset overflow"))?;
+        base.checked_add(delta)
+            .ok_or(VfsError::Corrupt("ext4 inode offset overflow"))
     }
 
     fn read_inode(&self, ino: u32) -> Result<RawInode, VfsError> {
@@ -418,7 +813,7 @@ impl Ext4Inner {
         })
     }
 
-    fn write_inode(&self, inode: &RawInode) -> Result<(), VfsError> {
+    fn write_inode(&mut self, inode: &RawInode) -> Result<(), VfsError> {
         let off = self.inode_disk_offset(inode.ino)?;
         let mut raw = vec![0u8; self.sb.inode_size as usize];
         self.read_bytes(off, &mut raw)?;
@@ -439,43 +834,66 @@ impl Ext4Inner {
         if raw.len() >= 0x82 && inode.extra_isize != 0 {
             put_le16(&mut raw, 0x80, inode.extra_isize);
         }
-        self.write_bytes(off, &raw)
+        self.write_meta_bytes(off, &raw)
     }
 
     // ------------------------------------------------------------------------
-    // Block & Inode Bitmap 分配器（严格维护 BGDT 与 Superblock 一致性）
+    // Block & Inode Bitmap 分配器（受检算术 + 保留块守卫 + WAL 钉扎元数据）
     // ------------------------------------------------------------------------
 
-    fn alloc_block(&mut self) -> Result<u64, VfsError> {
+    fn alloc_block(&mut self, is_metadata: bool) -> Result<u64, VfsError> {
+        if self.sb.free_blocks_count == 0 {
+            return Err(VfsError::NoSpace);
+        }
         for g in 0..self.groups.len() {
             if self.groups[g].free_blocks_count == 0 {
                 continue;
+            }
+            if (self.groups[g].flags & EXT4_BG_BLOCK_UNINIT) != 0 {
+                return Err(VfsError::Unsupported);
             }
             let bmp_blk = self.groups[g].block_bitmap as u64;
             let mut bmp = vec![0u8; BLOCK_SIZE_4K];
             self.read_block(bmp_blk, &mut bmp)?;
 
-            let group_start = self.sb.first_data_block + (g as u32) * self.sb.blocks_per_group;
-            let group_blocks = self
-                .sb
-                .blocks_per_group
-                .min(self.sb.blocks_count.saturating_sub(group_start));
+            let group_start = (self.sb.first_data_block as u64)
+                .checked_add((g as u64) * (self.sb.blocks_per_group as u64))
+                .ok_or(VfsError::Corrupt("ext4 group_start overflow"))?;
+            let group_blocks = (self.sb.blocks_per_group as u64)
+                .min((self.sb.blocks_count as u64).saturating_sub(group_start));
 
             for local in 0..group_blocks {
                 let byte_i = (local / 8) as usize;
                 let bit_i = (local % 8) as u8;
                 if (bmp[byte_i] & (1u8 << bit_i)) == 0 {
+                    let phys_blk = group_start
+                        .checked_add(local)
+                        .ok_or(VfsError::Corrupt("ext4 phys_blk overflow"))?;
+                    if phys_blk >= self.sb.blocks_count as u64
+                        || self.is_protected_metadata_block(phys_blk)
+                    {
+                        continue;
+                    }
                     bmp[byte_i] |= 1u8 << bit_i;
-                    self.write_block(bmp_blk, &bmp)?;
-                    self.groups[g].free_blocks_count -= 1;
-                    self.groups[g].flags &= !EXT4_BG_BLOCK_UNINIT;
-                    self.sb.free_blocks_count -= 1;
+                    self.write_meta_block(bmp_blk, &bmp)?;
+                    self.groups[g].free_blocks_count = self.groups[g]
+                        .free_blocks_count
+                        .checked_sub(1)
+                        .ok_or(VfsError::Corrupt("ext4 group free_blocks underflow"))?;
+                    self.sb.free_blocks_count = self
+                        .sb
+                        .free_blocks_count
+                        .checked_sub(1)
+                        .ok_or(VfsError::Corrupt("ext4 sb free_blocks underflow"))?;
                     self.flush_group_desc(g)?;
                     self.flush_superblock()?;
 
-                    let phys_blk = (group_start + local) as u64;
                     let zero = vec![0u8; BLOCK_SIZE_4K];
-                    self.write_block(phys_blk, &zero)?;
+                    if is_metadata {
+                        self.write_meta_block(phys_blk, &zero)?;
+                    } else {
+                        self.write_data_block(phys_blk, &zero)?;
+                    }
                     return Ok(phys_blk);
                 }
             }
@@ -483,24 +901,41 @@ impl Ext4Inner {
         Err(VfsError::NoSpace)
     }
 
+    /// 以完整 64 位范围校验释放物理块（杜绝 48-bit -> 32-bit 截断误释放与元数据区破坏）。
     fn free_block(&mut self, phys_blk: u64) -> Result<(), VfsError> {
-        let blk32 = phys_blk as u32;
-        if blk32 < self.sb.first_data_block || blk32 >= self.sb.blocks_count {
-            return Err(VfsError::Corrupt("ext4 free_block out of range"));
+        if phys_blk < self.sb.first_data_block as u64 || phys_blk >= self.sb.blocks_count as u64 {
+            return Err(VfsError::Corrupt("ext4 free_block out of 48-bit/fs range"));
         }
-        let rel = blk32 - self.sb.first_data_block;
-        let g = (rel / self.sb.blocks_per_group) as usize;
-        let local = rel % self.sb.blocks_per_group;
-        let bmp_blk = self.groups[g].block_bitmap as u64;
+        if self.is_protected_metadata_block(phys_blk) {
+            return Err(VfsError::Corrupt("ext4 refused freeing protected metadata block"));
+        }
+        let rel = phys_blk - self.sb.first_data_block as u64;
+        let g = (rel / self.sb.blocks_per_group as u64) as usize;
+        let local = rel % self.sb.blocks_per_group as u64;
+        let gd = *self
+            .groups
+            .get(g)
+            .ok_or(VfsError::Corrupt("ext4 free_block group out of range"))?;
+        if (gd.flags & EXT4_BG_BLOCK_UNINIT) != 0 {
+            return Err(VfsError::Unsupported);
+        }
+        let bmp_blk = gd.block_bitmap as u64;
         let mut bmp = vec![0u8; BLOCK_SIZE_4K];
         self.read_block(bmp_blk, &mut bmp)?;
         let byte_i = (local / 8) as usize;
         let bit_i = (local % 8) as u8;
         if (bmp[byte_i] & (1u8 << bit_i)) != 0 {
             bmp[byte_i] &= !(1u8 << bit_i);
-            self.write_block(bmp_blk, &bmp)?;
-            self.groups[g].free_blocks_count += 1;
-            self.sb.free_blocks_count += 1;
+            self.write_meta_block(bmp_blk, &bmp)?;
+            self.groups[g].free_blocks_count = self.groups[g]
+                .free_blocks_count
+                .checked_add(1)
+                .ok_or(VfsError::Corrupt("ext4 group free_blocks overflow"))?;
+            self.sb.free_blocks_count = self
+                .sb
+                .free_blocks_count
+                .checked_add(1)
+                .ok_or(VfsError::Corrupt("ext4 sb free_blocks overflow"))?;
             self.flush_group_desc(g)?;
             self.flush_superblock()?;
         }
@@ -508,9 +943,15 @@ impl Ext4Inner {
     }
 
     fn alloc_inode(&mut self, is_dir: bool) -> Result<u32, VfsError> {
+        if self.sb.free_inodes_count == 0 {
+            return Err(VfsError::NoSpace);
+        }
         for g in 0..self.groups.len() {
             if self.groups[g].free_inodes_count == 0 {
                 continue;
+            }
+            if (self.groups[g].flags & EXT4_BG_INODE_UNINIT) != 0 {
+                return Err(VfsError::Unsupported);
             }
             let bmp_blk = self.groups[g].inode_bitmap as u64;
             let mut bmp = vec![0u8; BLOCK_SIZE_4K];
@@ -523,29 +964,44 @@ impl Ext4Inner {
             };
 
             for local in start_local..self.sb.inodes_per_group {
+                let ino = (g as u32)
+                    .checked_mul(self.sb.inodes_per_group)
+                    .and_then(|base| base.checked_add(local))
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or(VfsError::Corrupt("ext4 inode number overflow"))?;
+                if ino > self.sb.inodes_count {
+                    break;
+                }
                 let byte_i = (local / 8) as usize;
                 let bit_i = (local % 8) as u8;
                 if (bmp[byte_i] & (1u8 << bit_i)) == 0 {
                     bmp[byte_i] |= 1u8 << bit_i;
-                    self.write_block(bmp_blk, &bmp)?;
-                    self.groups[g].free_inodes_count -= 1;
+                    self.write_meta_block(bmp_blk, &bmp)?;
+                    self.groups[g].free_inodes_count = self.groups[g]
+                        .free_inodes_count
+                        .checked_sub(1)
+                        .ok_or(VfsError::Corrupt("ext4 group free_inodes underflow"))?;
                     if is_dir {
-                        self.groups[g].used_dirs_count += 1;
+                        self.groups[g].used_dirs_count = self.groups[g]
+                            .used_dirs_count
+                            .checked_add(1)
+                            .ok_or(VfsError::Corrupt("ext4 used_dirs overflow"))?;
                     }
-                    self.groups[g].flags &= !EXT4_BG_INODE_UNINIT;
                     let max_unused = (self.sb.inodes_per_group - 1 - local) as u16;
                     if self.groups[g].itable_unused > max_unused {
                         self.groups[g].itable_unused = max_unused;
                     }
-                    self.sb.free_inodes_count -= 1;
+                    self.sb.free_inodes_count = self
+                        .sb
+                        .free_inodes_count
+                        .checked_sub(1)
+                        .ok_or(VfsError::Corrupt("ext4 sb free_inodes underflow"))?;
                     self.flush_group_desc(g)?;
                     self.flush_superblock()?;
 
-                    let ino = (g as u32) * self.sb.inodes_per_group + local + 1;
-                    // 清零整条磁盘 Inode 槽位
                     let off = self.inode_disk_offset(ino)?;
                     let zeros = vec![0u8; self.sb.inode_size as usize];
-                    self.write_bytes(off, &zeros)?;
+                    self.write_meta_bytes(off, &zeros)?;
                     return Ok(ino);
                 }
             }
@@ -554,25 +1010,39 @@ impl Ext4Inner {
     }
 
     fn free_inode(&mut self, ino: u32, is_dir: bool) -> Result<(), VfsError> {
-        if ino == 0 || ino > self.sb.inodes_count {
+        if ino < self.sb.first_ino || ino > self.sb.inodes_count {
             return Err(VfsError::Corrupt("ext4 free_inode out of range"));
         }
         let idx = ino - 1;
         let g = (idx / self.sb.inodes_per_group) as usize;
         let local = idx % self.sb.inodes_per_group;
-        let bmp_blk = self.groups[g].inode_bitmap as u64;
+        let gd = *self
+            .groups
+            .get(g)
+            .ok_or(VfsError::Corrupt("ext4 free_inode group out of range"))?;
+        if (gd.flags & EXT4_BG_INODE_UNINIT) != 0 {
+            return Err(VfsError::Unsupported);
+        }
+        let bmp_blk = gd.inode_bitmap as u64;
         let mut bmp = vec![0u8; BLOCK_SIZE_4K];
         self.read_block(bmp_blk, &mut bmp)?;
         let byte_i = (local / 8) as usize;
         let bit_i = (local % 8) as u8;
         if (bmp[byte_i] & (1u8 << bit_i)) != 0 {
             bmp[byte_i] &= !(1u8 << bit_i);
-            self.write_block(bmp_blk, &bmp)?;
-            self.groups[g].free_inodes_count += 1;
-            if is_dir && self.groups[g].used_dirs_count > 0 {
-                self.groups[g].used_dirs_count -= 1;
+            self.write_meta_block(bmp_blk, &bmp)?;
+            self.groups[g].free_inodes_count = self.groups[g]
+                .free_inodes_count
+                .checked_add(1)
+                .ok_or(VfsError::Corrupt("ext4 group free_inodes overflow"))?;
+            if is_dir {
+                self.groups[g].used_dirs_count = self.groups[g].used_dirs_count.saturating_sub(1);
             }
-            self.sb.free_inodes_count += 1;
+            self.sb.free_inodes_count = self
+                .sb
+                .free_inodes_count
+                .checked_add(1)
+                .ok_or(VfsError::Corrupt("ext4 sb free_inodes overflow"))?;
             self.flush_group_desc(g)?;
             self.flush_superblock()?;
         }
@@ -580,7 +1050,7 @@ impl Ext4Inner {
     }
 
     // ------------------------------------------------------------------------
-    // Extent Tree（支持 depth 0 叶子与 depth >= 1 索引节点读写、分裂与释放）
+    // Extent Tree（物理槽位约束、深度递减校验、有序无重叠校验、未写入区间、满叶对称分裂与原地截断）
     // ------------------------------------------------------------------------
 
     fn init_empty_extent_root(inode: &mut RawInode) {
@@ -588,12 +1058,15 @@ impl Ext4Inner {
         inode.flags |= EXT4_EXTENTS_FL;
         put_le16(&mut inode.block, 0, EXT4_EXT_MAGIC);
         put_le16(&mut inode.block, 2, 0); // eh_entries
-        put_le16(&mut inode.block, 4, 4); // eh_max (60 - 12) / 12 = 4
+        put_le16(&mut inode.block, 4, 4); // eh_max = (60 - 12) / 12
         put_le16(&mut inode.block, 6, 0); // eh_depth
         put_le32(&mut inode.block, 8, 0); // eh_generation
     }
 
-    fn parse_extent_header(buf: &[u8]) -> Result<(u16, u16, u16), VfsError> {
+    fn parse_extent_header(
+        buf: &[u8],
+        expected_depth: Option<u16>,
+    ) -> Result<(u16, u16, u16), VfsError> {
         if buf.len() < 12 {
             return Err(VfsError::Corrupt("ext4 extent header too small"));
         }
@@ -601,38 +1074,52 @@ impl Ext4Inner {
         if magic != EXT4_EXT_MAGIC {
             return Err(VfsError::Corrupt("ext4 extent header magic mismatch"));
         }
+        let phys_max = ((buf.len() - 12) / 12) as u16;
         let entries = le16(buf, 2);
         let max_entries = le16(buf, 4);
         let depth = le16(buf, 6);
-        if entries > max_entries || 12 + (entries as usize) * 12 > buf.len() {
-            return Err(VfsError::Corrupt("ext4 extent header entries out of bounds"));
+        if max_entries == 0 || max_entries > phys_max || entries > max_entries {
+            return Err(VfsError::Corrupt(
+                "ext4 extent header max/entries exceed physical slots",
+            ));
+        }
+        if depth > EXT4_MAX_EXTENT_DEPTH {
+            return Err(VfsError::Corrupt("ext4 extent depth exceeds limit"));
+        }
+        if let Some(exp) = expected_depth
+            && depth != exp
+        {
+            return Err(VfsError::Corrupt("ext4 extent child depth mismatch"));
         }
         Ok((entries, max_entries, depth))
     }
 
-    fn read_extent_leaf(buf: &[u8], idx: usize) -> ExtentLeaf {
+    fn read_extent_leaf(buf: &[u8], idx: usize) -> Result<ExtentLeaf, VfsError> {
         let off = 12 + idx * 12;
         let ee_block = le32(buf, off);
         let raw_len = le16(buf, off + 4);
-        // 最高位表示未初始化区间（unwritten），真实块数取低 15 位
-        let ee_len = if raw_len > 32768 {
-            raw_len - 32768
+        let (unwritten, ee_len) = if raw_len > 32768 {
+            (true, raw_len - 32768)
         } else {
-            raw_len
+            (false, raw_len)
         };
+        if ee_len == 0 {
+            return Err(VfsError::Corrupt("ext4 zero-length extent leaf"));
+        }
         let start_hi = le16(buf, off + 6) as u64;
         let start_lo = le32(buf, off + 8) as u64;
-        ExtentLeaf {
+        Ok(ExtentLeaf {
             ee_block,
             ee_len,
+            unwritten,
             ee_start: start_lo | (start_hi << 32),
-        }
+        })
     }
 
     fn write_extent_leaf(buf: &mut [u8], idx: usize, leaf: ExtentLeaf) {
         let off = 12 + idx * 12;
         put_le32(buf, off, leaf.ee_block);
-        put_le16(buf, off + 4, leaf.ee_len);
+        put_le16(buf, off + 4, leaf.raw_len());
         put_le16(buf, off + 6, ((leaf.ee_start >> 32) & 0xFFFF) as u16);
         put_le32(buf, off + 8, (leaf.ee_start & 0xFFFF_FFFF) as u32);
     }
@@ -656,30 +1143,131 @@ impl Ext4Inner {
         put_le16(buf, off + 10, 0);
     }
 
-    /// 将文件逻辑块号映射为磁盘物理块号（支持 Extent Tree 任意深度及传统间接块回退）。
-    fn map_logical_block(&self, inode: &RawInode, logical: u32) -> Result<Option<u64>, VfsError> {
+    /// 校验单个 Extent 节点内部条目的键有序性、无重叠性与物理块范围合法性。
+    fn validate_extent_node(
+        &self,
+        node: &[u8],
+        expected_depth: Option<u16>,
+    ) -> Result<(u16, u16, u16), VfsError> {
+        let (entries, max_entries, depth) = Self::parse_extent_header(node, expected_depth)?;
+        let max_blk = self.sb.blocks_count as u64;
+        let first_blk = self.sb.first_data_block as u64;
+        if depth == 0 {
+            let mut prev_end: Option<u64> = None;
+            for i in 0..entries as usize {
+                let leaf = Self::read_extent_leaf(node, i)?;
+                let end_logical = (leaf.ee_block as u64)
+                    .checked_add(leaf.ee_len as u64)
+                    .ok_or(VfsError::Corrupt("ext4 extent logical overflow"))?;
+                if end_logical > (u32::MAX as u64) + 1 {
+                    return Err(VfsError::Corrupt("ext4 extent logical end > u32::MAX+1"));
+                }
+                if let Some(pe) = prev_end
+                    && (leaf.ee_block as u64) < pe
+                {
+                    return Err(VfsError::Corrupt("ext4 extent leaves unsorted or overlapping"));
+                }
+                let end_phys = leaf
+                    .ee_start
+                    .checked_add(leaf.ee_len as u64)
+                    .ok_or(VfsError::Corrupt("ext4 extent physical overflow"))?;
+                if leaf.ee_start < first_blk || end_phys > max_blk {
+                    return Err(VfsError::Corrupt("ext4 extent physical span out of bounds"));
+                }
+                prev_end = Some(end_logical);
+            }
+        } else {
+            let mut prev_key: Option<u32> = None;
+            for i in 0..entries as usize {
+                let eidx = Self::read_extent_idx(node, i);
+                if let Some(pk) = prev_key
+                    && eidx.ei_block <= pk
+                {
+                    return Err(VfsError::Corrupt("ext4 extent index keys not strictly increasing"));
+                }
+                if eidx.ei_leaf < first_blk || eidx.ei_leaf >= max_blk {
+                    return Err(VfsError::Corrupt("ext4 extent child block out of bounds"));
+                }
+                prev_key = Some(eidx.ei_block);
+            }
+        }
+        Ok((entries, max_entries, depth))
+    }
+
+    /// 预检整棵 Extent 树结构合法性（用于 `unlink` 删除目录项前的完整预检）。
+    fn validate_extent_tree(&self, inode: &RawInode) -> Result<(), VfsError> {
+        if !inode.uses_extents() {
+            return Err(VfsError::Unsupported);
+        }
+        let mut budget = EXT4_MAX_EXTENT_VISITS;
+        self.validate_extent_subtree(&inode.block, None, &mut budget)
+    }
+
+    fn validate_extent_subtree(
+        &self,
+        node: &[u8],
+        expected_depth: Option<u16>,
+        budget: &mut usize,
+    ) -> Result<(), VfsError> {
+        if *budget == 0 {
+            return Err(VfsError::Corrupt("ext4 extent traversal budget exceeded"));
+        }
+        *budget -= 1;
+        let (entries, _, depth) = self.validate_extent_node(node, expected_depth)?;
+        if depth > 0 {
+            for i in 0..entries as usize {
+                let eidx = Self::read_extent_idx(node, i);
+                let mut child = vec![0u8; BLOCK_SIZE_4K];
+                self.read_block(eidx.ei_leaf, &mut child)?;
+                self.validate_extent_subtree(&child, Some(depth - 1), budget)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 将文件逻辑块号映射为磁盘物理块号及未写入标记（支持任意合法深度 Extent Tree 及只读间接块回退）。
+    fn map_logical_block(
+        &self,
+        inode: &RawInode,
+        logical: u32,
+    ) -> Result<Option<MappedBlock>, VfsError> {
         if inode.uses_extents() {
-            self.extent_lookup_in_node(&inode.block, logical)
+            let mut budget = EXT4_MAX_EXTENT_VISITS;
+            self.extent_lookup_in_node(&inode.block, logical, None, &mut budget)
         } else {
             self.indirect_map_block(inode, logical)
         }
     }
 
-    fn extent_lookup_in_node(&self, node: &[u8], logical: u32) -> Result<Option<u64>, VfsError> {
-        let (entries, _, depth) = Self::parse_extent_header(node)?;
+    fn extent_lookup_in_node(
+        &self,
+        node: &[u8],
+        logical: u32,
+        expected_depth: Option<u16>,
+        budget: &mut usize,
+    ) -> Result<Option<MappedBlock>, VfsError> {
+        if *budget == 0 {
+            return Err(VfsError::Corrupt("ext4 extent lookup budget exceeded"));
+        }
+        *budget -= 1;
+        let (entries, _, depth) = self.validate_extent_node(node, expected_depth)?;
         if entries == 0 {
             return Ok(None);
         }
         if depth == 0 {
             for i in 0..entries as usize {
-                let leaf = Self::read_extent_leaf(node, i);
-                if logical >= leaf.ee_block && logical < leaf.ee_block + (leaf.ee_len as u32) {
-                    return Ok(Some(leaf.ee_start + (logical - leaf.ee_block) as u64));
+                let leaf = Self::read_extent_leaf(node, i)?;
+                if (logical as u64) >= (leaf.ee_block as u64)
+                    && (logical as u64) < leaf.end_logical()
+                {
+                    return Ok(Some(MappedBlock {
+                        phys_blk: leaf.ee_start + (logical - leaf.ee_block) as u64,
+                        unwritten: leaf.unwritten,
+                    }));
                 }
             }
             Ok(None)
         } else {
-            // 找到满足 `ei_block <= logical` 的最后一个索引项
             let mut chosen: Option<ExtentIdx> = None;
             for i in 0..entries as usize {
                 let eidx = Self::read_extent_idx(node, i);
@@ -694,208 +1282,602 @@ impl Ext4Inner {
             };
             let mut child_buf = vec![0u8; BLOCK_SIZE_4K];
             self.read_block(eidx.ei_leaf, &mut child_buf)?;
-            self.extent_lookup_in_node(&child_buf, logical)
+            self.extent_lookup_in_node(&child_buf, logical, Some(depth - 1), budget)
         }
     }
 
-    /// 兼容传统非 extent Inode 的直接/一级间接块映射（只读回退）。
-    fn indirect_map_block(&self, inode: &RawInode, logical: u32) -> Result<Option<u64>, VfsError> {
+    /// 兼容传统非 extent 只读 Inode 的直接/一级间接块映射。
+    fn indirect_map_block(
+        &self,
+        inode: &RawInode,
+        logical: u32,
+    ) -> Result<Option<MappedBlock>, VfsError> {
         if logical < 12 {
             let p = le32(&inode.block, (logical as usize) * 4) as u64;
-            return Ok((p != 0).then_some(p));
+            if p == 0 {
+                return Ok(None);
+            }
+            if p >= self.sb.blocks_count as u64 {
+                return Err(VfsError::Corrupt("ext4 direct block out of bounds"));
+            }
+            return Ok(Some(MappedBlock {
+                phys_blk: p,
+                unwritten: false,
+            }));
         }
-        let ptrs_per_block = (self.sb.block_size / 4) as u32;
+        let ptrs_per_block = self.sb.block_size / 4;
         let idx1 = logical - 12;
         if idx1 < ptrs_per_block {
             let ind_blk = le32(&inode.block, 12 * 4) as u64;
             if ind_blk == 0 {
                 return Ok(None);
             }
+            if ind_blk >= self.sb.blocks_count as u64 {
+                return Err(VfsError::Corrupt("ext4 indirect block out of bounds"));
+            }
             let mut buf = vec![0u8; BLOCK_SIZE_4K];
             self.read_block(ind_blk, &mut buf)?;
             let p = le32(&buf, (idx1 as usize) * 4) as u64;
-            return Ok((p != 0).then_some(p));
+            if p == 0 {
+                return Ok(None);
+            }
+            if p >= self.sb.blocks_count as u64 {
+                return Err(VfsError::Corrupt("ext4 indirect target out of bounds"));
+            }
+            return Ok(Some(MappedBlock {
+                phys_blk: p,
+                unwritten: false,
+            }));
         }
         Err(VfsError::Unsupported)
     }
 
-    /// 为 Inode 追加或插入一个逻辑块映射（优先合并相邻 Extent，满 4 项时自动分裂为 depth=1 外部叶子块）。
+    /// 将有序叶子切片合并相邻且状态一致（均已初始化且连续）的区间。
+    fn coalesce_leaves(mut leaves: Vec<ExtentLeaf>) -> Vec<ExtentLeaf> {
+        leaves.sort_by_key(|l| l.ee_block);
+        let mut out: Vec<ExtentLeaf> = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            if let Some(prev) = out.last_mut() {
+                let max_len = if prev.unwritten { 32767u16 } else { 32768u16 };
+                if prev.unwritten == leaf.unwritten
+                    && prev.end_logical() == leaf.ee_block as u64
+                    && prev.ee_start + (prev.ee_len as u64) == leaf.ee_start
+                    && (prev.ee_len as u32) + (leaf.ee_len as u32) <= max_len as u32
+                {
+                    prev.ee_len += leaf.ee_len;
+                    continue;
+                }
+            }
+            out.push(leaf);
+        }
+        out
+    }
+
+    /// 将叶子列表写入指定缓冲区（inode 根或 4K 外部叶块）。
+    fn write_leaf_node_buf(buf: &mut [u8], max_entries: u16, leaves: &[ExtentLeaf]) {
+        buf.fill(0);
+        put_le16(buf, 0, EXT4_EXT_MAGIC);
+        put_le16(buf, 2, leaves.len() as u16);
+        put_le16(buf, 4, max_entries);
+        put_le16(buf, 6, 0);
+        put_le32(buf, 8, 0);
+        for (i, &l) in leaves.iter().enumerate() {
+            Self::write_extent_leaf(buf, i, l);
+        }
+    }
+
+    /// 将索引列表写入指定缓冲区（inode 根或 4K 外部索引块）。
+    fn write_idx_node_buf(buf: &mut [u8], depth: u16, max_entries: u16, idxs: &[ExtentIdx]) {
+        buf.fill(0);
+        put_le16(buf, 0, EXT4_EXT_MAGIC);
+        put_le16(buf, 2, idxs.len() as u16);
+        put_le16(buf, 4, max_entries);
+        put_le16(buf, 6, depth);
+        put_le32(buf, 8, 0);
+        for (i, &x) in idxs.iter().enumerate() {
+            Self::write_extent_idx(buf, i, x);
+        }
+    }
+
+    /// 将已排序的叶子条目（支持插入新区间或替换未写入区间）安全写入 Extent Tree；
+    /// 当目标叶子满载时执行严格有序两段不交对称分裂（支持 depth 0 -> depth 1 -> depth 2 升级）。
+    fn extent_upsert_leaf(
+        &mut self,
+        inode: &mut RawInode,
+        new_leaf: ExtentLeaf,
+        convert_unwritten_at: Option<u32>,
+    ) -> Result<(), VfsError> {
+        if !inode.uses_extents() {
+            return Err(VfsError::Unsupported);
+        }
+        let (_, _, root_depth) = self.validate_extent_node(&inode.block, None)?;
+
+        let ext_max = ((BLOCK_SIZE_4K - 12) / 12) as u16; // 340
+
+        // 递归更新子树：返回 `Ok(Some(split_right_idx))` 表示子节点发生分裂并向父层上推右兄弟索引
+        enum UpsertOutcome {
+            Done { new_min: u32 },
+            Split { left_min: u32, right_idx: ExtentIdx },
+        }
+
+        // 先处理 depth == 0（内联根）
+        if root_depth == 0 {
+            let (entries, max_entries, _) = self.validate_extent_node(&inode.block, Some(0))?;
+            let mut leaves = Vec::with_capacity(entries as usize + 3);
+            for i in 0..entries as usize {
+                let l = Self::read_extent_leaf(&inode.block, i)?;
+                Self::push_transformed_leaf(&mut leaves, l, convert_unwritten_at);
+            }
+            if convert_unwritten_at.is_none() {
+                leaves.push(new_leaf);
+            }
+            let merged = Self::coalesce_leaves(leaves);
+            if merged.len() <= max_entries as usize {
+                Self::write_leaf_node_buf(&mut inode.block, max_entries, &merged);
+                return Ok(());
+            }
+            // 内联根超过 4 项：分配外部叶子块，将根升级为 depth = 1（若 merged 超过 ext_max 仍可继续分裂）
+            let leaf_blk = self.alloc_block(true)?;
+            let mut leaf_buf = vec![0u8; BLOCK_SIZE_4K];
+            if merged.len() <= ext_max as usize {
+                Self::write_leaf_node_buf(&mut leaf_buf, ext_max, &merged);
+                self.write_meta_block(leaf_blk, &leaf_buf)?;
+                Self::write_idx_node_buf(
+                    &mut inode.block,
+                    1,
+                    4,
+                    &[ExtentIdx {
+                        ei_block: merged[0].ee_block,
+                        ei_leaf: leaf_blk,
+                    }],
+                );
+                inode.blocks_512 = inode
+                    .blocks_512
+                    .checked_add(8)
+                    .ok_or(VfsError::NoSpace)?;
+                return Ok(());
+            } else {
+                // 极端情况下直接分裂为两个外部叶块
+                let right_blk = match self.alloc_block(true) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = self.free_block(leaf_blk);
+                        return Err(e);
+                    }
+                };
+                let mid = merged.len() / 2;
+                Self::write_leaf_node_buf(&mut leaf_buf, ext_max, &merged[..mid]);
+                self.write_meta_block(leaf_blk, &leaf_buf)?;
+                let mut right_buf = vec![0u8; BLOCK_SIZE_4K];
+                Self::write_leaf_node_buf(&mut right_buf, ext_max, &merged[mid..]);
+                self.write_meta_block(right_blk, &right_buf)?;
+                Self::write_idx_node_buf(
+                    &mut inode.block,
+                    1,
+                    4,
+                    &[
+                        ExtentIdx {
+                            ei_block: merged[0].ee_block,
+                            ei_leaf: leaf_blk,
+                        },
+                        ExtentIdx {
+                            ei_block: merged[mid].ee_block,
+                            ei_leaf: right_blk,
+                        },
+                    ],
+                );
+                inode.blocks_512 = inode
+                    .blocks_512
+                    .checked_add(16)
+                    .ok_or(VfsError::NoSpace)?;
+                return Ok(());
+            }
+        }
+
+        // depth >= 1：沿索引树定位到目标叶子并自底向上传播对称分裂
+        let key_logical = convert_unwritten_at.unwrap_or(new_leaf.ee_block);
+
+        fn upsert_in_external_node(
+            fs: &mut Ext4Inner,
+            inode: &mut RawInode,
+            node_blk: u64,
+            expected_depth: u16,
+            key_logical: u32,
+            new_leaf: ExtentLeaf,
+            convert_unwritten_at: Option<u32>,
+        ) -> Result<UpsertOutcome, VfsError> {
+            let ext_max = ((BLOCK_SIZE_4K - 12) / 12) as u16;
+            let mut buf = vec![0u8; BLOCK_SIZE_4K];
+            fs.read_block(node_blk, &mut buf)?;
+            let (entries, max_entries, depth) =
+                fs.validate_extent_node(&buf, Some(expected_depth))?;
+
+            if depth == 0 {
+                let mut leaves = Vec::with_capacity(entries as usize + 3);
+                for i in 0..entries as usize {
+                    let l = Ext4Inner::read_extent_leaf(&buf, i)?;
+                    Ext4Inner::push_transformed_leaf(&mut leaves, l, convert_unwritten_at);
+                }
+                if convert_unwritten_at.is_none() {
+                    leaves.push(new_leaf);
+                }
+                let merged = Ext4Inner::coalesce_leaves(leaves);
+                if merged.len() <= max_entries as usize {
+                    Ext4Inner::write_leaf_node_buf(&mut buf, max_entries, &merged);
+                    fs.write_meta_block(node_blk, &buf)?;
+                    return Ok(UpsertOutcome::Done {
+                        new_min: merged[0].ee_block,
+                    });
+                }
+                // 满叶对称分裂：严格按排序中点切分为互不相交的左/右两半（彻底修复内部空洞分裂丢后缀 Bug）
+                let mid = merged.len() / 2;
+                let left = &merged[..mid];
+                let right = &merged[mid..];
+                let right_blk = fs.alloc_block(true)?;
+                Ext4Inner::write_leaf_node_buf(&mut buf, max_entries, left);
+                fs.write_meta_block(node_blk, &buf)?;
+                let mut right_buf = vec![0u8; BLOCK_SIZE_4K];
+                Ext4Inner::write_leaf_node_buf(&mut right_buf, ext_max, right);
+                fs.write_meta_block(right_blk, &right_buf)?;
+                inode.blocks_512 = inode
+                    .blocks_512
+                    .checked_add(8)
+                    .ok_or(VfsError::NoSpace)?;
+                return Ok(UpsertOutcome::Split {
+                    left_min: left[0].ee_block,
+                    right_idx: ExtentIdx {
+                        ei_block: right[0].ee_block,
+                        ei_leaf: right_blk,
+                    },
+                });
+            }
+
+            // 内部索引节点（depth >= 1）
+            if entries == 0 {
+                return Err(VfsError::Corrupt("ext4 empty internal extent node"));
+            }
+            let mut idxs = Vec::with_capacity(entries as usize + 1);
+            let mut chosen = 0usize;
+            for i in 0..entries as usize {
+                let x = Ext4Inner::read_extent_idx(&buf, i);
+                if x.ei_block <= key_logical {
+                    chosen = i;
+                }
+                idxs.push(x);
+            }
+
+            let child_blk = idxs[chosen].ei_leaf;
+            match upsert_in_external_node(
+                fs,
+                inode,
+                child_blk,
+                depth - 1,
+                key_logical,
+                new_leaf,
+                convert_unwritten_at,
+            )? {
+                UpsertOutcome::Done { new_min } => {
+                    if idxs[chosen].ei_block != new_min {
+                        idxs[chosen].ei_block = new_min;
+                        Ext4Inner::write_idx_node_buf(&mut buf, depth, max_entries, &idxs);
+                        fs.write_meta_block(node_blk, &buf)?;
+                    }
+                    Ok(UpsertOutcome::Done {
+                        new_min: idxs[0].ei_block,
+                    })
+                }
+                UpsertOutcome::Split {
+                    left_min,
+                    right_idx,
+                } => {
+                    idxs[chosen].ei_block = left_min;
+                    idxs.push(right_idx);
+                    idxs.sort_by_key(|x| x.ei_block);
+                    if idxs.len() <= max_entries as usize {
+                        Ext4Inner::write_idx_node_buf(&mut buf, depth, max_entries, &idxs);
+                        fs.write_meta_block(node_blk, &buf)?;
+                        Ok(UpsertOutcome::Done {
+                            new_min: idxs[0].ei_block,
+                        })
+                    } else {
+                        let mid = idxs.len() / 2;
+                        let right_blk = fs.alloc_block(true)?;
+                        Ext4Inner::write_idx_node_buf(&mut buf, depth, max_entries, &idxs[..mid]);
+                        fs.write_meta_block(node_blk, &buf)?;
+                        let mut right_buf = vec![0u8; BLOCK_SIZE_4K];
+                        Ext4Inner::write_idx_node_buf(
+                            &mut right_buf,
+                            depth,
+                            ext_max,
+                            &idxs[mid..],
+                        );
+                        fs.write_meta_block(right_blk, &right_buf)?;
+                        inode.blocks_512 = inode
+                            .blocks_512
+                            .checked_add(8)
+                            .ok_or(VfsError::NoSpace)?;
+                        Ok(UpsertOutcome::Split {
+                            left_min: idxs[0].ei_block,
+                            right_idx: ExtentIdx {
+                                ei_block: idxs[mid].ei_block,
+                                ei_leaf: right_blk,
+                            },
+                        })
+                    }
+                }
+            }
+        }
+
+        // 从 Inode 根索引节点（depth >= 1）向下递归
+        let (root_entries, root_max, _) = self.validate_extent_node(&inode.block, Some(root_depth))?;
+        if root_entries == 0 {
+            return Err(VfsError::Corrupt("ext4 empty extent root index"));
+        }
+        let mut root_idxs = Vec::with_capacity(root_entries as usize + 1);
+        let mut chosen = 0usize;
+        for i in 0..root_entries as usize {
+            let x = Self::read_extent_idx(&inode.block, i);
+            if x.ei_block <= key_logical {
+                chosen = i;
+            }
+            root_idxs.push(x);
+        }
+        let child_blk = root_idxs[chosen].ei_leaf;
+        match upsert_in_external_node(
+            self,
+            inode,
+            child_blk,
+            root_depth - 1,
+            key_logical,
+            new_leaf,
+            convert_unwritten_at,
+        )? {
+            UpsertOutcome::Done { new_min } => {
+                if root_idxs[chosen].ei_block != new_min {
+                    root_idxs[chosen].ei_block = new_min;
+                    Self::write_idx_node_buf(&mut inode.block, root_depth, root_max, &root_idxs);
+                }
+                Ok(())
+            }
+            UpsertOutcome::Split {
+                left_min,
+                right_idx,
+            } => {
+                root_idxs[chosen].ei_block = left_min;
+                root_idxs.push(right_idx);
+                root_idxs.sort_by_key(|x| x.ei_block);
+                if root_idxs.len() <= root_max as usize {
+                    Self::write_idx_node_buf(&mut inode.block, root_depth, root_max, &root_idxs);
+                    Ok(())
+                } else {
+                    // 根索引 4 项已满：将根升级一层（depth -> depth + 1）
+                    if root_depth >= EXT4_MAX_EXTENT_DEPTH {
+                        return Err(VfsError::NoSpace);
+                    }
+                    let new_idx_blk = self.alloc_block(true)?;
+                    let mut idx_buf = vec![0u8; BLOCK_SIZE_4K];
+                    Self::write_idx_node_buf(&mut idx_buf, root_depth, ext_max, &root_idxs);
+                    self.write_meta_block(new_idx_blk, &idx_buf)?;
+                    Self::write_idx_node_buf(
+                        &mut inode.block,
+                        root_depth + 1,
+                        root_max,
+                        &[ExtentIdx {
+                            ei_block: root_idxs[0].ei_block,
+                            ei_leaf: new_idx_blk,
+                        }],
+                    );
+                    inode.blocks_512 = inode
+                        .blocks_512
+                        .checked_add(8)
+                        .ok_or(VfsError::NoSpace)?;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// 辅助：若 `convert_unwritten_at == Some(lblk)` 且 `leaf` 覆盖该未写入块，则将其切分为 1..=3 段并转为已初始化。
+    fn push_transformed_leaf(
+        out: &mut Vec<ExtentLeaf>,
+        leaf: ExtentLeaf,
+        convert_unwritten_at: Option<u32>,
+    ) {
+        if let Some(target) = convert_unwritten_at
+            && leaf.unwritten
+            && (target as u64) >= (leaf.ee_block as u64)
+            && (target as u64) < leaf.end_logical()
+        {
+            let before_len = (target - leaf.ee_block) as u16;
+            let after_len = leaf.ee_len - before_len - 1;
+            if before_len > 0 {
+                out.push(ExtentLeaf {
+                    ee_block: leaf.ee_block,
+                    ee_len: before_len,
+                    unwritten: true,
+                    ee_start: leaf.ee_start,
+                });
+            }
+            out.push(ExtentLeaf {
+                ee_block: target,
+                ee_len: 1,
+                unwritten: false,
+                ee_start: leaf.ee_start + before_len as u64,
+            });
+            if after_len > 0 {
+                out.push(ExtentLeaf {
+                    ee_block: target + 1,
+                    ee_len: after_len,
+                    unwritten: true,
+                    ee_start: leaf.ee_start + (before_len as u64) + 1,
+                });
+            }
+        } else {
+            out.push(leaf);
+        }
+    }
+
+    /// 为 Inode 插入一个已初始化的物理块映射（计入 `i_blocks`）。
     fn extent_insert_block(
         &mut self,
         inode: &mut RawInode,
         logical: u32,
         phys_blk: u64,
     ) -> Result<(), VfsError> {
+        let leaf = ExtentLeaf {
+            ee_block: logical,
+            ee_len: 1,
+            unwritten: false,
+            ee_start: phys_blk,
+        };
+        self.extent_upsert_leaf(inode, leaf, None)?;
+        inode.blocks_512 = inode
+            .blocks_512
+            .checked_add(8)
+            .ok_or(VfsError::NoSpace)?;
+        Ok(())
+    }
+
+    /// 将覆盖 `logical` 的未写入区间转换为已初始化（不增加数据块占用，仅在分裂产生外部树块时计树块）。
+    fn extent_convert_unwritten(
+        &mut self,
+        inode: &mut RawInode,
+        logical: u32,
+        phys_blk: u64,
+    ) -> Result<(), VfsError> {
+        let dummy = ExtentLeaf {
+            ee_block: logical,
+            ee_len: 1,
+            unwritten: false,
+            ee_start: phys_blk,
+        };
+        self.extent_upsert_leaf(inode, dummy, Some(logical))
+    }
+
+    /// 原地截断 Extent Tree：仅修剪与释放 `logical >= first_free_lblk` 的数据块与空外部树节点（零全文件缓冲）。
+    fn extent_truncate_from(
+        &mut self,
+        inode: &mut RawInode,
+        first_free_lblk: u32,
+    ) -> Result<(), VfsError> {
         if !inode.uses_extents() {
             return Err(VfsError::Unsupported);
         }
-        let (entries, max_entries, depth) = Self::parse_extent_header(&inode.block)?;
-        if depth == 0 {
-            // 1. 尝试与现有相邻叶子合并
-            if entries > 0 {
-                let last_i = (entries - 1) as usize;
-                let mut last = Self::read_extent_leaf(&inode.block, last_i);
-                if last.ee_block + (last.ee_len as u32) == logical
-                    && last.ee_start + (last.ee_len as u64) == phys_blk
-                    && last.ee_len < 32768
-                {
-                    last.ee_len += 1;
-                    Self::write_extent_leaf(&mut inode.block, last_i, last);
-                    inode.blocks_512 += 8;
-                    return Ok(());
-                }
+        if first_free_lblk == 0 {
+            return self.extent_free_all(inode);
+        }
+
+        let mut budget = EXT4_MAX_EXTENT_VISITS;
+
+        fn prune_node(
+            fs: &mut Ext4Inner,
+            inode: &mut RawInode,
+            node_buf: &mut [u8],
+            expected_depth: Option<u16>,
+            first_free_lblk: u32,
+            budget: &mut usize,
+        ) -> Result<(bool /*changed*/, bool /*empty*/), VfsError> {
+            if *budget == 0 {
+                return Err(VfsError::Corrupt("ext4 truncate traversal budget exceeded"));
             }
-            // 2. 若内联叶子仍有空位则按逻辑块号有序插入
-            if entries < max_entries {
-                let mut leaves = Vec::with_capacity(entries as usize + 1);
+            *budget -= 1;
+            let (entries, max_entries, depth) = fs.validate_extent_node(node_buf, expected_depth)?;
+            if entries == 0 {
+                return Ok((false, true));
+            }
+            if depth == 0 {
+                let mut kept: Vec<ExtentLeaf> = Vec::with_capacity(entries as usize);
+                let mut changed = false;
                 for i in 0..entries as usize {
-                    leaves.push(Self::read_extent_leaf(&inode.block, i));
+                    let mut leaf = Ext4Inner::read_extent_leaf(node_buf, i)?;
+                    if (leaf.ee_block as u64) >= (first_free_lblk as u64) {
+                        for k in 0..leaf.ee_len as u64 {
+                            fs.free_block(leaf.ee_start + k)?;
+                        }
+                        inode.blocks_512 = inode
+                            .blocks_512
+                            .saturating_sub((leaf.ee_len as u32) * 8);
+                        changed = true;
+                    } else if leaf.end_logical() > (first_free_lblk as u64) {
+                        let keep_len = (first_free_lblk - leaf.ee_block) as u16;
+                        let drop_len = leaf.ee_len - keep_len;
+                        for k in 0..drop_len as u64 {
+                            fs.free_block(leaf.ee_start + (keep_len as u64) + k)?;
+                        }
+                        inode.blocks_512 = inode
+                            .blocks_512
+                            .saturating_sub((drop_len as u32) * 8);
+                        leaf.ee_len = keep_len;
+                        kept.push(leaf);
+                        changed = true;
+                    } else {
+                        kept.push(leaf);
+                    }
                 }
-                leaves.push(ExtentLeaf {
-                    ee_block: logical,
-                    ee_len: 1,
-                    ee_start: phys_blk,
-                });
-                leaves.sort_by_key(|l| l.ee_block);
-                put_le16(&mut inode.block, 2, leaves.len() as u16);
-                for (i, l) in leaves.iter().enumerate() {
-                    Self::write_extent_leaf(&mut inode.block, i, *l);
+                if changed {
+                    Ext4Inner::write_leaf_node_buf(node_buf, max_entries, &kept);
                 }
-                inode.blocks_512 += 8;
-                return Ok(());
-            }
-            // 3. 内联 4 项已满：分配外部 4 KiB 叶子块，将根升级为 depth = 1！
-            let leaf_blk = self.alloc_block()?;
-            let mut leaf_buf = vec![0u8; BLOCK_SIZE_4K];
-            let ext_max = ((BLOCK_SIZE_4K - 12) / 12) as u16; // 340
-            put_le16(&mut leaf_buf, 0, EXT4_EXT_MAGIC);
-            put_le16(&mut leaf_buf, 2, entries);
-            put_le16(&mut leaf_buf, 4, ext_max);
-            put_le16(&mut leaf_buf, 6, 0);
-            put_le32(&mut leaf_buf, 8, 0);
-            let mut first_logical = logical;
-            for i in 0..entries as usize {
-                let l = Self::read_extent_leaf(&inode.block, i);
-                if i == 0 {
-                    first_logical = l.ee_block.min(logical);
+                Ok((changed, kept.is_empty()))
+            } else {
+                let mut kept: Vec<ExtentIdx> = Vec::with_capacity(entries as usize);
+                let mut changed = false;
+                for i in 0..entries as usize {
+                    let eidx = Ext4Inner::read_extent_idx(node_buf, i);
+                    // 仅当该子树可能包含 >= first_free_lblk 的条目时才进入（如果下一个兄弟 <= first_free_lblk 则当前子树全保留）
+                    let next_starts_before_cut = if i + 1 < entries as usize {
+                        let next_idx = Ext4Inner::read_extent_idx(node_buf, i + 1);
+                        next_idx.ei_block <= first_free_lblk
+                    } else {
+                        false
+                    };
+                    if next_starts_before_cut {
+                        kept.push(eidx);
+                        continue;
+                    }
+                    let mut child_buf = vec![0u8; BLOCK_SIZE_4K];
+                    fs.read_block(eidx.ei_leaf, &mut child_buf)?;
+                    let (child_changed, child_empty) = prune_node(
+                        fs,
+                        inode,
+                        &mut child_buf,
+                        Some(depth - 1),
+                        first_free_lblk,
+                        budget,
+                    )?;
+                    if child_empty {
+                        fs.free_block(eidx.ei_leaf)?;
+                        inode.blocks_512 = inode.blocks_512.saturating_sub(8);
+                        changed = true;
+                    } else {
+                        if child_changed {
+                            fs.write_meta_block(eidx.ei_leaf, &child_buf)?;
+                        }
+                        kept.push(eidx);
+                    }
                 }
-                Self::write_extent_leaf(&mut leaf_buf, i, l);
-            }
-            self.write_block(leaf_blk, &leaf_buf)?;
-
-            // 将 Inode 根头重写为 depth = 1，包含 1 条索引项指向外部叶子块
-            inode.block.fill(0);
-            put_le16(&mut inode.block, 0, EXT4_EXT_MAGIC);
-            put_le16(&mut inode.block, 2, 1);
-            put_le16(&mut inode.block, 4, 4);
-            put_le16(&mut inode.block, 6, 1);
-            put_le32(&mut inode.block, 8, 0);
-            Self::write_extent_idx(
-                &mut inode.block,
-                0,
-                ExtentIdx {
-                    ei_block: first_logical,
-                    ei_leaf: leaf_blk,
-                },
-            );
-            // 外部 Extent 树节点本身也计入 i_blocks（1 个 4K 块 = 8 扇区）
-            inode.blocks_512 += 8;
-        }
-
-        // 现在处理 depth == 1 场景（在目标外部叶子中合并或追加，满则新增第二个外部叶子）
-        let (root_entries, root_max, root_depth) = Self::parse_extent_header(&inode.block)?;
-        if root_depth != 1 {
-            return Err(VfsError::Unsupported);
-        }
-        let mut target_idx_slot = 0usize;
-        for i in 0..root_entries as usize {
-            let eidx = Self::read_extent_idx(&inode.block, i);
-            if eidx.ei_block <= logical {
-                target_idx_slot = i;
-            }
-        }
-        let mut eidx = Self::read_extent_idx(&inode.block, target_idx_slot);
-        let mut leaf_buf = vec![0u8; BLOCK_SIZE_4K];
-        self.read_block(eidx.ei_leaf, &mut leaf_buf)?;
-        let (l_entries, l_max, l_depth) = Self::parse_extent_header(&leaf_buf)?;
-        if l_depth != 0 {
-            return Err(VfsError::Corrupt("ext4 depth-1 child is not leaf"));
-        }
-
-        if l_entries > 0 {
-            let last_i = (l_entries - 1) as usize;
-            let mut last = Self::read_extent_leaf(&leaf_buf, last_i);
-            if last.ee_block + (last.ee_len as u32) == logical
-                && last.ee_start + (last.ee_len as u64) == phys_blk
-                && last.ee_len < 32768
-            {
-                last.ee_len += 1;
-                Self::write_extent_leaf(&mut leaf_buf, last_i, last);
-                self.write_block(eidx.ei_leaf, &leaf_buf)?;
-                inode.blocks_512 += 8;
-                return Ok(());
+                if changed {
+                    Ext4Inner::write_idx_node_buf(node_buf, depth, max_entries, &kept);
+                }
+                Ok((changed, kept.is_empty()))
             }
         }
 
-        if l_entries < l_max {
-            let mut leaves = Vec::with_capacity(l_entries as usize + 1);
-            for i in 0..l_entries as usize {
-                leaves.push(Self::read_extent_leaf(&leaf_buf, i));
-            }
-            leaves.push(ExtentLeaf {
-                ee_block: logical,
-                ee_len: 1,
-                ee_start: phys_blk,
-            });
-            leaves.sort_by_key(|l| l.ee_block);
-            put_le16(&mut leaf_buf, 2, leaves.len() as u16);
-            for (i, l) in leaves.iter().enumerate() {
-                Self::write_extent_leaf(&mut leaf_buf, i, *l);
-            }
-            self.write_block(eidx.ei_leaf, &leaf_buf)?;
-            if logical < eidx.ei_block {
-                eidx.ei_block = logical;
-                Self::write_extent_idx(&mut inode.block, target_idx_slot, eidx);
-            }
-            inode.blocks_512 += 8;
-            Ok(())
-        } else if root_entries < root_max {
-            // 当前叶子已满 340 条：新增兄弟叶子块
-            let new_leaf_blk = self.alloc_block()?;
-            let mut new_buf = vec![0u8; BLOCK_SIZE_4K];
-            put_le16(&mut new_buf, 0, EXT4_EXT_MAGIC);
-            put_le16(&mut new_buf, 2, 1);
-            put_le16(&mut new_buf, 4, ((BLOCK_SIZE_4K - 12) / 12) as u16);
-            put_le16(&mut new_buf, 6, 0);
-            Self::write_extent_leaf(
-                &mut new_buf,
-                0,
-                ExtentLeaf {
-                    ee_block: logical,
-                    ee_len: 1,
-                    ee_start: phys_blk,
-                },
-            );
-            self.write_block(new_leaf_blk, &new_buf)?;
-
-            let mut idxs = Vec::with_capacity(root_entries as usize + 1);
-            for i in 0..root_entries as usize {
-                idxs.push(Self::read_extent_idx(&inode.block, i));
-            }
-            idxs.push(ExtentIdx {
-                ei_block: logical,
-                ei_leaf: new_leaf_blk,
-            });
-            idxs.sort_by_key(|x| x.ei_block);
-            put_le16(&mut inode.block, 2, idxs.len() as u16);
-            for (i, x) in idxs.iter().enumerate() {
-                Self::write_extent_idx(&mut inode.block, i, *x);
-            }
-            inode.blocks_512 += 16; // 新叶子节点 + 新数据块
-            Ok(())
-        } else {
-            Err(VfsError::NoSpace)
+        let mut root_copy = inode.block;
+        let (changed, empty) = prune_node(
+            self,
+            inode,
+            &mut root_copy,
+            None,
+            first_free_lblk,
+            &mut budget,
+        )?;
+        if empty {
+            Self::init_empty_extent_root(inode);
+            inode.blocks_512 = 0;
+        } else if changed {
+            inode.block = root_copy;
         }
+        Ok(())
     }
 
     /// 递归收集并释放 Inode 的全部数据块与外部 Extent 树节点块（用于 truncate(0) / unlink）。
@@ -905,7 +1887,8 @@ impl Ext4Inner {
         }
         let mut data_blocks = Vec::new();
         let mut tree_blocks = Vec::new();
-        self.collect_extent_blocks(&inode.block, &mut data_blocks, &mut tree_blocks)?;
+        let mut budget = EXT4_MAX_EXTENT_VISITS;
+        self.collect_extent_blocks(&inode.block, None, &mut budget, &mut data_blocks, &mut tree_blocks)?;
         for blk in data_blocks {
             self.free_block(blk)?;
         }
@@ -920,13 +1903,19 @@ impl Ext4Inner {
     fn collect_extent_blocks(
         &self,
         node: &[u8],
+        expected_depth: Option<u16>,
+        budget: &mut usize,
         data_blocks: &mut Vec<u64>,
         tree_blocks: &mut Vec<u64>,
     ) -> Result<(), VfsError> {
-        let (entries, _, depth) = Self::parse_extent_header(node)?;
+        if *budget == 0 {
+            return Err(VfsError::Corrupt("ext4 extent collect budget exceeded"));
+        }
+        *budget -= 1;
+        let (entries, _, depth) = self.validate_extent_node(node, expected_depth)?;
         if depth == 0 {
             for i in 0..entries as usize {
-                let leaf = Self::read_extent_leaf(node, i);
+                let leaf = Self::read_extent_leaf(node, i)?;
                 for k in 0..leaf.ee_len as u64 {
                     data_blocks.push(leaf.ee_start + k);
                 }
@@ -936,20 +1925,29 @@ impl Ext4Inner {
                 let eidx = Self::read_extent_idx(node, i);
                 let mut child = vec![0u8; BLOCK_SIZE_4K];
                 self.read_block(eidx.ei_leaf, &mut child)?;
-                self.collect_extent_blocks(&child, data_blocks, tree_blocks)?;
+                self.collect_extent_blocks(
+                    &child,
+                    Some(depth - 1),
+                    budget,
+                    data_blocks,
+                    tree_blocks,
+                )?;
                 tree_blocks.push(eidx.ei_leaf);
             }
         }
         Ok(())
     }
 
-    /// 确保逻辑块已分配并返回物理块号。
-    fn get_or_alloc_block(&mut self, inode: &mut RawInode, logical: u32) -> Result<u64, VfsError> {
-        if let Some(p) = self.map_logical_block(inode, logical)? {
-            return Ok(p);
+    /// 确保目录逻辑块已分配并返回物理块号。
+    fn get_or_alloc_dir_block(&mut self, dir: &mut RawInode, logical: u32) -> Result<u64, VfsError> {
+        if let Some(m) = self.map_logical_block(dir, logical)? {
+            if m.unwritten {
+                return Err(VfsError::Corrupt("ext4 unwritten block in directory"));
+            }
+            return Ok(m.phys_blk);
         }
-        let phys = self.alloc_block()?;
-        if let Err(e) = self.extent_insert_block(inode, logical, phys) {
+        let phys = self.alloc_block(true)?;
+        if let Err(e) = self.extent_insert_block(dir, logical, phys) {
             let _ = self.free_block(phys);
             return Err(e);
         }
@@ -957,35 +1955,47 @@ impl Ext4Inner {
     }
 
     // ------------------------------------------------------------------------
-    // 目录遍历与修改（ext4_dir_entry_2）
+    // 目录遍历、原始字节空目录校验与修改（ext4_dir_entry_2）
     // ------------------------------------------------------------------------
 
     fn dir_entries(&self, dir: &RawInode) -> Result<Vec<DirEntry>, VfsError> {
         if !dir.is_dir() {
             return Err(VfsError::NotDir);
         }
-        let num_blocks = dir.size.div_ceil(BLOCK_SIZE_4K as u64) as u32;
+        let num_blocks_u64 = dir.size.div_ceil(BLOCK_SIZE_4K as u64);
+        let num_blocks = u32::try_from(num_blocks_u64)
+            .map_err(|_| VfsError::Corrupt("ext4 directory size overflow"))?;
         let mut out = Vec::new();
         let mut buf = vec![0u8; BLOCK_SIZE_4K];
         for lblk in 0..num_blocks {
-            let Some(pblk) = self.map_logical_block(dir, lblk)? else {
-                continue;
+            let Some(m) = self.map_logical_block(dir, lblk)? else {
+                return Err(VfsError::Corrupt("ext4 hole in directory"));
             };
-            self.read_block(pblk, &mut buf)?;
+            if m.unwritten {
+                return Err(VfsError::Corrupt("ext4 unwritten block in directory"));
+            }
+            self.read_block(m.phys_blk, &mut buf)?;
             let mut off = 0usize;
-            while off + 8 <= BLOCK_SIZE_4K {
+            while off < BLOCK_SIZE_4K {
+                if off + 8 > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 truncated dir entry header"));
+                }
                 let ino = le32(&buf, off);
                 let rec_len = le16(&buf, off + 4) as usize;
                 let name_len = buf[off + 6] as usize;
                 let ft = buf[off + 7];
-                if rec_len < 8 || off + rec_len > BLOCK_SIZE_4K {
-                    break;
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 invalid dir entry rec_len"));
                 }
-                if ino != 0 && name_len > 0 && off + 8 + name_len <= off + rec_len {
+                if ino != 0 {
+                    if name_len == 0 || 8 + name_len > rec_len {
+                        return Err(VfsError::Corrupt("ext4 invalid dir entry name_len"));
+                    }
                     if let Ok(name) = core::str::from_utf8(&buf[off + 8..off + 8 + name_len]) {
                         let file_type = match ft {
                             FT_DIR => FileType::Dir,
                             FT_SYMLINK => FileType::Symlink,
+                            FT_REG_FILE => FileType::File,
                             _ => FileType::File,
                         };
                         out.push(DirEntry {
@@ -999,6 +2009,49 @@ impl Ext4Inner {
             }
         }
         Ok(out)
+    }
+
+    /// 基于原始目录项字节严格校验目录完整性并判断是否为空（绝不跳过非 UTF-8 或畸形条目）。
+    fn dir_validate_and_is_empty(&self, dir: &RawInode) -> Result<bool, VfsError> {
+        if !dir.is_dir() {
+            return Err(VfsError::NotDir);
+        }
+        let num_blocks_u64 = dir.size.div_ceil(BLOCK_SIZE_4K as u64);
+        let num_blocks = u32::try_from(num_blocks_u64)
+            .map_err(|_| VfsError::Corrupt("ext4 directory size overflow"))?;
+        let mut buf = vec![0u8; BLOCK_SIZE_4K];
+        for lblk in 0..num_blocks {
+            let Some(m) = self.map_logical_block(dir, lblk)? else {
+                return Err(VfsError::Corrupt("ext4 hole in directory"));
+            };
+            if m.unwritten {
+                return Err(VfsError::Corrupt("ext4 unwritten block in directory"));
+            }
+            self.read_block(m.phys_blk, &mut buf)?;
+            let mut off = 0usize;
+            while off < BLOCK_SIZE_4K {
+                if off + 8 > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 truncated dir entry header"));
+                }
+                let ino = le32(&buf, off);
+                let rec_len = le16(&buf, off + 4) as usize;
+                let name_len = buf[off + 6] as usize;
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 corrupt dir entry rec_len"));
+                }
+                if ino != 0 {
+                    if name_len == 0 || 8 + name_len > rec_len {
+                        return Err(VfsError::Corrupt("ext4 corrupt dir entry name_len"));
+                    }
+                    let raw_name = &buf[off + 8..off + 8 + name_len];
+                    if raw_name != b"." && raw_name != b".." {
+                        return Ok(false);
+                    }
+                }
+                off += rec_len;
+            }
+        }
+        Ok(true)
     }
 
     fn resolve_path(&self, rel_path: &str) -> Result<RawInode, VfsError> {
@@ -1035,41 +2088,50 @@ impl Ext4Inner {
         child_ino: u32,
         file_type: u8,
     ) -> Result<(), VfsError> {
+        if dir.is_htree_dir() {
+            return Err(VfsError::Unsupported);
+        }
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || name_bytes.len() > 255 {
             return Err(VfsError::InvalidPath);
         }
         let needed = Self::dir_actual_rec_len(name_bytes.len());
-        let num_blocks = dir.size.div_ceil(BLOCK_SIZE_4K as u64) as u32;
+        let num_blocks = u32::try_from(dir.size.div_ceil(BLOCK_SIZE_4K as u64))
+            .map_err(|_| VfsError::Corrupt("ext4 dir size overflow"))?;
         let mut buf = vec![0u8; BLOCK_SIZE_4K];
 
         for lblk in 0..num_blocks {
-            let Some(pblk) = self.map_logical_block(dir, lblk)? else {
-                continue;
+            let Some(m) = self.map_logical_block(dir, lblk)? else {
+                return Err(VfsError::Corrupt("ext4 hole in directory"));
             };
+            if m.unwritten {
+                return Err(VfsError::Corrupt("ext4 unwritten block in directory"));
+            }
+            let pblk = m.phys_blk;
             self.read_block(pblk, &mut buf)?;
             let mut off = 0usize;
-            while off + 8 <= BLOCK_SIZE_4K {
+            while off < BLOCK_SIZE_4K {
+                if off + 8 > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 truncated dir entry"));
+                }
                 let ino = le32(&buf, off);
                 let rec_len = le16(&buf, off + 4) as usize;
                 let cur_nlen = buf[off + 6] as usize;
-                if rec_len < 8 || off + rec_len > BLOCK_SIZE_4K {
-                    break;
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 invalid dir rec_len"));
                 }
                 if ino == 0 && rec_len >= needed {
-                    // 复用空槽位
                     put_le32(&mut buf, off, child_ino);
                     put_le16(&mut buf, off + 4, rec_len as u16);
                     buf[off + 6] = name_bytes.len() as u8;
                     buf[off + 7] = file_type;
                     buf[off + 8..off + 8 + name_bytes.len()].copy_from_slice(name_bytes);
-                    self.write_block(pblk, &buf)?;
+                    self.write_meta_block(pblk, &buf)?;
                     return Ok(());
                 }
                 if ino != 0 {
                     let actual = Self::dir_actual_rec_len(cur_nlen);
                     if rec_len >= actual + needed {
-                        // 分裂当前条目的尾部富余空间
                         let new_off = off + actual;
                         let new_rec_len = rec_len - actual;
                         put_le16(&mut buf, off + 4, actual as u16);
@@ -1079,7 +2141,7 @@ impl Ext4Inner {
                         buf[new_off + 7] = file_type;
                         buf[new_off + 8..new_off + 8 + name_bytes.len()]
                             .copy_from_slice(name_bytes);
-                        self.write_block(pblk, &buf)?;
+                        self.write_meta_block(pblk, &buf)?;
                         return Ok(());
                     }
                 }
@@ -1088,39 +2150,50 @@ impl Ext4Inner {
         }
 
         // 所有现有目录块已满，为目录追加一个新 4 KiB 块
-        let pblk = self.get_or_alloc_block(dir, num_blocks)?;
+        let pblk = self.get_or_alloc_dir_block(dir, num_blocks)?;
         let mut new_blk = vec![0u8; BLOCK_SIZE_4K];
         put_le32(&mut new_blk, 0, child_ino);
         put_le16(&mut new_blk, 4, BLOCK_SIZE_4K as u16);
         new_blk[6] = name_bytes.len() as u8;
         new_blk[7] = file_type;
         new_blk[8..8 + name_bytes.len()].copy_from_slice(name_bytes);
-        self.write_block(pblk, &new_blk)?;
+        self.write_meta_block(pblk, &new_blk)?;
         dir.size = ((num_blocks as u64) + 1) * (BLOCK_SIZE_4K as u64);
         self.write_inode(dir)?;
         Ok(())
     }
 
     fn dir_remove_entry(&mut self, dir: &RawInode, name: &str) -> Result<u32, VfsError> {
-        let num_blocks = dir.size.div_ceil(BLOCK_SIZE_4K as u64) as u32;
+        if dir.is_htree_dir() {
+            return Err(VfsError::Unsupported);
+        }
+        let num_blocks = u32::try_from(dir.size.div_ceil(BLOCK_SIZE_4K as u64))
+            .map_err(|_| VfsError::Corrupt("ext4 dir size overflow"))?;
         let mut buf = vec![0u8; BLOCK_SIZE_4K];
         for lblk in 0..num_blocks {
-            let Some(pblk) = self.map_logical_block(dir, lblk)? else {
-                continue;
+            let Some(m) = self.map_logical_block(dir, lblk)? else {
+                return Err(VfsError::Corrupt("ext4 hole in directory"));
             };
+            if m.unwritten {
+                return Err(VfsError::Corrupt("ext4 unwritten block in directory"));
+            }
+            let pblk = m.phys_blk;
             self.read_block(pblk, &mut buf)?;
             let mut off = 0usize;
             let mut prev_off: Option<usize> = None;
-            while off + 8 <= BLOCK_SIZE_4K {
+            while off < BLOCK_SIZE_4K {
+                if off + 8 > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 truncated dir entry"));
+                }
                 let ino = le32(&buf, off);
                 let rec_len = le16(&buf, off + 4) as usize;
                 let nlen = buf[off + 6] as usize;
-                if rec_len < 8 || off + rec_len > BLOCK_SIZE_4K {
-                    break;
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 invalid dir rec_len"));
                 }
                 if ino != 0
                     && nlen == name.len()
-                    && off + 8 + nlen <= off + rec_len
+                    && 8 + nlen <= rec_len
                     && &buf[off + 8..off + 8 + nlen] == name.as_bytes()
                 {
                     if let Some(p_off) = prev_off {
@@ -1129,7 +2202,7 @@ impl Ext4Inner {
                     } else {
                         put_le32(&mut buf, off, 0);
                     }
-                    self.write_block(pblk, &buf)?;
+                    self.write_meta_block(pblk, &buf)?;
                     return Ok(ino);
                 }
                 prev_off = Some(off);
@@ -1140,31 +2213,35 @@ impl Ext4Inner {
     }
 
     // ------------------------------------------------------------------------
-    // JBD2 日志解析、事务写入与挂载重放（Inode 8）
+    // JBD2 日志解析、严格 WAL 事务落盘与双阶段校验重放（Inode 8）
     // ------------------------------------------------------------------------
 
     fn load_jbd2(&mut self) -> Result<(), VfsError> {
+        let has_journal_flag = (self.sb.compat & 0x0004) != 0;
+        if !has_journal_flag && self.sb.journal_inum == 0 {
+            self.jbd2 = Jbd2Info::none();
+            return Ok(());
+        }
         let j_ino = if self.sb.journal_inum != 0 {
             self.sb.journal_inum
         } else {
             EXT4_JOURNAL_INO
         };
-        let Ok(inode) = self.read_inode(j_ino) else {
-            self.jbd2 = Jbd2Info::none();
-            return Ok(());
-        };
-        let total_jblks = inode.size.div_ceil(BLOCK_SIZE_4K as u64) as u32;
-        if total_jblks < 2 {
-            self.jbd2 = Jbd2Info::none();
-            return Ok(());
+        let inode = self.read_inode(j_ino)?;
+        let total_jblks = u32::try_from(inode.size.div_ceil(BLOCK_SIZE_4K as u64))
+            .map_err(|_| VfsError::Corrupt("JBD2 journal size overflow"))?;
+        if total_jblks < 4 {
+            return Err(VfsError::Corrupt("JBD2 journal inode too small"));
         }
         let mut jblocks = Vec::with_capacity(total_jblks as usize);
         for l in 0..total_jblks {
-            let Some(p) = self.map_logical_block(&inode, l)? else {
-                self.jbd2 = Jbd2Info::none();
-                return Ok(());
+            let Some(m) = self.map_logical_block(&inode, l)? else {
+                return Err(VfsError::Corrupt("JBD2 journal has unmapped hole"));
             };
-            jblocks.push(p);
+            if m.unwritten {
+                return Err(VfsError::Corrupt("JBD2 journal has unwritten extent"));
+            }
+            jblocks.push(m.phys_blk);
         }
 
         let mut jsb = vec![0u8; BLOCK_SIZE_4K];
@@ -1172,18 +2249,41 @@ impl Ext4Inner {
         let magic = be32(&jsb, 0);
         let btype = be32(&jsb, 4);
         if magic != JBD2_MAGIC || (btype != JBD2_SUPERBLOCK_V1 && btype != JBD2_SUPERBLOCK_V2) {
-            self.jbd2 = Jbd2Info::none();
-            return Ok(());
+            return Err(VfsError::Corrupt("JBD2 superblock header invalid"));
         }
 
         let block_size = be32(&jsb, 12);
-        let max_len = be32(&jsb, 16).min(total_jblks);
+        let max_len = be32(&jsb, 16);
         let first_block = be32(&jsb, 20);
         let sequence = be32(&jsb, 24);
         let start = be32(&jsb, 28);
-        let incompat = be32(&jsb, 40);
+        let incompat = if btype == JBD2_SUPERBLOCK_V2 {
+            be32(&jsb, 40)
+        } else {
+            0
+        };
+        let ro_compat = if btype == JBD2_SUPERBLOCK_V2 {
+            be32(&jsb, 44)
+        } else {
+            0
+        };
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(&jsb[48..64]);
+
+        // 严格校验日志几何边界（不触碰 s_start）
+        if block_size != BLOCK_SIZE_4K as u32
+            || first_block < 1
+            || max_len > total_jblks
+            || max_len <= first_block.saturating_add(2)
+            || (start != 0 && (start < first_block || start >= max_len))
+        {
+            return Err(VfsError::Corrupt("JBD2 superblock ring bounds invalid"));
+        }
+
+        // 拒绝未支持的 JBD2 特性（如 CSUM_V2/CSUM_V3/ASYNC_COMMIT/FAST_COMMIT），绝不修改 s_start
+        if (incompat & !JBD2_FEATURE_INCOMPAT_ALLOW) != 0 || ro_compat != 0 {
+            return Err(VfsError::Unsupported);
+        }
 
         self.jbd2 = Jbd2Info {
             present: true,
@@ -1212,16 +2312,14 @@ impl Ext4Inner {
     }
 
     fn jbd2_tag_size(&self) -> usize {
-        if (self.jbd2.incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3) != 0 {
-            16
-        } else if (self.jbd2.incompat & JBD2_FEATURE_INCOMPAT_64BIT) != 0 {
+        if (self.jbd2.incompat & JBD2_FEATURE_INCOMPAT_64BIT) != 0 {
             12
         } else {
             8
         }
     }
 
-    fn write_jbd2_superblock(&mut self) -> Result<(), VfsError> {
+    fn write_jbd2_superblock_direct(&self) -> Result<(), VfsError> {
         if !self.jbd2.present || self.jbd2.journal_blocks.is_empty() {
             return Ok(());
         }
@@ -1230,12 +2328,14 @@ impl Ext4Inner {
         self.read_block(sb_phys, &mut jsb)?;
         put_be32(&mut jsb, 24, self.jbd2.sequence);
         put_be32(&mut jsb, 28, self.jbd2.start);
-        self.write_block(sb_phys, &jsb)
+        page_cache::write_block_direct(self.dev_id, &self.dev, sb_phys, &jsb)
+            .map_err(VfsError::from)
     }
 
-    /// 将一个描述符+数据块（可选提交块）写入 JBD2 日志环，返回下一空闲日志块号。
-    fn write_jbd2_txn_raw(
-        &mut self,
+    /// 按严格 WAL 顺序直接写入一笔（支持多描述符块的）JBD2 事务：
+    /// 先写所有描述符块+日志数据块并硬件刷盘，再（若 `write_commit`）写提交块并硬件刷盘。
+    fn write_jbd2_txn_ordered(
+        &self,
         start_jblk: u32,
         seq: u32,
         blocks: &[(u64, Vec<u8>)],
@@ -1244,58 +2344,69 @@ impl Ext4Inner {
         if !self.jbd2.present || blocks.is_empty() {
             return Err(VfsError::Unsupported);
         }
-        let mut desc = vec![0u8; BLOCK_SIZE_4K];
-        put_be32(&mut desc, 0, JBD2_MAGIC);
-        put_be32(&mut desc, 4, JBD2_DESCRIPTOR_BLOCK);
-        put_be32(&mut desc, 8, seq);
-
         let tag_size = self.jbd2_tag_size();
-        let mut off = 12usize;
-        let mut jblk = start_jblk;
-        let desc_phys = self.jbd2.journal_blocks[jblk as usize];
-        jblk = self.jbd2_next_jblk(jblk);
-
-        for (i, (target_blk, data)) in blocks.iter().enumerate() {
-            let mut flags = 0u32;
-            if i > 0 {
-                flags |= JBD2_FLAG_SAME_UUID;
-            }
-            if i + 1 == blocks.len() {
-                flags |= JBD2_FLAG_LAST_TAG;
-            }
-            let mut payload = data.clone();
-            if be32(&payload, 0) == JBD2_MAGIC {
-                flags |= JBD2_FLAG_ESCAPE;
-                put_be32(&mut payload, 0, 0);
-            }
-
-            if tag_size == 16 {
-                put_be32(&mut desc, off, (*target_blk & 0xFFFF_FFFF) as u32);
-                put_be32(&mut desc, off + 4, flags);
-                put_be32(&mut desc, off + 8, (*target_blk >> 32) as u32);
-                put_be32(&mut desc, off + 12, 0);
-            } else if tag_size == 12 {
-                put_be32(&mut desc, off, (*target_blk & 0xFFFF_FFFF) as u32);
-                put_be16(&mut desc, off + 4, 0);
-                put_be16(&mut desc, off + 6, flags as u16);
-                put_be32(&mut desc, off + 8, (*target_blk >> 32) as u32);
-            } else {
-                put_be32(&mut desc, off, (*target_blk & 0xFFFF_FFFF) as u32);
-                put_be16(&mut desc, off + 4, 0);
-                put_be16(&mut desc, off + 6, flags as u16);
-            }
-            off += tag_size;
-            if (flags & JBD2_FLAG_SAME_UUID) == 0 {
-                desc[off..off + 16].copy_from_slice(&self.jbd2.uuid);
-                off += 16;
-            }
-
-            let data_phys = self.jbd2.journal_blocks[jblk as usize];
-            self.write_block(data_phys, &payload)?;
-            jblk = self.jbd2_next_jblk(jblk);
+        // 每个描述符块首标签含 16B UUID，其余标签含 SAME_UUID（不含 16B）
+        let max_tags_per_desc = ((BLOCK_SIZE_4K - 12 - 16) / tag_size).max(1);
+        let num_descs = blocks.len().div_ceil(max_tags_per_desc);
+        let needed_jblks = num_descs + blocks.len() + usize::from(write_commit);
+        let ring_cap = (self.jbd2.max_len - self.jbd2.first_block) as usize;
+        if needed_jblks > ring_cap {
+            return Err(VfsError::NoSpace);
         }
 
-        self.write_block(desc_phys, &desc)?;
+        let mut jblk = start_jblk;
+        for chunk in blocks.chunks(max_tags_per_desc) {
+            let desc_phys = self.jbd2.journal_blocks[jblk as usize];
+            jblk = self.jbd2_next_jblk(jblk);
+
+            let mut desc = vec![0u8; BLOCK_SIZE_4K];
+            put_be32(&mut desc, 0, JBD2_MAGIC);
+            put_be32(&mut desc, 4, JBD2_DESCRIPTOR_BLOCK);
+            put_be32(&mut desc, 8, seq);
+
+            let mut off = 12usize;
+            for (i, (target_blk, data)) in chunk.iter().enumerate() {
+                let mut flags = 0u32;
+                if i > 0 {
+                    flags |= JBD2_FLAG_SAME_UUID;
+                }
+                if i + 1 == chunk.len() {
+                    flags |= JBD2_FLAG_LAST_TAG;
+                }
+                let mut payload = data.clone();
+                if be32(&payload, 0) == JBD2_MAGIC {
+                    flags |= JBD2_FLAG_ESCAPE;
+                    put_be32(&mut payload, 0, 0);
+                }
+
+                if tag_size == 12 {
+                    put_be32(&mut desc, off, (*target_blk & 0xFFFF_FFFF) as u32);
+                    put_be16(&mut desc, off + 4, 0);
+                    put_be16(&mut desc, off + 6, flags as u16);
+                    put_be32(&mut desc, off + 8, (*target_blk >> 32) as u32);
+                } else {
+                    put_be32(&mut desc, off, (*target_blk & 0xFFFF_FFFF) as u32);
+                    put_be16(&mut desc, off + 4, 0);
+                    put_be16(&mut desc, off + 6, flags as u16);
+                }
+                off += tag_size;
+                if (flags & JBD2_FLAG_SAME_UUID) == 0 {
+                    desc[off..off + 16].copy_from_slice(&self.jbd2.uuid);
+                    off += 16;
+                }
+
+                let data_phys = self.jbd2.journal_blocks[jblk as usize];
+                page_cache::write_block_direct(self.dev_id, &self.dev, data_phys, &payload)
+                    .map_err(VfsError::from)?;
+                jblk = self.jbd2_next_jblk(jblk);
+            }
+
+            page_cache::write_block_direct(self.dev_id, &self.dev, desc_phys, &desc)
+                .map_err(VfsError::from)?;
+        }
+
+        // 屏障 1：所有描述符块与日志数据块必须先刷入持久介质，随后才可写提交块
+        page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
 
         if write_commit {
             let mut commit = vec![0u8; BLOCK_SIZE_4K];
@@ -1303,166 +2414,266 @@ impl Ext4Inner {
             put_be32(&mut commit, 4, JBD2_COMMIT_BLOCK);
             put_be32(&mut commit, 8, seq);
             let commit_phys = self.jbd2.journal_blocks[jblk as usize];
-            self.write_block(commit_phys, &commit)?;
+            page_cache::write_block_direct(self.dev_id, &self.dev, commit_phys, &commit)
+                .map_err(VfsError::from)?;
+            // 屏障 2：提交块刷入持久介质
+            page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
             jblk = self.jbd2_next_jblk(jblk);
         }
 
         Ok(jblk)
     }
 
-    /// 挂载时扫描并重放 JBD2 已提交事务，忽略并回滚任何未提交的撕裂事务。
+    /// 挂载时双阶段扫描并重放 JBD2 已提交事务：
+    /// - Pass 1：完整校验所有已提交事务（支持多描述符块与 `REVOKE` 块）及目标块边界，期间零写入；
+    /// - Pass 2：仅当全部已提交事务校验无误后，跳过被后续 `REVOKE` 撤销的块安装重放并刷盘，最后才清零 `s_start`。
     fn replay_journal(&mut self) -> Result<(), VfsError> {
         if !self.jbd2.present || self.jbd2.start == 0 {
             return Ok(());
         }
+        if self.jbd2.start < self.jbd2.first_block || self.jbd2.start >= self.jbd2.max_len {
+            return Err(VfsError::Corrupt("JBD2 s_start out of ring bounds"));
+        }
+
+        struct CommittedTxn {
+            seq: u32,
+            writes: Vec<(u32, u64, bool)>,
+        }
+
+        let tag_size = self.jbd2_tag_size();
+        let is_64bit = (self.jbd2.incompat & JBD2_FEATURE_INCOMPAT_64BIT) != 0;
+        let max_scan = self.jbd2.max_len - self.jbd2.first_block;
+
         let mut cur_jblk = self.jbd2.start;
         let mut expected_seq = self.jbd2.sequence;
-        let tag_size = self.jbd2_tag_size();
-        let max_scan = self.jbd2.max_len.saturating_sub(self.jbd2.first_block);
         let mut scanned = 0u32;
 
-        while scanned < max_scan {
-            let desc_phys = self.jbd2.journal_blocks[cur_jblk as usize];
-            let mut desc = vec![0u8; BLOCK_SIZE_4K];
-            self.read_block(desc_phys, &mut desc)?;
-            if be32(&desc, 0) != JBD2_MAGIC
-                || be32(&desc, 4) != JBD2_DESCRIPTOR_BLOCK
-                || be32(&desc, 8) != expected_seq
-            {
-                break;
-            }
+        let mut committed_txns: Vec<CommittedTxn> = Vec::new();
+        let mut revoke_map: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut ignored_uncommitted = 0u32;
 
-            let mut next_jblk = self.jbd2_next_jblk(cur_jblk);
-            scanned += 1;
+        // Pass 1: 只读扫描与完整合法性校验（绝不修改磁盘或 s_start）
+        'txn_loop: while scanned < max_scan {
+            let mut txn_writes: Vec<(u32, u64, bool)> = Vec::new();
+            let mut txn_revokes: Vec<u64> = Vec::new();
+            let mut saw_txn_block = false;
 
-            // 解析描述符块中的所有块标签
-            let mut tags: Vec<(u32, u64, bool)> = Vec::new();
-            let mut off = 12usize;
-            while off + tag_size <= BLOCK_SIZE_4K {
-                let (target_blk, flags) = if tag_size == 16 {
-                    let lo = be32(&desc, off) as u64;
-                    let fl = be32(&desc, off + 4);
-                    let hi = be32(&desc, off + 8) as u64;
-                    (lo | (hi << 32), fl)
-                } else if tag_size == 12 {
-                    let lo = be32(&desc, off) as u64;
-                    let fl = be16(&desc, off + 6) as u32;
-                    let hi = be32(&desc, off + 8) as u64;
-                    (lo | (hi << 32), fl)
-                } else {
-                    let lo = be32(&desc, off) as u64;
-                    let fl = be16(&desc, off + 6) as u32;
-                    (lo, fl)
-                };
-                off += tag_size;
-                if (flags & JBD2_FLAG_SAME_UUID) == 0 {
-                    off += 16;
-                }
-                let escaped = (flags & JBD2_FLAG_ESCAPE) != 0;
-                tags.push((next_jblk, target_blk, escaped));
-                next_jblk = self.jbd2_next_jblk(next_jblk);
-                scanned += 1;
-                if (flags & JBD2_FLAG_LAST_TAG) != 0 {
-                    break;
-                }
-            }
-
-            // 校验紧随数据块之后是否存在匹配的 JBD2_COMMIT_BLOCK
-            let commit_phys = self.jbd2.journal_blocks[next_jblk as usize];
-            let mut commit_buf = vec![0u8; BLOCK_SIZE_4K];
-            self.read_block(commit_phys, &mut commit_buf)?;
-            if be32(&commit_buf, 0) == JBD2_MAGIC
-                && be32(&commit_buf, 4) == JBD2_COMMIT_BLOCK
-                && be32(&commit_buf, 8) == expected_seq
-            {
-                // 已提交事务：将全部日志数据块重放至目标磁盘块
-                for &(data_jblk, target_blk, escaped) in &tags {
-                    let src_phys = self.jbd2.journal_blocks[data_jblk as usize];
-                    let mut payload = vec![0u8; BLOCK_SIZE_4K];
-                    self.read_block(src_phys, &mut payload)?;
-                    if escaped {
-                        put_be32(&mut payload, 0, JBD2_MAGIC);
+            loop {
+                if scanned >= max_scan {
+                    if saw_txn_block {
+                        ignored_uncommitted += 1;
                     }
-                    if target_blk < self.sb.blocks_count as u64 {
-                        self.write_block(target_blk, &payload)?;
-                        self.jbd2.replayed_blocks += 1;
+                    break 'txn_loop;
+                }
+                let blk_phys = self.jbd2.journal_blocks[cur_jblk as usize];
+                let mut hdr = vec![0u8; BLOCK_SIZE_4K];
+                self.read_block(blk_phys, &mut hdr)?;
+                let magic = be32(&hdr, 0);
+                let btype = be32(&hdr, 4);
+                let seq = be32(&hdr, 8);
+
+                if magic != JBD2_MAGIC || seq != expected_seq {
+                    if saw_txn_block {
+                        // 事务缺少匹配的提交块 -> 撕裂未提交事务，整笔丢弃
+                        ignored_uncommitted += 1;
+                    }
+                    break 'txn_loop;
+                }
+
+                match btype {
+                    JBD2_DESCRIPTOR_BLOCK => {
+                        saw_txn_block = true;
+                        cur_jblk = self.jbd2_next_jblk(cur_jblk);
+                        scanned += 1;
+
+                        let mut off = 12usize;
+                        let mut saw_last = false;
+                        while off + tag_size <= BLOCK_SIZE_4K {
+                            let (target_blk, flags) = if tag_size == 12 {
+                                let lo = be32(&hdr, off) as u64;
+                                let fl = be16(&hdr, off + 6) as u32;
+                                let hi = be32(&hdr, off + 8) as u64;
+                                (lo | (hi << 32), fl)
+                            } else {
+                                let lo = be32(&hdr, off) as u64;
+                                let fl = be16(&hdr, off + 6) as u32;
+                                (lo, fl)
+                            };
+                            if (flags & !JBD2_FLAG_KNOWN_MASK) != 0 {
+                                return Err(VfsError::Unsupported);
+                            }
+                            off += tag_size;
+                            if (flags & JBD2_FLAG_SAME_UUID) == 0 {
+                                if off + 16 > BLOCK_SIZE_4K {
+                                    return Err(VfsError::Corrupt(
+                                        "JBD2 descriptor tag UUID truncated",
+                                    ));
+                                }
+                                off += 16;
+                            }
+                            if target_blk >= self.sb.blocks_count as u64
+                                || self.jbd2.journal_blocks.contains(&target_blk)
+                            {
+                                return Err(VfsError::Corrupt(
+                                    "JBD2 descriptor target block out of bounds",
+                                ));
+                            }
+                            if scanned >= max_scan {
+                                ignored_uncommitted += 1;
+                                break 'txn_loop;
+                            }
+                            let escaped = (flags & JBD2_FLAG_ESCAPE) != 0;
+                            txn_writes.push((cur_jblk, target_blk, escaped));
+                            cur_jblk = self.jbd2_next_jblk(cur_jblk);
+                            scanned += 1;
+
+                            if (flags & JBD2_FLAG_LAST_TAG) != 0 {
+                                saw_last = true;
+                                break;
+                            }
+                        }
+                        if !saw_last {
+                            return Err(VfsError::Corrupt("JBD2 descriptor missing LAST_TAG"));
+                        }
+                    }
+                    JBD2_REVOKE_BLOCK => {
+                        saw_txn_block = true;
+                        let r_count = be32(&hdr, 12) as usize;
+                        let entry_sz = if is_64bit { 8usize } else { 4usize };
+                        if r_count < 16
+                            || r_count > BLOCK_SIZE_4K
+                            || !(r_count - 16).is_multiple_of(entry_sz)
+                        {
+                            return Err(VfsError::Corrupt("JBD2 invalid revoke block r_count"));
+                        }
+                        let mut off = 16usize;
+                        while off < r_count {
+                            let rblk = if is_64bit {
+                                be64(&hdr, off)
+                            } else {
+                                be32(&hdr, off) as u64
+                            };
+                            if rblk >= self.sb.blocks_count as u64 {
+                                return Err(VfsError::Corrupt(
+                                    "JBD2 revoke target block out of bounds",
+                                ));
+                            }
+                            txn_revokes.push(rblk);
+                            off += entry_sz;
+                        }
+                        cur_jblk = self.jbd2_next_jblk(cur_jblk);
+                        scanned += 1;
+                    }
+                    JBD2_COMMIT_BLOCK => {
+                        cur_jblk = self.jbd2_next_jblk(cur_jblk);
+                        scanned += 1;
+                        for rblk in txn_revokes {
+                            revoke_map
+                                .entry(rblk)
+                                .and_modify(|prev| {
+                                    if seq_le(*prev, expected_seq) {
+                                        *prev = expected_seq;
+                                    }
+                                })
+                                .or_insert(expected_seq);
+                        }
+                        committed_txns.push(CommittedTxn {
+                            seq: expected_seq,
+                            writes: txn_writes,
+                        });
+                        expected_seq = expected_seq.wrapping_add(1);
+                        break;
+                    }
+                    _ => {
+                        if saw_txn_block {
+                            ignored_uncommitted += 1;
+                        }
+                        break 'txn_loop;
                     }
                 }
-                self.jbd2.replayed_txns += 1;
-                expected_seq = expected_seq.wrapping_add(1);
-                cur_jblk = self.jbd2_next_jblk(next_jblk);
-                scanned += 1;
-            } else {
-                // 未提交（撕裂）事务：严禁应用任何脏块，直接中止扫描并丢弃
-                self.jbd2.ignored_uncommitted += 1;
-                break;
             }
         }
 
-        // 重放完毕：刷新目标块、清理日志起点并推进 sequence
+        // Pass 2: 全部已提交事务已通过预检，开始安装重放至目标磁盘块
+        let mut replayed_blks = 0u32;
+        for txn in &committed_txns {
+            for &(data_jblk, target_blk, escaped) in &txn.writes {
+                if let Some(&rev_seq) = revoke_map.get(&target_blk)
+                    && seq_le(txn.seq, rev_seq)
+                {
+                    continue;
+                }
+                let src_phys = self.jbd2.journal_blocks[data_jblk as usize];
+                let mut payload = vec![0u8; BLOCK_SIZE_4K];
+                self.read_block(src_phys, &mut payload)?;
+                if escaped {
+                    put_be32(&mut payload, 0, JBD2_MAGIC);
+                }
+                page_cache::write_block(self.dev_id, &self.dev, target_blk, &payload)
+                    .map_err(VfsError::from)?;
+                replayed_blks += 1;
+            }
+        }
+
+        // 刷盘全部重放主页后，再清零 s_start 与推进 sequence
         let _ = page_cache::sync_device(self.dev_id, self.dev.as_ref())?;
+        page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
+
+        self.jbd2.replayed_txns = committed_txns.len() as u32;
+        self.jbd2.replayed_blocks = replayed_blks;
+        self.jbd2.ignored_uncommitted = ignored_uncommitted;
         self.jbd2.start = 0;
         self.jbd2.sequence = expected_seq;
-        self.write_jbd2_superblock()?;
-        let _ = page_cache::sync_device(self.dev_id, self.dev.as_ref())?;
+        self.write_jbd2_superblock_direct()?;
+        page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
 
-        // 重新加载可能被日志重放更新的超级块与块组描述符
+        // 重新加载并校验被日志重放更新后的超级块与块组描述符
         self.sb = Self::parse_superblock(self.dev_id, &self.dev)?;
         self.groups = Self::load_groups(self.dev_id, &self.dev, &self.sb)?;
         Ok(())
     }
-
-    /// 完整提交一笔真实 JBD2 元数据事务（写入日志 -> 刷盘 -> 校验点落盘 -> 清空日志起点）。
-    fn journal_checkpoint_current_metadata(&mut self) -> Result<(), VfsError> {
-        if !self.jbd2.present || self.read_only {
-            return Ok(());
-        }
-        // 记录当前 Superblock 所在块（block 0）与 BGDT 所在块（block 1）作为元数据事务载荷
-        let mut blk0 = vec![0u8; BLOCK_SIZE_4K];
-        let mut blk1 = vec![0u8; BLOCK_SIZE_4K];
-        self.read_block(0, &mut blk0)?;
-        self.read_block(1, &mut blk1)?;
-        let seq = self.jbd2.sequence;
-        let start = self.jbd2.first_block;
-        let _next = self.write_jbd2_txn_raw(start, seq, &[(0, blk0), (1, blk1)], true)?;
-        self.jbd2.start = start;
-        self.write_jbd2_superblock()?;
-        let _ = page_cache::sync_device(self.dev_id, self.dev.as_ref())?;
-
-        // 元数据已在主页缓存刷盘完成（checkpointed），清空日志起点以保持干净状态供 e2fsck 零警告校验
-        self.jbd2.start = 0;
-        self.jbd2.sequence = seq.wrapping_add(1);
-        self.write_jbd2_superblock()?;
-        let _ = page_cache::sync_device(self.dev_id, self.dev.as_ref())?;
-        Ok(())
-    }
 }
 
-/// 线程安全 `ext4` 文件系统句柄。
+/// 线程安全 `ext4` 文件系统句柄（任务上下文开中断 `TaskMutex`，绝不阻塞 PIT/PS2 中断）。
 pub struct Ext4Fs {
-    inner: IrqSpinLock<Ext4Inner>,
+    inner: TaskMutex<Ext4Inner>,
 }
 
 impl Ext4Fs {
-    /// 挂载标准 Linux `ext4` 块设备，并自动检查/重放 JBD2 日志。
+    /// 挂载标准 Linux `ext4` 块设备：严格校验特性白名单与几何边界后，再决定 RW/RO 与 JBD2 恢复。
     pub fn mount(dev_id: u32, dev: Arc<dyn BlockDevice>) -> Result<Self, VfsError> {
         let sb = Ext4Inner::parse_superblock(dev_id, &dev)?;
         let groups = Ext4Inner::load_groups(dev_id, &dev, &sb)?;
-        let read_only = dev.read_only();
+        let rw_ok = Ext4Inner::rw_features_allowed(&sb, &groups, dev.read_only());
+
         let mut inner = Ext4Inner {
             dev_id,
             dev,
             sb,
             groups,
             jbd2: Jbd2Info::none(),
-            read_only,
+            read_only: !rw_ok,
+            tx_meta_blocks: Vec::new(),
+            tx_data_blocks: Vec::new(),
         };
         inner.load_jbd2()?;
-        if !read_only && inner.jbd2.present && inner.jbd2.start != 0 {
-            inner.replay_journal()?;
+
+        let needs_recovery =
+            (inner.jbd2.present && inner.jbd2.start != 0)
+                || (inner.sb.incompat & EXT4_INCOMPAT_RECOVER) != 0;
+
+        if needs_recovery {
+            if inner.read_only {
+                // 不满足 RW 白名单或设备只读但日志脏：干净拒绝挂载，绝不触碰 s_start
+                return Err(VfsError::Unsupported);
+            }
+            if inner.jbd2.present && inner.jbd2.start != 0 {
+                inner.replay_journal()?;
+            }
         }
+
         Ok(Self {
-            inner: IrqSpinLock::new(inner),
+            inner: TaskMutex::new(inner),
         })
     }
 
@@ -1478,6 +2689,65 @@ impl Ext4Fs {
         )
     }
 
+    /// 仅限 `qemu-test` 自检：向指定常规文件预分配一个未写入区间（`unwritten = true`）并写入非零垃圾底层字节，
+    /// 用于端到端验证“读未写入区间必返全零、写后转已初始化不泄露旧盘字节、且通过 `e2fsck -fn`”。
+    #[cfg(feature = "qemu-test")]
+    pub fn debug_attach_unwritten_extent(
+        &self,
+        rel_path: &str,
+        logical_start: u32,
+        len_blocks: u16,
+        stale_poison_byte: u8,
+    ) -> Result<(), VfsError> {
+        let mut g = self.inner.lock();
+        if g.read_only {
+            return Err(VfsError::ReadOnly);
+        }
+        if len_blocks == 0 || len_blocks > 16 {
+            return Err(VfsError::InvalidPath);
+        }
+        let mut ino = g.resolve_path(rel_path)?;
+        if !ino.is_reg() || !ino.uses_extents() {
+            return Err(VfsError::Unsupported);
+        }
+        g.begin_tx();
+        let mut alloced = Vec::with_capacity(len_blocks as usize);
+        for _ in 0..len_blocks {
+            match g.alloc_block(false) {
+                Ok(p) => alloced.push(p),
+                Err(e) => {
+                    for p in alloced {
+                        let _ = g.free_block(p);
+                    }
+                    g.abort_tx();
+                    return Err(e);
+                }
+            }
+        }
+        // 故意在未写入区间的物理磁盘块填入非零旧字节，验证读路径绝不泄露
+        let poison = vec![stale_poison_byte; BLOCK_SIZE_4K];
+        for (idx, &pblk) in alloced.iter().enumerate() {
+            g.write_data_block(pblk, &poison)?;
+            let leaf = ExtentLeaf {
+                ee_block: logical_start + idx as u32,
+                ee_len: 1,
+                unwritten: true,
+                ee_start: pblk,
+            };
+            if let Err(e) = g.extent_upsert_leaf(&mut ino, leaf, None) {
+                g.abort_tx();
+                return Err(e);
+            }
+            ino.blocks_512 = ino.blocks_512.checked_add(8).ok_or(VfsError::NoSpace)?;
+        }
+        let min_size = ((logical_start as u64) + (len_blocks as u64)) * (BLOCK_SIZE_4K as u64);
+        if ino.size < min_size {
+            ino.size = min_size;
+        }
+        g.write_inode(&ino)?;
+        g.commit_tx()
+    }
+
     /// 执行标准 JBD2 日志崩溃恢复演练（在无损 `OverlayBlockDevice` 沙箱上执行）：
     /// 1. 在沙箱中创建两个文件 `/jbd2_committed.txt` 与 `/jbd2_torn.txt` 并刷盘基线；
     /// 2. 构造两笔 JBD2 日志事务直接写入 `inode 8` 日志区（绝不直接修改目标数据块）：
@@ -1485,7 +2755,6 @@ impl Ext4Fs {
     ///    - 事务 `seq+1`（**未提交撕裂**）：缺失 `JBD2_COMMIT_BLOCK`，目标覆盖 `jbd2_torn.txt`；
     /// 3. 置位 `s_start` 并模拟掉电重挂载，验证 `replay_journal()` 精确重放已提交事务且完整回滚撕裂事务！
     pub fn run_journal_recovery_demo(&self) -> Result<JournalDemoReport, VfsError> {
-        // 先确保主挂载点全部脏页已刷盘，保证沙箱叠加层读取到一致的基线镜像
         self.sync()?;
         let lower_dev = {
             let g = self.inner.lock();
@@ -1504,7 +2773,7 @@ impl Ext4Fs {
             demo_fs.write_at("jbd2_torn.txt", 0, b"BASELINE-TORN-MUST-SURVIVE-INTACT")?;
             demo_fs.sync()?;
 
-            let (committed_pblk, torn_pblk, initial_seq) = {
+            let initial_seq = {
                 let mut g = demo_fs.inner.lock();
                 if !g.jbd2.present {
                     return Err(VfsError::Unsupported);
@@ -1513,10 +2782,12 @@ impl Ext4Fs {
                 let ino_t = g.resolve_path("jbd2_torn.txt")?;
                 let pblk_c = g
                     .map_logical_block(&ino_c, 0)?
-                    .ok_or(VfsError::Corrupt("missing committed file block"))?;
+                    .ok_or(VfsError::Corrupt("missing committed file block"))?
+                    .phys_blk;
                 let pblk_t = g
                     .map_logical_block(&ino_t, 0)?
-                    .ok_or(VfsError::Corrupt("missing torn file block"))?;
+                    .ok_or(VfsError::Corrupt("missing torn file block"))?
+                    .phys_blk;
 
                 let mut blk_c = vec![0u8; BLOCK_SIZE_4K];
                 let msg_c = b"JBD2-COMMITTED-TXN-REPLAYED-OK!";
@@ -1529,21 +2800,24 @@ impl Ext4Fs {
                 let seq0 = g.jbd2.sequence;
                 let jstart = g.jbd2.first_block;
                 // 事务 1：完整带 COMMIT 块（模拟提交后掉电尚未 checkpoint）
-                let next_jblk = g.write_jbd2_txn_raw(jstart, seq0, &[(pblk_c, blk_c)], true)?;
+                let next_jblk = g.write_jbd2_txn_ordered(jstart, seq0, &[(pblk_c, blk_c)], true)?;
                 // 事务 2：故意缺少 COMMIT 块（模拟写一半掉电的撕裂事务）
-                let _after_torn =
-                    g.write_jbd2_txn_raw(next_jblk, seq0.wrapping_add(1), &[(pblk_t, blk_t)], false)?;
+                let _after_torn = g.write_jbd2_txn_ordered(
+                    next_jblk,
+                    seq0.wrapping_add(1),
+                    &[(pblk_t, blk_t)],
+                    false,
+                )?;
 
                 g.jbd2.start = jstart;
-                g.write_jbd2_superblock()?;
-                let _ = page_cache::sync_device(ov_id, overlay.as_ref())?;
-                (pblk_c, pblk_t, seq0)
+                g.write_jbd2_superblock_direct()?;
+                page_cache::flush_device_hw(ov_id, overlay.as_ref()).map_err(VfsError::from)?;
+                seq0
             };
-            let _ = (committed_pblk, torn_pblk);
 
-            // 模拟重启：彻底清空该沙箱设备的页缓存后重新挂载，触发真正的启动 JBD2 恢复路径
+            // 模拟掉电重启：显式丢弃沙箱设备页缓存后重新挂载，触发双阶段 JBD2 恢复路径
             drop(demo_fs);
-            page_cache::invalidate_device(ov_id);
+            page_cache::discard_device(ov_id);
 
             let recovered_fs = Ext4Fs::mount(ov_id, Arc::clone(&overlay))?;
             let (_, _, _, _, jinfo) = recovered_fs.summary();
@@ -1567,8 +2841,7 @@ impl Ext4Fs {
             })
         })();
 
-        // 彻底释放临时沙箱设备在页缓存中的全部 Buddy 物理帧
-        page_cache::invalidate_device(ov_id);
+        page_cache::discard_device(ov_id);
         unregister_device(ov_id);
         res
     }
@@ -1616,23 +2889,33 @@ impl Filesystem for Ext4Fs {
         if ino.is_dir() {
             return Err(VfsError::IsDir);
         }
+        // 严格限定仅常规文件 S_IFREG 可执行文件 I/O，绝不将快速符号链接内联字节误当作块地址
+        if !ino.is_reg() {
+            return Err(VfsError::Unsupported);
+        }
         if offset >= ino.size || buf.is_empty() {
             return Ok(0);
         }
-        let to_read = ((ino.size - offset) as usize).min(buf.len());
+        let remaining = ino.size - offset;
+        let to_read = (remaining.min(buf.len() as u64)) as usize;
         let mut done = 0usize;
         let mut cur_off = offset;
         let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
 
         while done < to_read {
-            let lblk = (cur_off / BLOCK_SIZE_4K as u64) as u32;
+            let lblk_u64 = cur_off / BLOCK_SIZE_4K as u64;
+            let lblk = u32::try_from(lblk_u64).map_err(|_| VfsError::Unsupported)?;
             let in_blk = (cur_off % BLOCK_SIZE_4K as u64) as usize;
             let chunk = (to_read - done).min(BLOCK_SIZE_4K - in_blk);
-            if let Some(pblk) = g.map_logical_block(&ino, lblk)? {
-                g.read_block(pblk, &mut blk_buf)?;
-                buf[done..done + chunk].copy_from_slice(&blk_buf[in_blk..in_blk + chunk]);
-            } else {
-                buf[done..done + chunk].fill(0);
+            match g.map_logical_block(&ino, lblk)? {
+                Some(m) if !m.unwritten => {
+                    g.read_block(m.phys_blk, &mut blk_buf)?;
+                    buf[done..done + chunk].copy_from_slice(&blk_buf[in_blk..in_blk + chunk]);
+                }
+                // 稀疏空洞与未写入区间（ee_len > 32768）均严格返回全零
+                _ => {
+                    buf[done..done + chunk].fill(0);
+                }
             }
             done += chunk;
             cur_off += chunk as u64;
@@ -1649,33 +2932,124 @@ impl Filesystem for Ext4Fs {
         if ino.is_dir() {
             return Err(VfsError::IsDir);
         }
+        if !ino.is_reg() || !ino.uses_extents() {
+            return Err(VfsError::Unsupported);
+        }
         if data.is_empty() {
             return Ok(0);
         }
 
+        // 严格拒绝不可表示的 32-bit 逻辑块偏移
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(VfsError::Unsupported)?;
+        if end > EXT4_MAX_FILE_BYTES {
+            return Err(VfsError::Unsupported);
+        }
+        let start_lblk = u32::try_from(offset / BLOCK_SIZE_4K as u64)
+            .map_err(|_| VfsError::Unsupported)?;
+        let end_lblk = u32::try_from((end - 1) / BLOCK_SIZE_4K as u64)
+            .map_err(|_| VfsError::Unsupported)?;
+
+        // Phase 1: 预检所需新块并全部预先分配，遇中途 ENOSPC 立即回滚释放，零块泄漏
+        enum BlockPlan {
+            ExistingInit(u64),
+            ExistingUnwritten(u64),
+            NewlyAllocated(u64),
+        }
+        let mut plans: Vec<(u32, BlockPlan)> = Vec::new();
+        let mut need_new_data = 0u64;
+        for lblk in start_lblk..=end_lblk {
+            match g.map_logical_block(&ino, lblk)? {
+                Some(m) if !m.unwritten => plans.push((lblk, BlockPlan::ExistingInit(m.phys_blk))),
+                Some(m) => plans.push((lblk, BlockPlan::ExistingUnwritten(m.phys_blk))),
+                None => {
+                    need_new_data += 1;
+                    plans.push((lblk, BlockPlan::NewlyAllocated(0)));
+                }
+            }
+        }
+        // 为最坏情况的 Extent 树分裂（根升级 + 多叶分裂）预留元数据块余量，确保 ENOSPC 绝不在树写入中途发生
+        let tree_headroom = (need_new_data / 160) + 4;
+        if need_new_data > 0 && (g.sb.free_blocks_count as u64) < need_new_data + tree_headroom {
+            return Err(VfsError::NoSpace);
+        }
+
+        g.begin_tx();
+        let mut allocated_new: Vec<u64> = Vec::with_capacity(need_new_data as usize);
+        for (_, plan) in &mut plans {
+            if let BlockPlan::NewlyAllocated(p) = plan {
+                match g.alloc_block(false) {
+                    Ok(phys) => {
+                        *p = phys;
+                        allocated_new.push(phys);
+                    }
+                    Err(e) => {
+                        for blk in allocated_new {
+                            let _ = g.free_block(blk);
+                        }
+                        let _ = g.commit_tx();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: 写入数据块载荷 + 更新 Extent Tree（未写入区间先填零再转已初始化）
         let mut done = 0usize;
         let mut cur_off = offset;
         let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
+        let mut inserted_count = 0usize;
 
-        while done < data.len() {
-            let lblk = (cur_off / BLOCK_SIZE_4K as u64) as u32;
+        for (lblk, plan) in &plans {
             let in_blk = (cur_off % BLOCK_SIZE_4K as u64) as usize;
             let chunk = (data.len() - done).min(BLOCK_SIZE_4K - in_blk);
-            let pblk = g.get_or_alloc_block(&mut ino, lblk)?;
-            if in_blk != 0 || chunk != BLOCK_SIZE_4K {
-                g.read_block(pblk, &mut blk_buf)?;
+            match *plan {
+                BlockPlan::ExistingInit(pblk) => {
+                    if in_blk != 0 || chunk != BLOCK_SIZE_4K {
+                        g.read_block(pblk, &mut blk_buf)?;
+                    }
+                    blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
+                    g.write_data_block(pblk, &blk_buf)?;
+                }
+                BlockPlan::ExistingUnwritten(pblk) => {
+                    // 未写入区间严格清零未写部分，绝不泄露旧磁盘字节，随后转为已初始化
+                    blk_buf.fill(0);
+                    blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
+                    g.write_data_block(pblk, &blk_buf)?;
+                    if let Err(e) = g.extent_convert_unwritten(&mut ino, *lblk, pblk) {
+                        for &unlinked_p in &allocated_new[inserted_count..] {
+                            let _ = g.free_block(unlinked_p);
+                        }
+                        let _ = g.write_inode(&ino);
+                        let _ = g.commit_tx();
+                        return Err(e);
+                    }
+                }
+                BlockPlan::NewlyAllocated(pblk) => {
+                    blk_buf.fill(0);
+                    blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
+                    g.write_data_block(pblk, &blk_buf)?;
+                    if let Err(e) = g.extent_insert_block(&mut ino, *lblk, pblk) {
+                        for &unlinked_p in &allocated_new[inserted_count..] {
+                            let _ = g.free_block(unlinked_p);
+                        }
+                        let _ = g.write_inode(&ino);
+                        let _ = g.commit_tx();
+                        return Err(e);
+                    }
+                    inserted_count += 1;
+                }
             }
-            blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
-            g.write_block(pblk, &blk_buf)?;
             done += chunk;
             cur_off += chunk as u64;
         }
 
-        let end = offset.saturating_add(data.len() as u64);
         if end > ino.size {
             ino.size = end;
         }
         g.write_inode(&ino)?;
+        g.commit_tx()?;
         Ok(done)
     }
 
@@ -1689,11 +3063,21 @@ impl Filesystem for Ext4Fs {
         if !parent.is_dir() {
             return Err(VfsError::NotDir);
         }
+        if parent.is_htree_dir() {
+            return Err(VfsError::Unsupported);
+        }
         if g.dir_entries(&parent)?.iter().any(|e| e.name == name) {
             return Err(VfsError::AlreadyExists);
         }
 
-        let new_ino_num = g.alloc_inode(false)?;
+        g.begin_tx();
+        let new_ino_num = match g.alloc_inode(false) {
+            Ok(id) => id,
+            Err(e) => {
+                g.abort_tx();
+                return Err(e);
+            }
+        };
         let extra = if g.sb.inode_size >= 256 { 32 } else { 0 };
         let mut child = RawInode {
             ino: new_ino_num,
@@ -1709,12 +3093,17 @@ impl Filesystem for Ext4Fs {
             extra_isize: extra,
         };
         Ext4Inner::init_empty_extent_root(&mut child);
-        g.write_inode(&child)?;
-
-        if let Err(e) = g.dir_add_entry(&mut parent, name, new_ino_num, FT_REG_FILE) {
+        if let Err(e) = g.write_inode(&child) {
             let _ = g.free_inode(new_ino_num, false);
+            let _ = g.commit_tx();
             return Err(e);
         }
+        if let Err(e) = g.dir_add_entry(&mut parent, name, new_ino_num, FT_REG_FILE) {
+            let _ = g.free_inode(new_ino_num, false);
+            let _ = g.commit_tx();
+            return Err(e);
+        }
+        g.commit_tx()?;
         Ok(child.to_metadata())
     }
 
@@ -1728,11 +3117,21 @@ impl Filesystem for Ext4Fs {
         if !parent.is_dir() {
             return Err(VfsError::NotDir);
         }
+        if parent.is_htree_dir() {
+            return Err(VfsError::Unsupported);
+        }
         if g.dir_entries(&parent)?.iter().any(|e| e.name == name) {
             return Err(VfsError::AlreadyExists);
         }
 
-        let new_ino_num = g.alloc_inode(true)?;
+        g.begin_tx();
+        let new_ino_num = match g.alloc_inode(true) {
+            Ok(id) => id,
+            Err(e) => {
+                g.abort_tx();
+                return Err(e);
+            }
+        };
         let extra = if g.sb.inode_size >= 256 { 32 } else { 0 };
         let mut child = RawInode {
             ino: new_ino_num,
@@ -1749,15 +3148,15 @@ impl Filesystem for Ext4Fs {
         };
         Ext4Inner::init_empty_extent_root(&mut child);
 
-        let dir_blk = match g.get_or_alloc_block(&mut child, 0) {
+        let dir_blk = match g.get_or_alloc_dir_block(&mut child, 0) {
             Ok(b) => b,
             Err(e) => {
                 let _ = g.free_inode(new_ino_num, true);
+                let _ = g.commit_tx();
                 return Err(e);
             }
         };
 
-        // 构造标准 "." 与 ".." 目录项（rec_len 精确之和为 4096）
         let mut buf = vec![0u8; BLOCK_SIZE_4K];
         put_le32(&mut buf, 0, new_ino_num);
         put_le16(&mut buf, 4, 12);
@@ -1771,17 +3170,19 @@ impl Filesystem for Ext4Fs {
         buf[19] = FT_DIR;
         buf[20] = b'.';
         buf[21] = b'.';
-        g.write_block(dir_blk, &buf)?;
+        g.write_meta_block(dir_blk, &buf)?;
         g.write_inode(&child)?;
 
         if let Err(e) = g.dir_add_entry(&mut parent, name, new_ino_num, FT_DIR) {
             let _ = g.extent_free_all(&mut child);
             let _ = g.free_inode(new_ino_num, true);
+            let _ = g.commit_tx();
             return Err(e);
         }
 
         parent.links_count = parent.links_count.saturating_add(1);
         g.write_inode(&parent)?;
+        g.commit_tx()?;
         Ok(child.to_metadata())
     }
 
@@ -1795,6 +3196,9 @@ impl Filesystem for Ext4Fs {
         if !parent.is_dir() {
             return Err(VfsError::NotDir);
         }
+        if parent.is_htree_dir() {
+            return Err(VfsError::Unsupported);
+        }
         let target_ino_num = g
             .dir_entries(&parent)?
             .iter()
@@ -1804,13 +3208,29 @@ impl Filesystem for Ext4Fs {
         let mut target = g.read_inode(target_ino_num)?;
         let is_dir = target.is_dir();
 
+        // 预检：必须在删除目录项前完整验证目录空性与目标 Inode 布局支持度，绝不产生孤儿 Inode
         if is_dir {
-            let children = g.dir_entries(&target)?;
-            if children.iter().any(|e| e.name != "." && e.name != "..") {
+            if !target.uses_extents() {
+                return Err(VfsError::Unsupported);
+            }
+            if !g.dir_validate_and_is_empty(&target)? {
                 return Err(VfsError::NotEmpty);
+            }
+            g.validate_extent_tree(&target)?;
+        } else if target.links_count <= 1 {
+            if target.is_fast_symlink() {
+                // 快速符号链接无数据块，可安全直接释放 Inode
+            } else if target.is_reg() || target.is_symlink() {
+                if !target.uses_extents() {
+                    return Err(VfsError::Unsupported);
+                }
+                g.validate_extent_tree(&target)?;
+            } else {
+                return Err(VfsError::Unsupported);
             }
         }
 
+        g.begin_tx();
         let _ = g.dir_remove_entry(&parent, name)?;
 
         if is_dir {
@@ -1825,7 +3245,12 @@ impl Filesystem for Ext4Fs {
         } else {
             target.links_count = target.links_count.saturating_sub(1);
             if target.links_count == 0 {
-                g.extent_free_all(&mut target)?;
+                if !target.is_fast_symlink() {
+                    g.extent_free_all(&mut target)?;
+                } else {
+                    target.block.fill(0);
+                    target.blocks_512 = 0;
+                }
                 target.size = 0;
                 target.dtime = 1;
                 g.write_inode(&target)?;
@@ -1834,6 +3259,7 @@ impl Filesystem for Ext4Fs {
                 g.write_inode(&target)?;
             }
         }
+        g.commit_tx()?;
         Ok(())
     }
 
@@ -1846,69 +3272,55 @@ impl Filesystem for Ext4Fs {
         if ino.is_dir() {
             return Err(VfsError::IsDir);
         }
+        if !ino.is_reg() || !ino.uses_extents() {
+            return Err(VfsError::Unsupported);
+        }
+        if new_size > EXT4_MAX_FILE_BYTES {
+            return Err(VfsError::Unsupported);
+        }
+
+        g.begin_tx();
         if new_size == 0 {
             g.extent_free_all(&mut ino)?;
             ino.size = 0;
             g.write_inode(&ino)?;
+            g.commit_tx()?;
             return Ok(());
         }
+
         if new_size < ino.size {
-            // 若缩减后有整块超出末尾则保留简化重建，零尾字节保证一致性
-            let new_blocks = new_size.div_ceil(BLOCK_SIZE_4K as u64) as u32;
-            let old_blocks = ino.size.div_ceil(BLOCK_SIZE_4K as u64) as u32;
-            if new_blocks == 0 {
-                g.extent_free_all(&mut ino)?;
-            } else if new_blocks < old_blocks {
-                // 拷贝保留部分，释放全部块后按需重写（保持 Extent 树与 i_blocks 100% 精确）
-                let keep_len = new_size as usize;
-                let mut kept = vec![0u8; keep_len];
-                let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
-                let mut done = 0usize;
-                while done < keep_len {
-                    let lblk = (done / BLOCK_SIZE_4K) as u32;
-                    let chunk = (keep_len - done).min(BLOCK_SIZE_4K);
-                    if let Some(pblk) = g.map_logical_block(&ino, lblk)? {
-                        g.read_block(pblk, &mut blk_buf)?;
-                        kept[done..done + chunk].copy_from_slice(&blk_buf[..chunk]);
-                    }
-                    done += chunk;
-                }
-                g.extent_free_all(&mut ino)?;
-                let mut written = 0usize;
-                while written < keep_len {
-                    let lblk = (written / BLOCK_SIZE_4K) as u32;
-                    let chunk = (keep_len - written).min(BLOCK_SIZE_4K);
-                    let pblk = g.get_or_alloc_block(&mut ino, lblk)?;
-                    blk_buf.fill(0);
-                    blk_buf[..chunk].copy_from_slice(&kept[written..written + chunk]);
-                    g.write_block(pblk, &blk_buf)?;
-                    written += chunk;
-                }
-            } else {
-                // 仅清零末尾块剩余字节
+            let new_blocks = u32::try_from(new_size.div_ceil(BLOCK_SIZE_4K as u64))
+                .map_err(|_| VfsError::Unsupported)?;
+            // 原地修剪超出 new_blocks 的 Extent 与空树节点，无需缓冲文件前缀
+            g.extent_truncate_from(&mut ino, new_blocks)?;
+
+            // 若新长度落在块内非对齐位置，清零末块尾字节（未写入区间与空洞本来即为零）
+            let tail_off = (new_size % BLOCK_SIZE_4K as u64) as usize;
+            if tail_off != 0 {
                 let last_blk = (new_size / BLOCK_SIZE_4K as u64) as u32;
-                let tail_off = (new_size % BLOCK_SIZE_4K as u64) as usize;
-                if tail_off != 0
-                    && let Some(pblk) = g.map_logical_block(&ino, last_blk)?
+                if let Some(m) = g.map_logical_block(&ino, last_blk)?
+                    && !m.unwritten
                 {
                     let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
-                    g.read_block(pblk, &mut blk_buf)?;
+                    g.read_block(m.phys_blk, &mut blk_buf)?;
                     blk_buf[tail_off..].fill(0);
-                    g.write_block(pblk, &blk_buf)?;
+                    g.write_data_block(m.phys_blk, &blk_buf)?;
                 }
             }
         }
         ino.size = new_size;
         g.write_inode(&ino)?;
+        g.commit_tx()?;
         Ok(())
     }
 
     fn sync(&self) -> Result<(), VfsError> {
         let mut g = self.inner.lock();
         if !g.read_only {
+            g.begin_tx();
             g.flush_superblock()?;
+            g.commit_tx()?;
             let _ = page_cache::sync_device(g.dev_id, g.dev.as_ref())?;
-            g.journal_checkpoint_current_metadata()?;
         }
         Ok(())
     }

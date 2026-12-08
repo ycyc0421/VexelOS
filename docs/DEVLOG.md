@@ -253,3 +253,39 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
   - **UEFI ISO-Only（零外挂 ATA 硬盘，模拟 VMware 零配置单 ISO）**：无挂起快速跳过浮空 ATA 总线，无缝回退 `limine-ramdisk`，256 MiB QEMU 内存剩余 Buddy 可用内存 `177 MiB`，全部 35/35 标记退出码 33 通过。
   - **无串口 `-serial none`（BIOS + UEFI）**：双模式均以退出码 `33` 干净通过。
 - [x] **双缓冲 GOP 控制台视觉核验**：[`docs/assets/m3a-fs-preview.png`](./assets/m3a-fs-preview.png)（`1280x800`）已抓取并人工目检，清晰展示 `VexelOS v0.4.0-m3a` 顶部状态栏、`cache bench`、`/proc/mounts`、`ls /mnt/ext4`、`ext4-journal-demo`、`btrfs inspect /docs/large-extent.txt`（Depth=2、3 个已校验 CRC32C 节点与物理 Extent 映射）及实时 `/proc/cacheinfo`。
+
+### Astra M3a 跨模型只读交叉审查与全面安全加固（10 P0 + 6 P1 + 3 P2）
+
+在 M3a 主体提交（`80fcc3c`）后，引入独立跨模型只读审查（`Astra`）覆盖启动安全、`ext4` 特性/算术/Extent/JBD2 WAL 与重放、`Btrfs` 节点/Chunk/子卷、多任务锁纪律、ATA PIO 规范、页缓存边界/刷盘、`boot.rs`/`vfs.rs`/`initrd.rs` 与冒烟覆盖。全部 **10 项 P0 + 6 项 P1 + 3 项 P2** 发现均已完成架构级整改并通过全量实测：
+
+- **支持的文件系统子集声明（明确边界）**：
+  - **`ext4` RW 支持子集**：`block_size == 4096`、`first_data_block == 0`、`inode_size ∈ {128, 256}`、32-bit BGDT (`desc_size == 32`)、必选 `EXT4_INCOMPAT_EXTENTS` + `EXT4_INCOMPAT_FILETYPE`、允许 `ro_compat ⊆ {SPARSE_SUPER, LARGE_FILE, HUGE_FILE, DIR_NLINK, EXTRA_ISIZE}`、线性目录（非 `DIR_INDEX`/HTree）、已初始化位图（无 `BG_INODE_UNINIT`/`BG_BLOCK_UNINIT`）、标准 JBD2（`incompat ⊆ {REVOKE, 64BIT}`，无 JBD2 校验和）。超出 RW 白名单但无未支持 `incompat` 且日志干净的卷自动只读挂载；含未支持 `incompat`（如 `64bit`/`inline_data`/`encrypt`）或只读/不支持卷上的脏日志直接拒绝挂载（绝不修改 `s_start`），启动路径自动回退至 Limine 模块 RAMDisk。
+  - **`Btrfs` RO 支持子集**：单设备本地卷（`num_devices == 1`）、`csum_type == 0`（Castagnoli CRC32C）、`nodesize/sectorsize ∈ {4096..=65536}` 2 次幂、仅允许 `SINGLE`（1 stripe）与 `DUP`（2 stripes）Chunk Profile（明确拒绝条带/RAID/多盘）、未压缩 `INLINE`/`REG`/`PREALLOC` Extent、真实子卷（`objectid == 5 || objectid ∈ [256..=u64::MAX-255]`，如实解码 `BTRFS_ROOT_SUBVOL_RDONLY`）。
+
+- **核心加固落地清单**：
+  1. **生产启动磁盘零误改与 ATA 挂载失败优雅回退（P0 #1，`main.rs`、`selftest.rs`、`drivers/block.rs`、`fs/mod.rs`）**：
+     - 将全部破坏性/测试样本依赖的 M3a FS 自检严格门控于 `#[cfg(feature = "qemu-test")]`，生产启动绝不向任意真实用户磁盘写入、截断或删除文件。
+     - `block.rs` 保留全部 ATA 候选设备与 Limine 回退切片；`fs::init()` 按序尝试物理 ATA 挂载，遇损坏或未支持特性（如带 `64bit,metadata_csum` 的宿主盘）时清理缓存并无缝回退至 `ram-ext4`/`ram-btrfs`，实测未支持 ATA 镜像 SHA-256 前后 100% 一致且平稳抵达 `vexel>`。
+  2. **`ext4` RW 白名单、几何受检、Extent 加固、未写入区间、满叶内部空洞分裂、原地截断与类型安全（P0 #2/#5/#6/#7/#8/#9，`fs/ext4.rs`、`shell.rs`）**：
+     - 完整实现特性白名单、设备容量/位图/BGDT/Inode 表受检几何校验及 64 位物理块释放范围+受保护元数据区校验（杜绝 48-bit -> 32-bit 截断误释放）。
+     - `parse_extent_header` / `validate_extent_node` 强制约束 `eh_max <= phys_max`（Inode 4 / 外部块 340）、`child.depth == parent.depth - 1`、键有序无重叠、物理区间合法与 `1024` 节点访问预算。
+     - 完整支持未写入区间（`ee_len > 32768`）：读路径严格返全零绝不泄露旧盘字节，写路径先填零再局部写入并切分/转为已初始化；修复满叶（340 条）内部逻辑空洞分裂，改为按排序中点切分为互不相交的两段键域并支持 depth `0 -> 1 -> 2` 升级。
+     - 拒绝超出 `u32::MAX` 逻辑块的不可表示写/截断偏移；`write_at` 两阶段预检/分配并预留树分裂块余量，遇 `ENOSPC` 干净回滚零块泄漏；`truncate` 改为原地树修剪释放（零全文件前缀缓冲）；`shell.rs` `cmd_cat` 改为固定 4 KiB 流式分块输出（规避 16 MiB 缓冲撞 4 MiB SLUB 上限）。
+     - 目录空性检查（`dir_validate_and_is_empty`）直接基于校验过的原始字节（绝不跳过非 UTF-8 或畸形项）；`unlink` 在删目录项前完整预检目标布局与 Extent 树（同时兼容快速符号链接）；常规文件 I/O 严格限定 `S_IFREG`（杜绝将快速符号链接内联字节误解为块地址）。
+  3. **JBD2 严格 WAL 持久化顺序与双阶段硬化重放（P0 #3/#4，`fs/ext4.rs`、`fs/page_cache.rs`）**：
+     - 事务内所有脏元数据页均经 `page_cache::write_block_pinned` / `write_bytes_pinned` 钉扎，杜绝缓存淘汰或 `sync_all` 在日志提交前写回主页；提交严格按 `data=ordered 刷盘 -> 多描述符/日志数据直写+flush -> 提交块直写+flush -> 发布 s_start+flush -> 解钉写回主页+flush -> 推进 s_sequence/清零 s_start+flush` 执行。
+     - `replay_journal` 校验 `s_first`/`s_start`/`s_maxlen` 与环边界，拒绝未支持日志特性（如 `CSUM_V2/V3`/`ASYNC_COMMIT`）且绝不修改 `s_start`；采用双阶段先全量预检（支持多描述符块、`REVOKE` 撤销块与 `ESCAPE` 转义块、目标块范围校验）再安装重放。
+  4. **`Btrfs` B-Tree/Chunk 白名单与真实 RW/RO 子卷镜像（P0 #10、P1 #4、P2 #1，`fs/btrfs.rs`、`scripts/gen-disk-images.sh`）**：
+     - 严格先验 `header + nritems * item_size <= nodesize` 再做任何分配，校验叶子载荷严格位于 item table 之外、`child_level == parent_level - 1`、环路唯一性、`fsid` 与 `512` 节点预算；Chunk 白名单仅允许本地单盘 `SINGLE`/`DUP` 并校验全部 stripe 记录与 `[logical, logical+len)` 全区间边界。
+     - `scripts/gen-disk-images.sh` 升级生成包含真实 `ROOT_ITEM` + `ROOT_REF` + `ROOT_BACKREF` + 跨子卷 `DIR_ITEM/DIR_INDEX` 的 `/subvol_rw`（RW, id=256）与 `/snap_ro`（RDONLY, id=257）两颗真实子卷（兼容 Ubuntu 24.04 `btrfs-progs v6.6.3` 并自动适配支持 `--subvol` 的新版），且即时通过 `btrfs check --readonly`；`btrfs.rs` 排除全部内部元数据树（含 `DATA_RELOC_TREE`）并如实解码 `BTRFS_ROOT_SUBVOL_RDONLY`。
+  5. **任务上下文开中断锁、ATA PIO 规范合规与页缓存边界/刷盘追踪（P1 #1/#2/#3，`sync/rt_mutex.rs`、`drivers/ata.rs`、`drivers/block.rs`、`fs/page_cache.rs`）**：
+     - 新增 `TaskMutex<T>`（多任务启动后使用支持 PIP 的开中断 `RtMutex<T>`，早期单线程引导安全回退），替换 ATA 通道锁、`RamDisk`/`OverlayBlockDevice`、`Ext4Fs` 与页缓存外层 I/O 锁；`PAGE_CACHE` 自旋锁仅用于纳秒级内存查表与拷贝，所有磁盘读写/刷盘均在锁外开中断并钉扎帧执行，确保 PIT 时钟与 PS/2 中断永不被慢速磁盘阻塞。
+     - `ata.rs` 校验 `IDENTIFY` word 0/49/106/117..118（LBA 能力与 512B 逻辑扇区）、按 LBA28/LBA48 任务寄存器上限钳位容量、发命令前严格等待 `DRDY` 并在超时时直接失败、且在 `BSY=1` 期间绝不检查 `ERR`/`DF`。
+     - `page_cache.rs` 先验字节/扇区范围与尾页有效字节边界，持久追踪跨淘汰的每设备 `pending_flush` 直至 `dev.flush()` 成功，明确分离 `invalidate_clean_device` 与 `discard_device`。
+  6. **`boot.rs`、`vfs.rs`、`initrd.rs` 与扩展冒烟验证（P1 #5/#6、P2 #2/#3）**：
+     - `boot.rs` 私有化原始模块地址与长度，仅在可信 Limine 协议边界经非空/HHDM/无回绕校验后构造 `&'static [u8]`；`vfs.rs` 逐分量校验中间目录、拒绝 `.`/`..` 作为 `unlink`/`rmdir` 目标、释放 `MOUNTS` 锁后再调用文件系统回调、提供 `resolve_from` 显式隔离根解析器；`initrd.rs` 在原始 `&[u8]` 上解析八进制、校验 512B 对齐/填充/EOF 并拒绝 `..` 路径穿越。
+
+- **M3a 加固后全量复验结果**：
+  - **零警告构建、ISO 合规与 ELF 隔离**：`prod` 与 `smoke` 均 `--locked` **0 warnings** 编译（零新增外部 crate）；`make verify-iso` 产出 `build/vexel-os.iso`（`30,154,752` 字节，SHA-256 `d2b8a8e9a1aa10a644d880dd6739fb8329ecce7ab58d72789eb7f84159067f6b`），BIOS+UEFI El Torito 与 `/notices/` 齐全；生产 ELF 经 `objdump -d` / `strings` 确认 `xmm=0, crc32=0, out_f4=0, mov_f4=0, smoke=0`；`make test-smoke` 前后生产 ISO SHA-256 完全一致。
+  - **全量冒烟测试通过（38/38 标记，退出码 33）**：BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS `-serial none` 与 UEFI `-serial none` 五模式全过；一次性临时 ATA `ext4` 盘退出后 **`e2fsck -fn` 退出码 0（`22/2048 files, 1533/2048 blocks`）**，且 `debugfs` 验证 `verified.txt`、`extent_depth1_a.bin` (`24576B`)、`unwritten.bin` (`12288B`)、`interior_split.bin` (`2777096B`，340->341 满叶内部空洞对称分裂) 完整落盘，干净基线夹具毫发无损；**`btrfs check --readonly` 退出码 0（`found 81920 bytes used, no error found`）**，验证 `subvols=3 (root_refs=2, rw+ro verified)` 与 231 个已校验 B-Tree 节点。
+  - **生产启动防误改与回退实测**：挂载带未支持 `64bit,metadata_csum` 特性的 ATA `ext4` 盘启动生产 ISO，内核干净告警回退至 `ram-ext4(limine-ramdisk)` 并直接进入 `vexel>`，原 ATA 镜像 SHA-256 前后 100% 保持不变。

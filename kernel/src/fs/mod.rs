@@ -21,6 +21,7 @@ use crate::fs::btrfs::BtrfsFs;
 use crate::fs::ext4::Ext4Fs;
 use crate::fs::initrd::InitrdFs;
 use crate::fs::procfs::ProcFs;
+use crate::fs::vfs::Filesystem;
 use crate::serial_println;
 use crate::sync::IrqSpinLock;
 
@@ -69,17 +70,19 @@ pub fn init() -> FsInitSummary {
     let _ = vfs::mount("/proc", "proc", proc_fs);
     serial_println!("[VexelOS] VFS: mounted dynamic procfs at /proc");
 
-    // 3. 挂载标准 ext4（物理 ATA 优先，否则 Limine RAMDisk）
+    // 3. 挂载标准 ext4（物理 ATA 优先；若 ATA 磁盘损坏或含不支持特性，干净回退至 Limine 模块 RAMDisk）
     let mut ext4_mounted = false;
     let mut ext4_source_kind = "none";
-    if let Some((dev_id, dev, kind)) = block::ext4_device() {
+    for (dev_id, dev, kind) in block::ext4_ata_candidates() {
         let src_name = alloc::format!("{}({})", dev.name(), kind);
         match Ext4Fs::mount(dev_id, Arc::clone(&dev)) {
             Ok(fs) => {
                 let arc = Arc::new(fs);
                 let (label, bs, blocks, free, j) = arc.summary();
+                let mode_str = if arc.read_only() { "RO" } else { "RW" };
                 serial_println!(
-                    "[VexelOS] VFS: mounted ext4 at /mnt/ext4 from {} (label='{}', bs={}, free={}/{}, jbd2={}, seq={})",
+                    "[VexelOS] VFS: mounted ext4 ({}) at /mnt/ext4 from {} (label='{}', bs={}, free={}/{}, jbd2={}, seq={})",
+                    mode_str,
                     src_name,
                     label,
                     bs,
@@ -92,19 +95,60 @@ pub fn init() -> FsInitSummary {
                 let _ = vfs::mount("/mnt/ext4", &src_name, arc);
                 ext4_mounted = true;
                 ext4_source_kind = kind;
+                break;
             }
             Err(e) => {
-                serial_println!("[VexelOS] VFS: ERROR mounting ext4 from {}: {}", src_name, e);
+                serial_println!(
+                    "[VexelOS] VFS: WARNING ext4 mount failed on {} ({}); trying fallback",
+                    src_name,
+                    e
+                );
+                page_cache::discard_device(dev_id);
             }
         }
-    } else {
-        serial_println!("[VexelOS] VFS: no ext4 block device found");
+    }
+    if !ext4_mounted {
+        if let Some((dev_id, dev, kind)) = block::activate_ext4_ramdisk_fallback() {
+            let src_name = alloc::format!("{}({})", dev.name(), kind);
+            match Ext4Fs::mount(dev_id, Arc::clone(&dev)) {
+                Ok(fs) => {
+                    let arc = Arc::new(fs);
+                    let (label, bs, blocks, free, j) = arc.summary();
+                    let mode_str = if arc.read_only() { "RO" } else { "RW" };
+                    serial_println!(
+                        "[VexelOS] VFS: mounted ext4 ({}) at /mnt/ext4 from {} (label='{}', bs={}, free={}/{}, jbd2={}, seq={})",
+                        mode_str,
+                        src_name,
+                        label,
+                        bs,
+                        free,
+                        blocks,
+                        j.present,
+                        j.sequence
+                    );
+                    *MOUNTED_EXT4.lock() = Some(Arc::clone(&arc));
+                    let _ = vfs::mount("/mnt/ext4", &src_name, arc);
+                    ext4_mounted = true;
+                    ext4_source_kind = kind;
+                }
+                Err(e) => {
+                    serial_println!(
+                        "[VexelOS] VFS: WARNING ext4 RAMDisk fallback mount failed on {}: {}",
+                        src_name,
+                        e
+                    );
+                    page_cache::discard_device(dev_id);
+                }
+            }
+        } else {
+            serial_println!("[VexelOS] VFS: no mountable ext4 block device found");
+        }
     }
 
-    // 4. 挂载原生只读 Btrfs（物理 ATA 优先，否则 Limine RAMDisk）
+    // 4. 挂载原生只读 Btrfs（物理 ATA 优先；若 ATA 挂载失败则干净回退至 Limine 模块 RAMDisk）
     let mut btrfs_mounted = false;
     let mut btrfs_source_kind = "none";
-    if let Some((dev_id, dev, kind)) = block::btrfs_device() {
+    for (dev_id, dev, kind) in block::btrfs_ata_candidates() {
         let src_name = alloc::format!("{}({})", dev.name(), kind);
         match BtrfsFs::mount(dev_id, Arc::clone(&dev)) {
             Ok(fs) => {
@@ -123,13 +167,51 @@ pub fn init() -> FsInitSummary {
                 let _ = vfs::mount("/mnt/btrfs", &src_name, arc);
                 btrfs_mounted = true;
                 btrfs_source_kind = kind;
+                break;
             }
             Err(e) => {
-                serial_println!("[VexelOS] VFS: ERROR mounting btrfs from {}: {}", src_name, e);
+                serial_println!(
+                    "[VexelOS] VFS: WARNING btrfs mount failed on {} ({}); trying fallback",
+                    src_name,
+                    e
+                );
+                page_cache::discard_device(dev_id);
             }
         }
-    } else {
-        serial_println!("[VexelOS] VFS: no btrfs block device found");
+    }
+    if !btrfs_mounted {
+        if let Some((dev_id, dev, kind)) = block::activate_btrfs_ramdisk_fallback() {
+            let src_name = alloc::format!("{}({})", dev.name(), kind);
+            match BtrfsFs::mount(dev_id, Arc::clone(&dev)) {
+                Ok(fs) => {
+                    let arc = Arc::new(fs);
+                    let info = arc.volume_info();
+                    serial_println!(
+                        "[VexelOS] VFS: mounted btrfs (RO) at /mnt/btrfs from {} (label='{}', nodesize={}, chunks={}, subvols={}, sb_crc32c={:#010x} OK)",
+                        src_name,
+                        info.label,
+                        info.nodesize,
+                        info.chunk_count,
+                        info.subvol_count,
+                        info.sb_crc32c
+                    );
+                    *MOUNTED_BTRFS.lock() = Some(Arc::clone(&arc));
+                    let _ = vfs::mount("/mnt/btrfs", &src_name, arc);
+                    btrfs_mounted = true;
+                    btrfs_source_kind = kind;
+                }
+                Err(e) => {
+                    serial_println!(
+                        "[VexelOS] VFS: WARNING btrfs RAMDisk fallback mount failed on {}: {}",
+                        src_name,
+                        e
+                    );
+                    page_cache::discard_device(dev_id);
+                }
+            }
+        } else {
+            serial_println!("[VexelOS] VFS: no mountable btrfs block device found");
+        }
     }
 
     FsInitSummary {

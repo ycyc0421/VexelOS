@@ -177,12 +177,13 @@ impl MemoryMap {
 }
 
 /// Limine 随 ISO 加载的单个启动模块描述符（位于 `ExecutableAndModules` 保留区，生命周期 `'static`）。
+///
+/// 原始地址与长度字段严格私有化，切片仅在 `boot::init()` 可信 Limine 协议边界校验后构造，
+/// 杜绝外部代码伪造或篡改指针/长度构造非法静态切片。
 #[derive(Clone, Copy, Debug)]
 pub struct BootModule {
-    /// 模块在 HHDM 虚拟空间中的起始地址。
-    pub addr: u64,
-    /// 模块字节长度。
-    pub size: usize,
+    addr: u64,
+    data: &'static [u8],
     /// Limine 模块路径（如 `"/boot/initrd.tar"`）。
     pub path: &'static str,
     /// Limine 模块附加字符串（`module_string` / `cmdline`）。
@@ -193,22 +194,28 @@ impl BootModule {
     const fn empty() -> Self {
         Self {
             addr: 0,
-            size: 0,
+            data: &[],
             path: "",
             cmdline: "",
         }
     }
 
-    /// 返回该模块对应的只读静态字节切片。
+    /// 返回该模块在 HHDM 虚拟空间中的起始地址（只读诊断视图）。
+    #[inline]
+    pub fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    /// 返回该模块的已校验字节长度。
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.data.len()
+    }
+
+    /// 返回该模块对应的只读静态字节切片（已在 Limine 边界完成校验）。
     #[inline]
     pub fn as_bytes(&self) -> &'static [u8] {
-        if self.addr == 0 || self.size == 0 {
-            &[]
-        } else {
-            // SAFETY: Limine 将模块加载在 `ExecutableAndModules` 保留物理内存并已映射至 HHDM，
-            // Buddy 分配器永不回收此区域，内容在整个内核生命周期内有效。
-            unsafe { core::slice::from_raw_parts(self.addr as *const u8, self.size) }
-        }
+        self.data
     }
 }
 
@@ -327,9 +334,24 @@ pub fn init() -> BootInfo<'static> {
             }
             let path = file.path().to_str().unwrap_or("");
             let cmdline = file.string().to_str().unwrap_or("");
+            let raw_ptr = file.addr();
+            let raw_addr = raw_ptr as u64;
+            let raw_size = file.size();
+            let valid_slice: &'static [u8] = if !raw_ptr.is_null()
+                && raw_size > 0
+                && raw_addr >= hhdm_offset
+                && raw_size <= isize::MAX as u64
+                && raw_addr.checked_add(raw_size).is_some()
+            {
+                // SAFETY: 仅在可信 Limine 协议边界经非空、HHDM 高半区与无回绕边界校验后构造一次；
+                // Limine 将模块置于 `ExecutableAndModules` 保留物理内存，Buddy 永不回收。
+                unsafe { core::slice::from_raw_parts(raw_ptr as *const u8, raw_size as usize) }
+            } else {
+                &[]
+            };
             modules[module_count] = BootModule {
-                addr: file.addr() as u64,
-                size: file.size() as usize,
+                addr: if valid_slice.is_empty() { 0 } else { raw_addr },
+                data: valid_slice,
                 path,
                 cmdline,
             };

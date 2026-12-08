@@ -1,12 +1,14 @@
 //! 原生真实 Linux `Btrfs` 只读快照/B-Tree 检查器与 VFS 挂载驱动。
 //!
 //! 严格遵循真实 Linux `mkfs.btrfs` 磁盘格式（与 `btrfs check --readonly` 100% 一致）：
-//! - 在物理偏移 `0x10000` 解析 Superblock (`_BHRfS_M`) 并校验标量 Castagnoli **CRC32C**；
-//! - 解析 `sys_chunk_array` 与 **Chunk Tree**，建立完整的 `logical -> physical` 地址映射表；
-//! - 遍历 **Root Tree**，枚举默认 `FS_TREE (5)` 与所有子卷/快照（`ROOT_ITEM` / `ROOT_REF`）；
-//! - 完整支持任意深度 **FS Tree B-Tree**（内部节点与叶子节点），**每读取一个节点均强制验证 CRC32C 头校验和与 `bytenr`**；
-//! - 完整解析 `INODE_ITEM`、`DIR_INDEX`/`DIR_ITEM`（含跨子卷挂载跳转）、内联与常规 `EXTENT_DATA`；
-//! - 提供 `info()`、`subvols()` 与 `inspect(path)` 深度结构自省，输出 B-Tree 路径节点、物理地址与 Extent 映射。
+//! - 在物理偏移 `0x10000` 解析 Superblock (`_BHRfS_M`)、校验单设备约束、几何边界与标量 Castagnoli **CRC32C**；
+//! - 解析 `sys_chunk_array` 与 **Chunk Tree**：严格白名单仅允许本地单盘 `SINGLE`/`DUP` profile，
+//!   校验全部 stripe 记录的设备 ID/UUID 与完整 `[logical, logical + len)` 物理落盘范围，干净拒绝条带/RAID/多盘卷；
+//! - 逐节点强制校验 `nritems` 物理上限（绝不基于未校验计数预分配）、payload 严格位于 item table 之外、
+//!   `child_level == parent_level - 1`、环路唯一性检测、总访问预算、`fsid`、`bytenr` 与 CRC32C；
+//! - 遍历 **Root Tree**，严格区分内部元数据树与真实子卷（`objectid == 5 || objectid >= 256`），
+//!   解析 `ROOT_ITEM` + `ROOT_REF` 并如实解码磁盘 `BTRFS_ROOT_SUBVOL_RDONLY` 只读标志；
+//! - 完整解析 `INODE_ITEM`、`DIR_INDEX`/`DIR_ITEM`（含跨子卷安全跳转）、内联与常规 `EXTENT_DATA`。
 
 use alloc::format;
 use alloc::string::String;
@@ -15,7 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::drivers::block::BlockDevice;
+use crate::drivers::block::{BlockDevice, SECTOR_SIZE};
 use crate::fs::crc32c::crc32c;
 use crate::fs::page_cache;
 use crate::fs::vfs::{DirEntry, FileType, Filesystem, Metadata, StatFs, VfsError};
@@ -27,10 +29,21 @@ const BTRFS_HEADER_SIZE: usize = 101;
 const BTRFS_KEY_SIZE: usize = 17;
 const BTRFS_ITEM_SIZE: usize = 25;
 const BTRFS_KEY_PTR_SIZE: usize = 33;
+const BTRFS_MAX_LEVEL: u8 = 8;
+const BTRFS_MAX_NODE_VISITS: usize = 512;
+const BTRFS_MAX_SUBVOL_JUMPS: usize = 16;
 
 const BTRFS_FS_TREE_OBJECTID: u64 = 5;
 const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
+const BTRFS_LAST_FREE_OBJECTID: u64 = u64::MAX - 255;
 const BTRFS_FIRST_CHUNK_TREE_OBJECTID: u64 = 256;
+
+const BTRFS_ROOT_SUBVOL_RDONLY: u64 = 1;
+
+// Chunk 类型与 Profile 掩码（bits 3..=10）
+const BTRFS_BLOCK_GROUP_DUP: u64 = 1 << 5; // 0x20
+const BTRFS_BLOCK_GROUP_PROFILE_MASK: u64 =
+    (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10);
 
 const KEY_INODE_ITEM: u8 = 1;
 const KEY_DIR_ITEM: u8 = 84;
@@ -49,6 +62,7 @@ const EXTENT_REG: u8 = 1;
 const EXTENT_PREALLOC: u8 = 2;
 
 const S_IFMT: u32 = 0xF000;
+const S_IFREG: u32 = 0x8000;
 const S_IFDIR: u32 = 0x4000;
 const S_IFLNK: u32 = 0xA000;
 
@@ -92,7 +106,7 @@ impl BtrfsKey {
     }
 }
 
-/// Chunk 映射条目：`[logical, logical + length) -> physical`。
+/// Chunk 映射条目：`[logical, logical + length) -> physical`（仅限已校验本地 SINGLE/DUP）。
 #[derive(Clone, Copy, Debug)]
 struct ChunkMapping {
     logical: u64,
@@ -102,7 +116,16 @@ struct ChunkMapping {
     chunk_type: u64,
 }
 
-/// Root Tree 中发现的树/子卷/快照描述。
+/// 单设备校验上下文（取自 Superblock `dev_item`）。
+#[derive(Clone, Copy)]
+struct LocalDeviceSpec {
+    devid: u64,
+    dev_uuid: [u8; 16],
+    dev_bytes: u64,
+    sectorsize: u64,
+}
+
+/// Root Tree 中发现的真实子卷/快照描述（严格排除内部元数据树）。
 #[derive(Clone, Debug)]
 pub struct BtrfsSubvolInfo {
     pub tree_id: u64,
@@ -114,7 +137,11 @@ pub struct BtrfsSubvolInfo {
     pub root_dirid: u64,
     pub level: u8,
     pub generation: u64,
+    /// 如实解码磁盘 `ROOT_ITEM.flags & BTRFS_ROOT_SUBVOL_RDONLY`。
     pub read_only: bool,
+    /// 是否由 Root Tree 中的真实 `ROOT_REF` 项引用。
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+    pub has_root_ref: bool,
 }
 
 /// Btrfs 卷级摘要信息（供 `btrfs info` 与自检使用）。
@@ -133,6 +160,7 @@ pub struct BtrfsVolumeInfo {
     pub chunk_count: usize,
     pub subvol_count: usize,
     pub sb_crc32c: u32,
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     pub sb_crc_ok: bool,
     pub verified_nodes: u64,
 }
@@ -145,6 +173,7 @@ pub struct BtrfsTraceNode {
     pub physical: u64,
     pub nritems: u32,
     pub crc32c: u32,
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     pub crc_ok: bool,
 }
 
@@ -181,6 +210,7 @@ struct ParsedNode {
     bytenr: u64,
     physical: u64,
     crc: u32,
+    table_end: usize,
     data: Vec<u8>,
 }
 
@@ -188,6 +218,7 @@ struct ParsedNode {
 pub struct BtrfsFs {
     dev_id: u32,
     dev: Arc<dyn BlockDevice>,
+    dev_bytes: u64,
     label: String,
     uuid: [u8; 16],
     generation: u64,
@@ -204,8 +235,16 @@ pub struct BtrfsFs {
 }
 
 impl BtrfsFs {
-    /// 挂载真实 Btrfs 镜像：校验 Superblock CRC32C -> 解析 Chunk Tree -> 解析 Root Tree 子卷表。
+    /// 挂载真实 Btrfs 镜像：校验单盘/Superblock CRC32C -> 白名单校验 Chunk Tree -> 解析 Root Tree 真实子卷。
     pub fn mount(dev_id: u32, dev: Arc<dyn BlockDevice>) -> Result<Self, VfsError> {
+        let dev_bytes = dev
+            .sector_count()
+            .checked_mul(SECTOR_SIZE as u64)
+            .ok_or(VfsError::Corrupt("btrfs device size overflow"))?;
+        if dev_bytes < BTRFS_SUPER_OFFSET + BTRFS_SUPER_SIZE as u64 {
+            return Err(VfsError::Corrupt("btrfs device smaller than superblock"));
+        }
+
         let mut sb = vec![0u8; BTRFS_SUPER_SIZE];
         page_cache::read_bytes(dev_id, &dev, BTRFS_SUPER_OFFSET, &mut sb)?;
 
@@ -235,16 +274,54 @@ impl BtrfsFs {
         let chunk_root_logical = le64(&sb, 0x58);
         let total_bytes = le64(&sb, 0x70);
         let bytes_used = le64(&sb, 0x78);
+        let num_devices = le64(&sb, 0x88);
         let sectorsize = le32(&sb, 0x90);
         let nodesize = le32(&sb, 0x94);
         let sys_chunk_array_size = le32(&sb, 0xA0) as usize;
+        let root_level = sb[0xC6];
+        let chunk_root_level = sb[0xC7];
 
-        if nodesize < 4096 || nodesize > 65536 || !nodesize.is_power_of_two() {
+        // 仅支持单设备本地卷（明确拒绝多设备卷）
+        if num_devices != 1 {
+            return Err(VfsError::Unsupported);
+        }
+        if sectorsize < 4096 || sectorsize > 65536 || !sectorsize.is_power_of_two() {
+            return Err(VfsError::Unsupported);
+        }
+        if nodesize < 4096
+            || nodesize > 65536
+            || !nodesize.is_power_of_two()
+            || nodesize < sectorsize
+        {
             return Err(VfsError::Corrupt("btrfs unsupported nodesize"));
         }
-        if sys_chunk_array_size > 2048 || 0x32B + sys_chunk_array_size > BTRFS_SUPER_SIZE {
+        if root_level > BTRFS_MAX_LEVEL || chunk_root_level > BTRFS_MAX_LEVEL {
+            return Err(VfsError::Corrupt("btrfs superblock root level out of range"));
+        }
+        if total_bytes == 0 || total_bytes > dev_bytes {
+            return Err(VfsError::Corrupt("btrfs total_bytes exceeds block device"));
+        }
+        if sys_chunk_array_size == 0
+            || sys_chunk_array_size > 2048
+            || 0x32B + sys_chunk_array_size > BTRFS_SUPER_SIZE
+        {
             return Err(VfsError::Corrupt("btrfs invalid sys_chunk_array_size"));
         }
+
+        // 解析 superblock 内嵌 dev_item（偏移 0xC9，长度 98 字节）
+        let sb_devid = le64(&sb, 0xC9);
+        let sb_dev_total_bytes = le64(&sb, 0xC9 + 8);
+        if sb_dev_total_bytes == 0 || sb_dev_total_bytes > dev_bytes {
+            return Err(VfsError::Corrupt("btrfs dev_item total_bytes exceeds device"));
+        }
+        let mut sb_dev_uuid = [0u8; 16];
+        sb_dev_uuid.copy_from_slice(&sb[0xC9 + 66..0xC9 + 82]);
+        let dev_spec = LocalDeviceSpec {
+            devid: sb_devid,
+            dev_uuid: sb_dev_uuid,
+            dev_bytes,
+            sectorsize: sectorsize as u64,
+        };
 
         let label_raw = &sb[0x12B..0x22B];
         let label_end = label_raw
@@ -253,12 +330,15 @@ impl BtrfsFs {
             .unwrap_or(label_raw.len());
         let label = String::from(core::str::from_utf8(&label_raw[..label_end]).unwrap_or(""));
 
-        // 1. 解析 Superblock 内嵌的 sys_chunk_array
-        let mut chunks = parse_sys_chunk_array(&sb[0x32B..0x32B + sys_chunk_array_size])?;
+        // 1. 解析并严格白名单校验 Superblock 内嵌 sys_chunk_array
+        let mut chunks =
+            parse_sys_chunk_array(&sb[0x32B..0x32B + sys_chunk_array_size], &dev_spec)?;
+        validate_chunks_disjoint(&mut chunks)?;
 
         let mut fs = Self {
             dev_id,
             dev,
+            dev_bytes,
             label,
             uuid,
             generation,
@@ -269,60 +349,76 @@ impl BtrfsFs {
             root_logical,
             chunk_root_logical,
             sb_crc32c: stored_crc,
-            chunks: Vec::new(),
+            chunks: chunks.clone(),
             subvols: Vec::new(),
             verified_nodes: AtomicU64::new(0),
         };
-        fs.chunks = chunks.clone();
 
-        // 2. 遍历完整 Chunk Tree 补齐全部 DATA/METADATA/MIXED 块映射
-        let chunk_items = fs.collect_all_leaf_items(chunk_root_logical)?;
+        // 2. 遍历完整 Chunk Tree 补齐并严格校验全部 DATA/METADATA/MIXED 块映射
+        let chunk_items = fs.collect_all_leaf_items(chunk_root_logical, chunk_root_level)?;
         for (key, payload) in chunk_items {
             if key.objectid == BTRFS_FIRST_CHUNK_TREE_OBJECTID && key.ty == KEY_CHUNK_ITEM {
-                if let Some(m) = parse_chunk_item(key.offset, &payload) {
-                    if !chunks.iter().any(|c| c.logical == m.logical) {
-                        chunks.push(m);
-                    }
+                let m = parse_chunk_item(key.offset, &payload, &dev_spec)?;
+                if !chunks.iter().any(|c| c.logical == m.logical) {
+                    chunks.push(m);
                 }
             }
         }
-        chunks.sort_by_key(|c| c.logical);
+        validate_chunks_disjoint(&mut chunks)?;
         fs.chunks = chunks;
 
-        // 3. 遍历 Root Tree，收集 FS_TREE (5) 与全部子卷/快照 (ROOT_ITEM + ROOT_REF)
-        let root_items = fs.collect_all_leaf_items(root_logical)?;
-        let mut subvol_names: Vec<(u64, u64, String)> = Vec::new();
+        // 3. 遍历 Root Tree，仅收集真实子卷/快照（objectid == 5 || objectid >= 256）及 ROOT_REF 名称
+        let root_items = fs.collect_all_leaf_items(root_logical, root_level)?;
+        let mut subvol_refs: Vec<(u64 /*child_id*/, u64 /*parent_id*/, String)> = Vec::new();
         for (key, payload) in &root_items {
-            if key.ty == KEY_ROOT_REF && payload.len() >= 18 {
+            if key.ty == KEY_ROOT_REF {
+                if payload.len() < 18 {
+                    return Err(VfsError::Corrupt("btrfs ROOT_REF truncated"));
+                }
                 let name_len = le16(payload, 16) as usize;
-                if 18 + name_len <= payload.len() {
-                    if let Ok(name) = core::str::from_utf8(&payload[18..18 + name_len]) {
-                        subvol_names.push((key.offset, key.objectid, String::from(name)));
-                    }
+                let end = 18usize
+                    .checked_add(name_len)
+                    .ok_or(VfsError::Corrupt("btrfs ROOT_REF name_len overflow"))?;
+                if end > payload.len() {
+                    return Err(VfsError::Corrupt("btrfs ROOT_REF name out of bounds"));
+                }
+                if let Ok(name) = core::str::from_utf8(&payload[18..end]) {
+                    subvol_refs.push((key.offset, key.objectid, String::from(name)));
                 }
             }
         }
 
         let mut subvols = Vec::new();
         for (key, payload) in &root_items {
-            if key.ty == KEY_ROOT_ITEM && payload.len() >= 0xEF {
+            if key.ty == KEY_ROOT_ITEM {
                 let tid = key.objectid;
-                let is_fs_tree = tid == BTRFS_FS_TREE_OBJECTID || tid >= BTRFS_FIRST_FREE_OBJECTID;
+                // 严格区分内部元数据树（含负号区 DATA_RELOC_TREE 等）与真实用户子卷：
+                // 仅接受 FS_TREE (5) 与 [BTRFS_FIRST_FREE_OBJECTID..=BTRFS_LAST_FREE_OBJECTID]
+                let is_real_subvol = tid == BTRFS_FS_TREE_OBJECTID
+                    || (BTRFS_FIRST_FREE_OBJECTID..=BTRFS_LAST_FREE_OBJECTID).contains(&tid);
+                if !is_real_subvol {
+                    continue;
+                }
+                if payload.len() < 0xEF {
+                    return Err(VfsError::Corrupt("btrfs ROOT_ITEM too short"));
+                }
                 let generation = le64(payload, 0xA0);
                 let root_dirid = le64(payload, 0xA8);
                 let root_bytenr = le64(payload, 0xB0);
                 let flags = le64(payload, 0xD0);
                 let level = payload[0xEE];
-                if !is_fs_tree && tid != 1 && tid != 2 && tid != 3 && tid != 4 && tid != 7 {
-                    continue;
+                if level > BTRFS_MAX_LEVEL {
+                    return Err(VfsError::Corrupt("btrfs subvol root level out of range"));
                 }
-                let root_phys = fs.logical_to_physical(root_bytenr).unwrap_or(0);
-                let (parent_id, name) = if let Some((_, pid, n)) =
-                    subvol_names.iter().find(|(cid, _, _)| *cid == tid)
+                let root_phys = fs.logical_to_physical_range(root_bytenr, fs.nodesize as u64)?;
+                let (parent_id, name, has_root_ref) = if let Some((_, pid, n)) =
+                    subvol_refs.iter().find(|(cid, _, _)| *cid == tid)
                 {
-                    (*pid, n.clone())
+                    (*pid, n.clone(), true)
+                } else if tid == BTRFS_FS_TREE_OBJECTID {
+                    (0, String::from("FS_TREE (default)"), false)
                 } else {
-                    (0, well_known_tree_name(tid))
+                    (0, format!("subvol-{}", tid), false)
                 };
                 subvols.push(BtrfsSubvolInfo {
                     tree_id: tid,
@@ -333,42 +429,89 @@ impl BtrfsFs {
                     root_dirid,
                     level,
                     generation,
-                    read_only: (flags & 1) != 0 || true,
+                    // 严格按磁盘真实标志位解码只读属性，绝不硬编码 true
+                    read_only: (flags & BTRFS_ROOT_SUBVOL_RDONLY) != 0,
+                    has_root_ref,
                 });
             }
         }
         subvols.sort_by_key(|s| s.tree_id);
         fs.subvols = subvols;
 
-        // 校验默认 FS_TREE 存在且根节点 CRC32C 有效
+        // 校验默认 FS_TREE 存在且根节点 CRC32C 与层级严格有效
         let default_tree = fs
             .find_subvol(BTRFS_FS_TREE_OBJECTID)
             .ok_or(VfsError::Corrupt("btrfs missing FS_TREE (5)"))?;
-        let _ = fs.read_tree_node(default_tree.root_bytenr)?;
+        let mut visited = Vec::new();
+        let mut budget = BTRFS_MAX_NODE_VISITS;
+        let _ = fs.read_tree_node(
+            default_tree.root_bytenr,
+            Some(default_tree.level),
+            &mut visited,
+            &mut budget,
+        )?;
 
         Ok(fs)
     }
 
-    /// 逻辑地址 -> 物理地址转换（查 Chunk Tree 映射表）。
-    pub fn logical_to_physical(&self, logical: u64) -> Result<u64, VfsError> {
+    /// 完整 `[logical, logical + len)` 逻辑区间到物理地址的受检映射（校验不越 Chunk 末与盘末）。
+    pub fn logical_to_physical_range(&self, logical: u64, len: u64) -> Result<u64, VfsError> {
+        let req_end = logical
+            .checked_add(len)
+            .ok_or(VfsError::Corrupt("btrfs logical range overflow"))?;
         for c in &self.chunks {
-            if logical >= c.logical && logical < c.logical.saturating_add(c.length) {
-                return Ok(c.physical + (logical - c.logical));
+            let chunk_end = c
+                .logical
+                .checked_add(c.length)
+                .ok_or(VfsError::Corrupt("btrfs chunk end overflow"))?;
+            if logical >= c.logical && req_end <= chunk_end {
+                let offset_in_chunk = logical - c.logical;
+                let phys = c
+                    .physical
+                    .checked_add(offset_in_chunk)
+                    .ok_or(VfsError::Corrupt("btrfs physical address overflow"))?;
+                let phys_end = phys
+                    .checked_add(len)
+                    .ok_or(VfsError::Corrupt("btrfs physical end overflow"))?;
+                if phys_end > self.dev_bytes {
+                    return Err(VfsError::Corrupt("btrfs physical span exceeds device"));
+                }
+                return Ok(phys);
             }
         }
-        Err(VfsError::Corrupt("btrfs unmapped logical address"))
+        Err(VfsError::Corrupt("btrfs unmapped logical address range"))
     }
 
-    /// 读取并强制校验 B-Tree 节点头 CRC32C 与 `bytenr`。
-    fn read_tree_node(&self, logical: u64) -> Result<ParsedNode, VfsError> {
-        let phys = self.logical_to_physical(logical)?;
-        let mut buf = vec![0u8; self.nodesize as usize];
+    /// 读取并严格校验单个 B-Tree 节点：访问预算、环路唯一性、物理全区间、CRC32C、fsid、bytenr、
+    /// `child_level == parent_level - 1`、`nritems` 物理上限与叶子载荷严格位于 item table 之外。
+    fn read_tree_node(
+        &self,
+        logical: u64,
+        expected_level: Option<u8>,
+        visited: &mut Vec<u64>,
+        budget: &mut usize,
+    ) -> Result<ParsedNode, VfsError> {
+        if *budget == 0 {
+            return Err(VfsError::Corrupt("btrfs B-Tree node visit budget exceeded"));
+        }
+        *budget -= 1;
+        if visited.contains(&logical) {
+            return Err(VfsError::Corrupt("btrfs B-Tree cycle or duplicate node"));
+        }
+        visited.push(logical);
+
+        let nsz = self.nodesize as usize;
+        let phys = self.logical_to_physical_range(logical, nsz as u64)?;
+        let mut buf = vec![0u8; nsz];
         page_cache::read_bytes(self.dev_id, &self.dev, phys, &mut buf)?;
 
         let stored_crc = le32(&buf, 0);
-        let calc_crc = crc32c(&buf[0x20..self.nodesize as usize]);
+        let calc_crc = crc32c(&buf[0x20..nsz]);
         if stored_crc != calc_crc {
             return Err(VfsError::Corrupt("btrfs B-Tree node CRC32C mismatch"));
+        }
+        if &buf[0x20..0x30] != &self.uuid {
+            return Err(VfsError::Corrupt("btrfs B-Tree node fsid mismatch"));
         }
         let bytenr = le64(&buf, 0x30);
         if bytenr != logical {
@@ -376,57 +519,119 @@ impl BtrfsFs {
         }
         let nritems = le32(&buf, 0x60);
         let level = buf[0x64];
-        self.verified_nodes.fetch_add(1, Ordering::Relaxed);
+        if level > BTRFS_MAX_LEVEL {
+            return Err(VfsError::Corrupt("btrfs B-Tree node level > max"));
+        }
+        if let Some(exp) = expected_level
+            && level != exp
+        {
+            return Err(VfsError::Corrupt("btrfs B-Tree child_level != parent_level - 1"));
+        }
 
+        // 在任何基于 nritems 的分配前，严格校验 `header + nritems * item_size <= nodesize`
+        let entry_size = if level == 0 {
+            BTRFS_ITEM_SIZE
+        } else {
+            BTRFS_KEY_PTR_SIZE
+        };
+        let table_bytes = (nritems as usize)
+            .checked_mul(entry_size)
+            .ok_or(VfsError::Corrupt("btrfs nritems table overflow"))?;
+        let table_end = BTRFS_HEADER_SIZE
+            .checked_add(table_bytes)
+            .ok_or(VfsError::Corrupt("btrfs table_end overflow"))?;
+        if table_end > nsz {
+            return Err(VfsError::Corrupt("btrfs nritems exceeds physical nodesize"));
+        }
+
+        // 逐项预检有序性与载荷严格位于 item table 之外
+        if level == 0 {
+            let mut prev_key: Option<BtrfsKey> = None;
+            for i in 0..nritems as usize {
+                let hdr_off = BTRFS_HEADER_SIZE + i * BTRFS_ITEM_SIZE;
+                let key = BtrfsKey::parse(&buf, hdr_off);
+                if let Some(pk) = prev_key
+                    && key < pk
+                {
+                    return Err(VfsError::Corrupt("btrfs leaf keys out of order"));
+                }
+                prev_key = Some(key);
+                let rel_off = le32(&buf, hdr_off + 17) as usize;
+                let data_sz = le32(&buf, hdr_off + 21) as usize;
+                let data_off = BTRFS_HEADER_SIZE
+                    .checked_add(rel_off)
+                    .ok_or(VfsError::Corrupt("btrfs leaf data_off overflow"))?;
+                let data_end = data_off
+                    .checked_add(data_sz)
+                    .ok_or(VfsError::Corrupt("btrfs leaf data_end overflow"))?;
+                if data_off < table_end || data_end > nsz {
+                    return Err(VfsError::Corrupt(
+                        "btrfs leaf payload overlaps item table or exceeds nodesize",
+                    ));
+                }
+            }
+        } else {
+            let mut prev_key: Option<BtrfsKey> = None;
+            for i in 0..nritems as usize {
+                let ptr_off = BTRFS_HEADER_SIZE + i * BTRFS_KEY_PTR_SIZE;
+                let key = BtrfsKey::parse(&buf, ptr_off);
+                if let Some(pk) = prev_key
+                    && key < pk
+                {
+                    return Err(VfsError::Corrupt("btrfs internal keys out of order"));
+                }
+                prev_key = Some(key);
+            }
+        }
+
+        self.verified_nodes.fetch_add(1, Ordering::Relaxed);
         Ok(ParsedNode {
             level,
             nritems,
             bytenr,
             physical: phys,
             crc: stored_crc,
+            table_end,
             data: buf,
         })
     }
 
-    /// 收集指定树根下的全部叶子项（用于小型 Chunk Tree / Root Tree）。
-    fn collect_all_leaf_items(&self, root_logical: u64) -> Result<Vec<(BtrfsKey, Vec<u8>)>, VfsError> {
+    /// 收集指定树根下的全部叶子项（用于 Chunk Tree / Root Tree）。
+    fn collect_all_leaf_items(
+        &self,
+        root_logical: u64,
+        root_level: u8,
+    ) -> Result<Vec<(BtrfsKey, Vec<u8>)>, VfsError> {
         let mut out = Vec::new();
-        self.walk_all_leaves(root_logical, 0, &mut out)?;
+        let mut visited = Vec::new();
+        let mut budget = BTRFS_MAX_NODE_VISITS;
+        self.walk_all_leaves(root_logical, root_level, &mut visited, &mut budget, &mut out)?;
         Ok(out)
     }
 
     fn walk_all_leaves(
         &self,
         logical: u64,
-        depth_guard: usize,
+        expected_level: u8,
+        visited: &mut Vec<u64>,
+        budget: &mut usize,
         out: &mut Vec<(BtrfsKey, Vec<u8>)>,
     ) -> Result<(), VfsError> {
-        if depth_guard > 8 {
-            return Err(VfsError::Corrupt("btrfs B-Tree depth exceeded"));
-        }
-        let node = self.read_tree_node(logical)?;
+        let node = self.read_tree_node(logical, Some(expected_level), visited, budget)?;
+        let _ = node.table_end;
         if node.level == 0 {
             for i in 0..node.nritems as usize {
                 let hdr_off = BTRFS_HEADER_SIZE + i * BTRFS_ITEM_SIZE;
-                if hdr_off + BTRFS_ITEM_SIZE > node.data.len() {
-                    return Err(VfsError::Corrupt("btrfs leaf item table truncated"));
-                }
                 let key = BtrfsKey::parse(&node.data, hdr_off);
                 let data_off = BTRFS_HEADER_SIZE + le32(&node.data, hdr_off + 17) as usize;
                 let data_sz = le32(&node.data, hdr_off + 21) as usize;
-                if data_off + data_sz > node.data.len() {
-                    return Err(VfsError::Corrupt("btrfs leaf item payload out of bounds"));
-                }
                 out.push((key, node.data[data_off..data_off + data_sz].to_vec()));
             }
         } else {
             for i in 0..node.nritems as usize {
                 let ptr_off = BTRFS_HEADER_SIZE + i * BTRFS_KEY_PTR_SIZE;
-                if ptr_off + BTRFS_KEY_PTR_SIZE > node.data.len() {
-                    return Err(VfsError::Corrupt("btrfs key_ptr table truncated"));
-                }
                 let child_logical = le64(&node.data, ptr_off + 17);
-                self.walk_all_leaves(child_logical, depth_guard + 1, out)?;
+                self.walk_all_leaves(child_logical, node.level - 1, visited, budget, out)?;
             }
         }
         Ok(())
@@ -436,47 +641,56 @@ impl BtrfsFs {
     fn search_range(
         &self,
         root_logical: u64,
+        root_level: u8,
         min_key: BtrfsKey,
         max_key: BtrfsKey,
         trace: &mut Option<&mut Vec<BtrfsTraceNode>>,
     ) -> Result<Vec<(BtrfsKey, Vec<u8>)>, VfsError> {
         let mut results = Vec::new();
-        self.search_range_node(root_logical, min_key, max_key, 0, trace, &mut results)?;
+        let mut visited = Vec::new();
+        let mut budget = BTRFS_MAX_NODE_VISITS;
+        self.search_range_node(
+            root_logical,
+            root_level,
+            min_key,
+            max_key,
+            &mut visited,
+            &mut budget,
+            trace,
+            &mut results,
+        )?;
         Ok(results)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_range_node(
         &self,
         logical: u64,
+        expected_level: u8,
         min_key: BtrfsKey,
         max_key: BtrfsKey,
-        depth_guard: usize,
+        visited: &mut Vec<u64>,
+        budget: &mut usize,
         trace: &mut Option<&mut Vec<BtrfsTraceNode>>,
         out: &mut Vec<(BtrfsKey, Vec<u8>)>,
     ) -> Result<(), VfsError> {
-        if depth_guard > 8 {
-            return Err(VfsError::Corrupt("btrfs B-Tree depth exceeded"));
-        }
-        let node = self.read_tree_node(logical)?;
-        if let Some(t) = trace.as_deref_mut() {
-            if !t.iter().any(|n| n.logical == node.bytenr) {
-                t.push(BtrfsTraceNode {
-                    level: node.level,
-                    logical: node.bytenr,
-                    physical: node.physical,
-                    nritems: node.nritems,
-                    crc32c: node.crc,
-                    crc_ok: true,
-                });
-            }
+        let node = self.read_tree_node(logical, Some(expected_level), visited, budget)?;
+        if let Some(t) = trace.as_deref_mut()
+            && !t.iter().any(|n| n.logical == node.bytenr)
+        {
+            t.push(BtrfsTraceNode {
+                level: node.level,
+                logical: node.bytenr,
+                physical: node.physical,
+                nritems: node.nritems,
+                crc32c: node.crc,
+                crc_ok: true,
+            });
         }
 
         if node.level == 0 {
             for i in 0..node.nritems as usize {
                 let hdr_off = BTRFS_HEADER_SIZE + i * BTRFS_ITEM_SIZE;
-                if hdr_off + BTRFS_ITEM_SIZE > node.data.len() {
-                    return Err(VfsError::Corrupt("btrfs leaf truncated"));
-                }
                 let key = BtrfsKey::parse(&node.data, hdr_off);
                 if key < min_key {
                     continue;
@@ -486,19 +700,14 @@ impl BtrfsFs {
                 }
                 let data_off = BTRFS_HEADER_SIZE + le32(&node.data, hdr_off + 17) as usize;
                 let data_sz = le32(&node.data, hdr_off + 21) as usize;
-                if data_off + data_sz > node.data.len() {
-                    return Err(VfsError::Corrupt("btrfs leaf payload out of bounds"));
-                }
                 out.push((key, node.data[data_off..data_off + data_sz].to_vec()));
             }
         } else {
+            // `read_tree_node` 已验证 `nritems` 满足物理节点大小上限
             let n = node.nritems as usize;
             let mut ptrs: Vec<(BtrfsKey, u64)> = Vec::with_capacity(n);
             for i in 0..n {
                 let ptr_off = BTRFS_HEADER_SIZE + i * BTRFS_KEY_PTR_SIZE;
-                if ptr_off + BTRFS_KEY_PTR_SIZE > node.data.len() {
-                    return Err(VfsError::Corrupt("btrfs internal node truncated"));
-                }
                 let k = BtrfsKey::parse(&node.data, ptr_off);
                 let child = le64(&node.data, ptr_off + 17);
                 ptrs.push((k, child));
@@ -508,11 +717,19 @@ impl BtrfsFs {
                 if child_min > max_key {
                     break;
                 }
-                // 下一个兄弟节点的最小键若 <= min_key，说明当前子树全部键都 < min_key，可直接剪枝
                 if i + 1 < ptrs.len() && ptrs[i + 1].0 <= min_key {
                     continue;
                 }
-                self.search_range_node(ptrs[i].1, min_key, max_key, depth_guard + 1, trace, out)?;
+                self.search_range_node(
+                    ptrs[i].1,
+                    node.level - 1,
+                    min_key,
+                    max_key,
+                    visited,
+                    budget,
+                    trace,
+                    out,
+                )?;
             }
         }
         Ok(())
@@ -525,6 +742,7 @@ impl BtrfsFs {
     fn read_inode_meta(
         &self,
         tree_root: u64,
+        tree_level: u8,
         ino: u64,
         trace: &mut Option<&mut Vec<BtrfsTraceNode>>,
     ) -> Result<Metadata, VfsError> {
@@ -533,7 +751,7 @@ impl BtrfsFs {
             ty: KEY_INODE_ITEM,
             offset: 0,
         };
-        let items = self.search_range(tree_root, key, key, trace)?;
+        let items = self.search_range(tree_root, tree_level, key, key, trace)?;
         let (_, payload) = items.first().ok_or(VfsError::NotFound)?;
         if payload.len() < 0x38 {
             return Err(VfsError::Corrupt("btrfs INODE_ITEM too short"));
@@ -544,7 +762,8 @@ impl BtrfsFs {
         let file_type = match mode_raw & S_IFMT {
             S_IFDIR => FileType::Dir,
             S_IFLNK => FileType::Symlink,
-            _ => FileType::File,
+            S_IFREG => FileType::File,
+            _ => FileType::CharDev,
         };
         Ok(Metadata {
             ino,
@@ -559,6 +778,7 @@ impl BtrfsFs {
     fn list_dir_raw(
         &self,
         tree_root: u64,
+        tree_level: u8,
         dir_ino: u64,
         trace: &mut Option<&mut Vec<BtrfsTraceNode>>,
     ) -> Result<Vec<(String, BtrfsKey, FileType)>, VfsError> {
@@ -572,9 +792,8 @@ impl BtrfsFs {
             ty: KEY_DIR_INDEX,
             offset: u64::MAX,
         };
-        let mut items = self.search_range(tree_root, min_k, max_k, trace)?;
+        let mut items = self.search_range(tree_root, tree_level, min_k, max_k, trace)?;
         if items.is_empty() {
-            // 回退检查 DIR_ITEM
             let min_di = BtrfsKey {
                 objectid: dir_ino,
                 ty: KEY_DIR_ITEM,
@@ -585,46 +804,55 @@ impl BtrfsFs {
                 ty: KEY_DIR_ITEM,
                 offset: u64::MAX,
             };
-            items = self.search_range(tree_root, min_di, max_di, trace)?;
+            items = self.search_range(tree_root, tree_level, min_di, max_di, trace)?;
         }
 
         let mut out = Vec::new();
         for (_, payload) in items {
             let mut off = 0usize;
-            while off + 30 <= payload.len() {
+            while off < payload.len() {
+                if off + 30 > payload.len() {
+                    return Err(VfsError::Corrupt("btrfs DIR_ITEM truncated header"));
+                }
                 let loc = BtrfsKey::parse(&payload, off);
                 let data_len = le16(&payload, off + 25) as usize;
                 let name_len = le16(&payload, off + 27) as usize;
                 let dtype = payload[off + 29];
-                if off + 30 + name_len + data_len > payload.len() {
-                    break;
+                let entry_end = off
+                    .checked_add(30)
+                    .and_then(|v| v.checked_add(name_len))
+                    .and_then(|v| v.checked_add(data_len))
+                    .ok_or(VfsError::Corrupt("btrfs DIR_ITEM length overflow"))?;
+                if entry_end > payload.len() {
+                    return Err(VfsError::Corrupt("btrfs DIR_ITEM payload out of bounds"));
                 }
                 if let Ok(name) = core::str::from_utf8(&payload[off + 30..off + 30 + name_len]) {
                     let ft = match dtype {
                         FT_DIR => FileType::Dir,
                         FT_SYMLINK => FileType::Symlink,
                         FT_REG_FILE => FileType::File,
-                        _ => FileType::File,
+                        _ => FileType::CharDev,
                     };
                     out.push((String::from(name), loc, ft));
                 }
-                off += 30 + name_len + data_len;
+                off = entry_end;
             }
         }
         Ok(out)
     }
 
-    /// 沿 FS Tree（含跨子卷跳转）解析路径，返回 `(tree_id, tree_root, ino, metadata)`。
+    /// 沿 FS Tree（含受限跨子卷跳转）逐分量解析路径，返回 `(tree_id, tree_root, tree_level, ino, metadata)`。
     fn resolve_path_with_trace(
         &self,
         rel_path: &str,
         trace: &mut Option<&mut Vec<BtrfsTraceNode>>,
-    ) -> Result<(u64, u64, u64, Metadata), VfsError> {
+    ) -> Result<(u64, u64, u8, u64, Metadata), VfsError> {
         let mut cur_sv = self
             .find_subvol(BTRFS_FS_TREE_OBJECTID)
             .ok_or(VfsError::Corrupt("missing FS_TREE"))?;
         let mut cur_tree_id = cur_sv.tree_id;
         let mut cur_tree_root = cur_sv.root_bytenr;
+        let mut cur_tree_level = cur_sv.level;
         let mut cur_ino = if cur_sv.root_dirid != 0 {
             cur_sv.root_dirid
         } else {
@@ -633,25 +861,35 @@ impl BtrfsFs {
 
         let trimmed = rel_path.trim_matches('/');
         if trimmed.is_empty() {
-            let meta = self.read_inode_meta(cur_tree_root, cur_ino, trace)?;
-            return Ok((cur_tree_id, cur_tree_root, cur_ino, meta));
+            let meta = self.read_inode_meta(cur_tree_root, cur_tree_level, cur_ino, trace)?;
+            return Ok((cur_tree_id, cur_tree_root, cur_tree_level, cur_ino, meta));
         }
 
+        let mut subvol_jumps = 0usize;
         for seg in trimmed.split('/') {
             if seg.is_empty() || seg == "." {
                 continue;
             }
-            let entries = self.list_dir_raw(cur_tree_root, cur_ino, trace)?;
+            let cur_meta = self.read_inode_meta(cur_tree_root, cur_tree_level, cur_ino, trace)?;
+            if cur_meta.file_type != FileType::Dir {
+                return Err(VfsError::NotDir);
+            }
+
+            let entries = self.list_dir_raw(cur_tree_root, cur_tree_level, cur_ino, trace)?;
             let (_, loc, _) = entries
                 .into_iter()
                 .find(|(name, _, _)| name == seg)
                 .ok_or(VfsError::NotFound)?;
 
             if loc.ty == KEY_ROOT_ITEM {
-                // 跨子卷 / 快照跳转
+                subvol_jumps += 1;
+                if subvol_jumps > BTRFS_MAX_SUBVOL_JUMPS {
+                    return Err(VfsError::Corrupt("btrfs subvolume jump limit exceeded"));
+                }
                 cur_sv = self.find_subvol(loc.objectid).ok_or(VfsError::NotFound)?;
                 cur_tree_id = cur_sv.tree_id;
                 cur_tree_root = cur_sv.root_bytenr;
+                cur_tree_level = cur_sv.level;
                 cur_ino = if cur_sv.root_dirid != 0 {
                     cur_sv.root_dirid
                 } else {
@@ -662,13 +900,15 @@ impl BtrfsFs {
             }
         }
 
-        let meta = self.read_inode_meta(cur_tree_root, cur_ino, trace)?;
-        Ok((cur_tree_id, cur_tree_root, cur_ino, meta))
+        let meta = self.read_inode_meta(cur_tree_root, cur_tree_level, cur_ino, trace)?;
+        Ok((cur_tree_id, cur_tree_root, cur_tree_level, cur_ino, meta))
     }
 
     /// 返回 Btrfs 卷级遥测摘要（供 `btrfs info` 使用）。
     pub fn volume_info(&self) -> BtrfsVolumeInfo {
-        let root_phys = self.logical_to_physical(self.root_logical).unwrap_or(0);
+        let root_phys = self
+            .logical_to_physical_range(self.root_logical, self.nodesize as u64)
+            .unwrap_or(0);
         BtrfsVolumeInfo {
             label: self.label.clone(),
             uuid_str: format_uuid(&self.uuid),
@@ -688,7 +928,7 @@ impl BtrfsFs {
         }
     }
 
-    /// 返回全部已枚举的树与子卷/快照列表（供 `btrfs subvols` 使用）。
+    /// 返回全部已枚举的真实子卷/快照列表（`objectid == 5 || objectid >= 256`，供 `btrfs subvols` 使用）。
     pub fn subvols(&self) -> &[BtrfsSubvolInfo] {
         &self.subvols
     }
@@ -697,7 +937,7 @@ impl BtrfsFs {
     pub fn inspect_path(&self, rel_path: &str) -> Result<BtrfsInspectReport, VfsError> {
         let mut nodes_trace = Vec::new();
         let mut trace_opt = Some(&mut nodes_trace);
-        let (tree_id, tree_root, ino, meta) =
+        let (tree_id, tree_root, tree_level, ino, meta) =
             self.resolve_path_with_trace(rel_path, &mut trace_opt)?;
 
         let mut extents = Vec::new();
@@ -712,10 +952,11 @@ impl BtrfsFs {
                 ty: KEY_EXTENT_DATA,
                 offset: u64::MAX,
             };
-            let ext_items = self.search_range(tree_root, min_k, max_k, &mut trace_opt)?;
+            let ext_items =
+                self.search_range(tree_root, tree_level, min_k, max_k, &mut trace_opt)?;
             for (k, payload) in ext_items {
                 if payload.len() < 21 {
-                    continue;
+                    return Err(VfsError::Corrupt("btrfs EXTENT_DATA too short"));
                 }
                 let etype = payload[20];
                 if etype == EXTENT_INLINE {
@@ -729,7 +970,10 @@ impl BtrfsFs {
                         physical: 0,
                         length: ram_bytes.min(len),
                     });
-                } else if (etype == EXTENT_REG || etype == EXTENT_PREALLOC) && payload.len() >= 53 {
+                } else if etype == EXTENT_REG || etype == EXTENT_PREALLOC {
+                    if payload.len() < 53 {
+                        return Err(VfsError::Corrupt("btrfs regular EXTENT_DATA too short"));
+                    }
                     let disk_bytenr = le64(&payload, 21);
                     let ext_off = le64(&payload, 37);
                     let num_bytes = le64(&payload, 45);
@@ -743,8 +987,10 @@ impl BtrfsFs {
                             length: num_bytes,
                         });
                     } else {
-                        let logical = disk_bytenr.saturating_add(ext_off);
-                        let physical = self.logical_to_physical(logical).unwrap_or(0);
+                        let logical = disk_bytenr
+                            .checked_add(ext_off)
+                            .ok_or(VfsError::Corrupt("btrfs extent logical overflow"))?;
+                        let physical = self.logical_to_physical_range(logical, num_bytes)?;
                         extents.push(BtrfsExtentInfo {
                             file_offset: k.offset,
                             inline: false,
@@ -774,60 +1020,124 @@ impl BtrfsFs {
     }
 }
 
-fn parse_sys_chunk_array(raw: &[u8]) -> Result<Vec<ChunkMapping>, VfsError> {
+fn parse_sys_chunk_array(
+    raw: &[u8],
+    dev_spec: &LocalDeviceSpec,
+) -> Result<Vec<ChunkMapping>, VfsError> {
     let mut chunks = Vec::new();
     let mut off = 0usize;
-    while off + BTRFS_KEY_SIZE + 48 <= raw.len() {
+    while off < raw.len() {
+        if off + BTRFS_KEY_SIZE + 48 > raw.len() {
+            return Err(VfsError::Corrupt("truncated header in btrfs sys_chunk_array"));
+        }
         let key = BtrfsKey::parse(raw, off);
         off += BTRFS_KEY_SIZE;
-        if key.ty != KEY_CHUNK_ITEM {
+        if key.objectid != BTRFS_FIRST_CHUNK_TREE_OBJECTID || key.ty != KEY_CHUNK_ITEM {
             return Err(VfsError::Corrupt("unexpected key in btrfs sys_chunk_array"));
         }
         let num_stripes = le16(raw, off + 44) as usize;
-        let chunk_size = 48 + num_stripes * 32;
+        let chunk_size = num_stripes
+            .checked_mul(32)
+            .and_then(|s| s.checked_add(48))
+            .ok_or(VfsError::Corrupt("btrfs sys_chunk_array stripe overflow"))?;
         if num_stripes == 0 || off + chunk_size > raw.len() {
             return Err(VfsError::Corrupt("truncated chunk in btrfs sys_chunk_array"));
         }
-        if let Some(m) = parse_chunk_item(key.offset, &raw[off..off + chunk_size]) {
-            chunks.push(m);
-        }
+        let m = parse_chunk_item(key.offset, &raw[off..off + chunk_size], dev_spec)?;
+        chunks.push(m);
         off += chunk_size;
+    }
+    if chunks.is_empty() {
+        return Err(VfsError::Corrupt("btrfs sys_chunk_array is empty"));
     }
     Ok(chunks)
 }
 
-fn parse_chunk_item(logical: u64, payload: &[u8]) -> Option<ChunkMapping> {
-    if payload.len() < 48 + 32 {
-        return None;
+/// 严格解析并白名单校验单个 `CHUNK_ITEM`：
+/// - 仅接受本地单盘 `SINGLE (0)`（1 stripe）与 `DUP (0x20)`（2 stripes），拒绝 RAID/条带/多设备；
+/// - 校验全部 stripe 的设备 ID、UUID 及物理区间 `[stripe_offset, stripe_offset + length) <= dev_bytes`。
+fn parse_chunk_item(
+    logical: u64,
+    payload: &[u8],
+    dev_spec: &LocalDeviceSpec,
+) -> Result<ChunkMapping, VfsError> {
+    if payload.len() < 48 {
+        return Err(VfsError::Corrupt("btrfs CHUNK_ITEM header truncated"));
     }
     let length = le64(payload, 0);
     let chunk_type = le64(payload, 24);
-    let num_stripes = le16(payload, 44);
-    if num_stripes == 0 {
-        return None;
+    let num_stripes = le16(payload, 44) as usize;
+
+    if length == 0 || !length.is_multiple_of(dev_spec.sectorsize) {
+        return Err(VfsError::Corrupt("btrfs CHUNK_ITEM invalid length"));
     }
-    // Stripe 0 physical offset at byte 48 + 8 = 56
-    let physical = le64(payload, 56);
-    Some(ChunkMapping {
+    if logical.checked_add(length).is_none() {
+        return Err(VfsError::Corrupt("btrfs CHUNK_ITEM logical range overflow"));
+    }
+
+    let profile = chunk_type & BTRFS_BLOCK_GROUP_PROFILE_MASK;
+    let expected_stripes = match profile {
+        0 => 1usize,                     // SINGLE
+        BTRFS_BLOCK_GROUP_DUP => 2usize, // DUP（单盘双副本，逻辑->物理映射仍为线性偏移）
+        _ => return Err(VfsError::Unsupported), // 明确拒绝 RAID0/1/5/6/10/1C3/1C4
+    };
+    if num_stripes != expected_stripes {
+        return Err(VfsError::Unsupported);
+    }
+
+    let need_len = num_stripes
+        .checked_mul(32)
+        .and_then(|s| s.checked_add(48))
+        .ok_or(VfsError::Corrupt("btrfs CHUNK_ITEM stripe size overflow"))?;
+    if payload.len() < need_len {
+        return Err(VfsError::Corrupt("btrfs CHUNK_ITEM stripes truncated"));
+    }
+
+    let mut primary_phys = 0u64;
+    for s in 0..num_stripes {
+        let s_off = 48 + s * 32;
+        let stripe_devid = le64(payload, s_off);
+        let stripe_offset = le64(payload, s_off + 8);
+        let stripe_uuid = &payload[s_off + 16..s_off + 32];
+        if stripe_devid != dev_spec.devid || stripe_uuid != &dev_spec.dev_uuid {
+            return Err(VfsError::Unsupported);
+        }
+        let stripe_end = stripe_offset
+            .checked_add(length)
+            .ok_or(VfsError::Corrupt("btrfs stripe physical range overflow"))?;
+        if stripe_end > dev_spec.dev_bytes {
+            return Err(VfsError::Corrupt("btrfs stripe exceeds block device"));
+        }
+        if s == 0 {
+            primary_phys = stripe_offset;
+        }
+    }
+
+    Ok(ChunkMapping {
         logical,
         length,
-        physical,
+        physical: primary_phys,
         chunk_type,
     })
 }
 
-fn well_known_tree_name(tree_id: u64) -> String {
-    match tree_id {
-        1 => String::from("ROOT_TREE"),
-        2 => String::from("EXTENT_TREE"),
-        3 => String::from("CHUNK_TREE"),
-        4 => String::from("DEV_TREE"),
-        5 => String::from("FS_TREE (default)"),
-        7 => String::from("CSUM_TREE"),
-        9 => String::from("UUID_TREE"),
-        10 => String::from("FREE_SPACE_TREE"),
-        other => format!("subvol-{}", other),
+/// 按逻辑地址排序并校验所有 Chunk 区间严格互不重叠。
+fn validate_chunks_disjoint(chunks: &mut [ChunkMapping]) -> Result<(), VfsError> {
+    chunks.sort_by_key(|c| c.logical);
+    let mut prev_end: Option<u64> = None;
+    for c in chunks.iter() {
+        let end = c
+            .logical
+            .checked_add(c.length)
+            .ok_or(VfsError::Corrupt("btrfs chunk logical overflow"))?;
+        if let Some(pe) = prev_end
+            && c.logical < pe
+        {
+            return Err(VfsError::Corrupt("btrfs overlapping logical chunks"));
+        }
+        prev_end = Some(end);
     }
+    Ok(())
 }
 
 fn format_uuid(u: &[u8; 16]) -> String {
@@ -863,16 +1173,17 @@ impl Filesystem for BtrfsFs {
     }
 
     fn lookup(&self, rel_path: &str) -> Result<Metadata, VfsError> {
-        let (_, _, _, meta) = self.resolve_path_with_trace(rel_path, &mut None)?;
+        let (_, _, _, _, meta) = self.resolve_path_with_trace(rel_path, &mut None)?;
         Ok(meta)
     }
 
     fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
-        let (_, tree_root, ino, meta) = self.resolve_path_with_trace(rel_path, &mut None)?;
+        let (_, tree_root, tree_level, ino, meta) =
+            self.resolve_path_with_trace(rel_path, &mut None)?;
         if meta.file_type != FileType::Dir {
             return Err(VfsError::NotDir);
         }
-        let raw = self.list_dir_raw(tree_root, ino, &mut None)?;
+        let raw = self.list_dir_raw(tree_root, tree_level, ino, &mut None)?;
         let mut out = Vec::with_capacity(raw.len());
         for (name, loc, ft) in raw {
             out.push(DirEntry {
@@ -885,14 +1196,18 @@ impl Filesystem for BtrfsFs {
     }
 
     fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        let (_, tree_root, ino, meta) = self.resolve_path_with_trace(rel_path, &mut None)?;
+        let (_, tree_root, tree_level, ino, meta) =
+            self.resolve_path_with_trace(rel_path, &mut None)?;
         if meta.file_type == FileType::Dir {
             return Err(VfsError::IsDir);
+        }
+        if meta.file_type != FileType::File {
+            return Err(VfsError::Unsupported);
         }
         if offset >= meta.size || buf.is_empty() {
             return Ok(0);
         }
-        let to_read = ((meta.size - offset) as usize).min(buf.len());
+        let to_read = ((meta.size - offset).min(buf.len() as u64)) as usize;
         buf[..to_read].fill(0);
 
         let min_k = BtrfsKey {
@@ -905,14 +1220,16 @@ impl Filesystem for BtrfsFs {
             ty: KEY_EXTENT_DATA,
             offset: u64::MAX,
         };
-        let ext_items = self.search_range(tree_root, min_k, max_k, &mut None)?;
+        let ext_items = self.search_range(tree_root, tree_level, min_k, max_k, &mut None)?;
 
         let req_start = offset;
-        let req_end = offset + to_read as u64;
+        let req_end = offset
+            .checked_add(to_read as u64)
+            .ok_or(VfsError::InvalidPath)?;
 
         for (k, payload) in ext_items {
             if payload.len() < 21 {
-                continue;
+                return Err(VfsError::Corrupt("btrfs EXTENT_DATA too short"));
             }
             let compression = payload[16];
             if compression != 0 {
@@ -922,7 +1239,9 @@ impl Filesystem for BtrfsFs {
             if etype == EXTENT_INLINE {
                 let inline_data = &payload[21..];
                 let ext_start = k.offset;
-                let ext_end = ext_start + inline_data.len() as u64;
+                let ext_end = ext_start
+                    .checked_add(inline_data.len() as u64)
+                    .ok_or(VfsError::Corrupt("btrfs inline extent overflow"))?;
                 let ov_start = req_start.max(ext_start);
                 let ov_end = req_end.min(ext_end);
                 if ov_start < ov_end {
@@ -932,7 +1251,10 @@ impl Filesystem for BtrfsFs {
                     buf[dst_off..dst_off + len]
                         .copy_from_slice(&inline_data[src_off..src_off + len]);
                 }
-            } else if etype == EXTENT_REG && payload.len() >= 53 {
+            } else if etype == EXTENT_REG {
+                if payload.len() < 53 {
+                    return Err(VfsError::Corrupt("btrfs regular EXTENT_DATA too short"));
+                }
                 let disk_bytenr = le64(&payload, 21);
                 let ext_off = le64(&payload, 37);
                 let num_bytes = le64(&payload, 45);
@@ -940,7 +1262,9 @@ impl Filesystem for BtrfsFs {
                     continue; // 稀疏空洞保持 0
                 }
                 let ext_start = k.offset;
-                let ext_end = ext_start.saturating_add(num_bytes);
+                let ext_end = ext_start
+                    .checked_add(num_bytes)
+                    .ok_or(VfsError::Corrupt("btrfs regular extent end overflow"))?;
                 let ov_start = req_start.max(ext_start);
                 let ov_end = req_end.min(ext_end);
                 if ov_start < ov_end {
@@ -948,9 +1272,11 @@ impl Filesystem for BtrfsFs {
                     let in_ext = ov_start - ext_start;
                     let len = (ov_end - ov_start) as usize;
                     let logical = disk_bytenr
-                        .saturating_add(ext_off)
-                        .saturating_add(in_ext);
-                    let phys = self.logical_to_physical(logical)?;
+                        .checked_add(ext_off)
+                        .and_then(|v| v.checked_add(in_ext))
+                        .ok_or(VfsError::Corrupt("btrfs extent logical overflow"))?;
+                    // 完整区间物理映射校验，确保不越 Chunk 末与设备末
+                    let phys = self.logical_to_physical_range(logical, len as u64)?;
                     page_cache::read_bytes(
                         self.dev_id,
                         &self.dev,

@@ -1697,17 +1697,62 @@ pub fn run_all_m2_selftests(strict_smoke: bool) {
 
 // ============================================================================
 // M3a 存储、统一 VFS、页缓存（LRU/Clock）、/proc、ext4 (JBD2) 与 Btrfs 自检套件
+// 严格门控于 `#[cfg(feature = "qemu-test")]`，生产启动绝不修改任意真实磁盘或断言测试样本文件
 // ============================================================================
 
-/// M3a-1. 验证统一 VFS 挂载表、POSIX 路径规范化、USTAR InitRD 与全部 6 个动态 `/proc` 文件。
+/// M3a-1. 验证统一 VFS 挂载表、逐分量目录校验、`resolve_from` 隔离根、USTAR InitRD、流式 4K 读与全部 6 个 `/proc` 文件。
+#[cfg(feature = "qemu-test")]
 pub fn test_vfs_initrd_and_procfs() {
+    use crate::fs::initrd::InitrdFs;
     use crate::fs::vfs;
 
-    // 路径规范化校验
+    // 1. 路径规范化与逐分量中间目录校验
     assert_eq!(vfs::normalize_path("/proc/../etc/./hostname").unwrap(), "/etc/hostname");
     assert_eq!(vfs::normalize_path("///mnt//ext4/../btrfs/").unwrap(), "/mnt/btrfs");
+    assert_eq!(
+        vfs::stat("/etc/hostname/../README.txt"),
+        Err(vfs::VfsError::NotDir),
+        "crossing regular file via '..' must fail with NotDir"
+    );
+    assert_eq!(
+        vfs::stat("/no_such_dir/../README.txt"),
+        Err(vfs::VfsError::NotFound),
+        "crossing nonexistent dir via '..' must fail with NotFound"
+    );
+    assert_eq!(
+        vfs::unlink("/mnt/ext4/."),
+        Err(vfs::VfsError::InvalidPath),
+        "unlink '.' must be rejected"
+    );
+    assert_eq!(
+        vfs::unlink("/mnt/ext4/.."),
+        Err(vfs::VfsError::InvalidPath),
+        "unlink '..' must be rejected"
+    );
+    // 显式受限根解析（M3b 隔离命名空间就绪）
+    let confined = vfs::resolve_from("/etc", "/../../hostname").expect("confined resolve_from");
+    assert_eq!(confined.abs_path, "/etc/hostname");
 
-    // InitRD USTAR 文件与 /bin/ 占位校验
+    // 2. InitRD USTAR 安全校验（拒绝非法八进制与 `..` 路径穿越）
+    let mut bad_tar = alloc::vec![0u8; 1024];
+    bad_tar[0..10].copy_from_slice(b"../evil.tx");
+    bad_tar[100..108].copy_from_slice(b"0000644\0");
+    bad_tar[124..136].copy_from_slice(b"00000000000\0");
+    bad_tar[156] = b'0';
+    bad_tar[257..263].copy_from_slice(b"ustar\0");
+    let mut csum = 0u64;
+    for (i, &b) in bad_tar[..512].iter().enumerate() {
+        csum += if (148..156).contains(&i) { b' ' as u64 } else { b as u64 };
+    }
+    let csum_str = format!("{:06o}\0 ", csum);
+    bad_tar[148..156].copy_from_slice(&csum_str.as_bytes()[..8]);
+    let leaked_bad: &'static [u8] = alloc::boxed::Box::leak(bad_tar.into_boxed_slice());
+    assert!(
+        InitrdFs::from_tar(leaked_bad).is_err(),
+        "InitRD parser must reject '..' path traversal"
+    );
+
+    // 3. InitRD USTAR 正常文件与 /bin/ 占位校验
     let readme = vfs::read_to_vec("/README.txt").expect("read /README.txt from InitRD");
     let readme_str = core::str::from_utf8(&readme).expect("InitRD README UTF-8");
     assert!(readme_str.contains("VexelOS M3a"), "unexpected InitRD README content");
@@ -1718,7 +1763,7 @@ pub fn test_vfs_initrd_and_procfs() {
     let bin_meta = vfs::stat("/bin").expect("stat /bin");
     assert_eq!(bin_meta.file_type, vfs::FileType::Dir);
 
-    // /proc 全部 6 个动态内核遥测文件校验
+    // 4. /proc 全部 6 个动态内核遥测文件校验
     let proc_files = [
         ("/proc/meminfo", "MemTotal:"),
         ("/proc/buddyinfo", "Node 0, zone"),
@@ -1742,20 +1787,37 @@ pub fn test_vfs_initrd_and_procfs() {
     assert!(root_entries.iter().any(|e| e.name == "proc"));
     assert!(root_entries.iter().any(|e| e.name == "mnt"));
 
-    // 校验 statfs 与偏移读取 read_at
+    // 5. 校验 statfs 与固定 4 KiB 流式分块读（匹配 Shell 流式 cat）
     let sfs_root = vfs::statfs("/").expect("statfs /");
     assert_eq!(sfs_root.fs_type, "initrd");
-    let mut head = [0u8; 7];
-    let n = vfs::read_at("/README.txt", 0, &mut head).expect("vfs::read_at /README.txt");
-    assert_eq!(&head[..n], b"VexelOS");
+    let mut chunk_buf = alloc::vec![0u8; 4096];
+    let mut off = 0u64;
+    let mut chunks = 0usize;
+    let mut total_streamed = 0usize;
+    loop {
+        let n = vfs::read_at("/mnt/ext4/docs/extent-test.txt", off, &mut chunk_buf)
+            .expect("streaming read_at extent-test.txt");
+        if n == 0 {
+            break;
+        }
+        chunks += 1;
+        total_streamed += n;
+        off += n as u64;
+    }
+    let exp_meta = vfs::stat("/mnt/ext4/docs/extent-test.txt").expect("stat extent-test.txt");
+    assert_eq!(total_streamed as u64, exp_meta.size);
+    assert!(chunks >= 4, "streaming cat must iterate multiple 4 KiB chunks");
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m VFS + InitRD + /proc: USTAR root ({} entries) & 6 /proc files verified",
-        root_entries.len()
+        "\x1b[32m[PASS]\x1b[0m VFS + InitRD + /proc: USTAR root ({} entries), confined resolve, streaming cat ({}x4K={}B) & 6 /proc files verified",
+        root_entries.len(),
+        chunks,
+        total_streamed
     );
 }
 
 /// M3a-2. 验证 Buddy 页帧后备的页缓存 LRU vs Clock 热切换、淘汰与零页帧泄漏。
+#[cfg(feature = "qemu-test")]
 pub fn test_page_cache_lru_clock() {
     use crate::fs::page_cache::{self, CachePolicy};
 
@@ -1795,8 +1857,9 @@ pub fn test_page_cache_lru_clock() {
     );
 }
 
-/// M3a-3. 验证标准 `ext4` 读写、Extent Tree（含 depth 0 -> depth 1 节点分裂）、目录/截断/删除与 JBD2 崩溃恢复。
-pub fn test_ext4_rw_extents_and_jbd2(strict_smoke: bool) {
+/// M3a-3. 验证标准 `ext4` 读写、未写入区间、满叶内部空洞分裂、原地截断、偏移边界与 JBD2 WAL/崩溃恢复。
+#[cfg(feature = "qemu-test")]
+pub fn test_ext4_rw_extents_and_jbd2() {
     use crate::fs;
     use crate::fs::vfs;
 
@@ -1813,7 +1876,7 @@ pub fn test_ext4_rw_extents_and_jbd2(strict_smoke: bool) {
     assert!(big.len() > 16 * 1024, "extent-test.txt must span multiple 4 KiB blocks");
     assert!(core::str::from_utf8(&big).unwrap().contains("VEXEL-EXT4-BLOCK-LINE-0299"));
 
-    // 2. 创建目录与文件、验证写入/读回、截断、删除与多 Extent (depth 0 -> depth 1) 分裂
+    // 2. 创建目录与文件、验证写入/读回、越界偏移拒绝、原地截断与删除
     let base = "/mnt/ext4/m3a_smoke";
     if vfs::stat(base).is_err() {
         vfs::mkdir(base, 0o755).expect("mkdir /mnt/ext4/m3a_smoke");
@@ -1825,22 +1888,37 @@ pub fn test_ext4_rw_extents_and_jbd2(strict_smoke: bool) {
     let back = vfs::read_to_vec(note_path).expect("read back verified.txt");
     assert_eq!(back.as_slice(), payload, "ext4 readback mismatch");
 
-    // 临时文件与空目录删除测试
+    // 拒绝超出 u32::MAX 逻辑块的可表示写偏移
+    assert_eq!(
+        vfs::write_at(note_path, ((u32::MAX as u64) + 1) * 4096, b"OOB"),
+        Err(vfs::VfsError::Unsupported),
+        "ext4 must reject unrepresentable write offset > u32::MAX blocks"
+    );
+
+    // 临时文件原地截断（多块缩减验证空闲块真实归还）与空目录删除测试
     let tmp_dir = "/mnt/ext4/m3a_smoke/tmp_dir";
     let tmp_file = "/mnt/ext4/m3a_smoke/tmp_dir/ephemeral.txt";
     if vfs::stat(tmp_dir).is_err() {
         vfs::mkdir(tmp_dir, 0o755).expect("mkdir tmp_dir");
     }
-    vfs::write_all(tmp_file, b"ephemeral-data-to-truncate-and-unlink").expect("write tmp_file");
-    vfs::truncate(tmp_file, 9).expect("truncate tmp_file");
+    let multi_payload = alloc::vec![0x5Au8; 20 * 1024]; // 5 blocks
+    vfs::write_all(tmp_file, &multi_payload).expect("write multi-block tmp_file");
+    let free_before_trunc = vfs::statfs("/mnt/ext4").expect("statfs ext4").free_blocks;
+    vfs::truncate(tmp_file, 6000).expect("in-place truncate tmp_file to 6000B (2 blocks)");
+    let free_after_trunc = vfs::statfs("/mnt/ext4").expect("statfs ext4").free_blocks;
+    assert_eq!(
+        free_after_trunc,
+        free_before_trunc + 3,
+        "in-place truncate must free exactly 3 trailing blocks"
+    );
     let trunc_back = vfs::read_to_vec(tmp_file).expect("read truncated tmp_file");
-    assert_eq!(trunc_back.as_slice(), b"ephemeral");
-    // 非空目录删除必须返回 NotEmpty
+    assert_eq!(trunc_back.len(), 6000);
+    assert!(trunc_back.iter().all(|&b| b == 0x5A));
     assert_eq!(vfs::unlink(tmp_dir), Err(vfs::VfsError::NotEmpty));
     vfs::unlink(tmp_file).expect("unlink tmp_file");
     vfs::unlink(tmp_dir).expect("rmdir tmp_dir");
 
-    // 交替写入两个文件各 6 个 4 KiB 块，强制物理块交错不连续 -> 突破内联 4 Extent 上限触发 depth 0 -> depth 1 树分裂！
+    // 3. 交替写入两个文件各 6 个 4 KiB 块触发 depth 0 -> depth 1 树分裂
     let frag_a = "/mnt/ext4/m3a_smoke/extent_depth1_a.bin";
     let frag_b = "/mnt/ext4/m3a_smoke/extent_depth1_b.bin";
     let _ = vfs::unlink(frag_a);
@@ -1866,19 +1944,81 @@ pub fn test_ext4_rw_extents_and_jbd2(strict_smoke: bool) {
         assert_eq!(read_b[idx * 4096], 0xB0u8.wrapping_add(idx as u8));
         assert_eq!(read_b[idx * 4096 + 4095], 0xB0u8.wrapping_add(idx as u8));
     }
-    if !strict_smoke {
-        // 生产交互模式清理临时交错大文件，保持 /mnt/ext4 整洁；冒烟模式保留给 e2fsck -fn 深度校验 depth=1 树！
-        let _ = vfs::unlink(frag_b);
-    }
 
-    // 刷盘同步（含 JBD2 元数据检查点提交），供 QEMU 退出后 e2fsck -fn 零错误检验
+    // 4. 未写入区间（ee_len > 32768）零读 + 局部写转已初始化校验（绝不泄露旧磁盘 0xCC 毒字节）
+    let unw_path = "/mnt/ext4/m3a_smoke/unwritten.bin";
+    let _ = vfs::unlink(unw_path);
+    vfs::create(unw_path, 0o644).expect("create unwritten.bin");
+    ext4.debug_attach_unwritten_extent("m3a_smoke/unwritten.bin", 0, 3, 0xCC)
+        .expect("attach 3-block unwritten extent");
+    let mut ubuf = alloc::vec![0xFFu8; 3 * 4096];
+    let n_unw = vfs::read_at(unw_path, 0, &mut ubuf).expect("read unwritten extent");
+    assert_eq!(n_unw, 3 * 4096);
+    assert!(
+        ubuf.iter().all(|&b| b == 0),
+        "unwritten extent read leaked stale non-zero disk bytes!"
+    );
+    let marker = b"VEXEL-UNWRITTEN-CONVERTED";
+    vfs::write_at(unw_path, 4096 + 128, marker).expect("partial write into unwritten extent");
+    let n_after = vfs::read_at(unw_path, 0, &mut ubuf).expect("read converted unwritten extent");
+    assert_eq!(n_after, 3 * 4096);
+    assert!(ubuf[..4096 + 128].iter().all(|&b| b == 0), "prefix around partial write must stay zero");
+    assert_eq!(&ubuf[4096 + 128..4096 + 128 + marker.len()], marker);
+    assert!(
+        ubuf[4096 + 128 + marker.len()..].iter().all(|&b| b == 0),
+        "suffix around partial write & trailing unwritten block must stay zero"
+    );
+
+    // 5. 满叶（340 条）内部逻辑空洞对称分裂测试：稀疏写入偶数逻辑块 0,2,...,678 填满单个外部叶子，
+    //    随后在内部空洞 lblk=171 写入触发对称分裂，校验分裂前后全部 341 块精确可读！
+    let split_path = "/mnt/ext4/m3a_smoke/interior_split.bin";
+    let _ = vfs::unlink(split_path);
+    vfs::create(split_path, 0o644).expect("create interior_split.bin");
+    let mut sig_buf = alloc::vec![0u8; 4096];
+    for i in 0u32..340 {
+        let lblk = i * 2;
+        let tag = 0x5150_0000_0000_0000u64 | (lblk as u64);
+        sig_buf[..8].copy_from_slice(&tag.to_le_bytes());
+        vfs::write_at(split_path, (lblk as u64) * 4096, &sig_buf[..8])
+            .expect("populate 340-entry extent leaf");
+    }
+    // 写入内部逻辑空洞 171 -> 强制 340 项满叶对称分裂为两颗键域不交的叶子
+    let mid_lblk: u32 = 171;
+    let mid_tag = 0x5150_0000_0000_0000u64 | (mid_lblk as u64);
+    vfs::write_at(split_path, (mid_lblk as u64) * 4096, &mid_tag.to_le_bytes())
+        .expect("interior hole write triggering full-leaf split");
+
+    let mut check8 = [0u8; 8];
+    for i in 0u32..340 {
+        let lblk = i * 2;
+        let expected = 0x5150_0000_0000_0000u64 | (lblk as u64);
+        let n = vfs::read_at(split_path, (lblk as u64) * 4096, &mut check8)
+            .expect("read split leaf block");
+        assert_eq!(n, 8);
+        assert_eq!(
+            u64::from_le_bytes(check8),
+            expected,
+            "interior full-leaf split lost or corrupted logical block {}",
+            lblk
+        );
+    }
+    let n_mid = vfs::read_at(split_path, (mid_lblk as u64) * 4096, &mut check8)
+        .expect("read interior hole block 171");
+    assert_eq!(n_mid, 8);
+    assert_eq!(u64::from_le_bytes(check8), mid_tag);
+    let n_hole = vfs::read_at(split_path, 173u64 * 4096, &mut check8)
+        .expect("read untouched hole 173");
+    assert_eq!(n_hole, 8);
+    assert_eq!(check8, [0u8; 8]);
+
+    // 刷盘同步（含严格 JBD2 WAL 提交），供 QEMU 退出后 e2fsck -fn 零错误检验
     vfs::sync_all().expect("vfs::sync_all");
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m ext4 RW + Extent Tree: create/mkdir/write/truncate/unlink + depth0->1 split & sync ok"
+        "\x1b[32m[PASS]\x1b[0m ext4 RW + Extent Tree: create/mkdir/write/in-place-truncate/unlink + unwritten-zero + 340->341 interior leaf split ok"
     );
 
-    // 3. JBD2 崩溃恢复测试（隔离叠加层：已提交重放 vs 未提交撕裂回滚）
+    // 6. JBD2 崩溃恢复测试（隔离叠加层：已提交重放 vs 未提交撕裂回滚）
     let jrep = ext4.run_journal_recovery_demo().expect("JBD2 recovery demo");
     assert_eq!(jrep.replayed_txns, 1, "expected 1 committed JBD2 txn replayed");
     assert_eq!(jrep.replayed_blocks, 1, "expected 1 committed JBD2 block replayed");
@@ -1895,7 +2035,8 @@ pub fn test_ext4_rw_extents_and_jbd2(strict_smoke: bool) {
     );
 }
 
-/// M3a-4. 验证原生只读 Linux `Btrfs` 超级块与多级 B-Tree CRC32C 校验、Inline/Regular Extent 读取及只读保护。
+/// M3a-4. 验证原生只读 Linux `Btrfs` 超级块、多级 B-Tree CRC32C、真实 `ROOT_REF` 子卷（RW/RO 标志解码）与只读保护。
+#[cfg(feature = "qemu-test")]
 pub fn test_btrfs_crc32c_and_btree() {
     use crate::fs;
     use crate::fs::vfs;
@@ -1904,9 +2045,45 @@ pub fn test_btrfs_crc32c_and_btree() {
     let info = btrfs.volume_info();
     assert!(info.sb_crc_ok, "Btrfs superblock CRC32C must verify");
     assert!(info.chunk_count >= 1, "Btrfs chunk mappings must be non-empty");
-    assert!(info.subvol_count >= 1, "Btrfs root tree must enumerate FS_TREE");
 
-    // 1. 内联 Extent 文件读取与结构检查
+    // 1. 验证真实子卷枚举（严格排除全部内部元数据树，含 DATA_RELOC_TREE，并如实解码 RW 与 RDONLY 标志）
+    let subvols = btrfs.subvols();
+    assert_eq!(
+        subvols.len(),
+        3,
+        "expected exactly 3 genuine subvolumes (FS_TREE + subvol_rw + snap_ro)"
+    );
+    assert!(
+        subvols
+            .iter()
+            .all(|s| s.tree_id == 5 || (256..=(u64::MAX - 255)).contains(&s.tree_id)),
+        "btrfs subvols() must exclude internal metadata trees"
+    );
+    let sv_rw = subvols
+        .iter()
+        .find(|s| s.name == "subvol_rw")
+        .expect("genuine ROOT_REF subvolume 'subvol_rw' missing");
+    assert!(sv_rw.has_root_ref && !sv_rw.read_only, "subvol_rw must have ROOT_REF and flags=RW");
+    let sv_ro = subvols
+        .iter()
+        .find(|s| s.name == "snap_ro")
+        .expect("genuine ROOT_REF subvolume 'snap_ro' missing");
+    assert!(sv_ro.has_root_ref && sv_ro.read_only, "snap_ro must have ROOT_REF and flags=RDONLY");
+
+    // 2. 跨真实子卷边界读取并深度剖析
+    let rw_manifest = vfs::read_to_vec("/mnt/btrfs/subvol_rw/manifest.txt")
+        .expect("read btrfs subvol_rw/manifest.txt");
+    assert!(core::str::from_utf8(&rw_manifest).unwrap().contains("subvol=subvol_rw"));
+    let ro_manifest = vfs::read_to_vec("/mnt/btrfs/snap_ro/manifest.txt")
+        .expect("read btrfs snap_ro/manifest.txt");
+    assert!(core::str::from_utf8(&ro_manifest).unwrap().contains("subvol=snap_ro"));
+    let rep_sv = btrfs
+        .inspect_path("snap_ro/manifest.txt")
+        .expect("inspect btrfs snap_ro/manifest.txt");
+    assert_eq!(rep_sv.tree_id, sv_ro.tree_id);
+    assert!(rep_sv.visited_nodes.iter().all(|n| n.crc_ok));
+
+    // 3. 内联 Extent 文件读取与结构检查
     let readme = vfs::read_to_vec("/mnt/btrfs/README.txt").expect("read btrfs README.txt");
     assert!(
         core::str::from_utf8(&readme)
@@ -1917,7 +2094,7 @@ pub fn test_btrfs_crc32c_and_btree() {
     assert!(rep_inline.visited_nodes.iter().all(|n| n.crc_ok));
     assert!(!rep_inline.extents.is_empty());
 
-    // 2. 常规多块 Extent 文件读取与多级 B-Tree 轨迹校验
+    // 4. 常规多块 Extent 文件读取与多级 B-Tree 轨迹校验
     let large = vfs::read_to_vec("/mnt/btrfs/docs/large-extent.txt")
         .expect("read btrfs docs/large-extent.txt");
     assert!(large.len() > 10 * 1024, "btrfs large-extent.txt must span multiple blocks");
@@ -1938,7 +2115,7 @@ pub fn test_btrfs_crc32c_and_btree() {
         "all visited B-Tree nodes must pass CRC32C"
     );
 
-    // 3. 验证深层样本目录与只读保护
+    // 5. 验证深层样本目录与只读保护
     let s16 = vfs::read_to_vec("/mnt/btrfs/samples/item_16.txt").expect("read btrfs item_16.txt");
     assert!(core::str::from_utf8(&s16).unwrap().contains("#16"));
     assert_eq!(
@@ -1947,21 +2124,24 @@ pub fn test_btrfs_crc32c_and_btree() {
     );
 
     let after = btrfs.volume_info();
+    let root_ref_cnt = subvols.iter().filter(|s| s.has_root_ref).count();
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m Btrfs CRC32C + B-Tree: sb_crc={:#010x} OK, depth={}, nodes_verified={}, chunks={}, subvols={}",
+        "\x1b[32m[PASS]\x1b[0m Btrfs CRC32C + B-Tree: sb_crc={:#010x} OK, depth={}, nodes_verified={}, chunks={}, subvols={} (root_refs={}, rw+ro verified)",
         after.sb_crc32c,
         rep_reg.btree_depth,
         after.verified_nodes,
         after.chunk_count,
-        after.subvol_count
+        after.subvol_count,
+        root_ref_cnt
     );
 }
 
-/// 在多任务 TID 1 中执行 M3a 存储与文件系统全栈自检套件。
-pub fn run_all_m3a_selftests(strict_smoke: bool) {
+/// 仅限 `qemu-test`：在多任务 TID 1 中执行 M3a 存储与文件系统全栈自检套件。
+#[cfg(feature = "qemu-test")]
+pub fn run_all_m3a_selftests(_strict_smoke: bool) {
     kprintln!("\x1b[1;36m--- VexelOS M3a Storage, VFS, Page Cache, ext4 & Btrfs Self-Tests ---\x1b[0m");
     test_vfs_initrd_and_procfs();
     test_page_cache_lru_clock();
-    test_ext4_rw_extents_and_jbd2(strict_smoke);
+    test_ext4_rw_extents_and_jbd2();
     test_btrfs_crc32c_and_btree();
 }

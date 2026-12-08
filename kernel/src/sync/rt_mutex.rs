@@ -181,3 +181,96 @@ impl<T> Drop for RtMutexGuard<'_, T> {
         }
     }
 }
+
+/// 任务上下文互斥锁（`RtMutex<T>` 封装 + 调度器启动前的早期单线程安全回退）。
+///
+/// 专用于块设备 I/O（ATA PIO）、页缓存与文件系统路径：
+/// - 多任务调度启动后（`sched::is_active() == true`）使用支持 PIP 的阻塞 [`RtMutex`]，
+///   **全程保持 CPU 中断开启**，绝不因慢速磁盘 PIO/刷盘阻塞 PIT 时钟滴答或 PS/2 键盘中断；
+/// - 调度器尚未启动的早期引导阶段（`sched::is_active() == false`）回退至不关中断的原子互斥标志，
+///   守卫内部显式记录加锁模式以确保释放路径 100% 匹配。
+pub struct TaskMutex<T> {
+    rt: RtMutex<T>,
+    early_locked: AtomicBool,
+}
+
+unsafe impl<T: Send> Sync for TaskMutex<T> {}
+unsafe impl<T: Send> Send for TaskMutex<T> {}
+
+enum TaskGuardKind<'a, T> {
+    Rt(RtMutexGuard<'a, T>),
+    Early(&'a TaskMutex<T>),
+}
+
+/// [`TaskMutex`] 的 `!Send + !Sync` RAII 守卫。
+pub struct TaskMutexGuard<'a, T> {
+    kind: TaskGuardKind<'a, T>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl<T> TaskMutex<T> {
+    /// 以 `const fn` 构造未加锁的 [`TaskMutex`]。
+    pub const fn new(value: T) -> Self {
+        Self {
+            rt: RtMutex::new(value),
+            early_locked: AtomicBool::new(false),
+        }
+    }
+
+    /// 在任务上下文中开中断阻塞获取锁（早期引导未启动调度器时回退至原子标志）。
+    pub fn lock(&self) -> TaskMutexGuard<'_, T> {
+        if sched::is_active() {
+            let guard = self
+                .rt
+                .lock()
+                .expect("TaskMutex deadlock cycle detected in kernel task path");
+            TaskMutexGuard {
+                kind: TaskGuardKind::Rt(guard),
+                _not_send_sync: PhantomData,
+            }
+        } else {
+            assert!(
+                self.early_locked
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok(),
+                "TaskMutex reentrant lock during early single-threaded boot"
+            );
+            TaskMutexGuard {
+                kind: TaskGuardKind::Early(self),
+                _not_send_sync: PhantomData,
+            }
+        }
+    }
+}
+
+impl<T> Deref for TaskMutexGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match &self.kind {
+            TaskGuardKind::Rt(g) => g,
+            // SAFETY: 早期单核未启动多任务阶段已通过 `early_locked` 获得独占访问。
+            TaskGuardKind::Early(m) => unsafe { &*m.rt.data.get() },
+        }
+    }
+}
+
+impl<T> DerefMut for TaskMutexGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.kind {
+            TaskGuardKind::Rt(g) => g,
+            // SAFETY: 早期单核未启动多任务阶段已通过 `early_locked` 获得独占可变访问。
+            TaskGuardKind::Early(m) => unsafe { &mut *m.rt.data.get() },
+        }
+    }
+}
+
+impl<T> Drop for TaskMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        if let TaskGuardKind::Early(m) = self.kind {
+            m.early_locked.store(false, Ordering::Release);
+        }
+    }
+}

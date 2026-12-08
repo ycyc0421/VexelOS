@@ -164,7 +164,9 @@ pub extern "C" fn _start() -> ! {
 
         sched::start_multitasking("shell", move || {
             selftest::run_all_m2_selftests(false);
-            selftest::run_all_m3a_selftests(false);
+            kprintln!(
+                "\x1b[36m[INFO]\x1b[0m Storage & VFS mounted safely (destructive/fixture FS self-tests disabled in production boot; run 'mount', 'cache bench', 'ext4-journal-demo', or 'btrfs info')"
+            );
             console::refresh_status_bar();
             serial_println!("[VexelOS] M3a ready; launching interactive kernel shell.");
             shell::run(bl_name, bl_ver, fw_name, kphys, kvirt);
@@ -206,8 +208,8 @@ fn log_boot_info(info: &BootInfo<'_>) {
             idx,
             m.path,
             m.cmdline,
-            m.size,
-            m.addr
+            m.size(),
+            m.addr()
         );
     }
 }
