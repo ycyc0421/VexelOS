@@ -1,0 +1,110 @@
+# VexelOS VMware 实机验收与希冀 GitLab 交付手册
+
+> **适用镜像**：VexelOS 生产混合 ISO `build/vexel-os.iso`（冻结基线 `v0.6.0-m4` / `eda2213`）  
+> **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)
+
+---
+
+## 一、VMware Workstation / Fusion 标准虚拟机推荐配置
+
+VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 VirtIO 设备，亦不含 `0xf4` 调试退出指令**，可在 VMware Workstation Pro / Player、VMware Fusion 与 VMware ESXi 上直接通过单 ISO 开箱启动。
+
+### 1.1 虚拟机硬件参数表
+
+| 配置项 | 推荐值（标准验收） | 兼容边界与说明 |
+| :--- | :--- | :--- |
+| **新建向导类型** | Custom（自定义） / Typical，选择「稍后安装操作系统」 | 避免 VMware Easy Install 自动挂载软盘或注入脚本 |
+| **客户机操作系统** | **Other -> Other 64-bit**（或 Linux -> Other Linux 6.x kernel 64-bit） | 64 位长模式必需 |
+| **固件类型（Firmware）** | **UEFI（推荐主验收）** / **BIOS（双启兼容性复验）** | `build/vexel-os.iso` 同时包含 BIOS 与 UEFI El Torito 引导项；UEFI 模式下请**关闭 Secure Boot**（Limine 引导器未做微软第三方签名） |
+| **CPU 核心数** | **1 vCPU**（1 Socket × 1 Core） | 当前内核为单核 BSP 设计；多 vCPU 亦可启动（AP 保持停机） |
+| **内存大小（RAM）** | **256 MB ~ 1024 MB**（推荐 **512 MB**） | 最低建议 256 MB（保障双缓冲 GOP 控制台 + 4 MiB HUD 后备缓冲 + InitRD/ext4/Btrfs RAMDisk 裕度） |
+| **显示分辨率（GOP）** | **1280×800**（标准）与 **640×480**（窄屏边界复验） | 32-bit/24-bit/16-bit RGB 均自适应；HUD 最小支持 `640×400`，窄屏自动切换 72 列紧凑任务表 |
+| **光驱（CD/DVD）** | 使用 ISO 映像文件 -> 指向 `build/vexel-os.iso`，勾选「启动时连接」 | 单 ISO 内置 `/boot/{vexel-os,initrd.tar,ext4.img,btrfs.img}` 与 `/notices/` |
+| **键盘输入** | 标准 **PS/2 键盘（i8042）**（VMware 默认启用） | 内核内置 100 Hz `ps2::poll()` 兜底 + IRQ1 排空 + 辅口鼠标包过滤，无需 USB 驱动 |
+| **串口（COM1，可选）** | 默认不挂载（验证无串口降级）；需采集日志时添加 **Serial Port (COM1 `0x3F8`)** 输出到文件或命名管道 | 无串口时浮空总线检测零延迟跳过；挂载串口时同步输出完整无 ANSI 文本日志 |
+| **硬盘（ATA PIO，可选）** | 默认无需添加硬盘（自动回退 Limine 模块 RAMDisk）；如需验证物理 ATA PIO 持久化，添加 **IDE 控制器** 虚拟盘（如 `IDE 0:0` 挂载原始 `ext4.img`） | 仅识别标准 IDE/ATA PIO (`0x1F0`/`0x170`)；若挂载含未支持特性的宿主盘，内核自动保护原盘不写入并回退 RAMDisk |
+
+> **提示（VMware UEFI 启动菜单）**：若 VMware UEFI 默认优先从空硬盘或网络 PXE 启动，可在开机画面按 **`Esc`** 或 **`F2`** 进入 VMware Boot Manager 选择 `EFI VMware Virtual SATA CDROM Drive` / `EFI VMware Virtual IDE CDROM Drive`。
+
+---
+
+## 二、VMware 8 项实机逐条验收清单
+
+请按以下顺序在 VMware 实机中逐条核验，每项均给出明确的通过判定标准：
+
+| 序号 | 验收项目 | 实机操作步骤 | 预期现象与通过标准 | 状态 |
+| :---: | :--- | :--- | :--- | :---: |
+| **1** | **双模引导与启动自检** | 分别以 **UEFI（关闭 Secure Boot）** 与 **Legacy BIOS** 挂载 `build/vexel-os.iso` 开机 | 出现 Limine 3 秒引导菜单（回车立即进入）；点亮深石板 GOP 控制台，无花屏无重启；输出横幅 `VexelOS v0.6.0-m4`、`Storage : InitRD=... ext4=RW(...) btrfs=RO(...)` 与 `vexel> ` 提示符 | `[ ]` |
+| **2** | **PS/2 键盘输入与基础 Shell** | 在 `vexel> ` 下依次键入 `help`、`sysinfo`、`buddyinfo`、`slabinfo`、`mount`、`btrfs subvols`、`ext4-journal-demo`，并测试 `↑`/`↓` 历史与 `Backspace` | 键盘即时响应无丢键无连击，鼠标晃动不卡死键盘；`sysinfo` 显示真实 CPU 厂商与 `PS/2_irqs > 0`；`btrfs subvols` 列出 3 项（含 `subvol_rw [rw]` 与 `snap_ro [ro]`）；`ext4-journal-demo` 全绿通过 | `[ ]` |
+| **3** | **4 个 GOP HUD 面板切换与渲染** | 依次按 **`F1`** -> **`F2`**（按 4 次 `[Space]` 轮换 5 个预设 VA） -> **`F3`** -> **`F4`**（按 `[C]` 切换 `LRU`/`Clock`） | 全屏零闪烁切换，右下角显示 `~5Hz \| 2xBUF (IF=1)`；F1 显示 Buddy Order 0..10 与 SLUB 表；F2 显示 3 级 `2M HugeDemo` (`PS=1`) 与 `IST1 Guard (UNMAPPED)`；F4 显示 Page Cache、Btrfs 子卷与审计环 | `[ ]` |
+| **4** | **F3 策略热切换 `[1/2/3]` 与 PIP `[P]`** | 在 `F3:Sched/PIP` 面板依次按 **`1`**（RR）、**`2`**（MLFQ）、**`3`**（EEVDF），再按 **`P`** 触发 Mars Pathfinder PIP 对比 | 顶部 `Active Policy` 实时切换；按 `P` 后右上角卡片显示 `PIP OFF: wait=22 ticks (220ms)` vs `PIP ON: wait=2 ticks (20ms) \| ~11.0x faster`，中部甘特图同步出现琥珀色 `PipInherit` 与绿色 `PipRestore` 竖线 | `[ ]` |
+| **5** | **全栈微基准 `bench-all`** | 按 `Esc` 返回 Shell，输入 `bench-all` 等待 4 个 Suite 执行完毕 | 顺序输出 `[BENCH][MEM]`（4K vs 2M 16 轮指针追逐 + Buddy/SLUB）、`[BENCH][SCHED_POL]`（RR/MLFQ/EEVDF）、`[BENCH][PIP]`、`[BENCH][CACHE]`（LRU `60.0%` vs Clock `45.0%`）、`[BENCH][EXT4]`、`[BENCH][RING3]`，末行必须打印 **`[BENCH][END] status=ok`** 且 **`buddy_leaked=0 slub_leaked=0`** | `[ ]` |
+| **6** | **Ring 3 CoW / Capsicum / 故障隔离** | 在 Shell 依次输入 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault`、`audit`，再按 **`F4`** 查看审计环 | `hello.elf` 返回 `0`；`demo cow` 显示父子值隔离与 `cow_pf=+3`；`demo cap` 验证 `EACCES` 与 `EREVOKED`；`demo fault` 以 `-11 (SIGSEGV)` 终止违规进程且内核保持健康；`audit` 与 F4 同步列出全部审计记录 | `[ ]` |
+| **7** | **无串口 (`COM1` 缺失) 与窄屏降级** | 在虚拟机设置中确认**不添加 Serial Port** 开机启动；可选在启动/显示设置切至 `640×480` 后按 `F1`–`F4` 检查界面 | 无串口时 `sysinfo` / 横幅显示 `COM1: Absent (Safe)`，全程零卡死无延迟；`640×480` 下 4 个 Tab、`[Esc/q] Exit` 与 F3 定宽 72 列任务表（含 `TICKS`/`SWITCHES`）无重叠无溢出 | `[ ]` |
+| **8** | **HUD 退出零泄漏与无键码回流** | 在 `F1`–`F4` 面板或 `F3` 按 `[P]` 试验过程中按 **`Esc`** 或 **`q`** 退出，随即检查 `buddyinfo` 并输入 `sysinfo` | 退出后 `hud_backbuf` 与临时 2 MiB 演示页全部释放回 Buddy；`vexel> ` 提示符完整恢复且**无残留 `'q'` 或历史按键回流**进命令行；`sysinfo` 正常执行 | `[ ]` |
+
+---
+
+## 三、3~5 分钟评审录屏演示动线建议
+
+建议采用 `1280×800`（或宿主机 1080p 录制 VMware 窗口）按以下紧凑节奏录制实机演示视频，充分展现“工业标准内核 + 可视化教学 + 量化实测”三大亮点：
+
+1. **0:00 – 0:35 · 引导与平台能力**：展示 VMware UEFI（无 VirtIO、单 ISO）开机 -> Limine 菜单 -> VexelOS 控制台启动横幅 -> 输入 `sysinfo` 与 `mount`（说明双模混合 ISO、COM1 安全降级、统一 VFS 四大挂载点）。
+2. **0:35 – 1:30 · 内存与多级页表可视化 (`F1` / `F2`)**：按 **`F1`** 讲解 Buddy Order `0..10` 与 SLUB `kmalloc-16..2048`；切 **`F2`** 按 `[Space]` 切换 `Kernel .text` -> `2M HugeDemo`（展示 `PD.PS=1` 3 级直跳与 `PAT/NX` 标志） -> `IST1 Guard`（未映射保护页）。
+3. **1:30 – 2:30 · 调度策略热切换与火星探路者 PIP (`F3`)**：切 **`F3`** 按 `[1]`/`[2]`/`[3]` 演示 RR/MLFQ/EEVDF 热切换，按 **`[P]`** 现场运行有界 20-tick 火星探路者试验，指出 `22t -> 2t (11.0x)` 与统一 TSC 甘特图上的 `PipInherit`/`PipRestore` 竖线。
+4. **2:30 – 3:30 · 标准文件系统与 Ring 3 能力安全 (`F4` + Shell)**：按 `Esc` 返回 Shell，运行 `ext4-journal-demo`、`btrfs inspect /docs/large-extent.txt`、`demo cow`、`demo cap`、`demo fault`；按 **`F4`** 展示 Page Cache `[C]` 切换、Btrfs 真实 RW/RO 子卷与底部 64 条 Capsicum/Fault 安全审计环。
+5. **3:30 – 4:30 · 量化微基准闭环 (`bench-all`)**：返回 Shell 执行 `bench-all`（可适度加速展示），定格 `[BENCH][END] status=ok` 及全栈零泄漏指标，收尾展示 `docs/BENCHMARKS.md` 与 `e2fsck -fn = 0` / `btrfs check --readonly = 0` 验证结果。
+
+---
+
+## 四、希冀 GitLab 正式提交核查清单
+
+在最终封板并将代码推送至赛事指定希冀（CG / GitLab）仓库前，**必须逐项核对**以下全部条目：
+
+### 4.1 仓库元数据规范（Web UI 核查）
+- [ ] 进入希冀 GitLab 仓库 **`Settings -> General -> Naming, visibility`**：
+  - **Project name** 严格设置为：**`内核实现-VexelOS`**；
+  - **Project description** 按赛事要求填写规范格式（包含赛道、队伍 ID `T2026102699913644`、项目简介及主要技术栈）；
+  - **`Advanced -> Change path (URL slug)`**：**严禁修改**系统自动生成的原始 URL slug，以免导致赛事评测平台索引断链。
+- [ ] 默认分支为 `main`，包含完整提交历史（含各里程碑 Commit 与 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三个标准合规 Trailer）。
+
+### 4.2 仓库文件与合规交付核查
+- [ ] 根目录文件完整：`README.md`、`LICENSE`（MIT）、`Makefile`、`Dockerfile`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`.gitmessage`；
+- [ ] `docs/` 核心文档齐全且零断链：
+  - `docs/DESIGN.md` 与排版核验通过的 `docs/VexelOS-系统设计文档.pdf`；
+  - `docs/TEACHING_MANUAL.md`；
+  - `docs/VMWARE_CHECKLIST.md`；
+  - `docs/BENCHMARKS.md`（与最新冻结生产 ISO SHA-256 严格一致）；
+  - `docs/DEVLOG.md`、`docs/AI_USAGE.md`、`docs/THIRD_PARTY.md`、`docs/LICENSE-DOCS.md`；
+  - `docs/assets/m4-hud-{mem,vmm,sched,fs-sec}.png` 全部清晰完整。
+- [ ] 仓库无大体积临时构建残留（`build/`、`target/` 已在 `.gitignore` 中排除，不在版本追踪中）。
+
+### 4.3 推送前安全与洁净自检命令（纯 HTTPS，严禁写入密码或 Token）
+
+在准备推送的本地主仓目录运行以下只读自检命令（切勿在任何命令、脚本或 `.git/config` URL 中硬编码明文密码或私人 Access Token）：
+
+```bash
+# 1. 确认工作区干净且处于 main 分支
+git status
+git branch --show-current
+
+# 2. 确认所有近期提交均携带 3 个标准 AI 合规 Trailer
+git log -n 10 --format="%h %s%n%(trailers:only)"
+
+# 3. 检查工作区与追踪文件不含敏感凭据字样或大体积构建产物
+git ls-files | grep -E '^(build|target)/' && echo "FAIL: build artifacts tracked!" || echo "OK: clean tree"
+git grep -nEi '(password\s*[:=]|private_token|glpat-|ghp_|BEGIN (RSA|OPENSSH) PRIVATE KEY)' -- ':!docs/VMWARE_CHECKLIST.md' || echo "OK: no secrets found"
+
+# 4. 确认远程地址为纯 HTTPS 且不包含内嵌凭据（推送时由交互提示或本地 credential helper 提供认证）
+git remote -v
+
+# 5. 最终构建与验证（确认冻结内核零警告且全检通过）
+make verify-iso
+make test-smoke
+```
+
+确认全部通过后，使用交互式 HTTPS 凭据管理执行 `git push origin main` 完成正式提交，并在希冀 GitLab 网页端抽检 `README.md`、`docs/DESIGN.md`、`docs/VexelOS-系统设计文档.pdf` 与 4 张 HUD 截图在线渲染正常。
+
+---
+
+*本手册依据 [CC BY-SA 4.0](./LICENSE-DOCS.md) 协议发布 · Copyright © 2026 VexelOS Team (`T2026102699913644`).*

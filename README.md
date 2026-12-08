@@ -1,106 +1,115 @@
 # VexelOS
 
-**VexelOS** 是面向 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK`）** 的 `x86_64` 教学与原型操作系统内核实现。
+> **工业标准 `x86_64` Rust (`no_std + alloc`) 教学与原型操作系统内核**  
+> **An Industry-Standard `x86_64` Rust (`no_std + alloc`) OS Kernel & Teaching Telemetry Platform**
 
-- **参赛队伍 ID**：`T2026102699913644`
-- **目标架构**：`x86_64`（Higher-Half 内核，`0xffffffff80000000`）
-- **开发语言**：Rust (`no_std`, Edition 2024, 固定 Nightly 工具链)
-- **引导方式**：[Limine v9.x](https://limine-bootloader.org/) 混合 ISO（同时支持 **UEFI** 与 **Legacy BIOS**）
-- **硬件兼容原则**：不依赖 QEMU 专属 VirtIO 设备；图形输出走标准 Limine GOP Framebuffer（严格校验边界/对齐与 RGB 掩码位宽），串口日志走标准 16550 COM1 (`0x3F8`，带浮空总线/Scratch/Loopback 探测与超时安全丢弃），默认 ISO 面向 **VMware Workstation / ESXi / Player** 与 **QEMU** 开箱即用。
+**VexelOS**（冻结基线 `v0.6.0-m4`）面向 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK` · 方向 1：操作系统内核实现）** 自主设计与实现：
 
----
-
-## 目录结构
-
-```text
-vexel-os/
-├── boot/
-│   ├── limine.conf            # 默认 Limine 引导配置（带 3 秒菜单）
-│   └── limine-smoke.conf      # 冒烟测试专用配置（0 秒直启）
-├── docs/
-│   ├── AI_USAGE.md            # AI 辅助开发结构化披露台账
-│   ├── DEVLOG.md              # 分阶段里程碑开发日志
-│   ├── LICENSE-DOCS.md        # 文档 CC-BY-SA 4.0 许可声明
-│   ├── THIRD_PARTY.md         # 第三方组件与借鉴来源台账
-│   └── assets/                # 运行截图与架构图示
-├── kernel/
-│   ├── Cargo.toml             # 内核 crate 配置（vexel-kernel）
-│   ├── linker.ld              # x86_64 Higher-Half 链接脚本
-│   └── src/
-│       ├── main.rs            # 内核入口 _start、看板绘制与冒烟自检
-│       ├── boot.rs            # Limine 协议请求定义与启动信息解析
-│       ├── serial.rs          # 标准 COM1 (0x3F8) 串口驱动
-│       ├── font.rs            # 内置 Spleen 8x16 ASCII 点阵字库
-│       └── fb.rs              # GOP Framebuffer 像素格式自适应绘屏驱动
-├── scripts/
-│   ├── build-iso.sh           # 容器内内核编译与混合 ISO 打包脚本
-│   └── smoke-test.sh          # BIOS / UEFI 双模式无头串口冒烟测试脚本
-├── .cargo/config.toml         # x86_64-unknown-none 目标与链接参数
-├── Dockerfile                 # 可复现构建与 QEMU/OVMF 测试镜像
-├── Makefile                   # 一键构建、运行与测试入口
-├── rust-toolchain.toml        # 固定 Rust Nightly 版本与组件
-└── LICENSE                    # MIT License
-```
+- **参赛队伍 ID / Team ID**：`T2026102699913644`
+- **架构与语言 / Arch & Lang**：`x86_64` Higher-Half 内核（`0xffffffff80000000`） · Rust `no_std + alloc`（Edition 2024，`nightly-2026-12-08`，共 59 个源码文件 / 34,702 行代码）
+- **极简依赖 / Minimal Deps**：强制 `cargo build --locked`，全仓仅 1 个直接外部 Crate（`limine 0.5.0`），零第三方堆/FS/ELF 库；内核与全部 5 个用户态 ELF 经自动化扫描与 `CR0.TS/EM` 验证**零 XMM/AVX、零 x87、零硬件 `crc32`**
+- **双模混合引导与 VMware 开箱即用**：Limine `v9.6.7-binary` UEFI + Legacy BIOS 混合 ISO（`build/vexel-os.iso`），**零 VirtIO 依赖**，GOP 帧缓冲 + COM1 浮空总线安全降级 + 加固 `i8042` PS/2 + ATA PIO / Limine RAMDisk 自动回退
 
 ---
 
-## 快速开始（Docker 可复现构建）
+## 核心架构特性矩阵 / Core Architecture Matrix
 
-宿主机仅需安装 `docker` 与 `make`，无需在宿主机安装 Rust 工具链、`xorriso` 或 QEMU：
+| 子系统 Subsystem | 工业标准实现与核心特性 Key Capabilities | 核心模块 Key Modules |
+| :--- | :--- | :--- |
+| **引导与 HAL** | Limine v9.6.7 UEFI+BIOS 混合 ISO、HHDM、CPUID/NXE/WP/PGE/SMEP/PCIDE、7 槽位 `SYSRET` 序 GDT + `IST1` Guard Page、256 项 `naked_asm` IDT、100 Hz PIT + 双 PIC、COM1 降级、VMware `i8042` PS/2 | `boot.rs`, `arch/*`, `serial.rs`, `fb.rs`, `drivers/ps2.rs` |
+| **内存管理 (MM)** | Linux Buddy (Order `0..=10`, 20B `PageMeta`)、Linux SLUB `#[global_allocator]` (`kmalloc-16..2048`)、4K/2M 混合四级分页 + 在线 `split_2m_page`、12-bit PCID 自适应回落、VMA `BTreeMap` 与按需调页 `#PF` | `mm/{buddy,slub,vmm,vma,address_space}.rs` |
+| **调度与同步** | 20 KiB `GuardedStack` + `switch_context`、**Linux 6.6+ EEVDF**（全整数定点 + `vlag` + 余数无漂移）/ **MLFQ** / **RR** 运行时无损热切换、1024 条 `RDTSC` 轨迹环、`Semaphore`、传递性 `RtMutex` **PIP**（死锁检测）与有界 20-tick 火星探路者试验 | `sched/*`, `sync/{spinlock,semaphore,rt_mutex}.rs` |
+| **存储与文件系统** | ATA PIO LBA28/48 + 页叠加 RAMDisk 回退、统一 VFS + 动态 `/proc` + USTAR InitRD、4 KiB 页缓存（`LRU`/`Clock` 热切 + WAL 钉扎）、标准 **`ext4`** RW（Extent Tree 0..2、JBD2 WAL、锁内原子 `unlink_bound`，`e2fsck -fn = 0`）、原生 **`Btrfs`** RO 检查器（标量 CRC32C、多级 B-Tree、真实 `ROOT_REF` RW/RO 子卷，`btrfs check --readonly = 0`） | `drivers/{ata,block}.rs`, `fs/{vfs,page_cache,ext4,btrfs,procfs,initrd,crc32c}.rs` |
+| **Ring 3 & Capsicum** | 每进程独立 PML4/PCID/配额（64 VMA / 8 MiB）、`SYSCALL`/`SYSRET` + 对称 `swapgs` + 统一 `sanitize_user_frame`、15 系统调用、静态 `W^X` ELF64 加载器、零快照 CoW `fork()`、FreeBSD **Capsicum** 有界能力派生/级联吊销（512 节点 / 16 深度）+ 64 条静态审计环、5 个真实 `no_std` 用户 ELF | `arch/syscall.rs`, `user/*`, `user/src/bin/*.rs` |
+| **可视化与评测** | 开中断 (`IF=1`) 独立双缓冲 **4 面板 GOP HUD (`F1–F4`)**、统一单调 TSC 甘特图、`640×480` 窄屏 72 列封顶、退出 PS/2 清队防回流、4 大套件全序列化 `RDTSC` 微基准 (`bench-all`) 与 5 模式全栈自动化冒烟 | `console.rs`, `hud.rs`, `shell.rs`, `bench.rs`, `scripts/*` |
+
+---
+
+## 4 面板 GOP 实时遥测 HUD 实机预览 / Real-Machine HUD Captures
+
+以下 4 张截图均为生产镜像 `build/vexel-os.iso` 在 UEFI/OVMF (`1280×800 @ 32bpp`) 下通过 `make screenshot` 实机自动抓取：
+
+| `F1:Memory` — Buddy Order `0..10` & SLUB `kmalloc-16..2048` | `F2:VMM/PT` — 4/3 级 `walk_va` 页表流水图 & VMA 表 |
+| :---: | :---: |
+| ![F1 Memory HUD](./docs/assets/m4-hud-mem.png) | ![F2 VMM/PT HUD](./docs/assets/m4-hud-vmm.png) |
+| **`F3:Sched/PIP` — 统一 TSC 甘特图 & 火星探路者 PIP (`11.0x`)** | **`F4:FS/Audit` — Page Cache、Btrfs 子卷 & Capsicum 审计环** |
+| ![F3 Sched/PIP HUD](./docs/assets/m4-hud-sched.png) | ![F4 FS/Audit HUD](./docs/assets/m4-hud-fs-sec.png) |
+
+---
+
+## 定量微基准总览 / Quantitative Benchmark Summary
+
+数据严格对齐最新 [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md)（由 `make bench` 驱动冻结生产 ISO `sha256=1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4` 于 UEFI/OVMF + KVM `-cpu host` `AuthenticAMD 2495 MHz` 实测，全程 `lfence; rdtsc; lfence` 硬件序列化）：
+
+| 评测套件 Suite | 关键指标 Metric | 实测结果 Measured Result | 核验状态 Verification |
+| :--- | :--- | :--- | :--- |
+| **Suite 1 · 内存** | 4 KiB vs 2 MiB 16 轮指针追逐（512 页冷 TLB） | 中位数 `20,362` (`39 cyc/op`, IQR `25`) vs `17,850` (`34 cyc/op`, IQR `0`) → **1.14×** | `buddy_leaked = 0`（最长单轮追逐 `~17.3 us`） |
+| **Suite 1 · 分配器** | Buddy `O0`/`O9` & SLUB `64B`/`512B` | Buddy `59` / `61 cyc/op`；SLUB `123` / `122 cyc/op` | 精确合并无泄漏 |
+| **Suite 2 · 调度** | `RR` / `MLFQ` / `EEVDF` 切换 & `Wake2Dispatch` | 切换 `353` / `269` / `302 cyc/sw`；唤醒 **`18t (149.7M)`** vs **`0t (600 cyc)`** vs **`0t (1,241 cyc)`** | 3 策略均 `200 sw` / `3 wake` |
+| **Suite 2 · PIP** | 有界 20-Tick 火星探路者 `PIP OFF` vs `PIP ON` | `22 ticks (220 ms)` → `2 ticks (20 ms)`（`548.9M` → `49.9M cyc`）→ **11.0×** | `PipInherit=1 / PipRestore=1` |
+| **Suite 3 · 存储** | 隔离 Page Cache (`cap=16, 160 ops`) & `ext4` 128 KiB | **LRU `60.0%`** (`96/64`) vs **Clock `45.0%`** (`72/88`)；`ext4` 写 `26 KiB/s` / 缓存读 **`1,142,534 KiB/s`** | `verified=true`, `e2fsck -fn = 0`, `btrfs check = 0` |
+| **Suite 4 · Ring 3** | `/bin/bench_syscall.elf`（`SYS_GETPID` + CoW `fork`） | `SYS_GETPID` **`106 cyc/call`**（1000 次）；`fork()` `16,575 cyc`；4 页 CoW `#PF` **`1,693 cyc/page`** | `buddy_leaked=0`, `pc_delta=0`, `slub_leaked=0` |
+
+---
+
+## 快速开始 / Quick Start
+
+### 1. Docker 一键可复现构建与验证（宿主机仅需 `docker` 与 `make`）
 
 ```bash
-# 1. 构建可复现构建与测试镜像（首次需拉取依赖，约 2-5 分钟）
+# 构建固定 Rust Nightly + Limine v9.6.7 + QEMU/OVMF + e2fsprogs/btrfs-progs 镜像
 make docker-image
 
-# 2. 编译 x86_64 内核并生成 UEFI + BIOS 混合可引导 ISO（产出 build/vexel-os.iso，内置 /notices/ 合规声明）
-make build   # 等价于 make iso
+# 编译 Ring 3 用户程序与生产内核，打包混合 ISO -> build/vexel-os.iso
+make build
 
-# 3. 校验 ISO 混合引导表（若尚未构建 ISO 将自动触发构建，确认同时包含 BIOS 与 EFI 引导项）
+# 校验 El Torito BIOS+UEFI、/notices/ 与全 ELF 零 XMM/x87/crc32/0xf4 门禁
 make verify-iso
 
-# 4. 运行 BIOS + UEFI (OVMF) 双模式自动化无头串口冒烟测试（使用独立 target/smoke，不覆盖生产 ISO）
+# 运行 5 模式全栈自动化冒烟（BIOS+ATA / UEFI+ATA / UEFI ISO-Only / 双 -serial none + e2fsck/btrfs）
 make test-smoke
+
+# 运行生产 ISO 定量微基准（UEFI/OVMF + KVM）并刷新 docs/BENCHMARKS.md
+make bench
+
+# 重新导出离线排版设计文档 PDF -> docs/VexelOS-系统设计文档.pdf（需宿主机 pandoc + chromium）
+bash scripts/build-docs-pdf.sh
 ```
 
-### 在 QEMU 中交互运行
-
-`Makefile` 会优先调用宿主机已安装的 `qemu-system-x86_64`（若 `/dev/kvm` 可用将自动启用 KVM），未安装时自动回退到 Docker 镜像内的 QEMU；若在全新检出目录直接执行下列命令，将自动构建 `build/vexel-os.iso`：
+### 2. 在 QEMU 中交互运行
 
 ```bash
-# 默认以 UEFI (OVMF) 模式启动
-make run      # 等价于 make run-uefi
-
-# Legacy BIOS 模式启动
-make run-bios
-
-# UEFI (OVMF) 模式启动
-make run-uefi
+make run        # 默认 UEFI (OVMF) 模式启动（自动检测宿主机 KVM 与 OVMF）
+make run-bios   # Legacy BIOS 模式启动
 ```
 
----
+### 3. 在 VMware Workstation / Fusion 中实机启动
 
-## 在 VMware 中实机启动指引
-
-默认构建产物 `build/vexel-os.iso` **不会**写入 QEMU 专属调试端口（仅在 `qemu-test` Cargo feature 下启用 `0xf4` 退出），启动完成后将在 GOP 帧缓冲上保持 VexelOS M0 系统信息看板并进入低功耗 `hlt` 循环：
-
-1. 在 VMware Workstation / Fusion 中新建虚拟机 -> **稍后安装操作系统** -> 客户机操作系统选择 **Other / Other 64-bit**（或 Linux 64-bit）。
-2. 内存建议分配 **256 MB ~ 1024 MB**，固件类型选择 **UEFI**（推荐，亦兼容 **BIOS**）。
-3. 在虚拟机 CD/DVD 设置中选择使用 ISO 映像文件，指向 `build/vexel-os.iso` 并勾选“启动时连接”。
-4. （可选）如需查看 COM1 串口启动日志，可添加一个 **Serial Port**（默认 COM1 `0x3F8`），输出到文件或命名管道。
-5. 开机后 Limine 菜单等待 3 秒（或按回车立即进入），随后屏幕将呈现 VexelOS M0 信息看板。
-
-### M0 启动画面实测预览（UEFI GOP `1280x800 @ 32bpp`）
-
-![VexelOS M0 GOP Boot Preview](./docs/assets/m0-boot-preview.png)
+1. 新建虚拟机 -> **稍后安装操作系统** -> **Other / Other 64-bit**，内存 **512 MB**（256~1024 MB 均可），固件选择 **UEFI（请关闭 Secure Boot）** 或 **Legacy BIOS**。
+2. CD/DVD 挂载 `build/vexel-os.iso` 并勾选「启动时连接」，无需添加 VirtIO 网卡/硬盘或串口。
+3. 开机后 Limine 菜单回车进入 `vexel>` 控制台：输入 `help` 查看全部 25+ 内核命令，或直接按 **`F1`–`F4`** 打开 4 面板实时遥测 HUD（**`Esc`/`F5`/`q`** 返回）。完整 8 项实机验收步骤见 [docs/VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md)。
 
 ---
 
-## 开源协议与合规披露
+## 文档导航 / Documentation Index
 
-本仓库采用**源代码与文档分协议许可**，同时在生产 ISO 镜像的 `/notices/` 目录随镜像打包完整许可与第三方声明文件：
+| 文档 Document | 说明 Description |
+| :--- | :--- |
+| [docs/DESIGN.md](./docs/DESIGN.md) | **《VexelOS 系统设计文档》**（完整 10 章参赛设计文档，含离线矢量架构图、4 张 HUD 实机截图与基准深度剖析） |
+| [docs/VexelOS-系统设计文档.pdf](./docs/VexelOS-系统设计文档.pdf) | **《VexelOS 系统设计文档》正式排版 PDF 版**（由 `scripts/build-docs-pdf.sh` 离线生成并经逐页视觉核验） |
+| [docs/TEACHING_MANUAL.md](./docs/TEACHING_MANUAL.md) | **《VexelOS 操作系统原理教学实验指导书》**（6 个可直接用于本科 OS 课程的实验单元、命令与思考题） |
+| [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) | **M4 全栈定量微基准自动评测报告**（生产 ISO 实测数据与原始机器可读串口日志） |
+| [docs/VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md) | **VMware 实机验收与希冀 GitLab 交付手册**（标准虚拟机配置、8 项验收清单、录屏动线与提交自检） |
+| [docs/DEVLOG.md](./docs/DEVLOG.md) | **分阶段里程碑开发日志（M0–M5）**（架构决策、排障实录与多轮 Astra 交叉审查收口记录） |
+| [docs/AI_USAGE.md](./docs/AI_USAGE.md) | **AI 辅助开发披露台账**（严格依据赛事章程第八条逐阶段如实披露工具、审查与验证记录） |
+| [docs/THIRD_PARTY.md](./docs/THIRD_PARTY.md) | **第三方组件台账与完整 BSD-2-Clause / MIT 条款**（Limine v9.6.7、Spleen 8×16、`Cargo.lock` 校验和） |
 
-- **源代码与构建工程协议**：[MIT License](./LICENSE)（适用于 `kernel/`、`boot/`、`scripts/`、`Makefile`、`Dockerfile`、`Cargo.toml` 等全部源码与构建脚本）
-- **文档与图示协议**：[CC-BY-SA 4.0](./docs/LICENSE-DOCS.md)（适用于 `docs/` 全部设计/日志/合规文档、配图及 `README.md` 说明正文）
-- **第三方组件台账与完整 BSD-2-Clause 条款**：[docs/THIRD_PARTY.md](./docs/THIRD_PARTY.md)（含 Limine `v9.6.7-binary`、Spleen 8x16 `v2.3.0` 与 `Cargo.lock` Crate 汇总）
-- **AI 辅助开发披露台账**：[docs/AI_USAGE.md](./docs/AI_USAGE.md)（严格遵循赛事章程第八条）
-- **开发日志**：[docs/DEVLOG.md](./docs/DEVLOG.md)
+---
+
+## 开源协议与合规声明 / License & Compliance
+
+本仓库实行**源代码与文档分协议许可**，同时在生产 ISO `/notices/` 目录随镜像打包完整许可与第三方声明：
+
+- **源代码与构建工程**：[MIT License](./LICENSE)（覆盖 `kernel/`、`user/`、`boot/`、`scripts/`、`Makefile`、`Dockerfile`、`Cargo.toml` 等）
+- **文档与配图**：[CC BY-SA 4.0](./docs/LICENSE-DOCS.md)（覆盖 `docs/` 全部文档、PDF、配图及 `README.md` 正文）
+- **AI 辅助开发合规披露**：依据赛事章程第八条全过程记录于 [docs/AI_USAGE.md](./docs/AI_USAGE.md)，所有提交强制携带 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三个标准合规 Trailer。

@@ -328,4 +328,22 @@
 - **人工审查与实测验证**：
   - `vexel-user`、`vexel-kernel` prod/smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 全通（自检 `clean[incl. fs nop/gs mov]=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3`，prod ISO SHA-256 `1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4`，smoke ISO SHA-256 `0aa44a7273cdd3f3fbf3d0878e3c2c8dbb608e62f2951d194b9f4c8d42825668`）。
   - `make test-smoke` 5 模式全通（`e2fsck -fn=0`、`btrfs check --readonly=0`、prod ISO SHA-256 前后一致）；`make bench` 重新生成并匹配最新 prod ISO SHA-256 的 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)；`make screenshot` 重抓并目检 4 张 `1280×800` PNG，额外实测 `640×480` F3 行宽与 PIP 中途注入 `a/b/q/x` 退出零回流。
-- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 终版微调收口提交记录。
+- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 终版微调收口提交记录（`eda2213`）。
+
+---
+
+### [M5-01] 系统设计文档（Markdown + 离线 PDF）、教学实验指导书、VMware 验收清单与全仓合规整理
+
+- **阶段 / 里程碑**：`M5`（阶段一：正式参赛设计文档、教学指导书、VMware/希冀交付手册与主页焕新，内核代码完全冻结）
+- **日期**：`2026-12-09`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **事实核验先行**：逐一读取冻结基线 `eda2213` 的核心源码（`shell.rs`、`hud.rs`、`main.rs`、`mm/*`、`sched/*`、`sync/*`、`fs/*`、`user/*`、`arch/*`、`scripts/*`）、`docs/BENCHMARKS.md`、`docs/DEVLOG.md`、`docs/THIRD_PARTY.md`、`docs/LICENSE-DOCS.md` 及 4 张 M4 HUD 实机截图，确保全部符号、命令、快捷键、配额常量与基准数值 100% 源自实机与源码。
+  2. **文档与离线 PDF 流水线编写**：撰写 10 章参赛设计文档 `docs/DESIGN.md`（含 4 张离线内联矢量 SVG 与 4 张 M4 HUD 截图）、6 单元本科教学实验指导书 `docs/TEACHING_MANUAL.md`、VMware 实机验收与希冀 GitLab 提交核查手册 `docs/VMWARE_CHECKLIST.md`，升级根目录 `README.md`，并编写离线确定性 PDF 构建脚本 `scripts/build-docs-pdf.sh` 生成 `docs/VexelOS-系统设计文档.pdf`。
+  3. **多轮 PDF 视觉检视与版式精修**：经 `pdftoppm -png` 逐页渲染目检，发现并修复 CommonMark HTML 块内空行导致 SVG 截断、Pandoc 重复标题、窄列数字折行、深色表头内联代码底色、暗色代码块命令低对比度及两处 SVG 边框贴边问题，最终确认 16 页 PDF 中文/代码/矢量图/表格/截图全部渲染精准。
+- **第三方来源与依赖核验**：
+  - 零代码与零 Cargo 依赖变更（`kernel/`、`user/`、`Cargo.*`、`Dockerfile`、`Makefile` 及原有脚本严格零改动）；新增 PDF 生成脚本仅调用宿主机本地 `pandoc` 与 `chromium` 及本地中文字体（思源黑体 + JetBrainsMono），零外网请求。
+- **人工审查与实测验证**：
+  - 全仓自动化校验 `README.md` 与 `docs/*.md` 全部相对 Markdown 链接与图片路径 100% 有效、无未闭合链接、无硬编码密码/Token；
+  - 逐页目检 `docs/VexelOS-系统设计文档.pdf`（16 页，`2,756,946` 字节）封面/目录、4 张矢量架构图、4 张 HUD 截图、全部基准表与第 10 章 AI 合规声明，并验证 `git diff --name-only main` 严格限定于 `README.md`、`docs/*` 与 `scripts/build-docs-pdf.sh`。
+- **对应 Commit**：见 `ycyc/m5-docs-release` 分支 M5 阶段一文档交付提交记录。

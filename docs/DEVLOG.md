@@ -478,3 +478,27 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 - **`make test-smoke`**：5 模式全通过（3 组全串口 65/65 标记 + 2 组 `-serial none` 退出码 `33`，含 `verify_narrow_task_row_bounds` 极值校验与前置哨兵 `nlink`/`fs_type` 全字段校验，`e2fsck -fn=0`，base-fixture RO `btrfs check --readonly=0`，`test-smoke` 前后 prod ISO SHA-256 严格不变）。
 - **`make bench` -> [`docs/BENCHMARKS.md`](./BENCHMARKS.md)**：自动匹配最新 prod ISO SHA-256 `1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4`，15/15 结构化标记与 fail-closed 门控全通（`2495 MHz`；4K vs 2M `20,362` vs `17,850` **1.14x**；Buddy O0/O9 `59/61`、SLUB 64B/512B `123/122`；RR/MLFQ/EEVDF `353/269/302 cyc/sw`，PIP `22t -> 2t` **11.0x**；隔离 Page Cache LRU `60.0%` vs Clock `45.0%`；ext4 Write `26 KiB/s`、Cached Read `1,142,534 KiB/s`、Unlink `261,574 us`、`e2fsck -fn=0`；Ring 3 `SYS_GETPID` `106 cyc/call`、4-page CoW `#PF` `1,693 cyc/page`、`buddy_leaked=0, pc_delta=0, slub_leaked=0`）。
 - **`make screenshot` & `640×480`/PIP 退出实测**：重新生成并目检 4 张 `1280×800` PNG；额外抓取 `640×480` F3 实机截图确认定宽 72 列任务表与最右侧 `SWITCHES` 无截断，并实测 PIP 试验中途先后注入 `a`/`b`/`q`/`x` 触发退出后无任何历史键或残留键回流至 Shell（紧接 `sysinfo` 正常执行）。
+
+---
+
+## M5 阶段一：系统设计文档（Markdown + PDF）、教学实验指导书、VMware 验收清单与全仓合规整理
+
+- **日期**：`2026-12-09`
+- **分支**：`ycyc/m5-docs-release`（基于冻结内核基线 `main` `eda2213`）
+- **核心纪律**：内核与用户态源码（`kernel/`、`user/`）、工程清单（`Cargo.*`、`Dockerfile`、`Makefile`）及全部原有构建/冒烟/跑分脚本保持**零修改完全冻结**；本阶段仅交付文档、`README.md` 与离线 PDF 编译脚本 `scripts/build-docs-pdf.sh`。
+
+### 关键交付物
+
+1. **《VexelOS 系统设计文档》（[`docs/DESIGN.md`](./DESIGN.md) 与 [`docs/VexelOS-系统设计文档.pdf`](./VexelOS-系统设计文档.pdf)）**：
+   - 严格基于 `eda2213` 实际源码（59 个 Rust 源文件、34,702 行）与 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) 撰写完整 10 章参赛设计文档（CC-BY-SA 4.0）：涵盖四层总体架构、Boot & HAL、Buddy/SLUB/VMM/VMA、EEVDF/MLFQ/RR 与传递性 PIP、ATA/VFS/PageCache/`ext4`(JBD2)/`Btrfs`、Ring 3 `SYSCALL`/CoW `fork()`/Capsicum、4 面板 GOP HUD、全栈验证与三轮 Astra 审计工程收敛边界、Docker/VMware 复现教学应用，以及赛事章程第八条 AI 合规与开源协议专章。
+   - 全部架构图采用离线内联矢量 SVG 与等宽 ASCII 图（零外网/JS 依赖 Mermaid），完整嵌入 4 张最新 `1280×800` M4 HUD 实机截图。
+2. **离线确定性 PDF 构建脚本与逐页视觉核验（`scripts/build-docs-pdf.sh`）**：
+   - 使用 `pandoc --from=gfm+raw_html` + 内嵌打印 CSS（思源黑体 + JetBrainsMono + A4 页眉页脚页码 + `break-inside: avoid` 防断表断图）+ headless `chromium --print-to-pdf` 离线生成 16 页排版文档 `docs/VexelOS-系统设计文档.pdf`（`2,756,946` 字节）。
+   - 使用 `pdftoppm -png` 渲染全部关键页面逐页人工/视觉核验，在复检中定位并彻底修复了 4 处版式细节（消除 Pandoc 重复标题、去除 HTML 块内空行保证 4 张 SVG 100% 矢量渲染完整、优化深色表头与代码块高亮对比度及数字列防折行、微调第 5/8 页 SVG 文本边距），最终全 16 页中文清晰、图例完整、表格不溢出版心。
+3. **《VexelOS 操作系统原理教学实验指导书》（[`docs/TEACHING_MANUAL.md`](./TEACHING_MANUAL.md)）**：
+   - 编写 6 个可直接用于本科 OS 课程的独立实验单元（Buddy/SLUB 与大页拆分、TLB 与 `RDTSC` 微基准、EEVDF/MLFQ/RR 与火星探路者 PIP、Page Cache `LRU` vs `Clock`、`ext4` JBD2 与 `Btrfs` 宿主机互操作、Ring 3 `SYSCALL`/CoW `fork()`/Capsicum），全部命令与快捷键经 `shell.rs` / `hud.rs` 逐一核实。
+4. **《VMware 实机验收与希冀 GitLab 交付手册》（[`docs/VMWARE_CHECKLIST.md`](./VMWARE_CHECKLIST.md)）**：
+   - 整理 VMware Workstation/Fusion 标准配置参数、8 项实机逐条验收表、3~5 分钟演示录屏动线，以及希冀 GitLab 正式提交核查清单（仓库名 `内核实现-VexelOS`、保留原始 URL slug、纯 HTTPS 推送前零凭据自检命令）。
+5. **根目录主页焕新（[`README.md`](../README.md)）与全仓合规核验**：
+   - 将原 M0 `README.md` 全面升级为正式参赛展示主页（架构特性矩阵、4 张 M4 HUD 实机截图、最新基准摘要、一键 Docker/QEMU/VMware 指令与完整文档导航）。
+   - 全仓校验全部 Markdown 相对链接与图片路径 100% 存在、零未闭合链接、零敏感凭据，且 `git diff --name-only main` 确认冻结内核与原有构建测试脚本零改动。

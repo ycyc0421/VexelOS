@@ -1,0 +1,342 @@
+# VexelOS 操作系统原理教学实验指导书
+
+> **适用对象**：本科《操作系统原理》《系统级编程》《计算机系统能力综合实验》课程实验与课堂现场演示  
+> **配套系统版本**：VexelOS `v0.6.0-m4`（`build/vexel-os.iso`，UEFI + Legacy BIOS 双模，VMware / QEMU 开箱即用）  
+> **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)  
+> **前置参考文档**：[VexelOS 系统设计文档](./DESIGN.md) · [VMware 实机验收手册](./VMWARE_CHECKLIST.md) · [量化微基准报告](./BENCHMARKS.md)
+
+---
+
+## 实验环境快速准备
+
+本指导书全部 6 个实验均基于统一的 **VexelOS 生产镜像 `build/vexel-os.iso`** 完成，无需修改内核源码或安装特殊宿主机驱动：
+
+1. **QEMU 一键启动（Linux / macOS / WSL2）**：
+   ```bash
+   make build     # 首次构建 build/vexel-os.iso（需 Docker 与 Make）
+   make run       # UEFI/OVMF 模式启动（推荐）；或 make run-bios 使用 Legacy BIOS
+   ```
+2. **VMware Workstation / Fusion 实机启动**：直接新建 64 位虚拟机挂载 `build/vexel-os.iso`（详细配置见 [VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)）。
+3. **全局交互快捷键速查**：
+   - 在 `vexel>` Shell 中随时按 **`F1` / `F2` / `F3` / `F4`**（或输入 `hud 1` ~ `hud 4`）进入 4 面板实时遥测 HUD；
+   - 按 **`Esc` / `F5` / `q`** 瞬时退出 HUD 返回 `vexel>` 提示符；
+   - 控制台支持 **`↑`/`↓`** 历史命令、**`Ctrl+L`** 清屏、**`Ctrl+C`** 中断当前输入行。
+
+---
+
+## 实验一：Linux Buddy 与 SLUB 分配器及 4K/2M 页表在线拆分观测
+
+### 1.1 实验目的
+1. 理解 Linux 物理页帧伙伴系统（Buddy Allocator, Order `0..=10`）的二进制伙伴分裂与合并机制。
+2. 理解 Linux SLUB 内核堆（`kmalloc-16..2048`）如何叠加于 Buddy `PageMeta` 实现零头部开销的小对象分配与空页回收。
+3. 掌握 x86_64 四级页表（4 KiB）与三级大页（2 MiB, `PD.PS=1`）地址翻译差异，实机观测在线大页分裂（`split_2m_page`）与按需调页（Demand Paging `#PF`）。
+
+### 1.2 前置原理
+- **Buddy 系统**：将连续物理页帧按 $2^k \times 4\text{ KiB}$（$k \in [0, 10]$，覆盖 `4 KiB ~ 4 MiB`）分阶管理；释放块 `pfn` 时检查伙伴 `pfn ^ (1 << order)` 是否同阶空闲，若空闲则向上递归合并。
+- **SLUB 分配器**：面向 `16B ~ 2048B` 小对象，每 Slab 占用 1 帧 4 KiB 页并在页内空闲对象首部嵌入 `u16` 偏移构成空闲链；对象全部释放归零时立即归还 Buddy。
+- **2 MiB 大页与在线拆分**：x86_64 页目录项 `PD[idx]` 置位 `PS (bit 7) = 1` 时跳过 `PT` 直接映射连续 2 MiB 物理帧（3 级翻译）；当需单独修改其中某一 4 KiB 页权限时，内核必须分配新 4 KiB `PT`，填满 512 个 4 KiB 项并转换 `PAT` 位后替换 `PD` 项并刷新 TLB。
+
+### 1.3 操作步骤与精确指令
+
+1. **查看物理页与堆快照**：在 `vexel>` 提示符下依次执行：
+   ```text
+   sysinfo
+   buddyinfo
+   slabinfo
+   cat /proc/meminfo
+   ```
+2. **使用 F1 HUD 图形化观察 Buddy 与 SLUB**：
+   - 按 **`F1`**（或输入 `hud 1`）打开 `F1:Memory` 面板；
+   - 观察上方 4 张 KPI 卡中的 `splits / coalesces`、中部 `Ord 0..10` 水平柱状图以及底部 `kmalloc-16..2048` 利用率表；
+   - 按 **`Esc`** 返回 Shell。
+3. **手工遍历四级页表与内核 VMA**：
+   ```text
+   vma
+   walk 0xffffffff80000000
+   walk 0xfffff00000000000
+   ```
+4. **实测 2 MiB 大页在线分裂与按需调页 `#PF`**：
+   ```text
+   test-hugepage
+   test-demand
+   ```
+5. **使用 F2 HUD 交互观测 4 级 / 3 级页表流水图**：
+   - 按 **`F2`**（或输入 `hud 2`）打开 `F2:VMM/PT` 面板；
+   - 连续按 **`[Space]`**（或 **`[Tab]`**）在 5 个预设虚拟地址间轮换：`Kernel .text` -> `2M HugeDemo` -> `HHDM Direct` -> `IST1 Stack` -> `IST1 Guard`；
+   - 重点对比 `2M HugeDemo`（`PD` 显示 `PS=1 (2 MiB LEAF)`、`PT` 显示 `BYPASSED (HUGE)`）与 `IST1 Guard`（显示 `UNMAPPED` 保护页），并核对上方 `Demand #PF` 与 `2M->4K Splits` 计数器增量；
+   - 按 **`Esc`** 返回 Shell。
+
+### 1.4 预期观察现象
+- `buddyinfo` 与 `F1` 面板显示 256 MiB 虚拟机下约 `174 ~ 184 MiB` 可用物理内存，高阶 `Ord 10 (4 MiB)` 保留大量连续大块；
+- `walk 0xffffffff80000000` 显示 `MAPPED` 且具备内核代码段标志（无 `W`、`NX=0`），`walk 0xfffff00000000000` 显示 `UNMAPPED`（`ist1.guard` 栈溢出保护页）；
+- `test-hugepage` 报告 2 MiB 大页映射 -> `split_2m_page` -> 局部 `protect_4k` -> 数据校验无损 -> 全部帧回收；执行后 F2 顶栏 `2M->4K Splits` 计数递增 `+1`；
+- `test-demand` 触发真实 `#PF` 补页并使 `Demand #PF` 计数递增。
+
+### 1.5 思考题
+1. 在 `F2:VMM/PT` 面板中，为什么 `ist1.guard` 与 `task.guard` 的 VMA 标志为 `---k---` 且页表显示 `UNMAPPED`？当内核递归过深触碰该页时会触发什么异常，为何不会引发三重故障（Triple Fault）？
+2. 执行 `split_2m_page` 将 2 MiB 大页拆分为 512 个 4 KiB 页时，为什么必须额外把 `PD` 中的 `PAT (bit 12)` 转换映射到 `PT` 中的 `PAT (bit 7)`？
+
+---
+
+## 实验二：TLB 大页加速原理与 `RDTSC` 硬件序列化微基准测试
+
+### 2.1 实验目的
+1. 理解 CPU TLB（转译后备缓冲）容量限制与 4 KiB 分页 vs 2 MiB 大页对 TLB 命中率及页表遍历开销的影响。
+2. 掌握使用硬件 `lfence; rdtsc; lfence` 全序列化屏障、交替配对采样与指针追逐（Pointer-Chasing）消除预取器与乱序执行干扰的微基准方法论。
+
+### 2.2 前置原理
+- 访问连续 2 MiB 内存时，4 KiB 分页需占据 **512 个 TLB 表项**（冷 TLB 下最多触发 512 次 4 级页表遍历），而 2 MiB 大页仅需 **1 个大页 TLB 表项**。
+- 现代超标量 CPU 具备硬件流式预取器与乱序内存级并行（MLP），若顺序访问内存会掩盖 TLB 缺失延迟。VexelOS `bench-all` Suite 1 采用全周期伪随机步进 `next = (cur * 21 + 37) mod 512` 构造数据依赖指针链，并以 **16 轮交替配对**（`4K -> 2M` / `2M -> 4K`）配合冷 `CR3` 刷新统计中位数与四分位距（IQR）。
+
+### 2.3 操作步骤与精确指令
+
+1. **查看 CPU 硬件能力与时钟标定**：
+   ```text
+   sysinfo
+   ```
+   记录输出中的 `CPU Vendor`、`Est. Clock`（`tsc_per_tick`）以及 `PCIDE`、`SMEP`、`NXE` 状态。
+2. **运行快速单轮内存微基准**：
+   ```text
+   bench-mem
+   ```
+3. **运行完整 M4 硬件序列化微基准套件**：
+   ```text
+   bench-all
+   ```
+   等待全部 4 个 Suite 运行完成（在 KVM 下约数秒，纯 TCG 下需约 15–30 秒），重点记录 `[BENCH][MEM]` 行。
+
+### 2.4 预期观察现象
+- `bench-mem` 输出 4 KiB 与 2 MiB 访存周期及 SLUB 64B/512B 分配释放周期；
+- `bench-all` 的 `[BENCH][MEM]` 在 KVM 宿主机（如 `AuthenticAMD ~2495 MHz`）下呈现稳定可复现数值范围：
+  - **4 KiB 指针追逐（16 × 512 页）**：中位数约 `17,900 ~ 21,000 TSC ticks`（约 `35 ~ 40 cyc/op`，IQR 约 `0 ~ 25`）；
+  - **2 MiB 大页指针追逐（16 × 512 页）**：中位数约 `15,400 ~ 18,000 TSC ticks`（约 `30 ~ 35 cyc/op`，IQR 约 `0 ~ 25`），稳定加速 **`1.14x ~ 1.16x`**；
+  - **Buddy Order 0 / Order 9**：约 `55 ~ 90 cyc/op`；**SLUB 64B / 512B**：约 `115 ~ 135 cyc/op`；
+  - 结尾必须出现 `buddy_leaked=0` 与 `[BENCH][END] status=ok`。
+
+### 2.5 思考题
+1. 为什么不能仅用单条 `rdtsc`（不加前后 `lfence`）测量几十个时钟周期的 Buddy/SLUB 函数开销？
+2. 为什么将 4K 与 2M 基准改为“16 轮交替配对 + 中位数/IQR”比“先跑完 16 轮 4K 再跑 16 轮 2M 取均值”更具统计严谨性？
+
+---
+
+## 实验三：Linux EEVDF / MLFQ / RR 调度对比与「火星探路者」优先级反转 (PIP)
+
+### 3.1 实验目的
+1. 对比 Round-Robin (RR)、Unix 多级反馈队列 (MLFQ) 与 Linux 6.6+ EEVDF 三种调度策略在稳态切换开销与交互任务唤醒延迟（`Wake -> Dispatch`）上的本质差异。
+2. 亲手复现经典的 1997 年「火星探路者（Mars Pathfinder）」优先级反转故障，并量化验证 RT-Mutex 优先级继承协议（PIP）如何消除无界/有界饥饿。
+
+### 3.2 前置原理
+- **RR**：固定 `4 ticks` FIFO 轮转，当存在 CPU 密集型后台任务时，刚被唤醒的交互任务需排在队尾承受严重队头阻塞。
+- **MLFQ**：4 级队列 `Q0..Q3`（时间片 `2/4/8/16 ticks`），交互任务因频繁阻塞停留在高优先级 `Q0`，唤醒时可即时抢占；每 `100 ticks` 执行全局 Boost 防止低优先级饿死。
+- **EEVDF**：基于权重维护虚拟运行时间 `vruntime` 与系统加权平均虚拟时钟 $V$，仅当任务具备资格（$ve_i \le V$，跨休眠保留有界符号 `vlag`）时按最早虚拟截止时间 $vd_i$ 调度。
+- **优先级反转与 PIP**：当低优先级任务 `mpf-low (P25)` 持有共享互斥锁且被中优先级计算任务 `mpf-mid (P40)` 抢占时，等待该锁的高优先级任务 `mpf-high (P60)` 将被迫等待 `mpf-mid` 完成；启用 PIP 后，`mpf-low` 瞬时继承 `P60` 抢占 `mpf-mid` 并快速释放锁。
+
+### 3.3 操作步骤与精确指令
+
+1. **查看当前活跃任务与调度器状态**：
+   ```text
+   ps
+   sched status
+   ```
+2. **体验运行时无损策略热切换与轨迹环**：
+   ```text
+   sched rr
+   sched mlfq
+   sched eevdf
+   sched trace
+   ```
+3. **运行多任务同步（Producer-Consumer）与三策略量化对比基准**：
+   ```text
+   demo lock
+   bench-sched
+   ```
+4. **命令行复现火星探路者优先级反转对比**：
+   ```text
+   demo pip compare
+   ```
+5. **在 F3 HUD 中进行可视化甘特图实时演示**：
+   - 按 **`F3`**（或输入 `hud 3`）打开 `F3:Sched/PIP` 面板；
+   - 依次按 **`[1]`**（切换 RR）、**`[2]`**（切换 MLFQ）、**`[3]`**（切回 EEVDF），观察顶部 `Active Policy` 与策略高亮按钮即时变化；
+   - 按 **`[P]`** 现场触发 20-tick 火星探路者对比试验，观察右上角卡片刷新对比数据以及中部统一单调 TSC 甘特图中出现的琥珀色 `PipInherit` 竖线与翠绿色 `PipRestore` 竖线；
+   - 按 **`Esc`** 返回 Shell。
+
+### 3.4 预期观察现象
+- `demo lock` 完成 128 项有界缓冲生产者-消费者同步且总和与异或校验和 100% 匹配；
+- `bench-sched` 呈现极显著的唤醒派发延迟分化（参考 KVM 实测）：
+  - **RR**：`Wake2Dispatch` 约 `18 ticks`（约 `149.7M cycles`）；
+  - **MLFQ**：`Wake2Dispatch` `0 ticks`（约 `600 ~ 2,100 cycles`）；
+  - **EEVDF**：`Wake2Dispatch` `0 ticks`（约 `1,200 ~ 19,000 cycles`）；
+- `demo pip compare` 与 F3 HUD `[P]` 稳定复现：
+  - **PIP OFF**：`mpf-high` 等待 **`22 ticks (220 ms)`**，`PipInherit=0 / PipRestore=0`；
+  - **PIP ON**：`mpf-high` 等待 **`2 ticks (20 ms)`**，`PipInherit=1 / PipRestore=1`，延迟缩短约 **`11.0x`**。
+
+### 3.5 思考题
+1. 在 `F3:Sched/PIP` 甘特图中，`mpf-low` 释放 `bus_mutex` 触发 `PipRestore` 后，它的有效优先级是直接降回 `base_prio (25)` 还是需要综合检查它持有的其他锁？为什么？
+2. EEVDF 为什么必须采用纯整数定点运算（`VTIME_SCALE = 1024`）并在每任务保留余数 `vtime_rem`，而不是直接使用 `f64` 浮点数计算虚拟时间？
+
+---
+
+## 实验四：Page Cache (`LRU` vs `Clock`) 扫描抵抗特性实测
+
+### 4.1 实验目的
+1. 理解内核 4 KiB 页缓存（Page Cache）如何在块设备与 VFS 之间充当内存缓存层，区分热读命中与脏页写回（Writeback）。
+2. 通过严格隔离的确定性负载实验，对比经典 **LRU（最近最少使用）** 与 **Clock（二次机会算法）** 在“热工作集 + 顺序冷扫描”混合场景下的命中率差异。
+
+### 4.2 前置原理
+- VexelOS 页缓存（`kernel/src/fs/page_cache.rs`）默认管理 `128` 帧（`512 KiB`）来自 Buddy 的真实 4 KiB 物理页，支持运行时在 `LRU` 与 `Clock` 间无损热切换。
+- 当执行 `cache bench` 时，内核分别构造两个**完全空白、互不污染的独立 `PageCache` 实例**（容量 `cap = 16` 页），运行完全相同的 `160` 次页访问序列（8 页热工作集与 8 页顺序冷扫描交替），并在实验结束后将全部物理帧精确归还 Buddy。
+
+### 4.3 操作步骤与精确指令
+
+1. **查看当前全局页缓存遥测状态**：
+   ```text
+   cache status
+   cat /proc/cacheinfo
+   ```
+2. **执行严格隔离的 `LRU` vs `Clock` 对比基准**：
+   ```text
+   cache bench
+   ```
+3. **热切换全局页缓存策略并触发脏页写回观测**：
+   ```text
+   cache clock
+   write /mnt/ext4/lab4_note.txt PageCache-Clock-Writeback-Test
+   cache status
+   sync
+   cache status
+   cache lru
+   ```
+4. **在 F4 HUD 中动态切换并观察命中率柱状图**：
+   - 按 **`F4`**（或输入 `hud 4`）打开 `F4:FS/Audit` 面板；
+   - 按 **`[C]`** 键在 `LRU` 与 `Clock` 间切换，观察左上卡片中 `Active Policy`、`Hit / Miss Ratio`、`Occupancy` 与 `Writebacks` 实时状态；
+   - 按 **`Esc`** 返回 Shell。
+
+### 4.4 预期观察现象
+- `cache bench` 在任意平台稳定复现以下精确数学结果（满足 `hits + misses == 160` 且 `evictions == misses - 16`）：
+  - **LRU**：`hits=96, misses=64, hit_rate=60.0%, evictions=48`；
+  - **Clock**：`hits=72, misses=88, hit_rate=45.0%, evictions=72`；
+- 执行 `write` 后 `cache status` 中 `Dirty` 增至 `>= 1`；执行 `sync` 后 `Dirty` 归零且 `Writebacks` 递增。
+
+### 4.5 思考题
+1. 为什么在“8 页热工作集 + 8 页顺序冷扫描”的 16 页缓存负载下，Clock 算法的命中率（45.0%）显著低于精确 LRU（60.0%）？提示：追踪刚换入的冷页引用位（Reference Bit）与时钟指针扫描位置。
+2. 为什么 VexelOS 页缓存在执行慢速块设备读写时必须释放 `IrqSpinLock`、钉扎目标页帧并在开中断的 `TaskMutex` 下执行磁盘 I/O？
+
+---
+
+## 实验五：标准 `ext4` 日志文件系统与原生只读 `Btrfs` 磁盘结构及宿主机互操作
+
+### 5.1 实验目的
+1. 掌握统一 VFS 挂载树（`/` InitRD、`/proc`、`/mnt/ext4`、`/mnt/btrfs`）与真实工业标准磁盘格式的文件读写流程。
+2. 深入理解 `ext4` 的 **Extent Tree** 与 **JBD2 预写日志（WAL）** 崩溃恢复机制（已提交事务重放 vs 撕裂未提交事务回滚）。
+3. 掌握现代 CoW 文件系统 **Btrfs** 的 Superblock 校验、Chunk 逻辑-物理地址映射、Root Tree 子卷枚举（`ROOT_REF` + `RDONLY`）与多级 B-Tree CRC32C 逐节点验证。
+4. 验证 VexelOS 写入的真实 `ext4` 磁盘镜像可被宿主机标准 `e2fsck -fn` 零错误校验。
+
+### 5.2 前置原理
+- **`ext4`**：采用 4 KiB 块与 `EXT4_EXTENTS_FL (0xF30A)` Extent 树替代传统间接块指针；所有元数据修改经 `inode 8` JBD2 日志严格按 `data=ordered -> 日志块+flush -> Commit+flush -> s_start+flush -> 主页 Checkpoint+flush -> 清零 s_start` 顺序落盘。
+- **`Btrfs`**：一切元数据组织为写时复制 B-Tree，Superblock 位于 `0x10000` (`_BHRfS_M`)，每个 B-Tree 节点均带 Castagnoli CRC32C 校验和；逻辑地址经 Chunk Tree 翻译为物理地址，子卷与只读快照通过 `ROOT_ITEM` + `ROOT_REF` 挂载。
+
+### 5.3 操作步骤与精确指令
+
+1. **检查挂载点、块设备与初始文件树**：
+   ```text
+   mount
+   ls /
+   ls /mnt/ext4
+   ls /mnt/btrfs
+   ```
+2. **在标准 `ext4` 上执行创建目录、读写、属性查询、落盘与删除**：
+   ```text
+   mkdir /mnt/ext4/lab5
+   write /mnt/ext4/lab5/hello.txt Hello Standard Linux ext4 with JBD2!
+   stat /mnt/ext4/lab5/hello.txt
+   cat /mnt/ext4/lab5/hello.txt
+   sync
+   rm /mnt/ext4/lab5/hello.txt
+   ```
+3. **演练 `ext4` JBD2 崩溃恢复（已提交重放 vs 撕裂事务回滚）**：
+   ```text
+   ext4-journal-demo
+   ```
+4. **深度剖析原生 `Btrfs` 卷、真实 RW/RO 子卷与多级 B-Tree 轨迹**：
+   ```text
+   btrfs info
+   btrfs subvols
+   cat /mnt/btrfs/subvol_rw/manifest.txt
+   cat /mnt/btrfs/snap_ro/manifest.txt
+   btrfs inspect /docs/large-extent.txt
+   ```
+5. **（进阶 · 宿主机工具互操作核验）** 在宿主机终端执行自动化冒烟脚本，观察 VexelOS 通过物理 ATA PIO 修改 `ext4` 磁盘后被宿主机 `e2fsck -fn`、`debugfs` 与 `btrfs check --readonly` 独立校验的全过程：
+   ```bash
+   make test-smoke
+   ```
+
+### 5.4 预期观察现象
+- `mount` 明确显示 `/` (`initrd`, `ro`)、`/proc` (`procfs`, `ro`)、`/mnt/ext4` (`ext4`, `rw`) 与 `/mnt/btrfs` (`btrfs`, `ro`)；
+- `ext4-journal-demo` 在隔离 `OverlayBlockDevice` 上输出：`Committed Txn: replayed=1 txn ... data verified=true`、`Uncommitted/Torn Txn: ignored=1 txn -> rolled_back=true`、`journal_clean (s_start==0) = true`；
+- `btrfs info` 显示 `Superblock CRC32C: ... [MATCH]`；`btrfs subvols` 列出 3 项真实树/子卷（`5 FS_TREE [rw]`、`256 subvol_rw [rw]`、`257 snap_ro [ro]`）；`btrfs inspect /docs/large-extent.txt` 清晰打印 `B-Tree Depth=2`（`lvl=1 -> lvl=0`）每个经过 CRC32C 校验的节点及 `REG` 物理 Extent 映射；
+- `make test-smoke` 后置 `e2fsck -fn` 与 `btrfs check --readonly` 均以退出码 **`0`** 通过。
+
+### 5.5 思考题
+1. 在 `ext4` JBD2 提交过程中，为什么必须在 `page_cache` 中对当前事务涉及的脏元数据主页设置 `wal_pinned`？如果不钉扎，在内存紧张触发淘汰时会破坏什么崩溃一致性保证？
+2. 对比 `btrfs inspect /README.txt` 与 `btrfs inspect /docs/large-extent.txt` 的输出，解释 Btrfs 如何区分 `INLINE` 内联小文件与 `REG` 常规大文件 Extent？
+
+---
+
+## 实验六：Ring 3 `SYSCALL`、CoW `fork()` 缺页异常与 Capsicum 最小权限能力派生/撤销
+
+### 6.1 实验目的
+1. 理解 x86_64 特权级隔离（Ring 0 vs Ring 3）、`SYSCALL`/`SYSRET` 切换机制及每进程独立 PML4 地址空间隔离。
+2. 观察静态 `W^X` ELF64 加载、按需调页（`SYS_MMAP_ANON`）与写时复制 `fork()`（Copy-on-Write）缺页异常的完整生命周期。
+3. 掌握 FreeBSD Capsicum 能力安全模型：权限单调衰减（`CAP_DERIVE`）、级联吊销（`CAP_REVOKE`）与不可绕过的安全审计日志，并验证非法 Ring 3 访存故障隔离。
+
+### 6.2 前置原理
+- **特权隔离与 `SYSCALL`**：用户进程位于低半规范地址空间（`0x0040_0000` 起），仅能通过 `SYSCALL` 发起 15 个内核受控系统调用；任何直接读取高半核地址（如 `0xffff_8000_0000_0000`）或执行被 `CR0.TS/EM` 封禁的浮点/SIMD 指令的行为，均由内核捕获并仅终止违规进程（`-11 SIGSEGV` / `-4 SIGILL`）。
+- **Copy-on-Write `fork()`**：`SYS_FORK` 不立即拷贝全部用户物理页，而是将父子可写页降级为只读并递增 `PageMeta.refcount`；待子进程写入时触发 `#PF (P=1, W=1)`，内核按需分配新 4 KiB 帧拷贝并重映射，确保父子内存严格隔离。
+- **Capsicum 能力描述符**：文件描述符携带细粒度权限掩码 `RWXSDV`（`READ|WRITE|EXEC|STAT|DERIVE|REVOKE`）；派生新 FD 时权限只能单调衰减（`parent & mask`），对父 FD 执行 `CAP_REVOKE` 会沿全局派生树迭代级联吊销全部派生后代。
+
+### 6.3 操作步骤与精确指令
+
+1. **查看 InitRD 内全部 5 个 Ring 3 静态 ELF64 程序并运行 `hello.elf`**：
+   ```text
+   ls /bin
+   cat /bin/README.txt
+   exec /bin/hello.elf
+   ```
+2. **实测 Demand Paging + Copy-on-Write `fork()` 进程隔离**：
+   ```text
+   demo cow
+   ```
+3. **实测 FreeBSD Capsicum 权限单调衰减与级联吊销**：
+   ```text
+   demo cap
+   cat /mnt/ext4/cap_test.txt
+   ```
+4. **实测 Ring 3 非法内核地址访存故障隔离（验证内核不崩溃）**：
+   ```text
+   demo fault
+   ```
+5. **查看安全审计日志并在 F4 HUD 中联合观测**：
+   ```text
+   audit
+   ```
+   随后按 **`F4`** 进入 `F4:FS/Audit` 面板，在底部 `Capsicum Capability FD & Ring 3 Fault Security Audit Ring (64-Entry)` 区域核对彩色结构化审计事件；再按 **`F2`** 确认顶栏 `CoW #PF` 计数已递增；最后按 **`Esc`** 返回 Shell。
+6. **（可选）单独运行 Ring 3 `RDTSC` 系统调用与 CoW 微基准程序**：
+   ```text
+   exec /bin/bench_syscall.elf
+   ```
+
+### 6.4 预期观察现象
+- `exec /bin/hello.elf` 打印自身 Ring 3 PID、读取 `/README.txt` 与 `/proc/meminfo` 并以状态 `0` 正常退出；
+- `demo cow` 输出子进程 CoW 写入值 `0x4348494c445f4f4b`（`"CHILD_OK"`）而父进程保留原值 `0x564558454c5f434f`（`"VEXEL_CO"`），底部报告 `demand_pf=+2 cow_pf=+3` 且以状态 `0` 退出；
+- `demo cap` 演示父 FD 写入 `18B`（`VEXEL-CAPSICUM-OK`）成功 -> `CAP_DERIVE(READ|STAT)` 派生只读子 FD -> 子 FD 写被拒绝 (`EACCES=-13`) -> 父 FD 执行 `CAP_REVOKE` -> 子 FD 随后 `read` 与 `stat` 均被级联拒绝 (`EREVOKED=-128`)，以状态 `0` 退出；
+- `demo fault` 精确在 `rip=0x400020` 触发非法访存，内核将其安全终止为 `-11 (SIGSEGV)` 且立即返回健康的 `vexel>` 提示符；
+- `audit` 与 `F4` 面板完整列出 `CAP_DERIVE`、`CAP_DENIED`、`CAP_REVOKE`、`CAP_REVOKED`、`USER_FAULT` 全部审计记录；
+- `exec /bin/bench_syscall.elf` 实测 `1000` 次 `SYS_GETPID` 平均约 `103 ~ 110 cyc/call`（KVM 下），4 页 CoW `#PF` 约 `1,650 ~ 2,700 cyc/page`。
+
+### 6.5 思考题
+1. 在 `demo cap` 中，为什么 `CAP_DERIVE` 要求只能做按位与衰减（`parent.rights & mask`）？如果一个进程通过 `fork()` 将派生 FD 传递给了子进程，父进程随后调用 `CAP_REVOKE` 是否会连带吊销子进程的句柄？这在最小权限沙箱中有什么工程意义？
+2. 当 `fault_demo.elf` 在 Ring 3 试图读取 `0xffff_8000_0000_0000` 时，x86_64 硬件压入的 `#PF` 错误码中 `P`、`W`、`U` 位分别是什么值？内核为何必须先校验返回帧（`sanitize_user_frame`）再执行 `swapgs` 与 `sysretq`？
+
+---
+
+*本实验指导书依据 [CC BY-SA 4.0](./LICENSE-DOCS.md) 协议发布 · Copyright © 2026 VexelOS Team (`T2026102699913644`).*
