@@ -201,6 +201,23 @@ pub fn sys_cap_rights(fd: u64) -> i64 {
     unsafe { syscall1(SYS_CAP_RIGHTS, fd) }
 }
 
+/// 在 Ring 3 读取串行化硬件时间戳计数器 (`lfence; rdtsc`，零 XMM/x87，供微基准使用)。
+#[inline(always)]
+pub fn rdtsc_ordered() -> u64 {
+    let low: u32;
+    let high: u32;
+    unsafe {
+        asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
 /// 向标准输出 (`fd 1`) 打印字符串。
 pub fn print(s: &str) {
     let _ = sys_write(1, s.as_bytes());

@@ -2843,3 +2843,112 @@ pub fn run_all_m3b_selftests(_strict_smoke: bool) {
     test_m3b_capsicum_quotas();
     test_m3b_fp_nm_and_return_frame_containment();
 }
+
+/// M4-1. 验证 4 面板 GOP 遥测 HUD (`F1`–`F4`) 在开中断 (`IF=1`) 双缓冲模式下渲染/切换及退出零泄露。
+#[cfg(feature = "qemu-test")]
+pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
+    use crate::hud::{HudController, HudPanel};
+
+    // 预热一次使 SLUB 小对象缓存稳定，随后严格断言 Buddy 空闲帧与 SLUB 大页/活跃对象 0 泄露
+    {
+        let mut warm = HudController::new(kernel_virt_base);
+        let _ = warm.open(HudPanel::Memory);
+        warm.close();
+    }
+    sched::reap_exited();
+
+    let buddy_before = buddy::stats().free_frames;
+    let slub_before = slub::snapshot();
+
+    let mut hud = HudController::new(kernel_virt_base);
+    let (r1, db1, if1) = hud.open(HudPanel::Memory);
+    assert!(r1 && db1 && if1, "HUD F1 must render double-buffered with IF=1");
+
+    let (r2a, db2a, if2a) = hud.open(HudPanel::Vmm);
+    assert!(r2a && db2a && if2a, "HUD F2 preset 0 must render double-buffered with IF=1");
+    hud.set_vmm_preset(1); // 2M HugeDemo
+    let (r2b, db2b, if2b) = hud.render_now();
+    assert!(r2b && db2b && if2b, "HUD F2 2M preset must render double-buffered with IF=1");
+    hud.set_vmm_preset(4); // IST1 Guard
+    let (r2c, db2c, if2c) = hud.render_now();
+    assert!(r2c && db2c && if2c, "HUD F2 Guard preset must render double-buffered with IF=1");
+
+    let (r3, db3, if3) = hud.open(HudPanel::Sched);
+    assert!(r3 && db3 && if3, "HUD F3 must render double-buffered with IF=1");
+
+    let (r4, db4, if4) = hud.open(HudPanel::FsSec);
+    assert!(r4 && db4 && if4, "HUD F4 must render double-buffered with IF=1");
+
+    hud.close();
+    assert!(!console::is_hud_active(), "HUD must deactivate cleanly on close()");
+
+    let buddy_after = buddy::stats().free_frames;
+    let slub_after = slub::snapshot();
+    assert_eq!(
+        slub_after.total_active_objects, slub_before.total_active_objects,
+        "M4 HUD leaked SLUB objects ({} -> {})",
+        slub_before.total_active_objects, slub_after.total_active_objects
+    );
+    assert_eq!(
+        slub_after.large_active_pages, slub_before.large_active_pages,
+        "M4 HUD leaked SLUB large pages ({} -> {})",
+        slub_before.large_active_pages, slub_after.large_active_pages
+    );
+    assert_eq!(
+        buddy_after, buddy_before,
+        "M4 HUD leaked Buddy frames ({} -> {})",
+        buddy_before, buddy_after
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M4 Telemetry HUD (F1-F4): double-buffered IF=1 render/switch & zero-leak exit verified (buddy {}=={})",
+        buddy_before,
+        buddy_after
+    );
+}
+
+/// M4-2. 验证完整 M4 `bench-all` 定量微基准套件（4 大套件、零泄露、ext4 临时文件彻底清理）。
+#[cfg(feature = "qemu-test")]
+pub fn test_m4_bench_all() {
+    let rep = crate::bench::run_all_benchmarks();
+
+    let mem = rep.mem.expect("M4 bench-all Memory Suite must succeed");
+    assert_eq!(mem.buddy_leaked_frames, 0, "Memory Suite leaked Buddy frames");
+    assert!(mem.paging.cycles_4k_total > 0 && mem.paging.cycles_2m_total > 0);
+    assert!(mem.buddy_o0_cyc_per_op > 0 && mem.buddy_o9_cyc_per_op > 0);
+
+    let sc = rep.sched.expect("M4 bench-all Scheduler Suite must succeed");
+    assert!(sc.rr.steady_switches > 0 && sc.mlfq.steady_switches > 0 && sc.eevdf.steady_switches > 0);
+    assert!(
+        sc.pip_off.high_wait_ticks > sc.pip_on.high_wait_ticks,
+        "PIP ON must reduce high-prio wait ticks (off={} on={})",
+        sc.pip_off.high_wait_ticks,
+        sc.pip_on.high_wait_ticks
+    );
+    assert!(sc.pip_on.pip_inherits >= 1 && sc.pip_on.pip_restores >= 1);
+
+    let st = rep.storage.expect("M4 bench-all Storage Suite must succeed");
+    assert!(st.ext4_verified, "ext4 sequential 4K read/write verification failed");
+    assert!(st.ext4_cleaned, "ext4 temporary bench file was not cleaned up");
+    assert!(st.ext4_write_cycles > 0 && st.ext4_read_cycles > 0);
+
+    let r3 = rep.ring3.expect("M4 bench-all Ring 3 Suite must succeed");
+    assert_eq!(r3.exit_code, 0, "/bin/bench_syscall.elf exited non-zero");
+    assert!(r3.syscalls_delta >= 1000, "Expected >= 1000 syscalls in bench_syscall.elf");
+    assert!(r3.cow_faults_delta >= 4, "Expected >= 4 CoW faults in bench_syscall.elf");
+    assert_eq!(r3.buddy_leaked_frames, 0, "Ring 3 bench leaked Buddy frames");
+    assert_eq!(r3.slub_leaked_objs, 0, "Ring 3 bench leaked SLUB objects");
+    assert_eq!(r3.slub_leaked_large_pages, 0, "Ring 3 bench leaked SLUB large pages");
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M4 Benchmark Suite (bench-all): 4 suites verified (mem+sched+storage+ring3, zero-leak=ok, ext4-clean=ok)"
+    );
+}
+
+/// 仅限 `qemu-test`：在多任务 TID 1 中执行 M4 遥测 HUD 与全栈定量微基准自检套件。
+#[cfg(feature = "qemu-test")]
+pub fn run_all_m4_selftests(kernel_virt_base: u64) {
+    kprintln!("\x1b[1;36m--- VexelOS M4 Telemetry HUD & Quantitative Microbenchmark Self-Tests ---\x1b[0m");
+    test_m4_hud_render_and_switch(kernel_virt_base);
+    test_m4_bench_all();
+}

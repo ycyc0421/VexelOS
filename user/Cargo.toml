@@ -25,4 +25,8 @@ path = "src/bin/cap_demo.rs"
 name = "fault_demo"
 path = "src/bin/fault_demo.rs"
 
+[[bin]]
+name = "bench_syscall"
+path = "src/bin/bench_syscall.rs"
+
 [dependencies]

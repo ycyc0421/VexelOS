@@ -3294,13 +3294,16 @@ impl Filesystem for Ext4Fs {
         g.begin_tx();
         let _ = g.dir_remove_entry(&parent, name)?;
 
+        // 删除时间戳必须为真实 Unix 纪元秒（远大于 s_inodes_count），避免 e2fsck 将极小非零 i_dtime 误判为损坏的孤儿链表指针
+        const EXT4_DELETE_DTIME: u32 = 1_765_200_000;
+
         if is_dir {
             parent.links_count = parent.links_count.saturating_sub(1);
             g.write_inode(&parent)?;
             g.extent_free_all(&mut target)?;
             target.links_count = 0;
             target.size = 0;
-            target.dtime = 1;
+            target.dtime = EXT4_DELETE_DTIME;
             g.write_inode(&target)?;
             g.free_inode(target_ino_num, true)?;
         } else {
@@ -3313,7 +3316,7 @@ impl Filesystem for Ext4Fs {
                     target.blocks_512 = 0;
                 }
                 target.size = 0;
-                target.dtime = 1;
+                target.dtime = EXT4_DELETE_DTIME;
                 g.write_inode(&target)?;
                 g.free_inode(target_ino_num, false)?;
             } else {

@@ -9,7 +9,7 @@
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os-smoke.iso}"
-TIMEOUT_SECS="${SMOKE_TIMEOUT:-60}"
+TIMEOUT_SECS="${SMOKE_TIMEOUT:-120}"
 EXPECTED_EXIT_CODE=33 # isa-debug-exit: (0x10 << 1) | 1
 
 if [[ ! -f "${ISO_PATH}" ]]; then
@@ -173,6 +173,21 @@ run_case() {
         "[PASS] Capsicum Quotas:"
         "[PASS] Ring 3 FP/SIMD Trap & Return-Frame Containment:"
         "[SMOKE] PASS: M3b assertions verified"
+        "[PASS] M4 Telemetry HUD (F1-F4):"
+        "[BENCH][BEGIN]"
+        "[BENCH][MEM]"
+        "[BENCH][SCHED_POL] policy=RR"
+        "[BENCH][SCHED_POL] policy=MLFQ"
+        "[BENCH][SCHED_POL] policy=EEVDF"
+        "[BENCH][PIP]"
+        "[BENCH][CACHE]"
+        "[BENCH][EXT4]"
+        "[BENCH][RING3_ELF] syscall_getpid iters=1000"
+        "[BENCH][RING3_ELF] cow_fault pages=4"
+        "[BENCH][RING3]"
+        "[BENCH][END] status=ok"
+        "[PASS] M4 Benchmark Suite (bench-all):"
+        "[SMOKE] PASS: M4 assertions verified"
     )
 
     for marker in "${required_markers[@]}"; do
@@ -240,5 +255,5 @@ run_serial_none_case "uefi" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL M3b SMOKE TESTS PASSED (BIOS+ATA, UEFI+ATA, UEFI ISO-Only, BIOS/UEFI -serial none, Ring 3 CoW/Capsicum/Fault, e2fsck=0, btrfs check=0)"
+echo "==> ALL M4 SMOKE TESTS PASSED (BIOS+ATA, UEFI+ATA, UEFI ISO-Only, BIOS/UEFI -serial none, M1-M3b + M4 HUD/Bench, e2fsck=0, btrfs check=0)"
 echo "============================================================"

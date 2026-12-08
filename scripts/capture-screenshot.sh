@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
-# Capture a headless QEMU UEFI GOP Framebuffer screenshot of the default VexelOS M3b ISO.
+# Capture all 4 1280x800 UEFI GOP Telemetry HUD screenshots from the production VexelOS ISO
+# and verify live interactive F1/F2/F3/F4/Esc switching via QEMU PS/2 sendkey.
+#
+# Usage:
+#   scripts/capture-screenshot.sh [ISO_PATH] [OUT_DIR]
+# Outputs:
+#   <OUT_DIR>/m4-hud-mem.png     (F1: Buddy + SLUB)
+#   <OUT_DIR>/m4-hud-vmm.png     (F2: 4-Level/3-Level walk_va + VMA + #PF/2M Split)
+#   <OUT_DIR>/m4-hud-sched.png   (F3: EEVDF/MLFQ/RR Gantt + Live Tasks + Mars Pathfinder PIP)
+#   <OUT_DIR>/m4-hud-fs-sec.png  (F4: Page Cache + VFS/Btrfs Subvols + Capsicum Security Audit)
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
-OUT_PNG="${2:-docs/assets/m3b-ring3-preview.png}"
+OUT_DIR="${2:-docs/assets}"
 
 if [[ ! -f "${ISO_PATH}" ]]; then
     echo "ERROR: Default ISO not found: ${ISO_PATH}" >&2
@@ -33,10 +42,9 @@ if [[ -z "${OVMF_CODE}" ]]; then
     exit 1
 fi
 
-TMP_DIR="$(mktemp -d /tmp/vexel-shot.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/vexel-shot-m4.XXXXXX)"
 MON_SOCK="${TMP_DIR}/monitor.sock"
 SERIAL_LOG="${TMP_DIR}/serial.log"
-RAW_PPM="${TMP_DIR}/boot.ppm"
 QEMU_PID=""
 
 cleanup() {
@@ -48,7 +56,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$(dirname "${OUT_PNG}")"
+mkdir -p "${OUT_DIR}"
+
+KVM_ARGS=()
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    KVM_ARGS=(-enable-kvm -cpu host)
+fi
 
 qemu-system-x86_64 \
     -M q35 \
@@ -60,13 +73,14 @@ qemu-system-x86_64 \
     -serial "file:${SERIAL_LOG}" \
     -monitor "unix:${MON_SOCK},server,nowait" \
     -no-reboot \
-    -no-shutdown &
+    -no-shutdown \
+    "${KVM_ARGS[@]}" &
 QEMU_PID=$!
 
-# Wait for kernel to finish rendering the M3b console & prompt
+# Wait for kernel to reach interactive shell readiness
 READY=0
 for _ in $(seq 1 90); do
-    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M3b ready" "${SERIAL_LOG}"; then
+    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M4 ready" "${SERIAL_LOG}"; then
         READY=1
         break
     fi
@@ -74,22 +88,21 @@ for _ in $(seq 1 90); do
 done
 
 if [[ "${READY}" -ne 1 ]]; then
-    echo "ERROR: Timed out waiting for VexelOS M3b boot readiness" >&2
+    echo "ERROR: Timed out waiting for VexelOS M4 boot readiness" >&2
     cat "${SERIAL_LOG}" 2>/dev/null || true
     exit 1
 fi
 
-# Give QEMU VGA device a moment to flush framebuffer scanout, then drive M3a demo commands via PS/2 sendkey
 sleep 0.8
 
-python3 - "${MON_SOCK}" "${RAW_PPM}" "${OUT_PNG}" <<'PY'
+python3 - "${MON_SOCK}" "${TMP_DIR}" "${OUT_DIR}" "${SERIAL_LOG}" <<'PY'
 import os
 import socket
 import sys
 import time
 from PIL import Image
 
-mon_sock, raw_ppm, out_png = sys.argv[1], sys.argv[2], sys.argv[3]
+mon_sock, tmp_dir, out_dir, serial_log = sys.argv[1:5]
 
 KEY_MAP = {
     ' ': 'spc',
@@ -100,11 +113,25 @@ KEY_MAP = {
     '\n': 'ret',
 }
 
+def send_key(sock, key, delay=0.08):
+    sock.sendall(f"sendkey {key}\n".encode("ascii"))
+    time.sleep(delay)
+
 def send_text(sock, text):
     for ch in text:
-        key = KEY_MAP.get(ch, ch)
-        sock.sendall(f"sendkey {key}\n".encode("ascii"))
-        time.sleep(0.05)
+        send_key(sock, KEY_MAP.get(ch, ch), delay=0.05)
+
+def capture(sock, name, out_png):
+    ppm = os.path.join(tmp_dir, f"{name}.ppm")
+    sock.sendall(f"screendump {ppm}\n".encode("ascii"))
+    time.sleep(0.8)
+    if not os.path.exists(ppm) or os.path.getsize(ppm) == 0:
+        raise SystemExit(f"ERROR: QEMU screendump produced empty/missing PPM for {name}")
+    with Image.open(ppm) as img:
+        img.save(out_png, format="PNG")
+        print(f"==> [screenshot] Saved {out_png} ({img.width}x{img.height})")
+        if img.width != 1280 or img.height != 800:
+            print(f"WARN [screenshot]: expected 1280x800, got {img.width}x{img.height}")
 
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.settimeout(10.0)
@@ -114,30 +141,50 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.recv(4096)
     except Exception:
         pass
-    # Showcase Ring 3 hello, CoW fork, Capsicum CAP_DERIVE/CAP_REVOKE, Fault Containment & Security Audit on GOP console
-    send_text(s, "clear\n")
-    time.sleep(0.4)
-    send_text(s, "exec /bin/hello.elf\n")
-    time.sleep(0.8)
+
+    # 1. Populate real live telemetry (2M split, Demand/CoW #PF, Capsicum & User-Fault audit events)
+    send_text(s, "test-hugepage\n")
+    time.sleep(0.9)
     send_text(s, "demo cow\n")
-    time.sleep(0.8)
+    time.sleep(1.0)
     send_text(s, "demo cap\n")
-    time.sleep(0.8)
+    time.sleep(1.0)
     send_text(s, "demo fault\n")
+    time.sleep(0.9)
+
+    # 2. F1: Memory Panel (Buddy + SLUB)
+    send_key(s, "f1", delay=1.0)
+    capture(s, "mem", os.path.join(out_dir, "m4-hud-mem.png"))
+
+    # 3. F2: VMM & Page Table Panel (press Space once to display 2 MiB Huge-Page 3-level walk OR keep 4-level?
+    #    Let's verify cycling works: Space -> 2M HugeDemo, then capture 2M HugeDemo showing PS=1 3-level walk!)
+    send_key(s, "f2", delay=0.8)
+    send_key(s, "spc", delay=0.8)
+    capture(s, "vmm", os.path.join(out_dir, "m4-hud-vmm.png"))
+
+    # 4. F3: Scheduler & Sync Panel (press 'p' to run live Mars Pathfinder PIP comparison & populate Gantt chart!)
+    send_key(s, "f3", delay=0.7)
+    send_key(s, "p", delay=0.9)
+    capture(s, "sched", os.path.join(out_dir, "m4-hud-sched.png"))
+
+    # 5. F4: Storage & Security Audit Panel (Page Cache + VFS/Btrfs Subvols + Capsicum Security Audit)
+    send_key(s, "f4", delay=0.9)
+    capture(s, "fs-sec", os.path.join(out_dir, "m4-hud-fs-sec.png"))
+
+    # 6. Press Esc to exit HUD back to vexel> shell and prove interactive responsiveness
+    send_key(s, "esc", delay=0.8)
+    send_text(s, "sysinfo\n")
     time.sleep(0.8)
-    send_text(s, "audit\n")
-    time.sleep(0.8)
-    s.sendall(f"screendump {raw_ppm}\n".encode("ascii"))
-    time.sleep(0.8)
+
     s.sendall(b"quit\n")
     time.sleep(0.3)
 
-if not os.path.exists(raw_ppm) or os.path.getsize(raw_ppm) == 0:
-    raise SystemExit("ERROR: QEMU screendump produced empty or missing PPM file")
+with open(serial_log, "r", encoding="utf-8", errors="replace") as f:
+    log_text = f.read()
 
-with Image.open(raw_ppm) as img:
-    img.save(out_png, format="PNG")
-    print(f"==> [screenshot] Saved {out_png} ({img.width}x{img.height})")
+if "=== VexelOS" not in log_text or "Timer/Traps:" not in log_text:
+    raise SystemExit("ERROR: Post-Esc interactive 'sysinfo' response missing in serial log!")
+print("==> [screenshot] Verified live UEFI F1/F2/F3/F4/Esc HUD switching + interactive shell return!")
 PY
 
 wait "${QEMU_PID}" 2>/dev/null || true

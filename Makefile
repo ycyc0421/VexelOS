@@ -3,9 +3,18 @@
 DOCKER_IMAGE ?= vexelos-builder:latest
 CARGO_CACHE_VOL ?= vexelos-cargo-cache
 UID_GID := $(shell id -u):$(shell id -g)
+DOCKER_KVM := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "--device /dev/kvm")
 
 DOCKER_RUN = docker run --rm \
 	-u $(UID_GID) \
+	-v "$(CURDIR):/workspace" \
+	-v "$(CARGO_CACHE_VOL):/cargo-cache" \
+	-w /workspace \
+	$(DOCKER_IMAGE)
+
+DOCKER_RUN_KVM = docker run --rm \
+	-u $(UID_GID) \
+	$(DOCKER_KVM) \
 	-v "$(CURDIR):/workspace" \
 	-v "$(CARGO_CACHE_VOL):/cargo-cache" \
 	-w /workspace \
@@ -39,20 +48,21 @@ DEFAULT_ISO_DEPS := \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker.ld kernel/src/*.rs kernel/src/*/*.rs) \
 	$(wildcard user/Cargo.toml user/build.rs user/linker.ld user/src/*.rs user/src/bin/*.rs)
 
-.PHONY: help docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke screenshot clean
+.PHONY: help docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot clean
 
 help:
-	@echo "VexelOS M3b Makefile targets:"
+	@echo "VexelOS M4 Makefile targets:"
 	@echo "  make docker-image  Build reproducible Docker builder & QEMU/OVMF image"
 	@echo "  make build         Alias for 'make iso' (build production hybrid ISO)"
 	@echo "  make iso           Build hybrid UEFI + BIOS ISO (build/vexel-os.iso)"
 	@echo "  make iso-smoke     Build headless smoke-test ISO (isolated target/smoke)"
-	@echo "  make verify-iso    Inspect El Torito BIOS + EFI boot entries via xorriso"
+	@echo "  make verify-iso    Inspect El Torito BIOS + EFI boot entries & ELF/opcode hygiene"
 	@echo "  make run           Alias for 'make run-uefi'"
 	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
 	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
 	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests + e2fsck/btrfs checks"
-	@echo "  make screenshot    Capture UEFI GOP console preview to docs/assets/m3b-ring3-preview.png"
+	@echo "  make bench         Run automated M4 RDTSC benchmark suite -> docs/BENCHMARKS.md"
+	@echo "  make screenshot    Capture all 4 1280x800 HUD screenshots -> docs/assets/m4-hud-*.png"
 	@echo "  make clean         Remove build/ and target/ artifacts"
 
 docker-image:
@@ -99,8 +109,11 @@ endif
 test-smoke: iso-smoke
 	$(DOCKER_RUN) bash scripts/smoke-test.sh $(SMOKE_ISO)
 
+bench: $(DEFAULT_ISO)
+	$(DOCKER_RUN_KVM) bash scripts/run-bench.sh $(DEFAULT_ISO) docs/BENCHMARKS.md
+
 screenshot: $(DEFAULT_ISO)
-	$(DOCKER_RUN) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets/m3b-ring3-preview.png
+	$(DOCKER_RUN_KVM) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets
 
 clean:
 	rm -rf build target

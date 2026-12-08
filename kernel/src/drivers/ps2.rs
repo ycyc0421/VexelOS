@@ -165,6 +165,7 @@ impl Ps2State {
             0x3C => self.push_event(KeyEvent::Function(2)),
             0x3D => self.push_event(KeyEvent::Function(3)),
             0x3E => self.push_event(KeyEvent::Function(4)),
+            0x3F => self.push_event(KeyEvent::Function(5)),
             _ => {
                 if let Some(ch) = decode_set1_ascii(code, self.shift_active(), self.caps_lock) {
                     if self.ctrl && ch.is_ascii_alphabetic() {

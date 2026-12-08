@@ -79,7 +79,7 @@ tar -xf "${WORK_DIR}/boot/initrd.tar" -C "${WORK_DIR}/initrd"
 X87_REGEX='\t(f(add|sub|mul|div|ld|st|com|chs|abs|sqrt|sin|cos|init|ninit|wait|save|rstor|env|cw|sw|incstp|decstp|free|xch|scale|prem|ptan|patan|xtract|yl2x|2xm1|cmov|ucom|iadd|isub|imul|idiv|ild|ist|icom|bld|bstp)|wait|fxsave|fxrstor|ldmxcsr|stmxcsr)\b'
 
 USER_COUNT=0
-for elf_name in hello.elf cow_demo.elf cap_demo.elf fault_demo.elf; do
+for elf_name in hello.elf cow_demo.elf cap_demo.elf fault_demo.elf bench_syscall.elf; do
     USER_ELF="${WORK_DIR}/initrd/bin/${elf_name}"
     if [[ ! -f "${USER_ELF}" ]]; then
         echo "FAIL [verify-iso]: Missing /bin/${elf_name} inside initrd.tar" >&2

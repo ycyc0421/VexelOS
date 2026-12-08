@@ -37,6 +37,8 @@ pub const TEST_DEMAND_SIZE: u64 = 16 * PAGE_SIZE_4K;
 /// `bench-mem` 专用 4 KiB 与 2 MiB 微基准测试虚拟地址窗口（均 2 MiB 对齐）。
 pub const BENCH_4K_VA: u64 = 0xffff_f000_0200_0000;
 pub const BENCH_2M_VA: u64 = 0xffff_f000_0220_0000;
+/// M4 F2 HUD 专用 2 MiB 大页演示映射虚拟地址窗口（仅在 F2 视图激活期间映射，退出即回收）。
+pub const HUD_HUGE_DEMO_VA: u64 = 0xffff_f000_0300_0000;
 
 /// M2 任务受保护内核栈专用高半核虚拟地址池基址（PML4[480]，与 IST1/测试窗口严格互斥）。
 pub const TASK_STACK_REGION_BASE: u64 = 0xffff_f000_1000_0000;

@@ -67,6 +67,14 @@ static GLOBAL_TLB_GEN: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_IST1_GUARD_VA: AtomicU64 = AtomicU64::new(0);
 /// 记录启动期初始化完成后的主内核 PML4 物理基址（供所有用户地址空间克隆高半核 `256..512` 映射与内核线程切回）。
 static KERNEL_PML4_PHYS: AtomicU64 = AtomicU64::new(0);
+/// 累计成功执行的 2 MiB 大页在线分裂次数（供 M4 F2 HUD 遥测展示）。
+static SPLIT_2M_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 返回累计 2 MiB -> 512×4 KiB 在线大页分裂次数。
+#[inline]
+pub fn split_2m_count() -> u64 {
+    SPLIT_2M_COUNT.load(Ordering::Acquire)
+}
 
 /// x86_64 页表项权限与属性位集合。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1254,6 +1262,7 @@ pub fn split_2m_page(va: VirtAddr) -> Result<PhysAddr, VmmError> {
     invlpg(base_va);
     invalidate_all_pcids();
     flush_tlb_current();
+    SPLIT_2M_COUNT.fetch_add(1, Ordering::AcqRel);
     Ok(pt_phys)
 }
 

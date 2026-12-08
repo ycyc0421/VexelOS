@@ -37,7 +37,7 @@ EOF
 
 USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
 PACKED_ELFS=0
-for bin in hello cow_demo cap_demo fault_demo; do
+for bin in hello cow_demo cap_demo fault_demo bench_syscall; do
     if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
         cp "${USER_BIN_SRC}/${bin}" "${INITRD_ROOT}/bin/${bin}.elf"
         chmod 0755 "${INITRD_ROOT}/bin/${bin}.elf"
@@ -45,11 +45,12 @@ for bin in hello cow_demo cap_demo fault_demo; do
     fi
 done
 cat >"${INITRD_ROOT}/bin/README.txt" <<EOF
-VexelOS M3b Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
-  /bin/hello.elf      - Ring 3 getpid + /README.txt & /proc/meminfo syscalls
-  /bin/cow_demo.elf   - Demand Paging (SYS_MMAP_ANON) + Copy-on-Write fork() isolation
-  /bin/cap_demo.elf   - Capsicum CAP_DERIVE attenuation (EACCES) & CAP_REVOKE cascade (EREVOKED)
-  /bin/fault_demo.elf - Illegal kernel VA read trapped cleanly with SIGSEGV (-11)
+VexelOS M4 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
+  /bin/hello.elf         - Ring 3 getpid + /README.txt & /proc/meminfo syscalls
+  /bin/cow_demo.elf      - Demand Paging (SYS_MMAP_ANON) + Copy-on-Write fork() isolation
+  /bin/cap_demo.elf      - Capsicum CAP_DERIVE attenuation (EACCES) & CAP_REVOKE cascade (EREVOKED)
+  /bin/fault_demo.elf    - Illegal kernel VA read trapped cleanly with SIGSEGV (-11)
+  /bin/bench_syscall.elf - M4 Ring 3 RDTSC SYS_GETPID (1000x) & CoW fork() latency benchmark
 EOF
 
 tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \

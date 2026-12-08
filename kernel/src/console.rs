@@ -13,13 +13,13 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::arch::{cpu, pit};
+use crate::arch::{self, cpu, pit};
 use crate::fb::{Color, FramebufferCanvas};
 use crate::font::{self, FONT_HEIGHT, FONT_WIDTH};
 use crate::mm::{buddy, slub};
 use crate::sched;
 use crate::serial;
-use crate::sync::IrqSpinLock;
+use crate::sync::TaskMutex;
 
 /// 默认深石板控制台背景色与工程配色方案。
 const DEFAULT_BG: Color = Color::rgb(11, 17, 32);
@@ -91,6 +91,7 @@ pub struct StatusTelemetry {
 struct GfxConsole {
     canvas: FramebufferCanvas<'static>,
     backbuf: Option<Vec<u8>>,
+    hud_backbuf: Option<Vec<u8>>,
     term_x: usize,
     term_y: usize,
     cols: usize,
@@ -139,6 +140,7 @@ impl GfxConsole {
         let mut console = Self {
             canvas,
             backbuf,
+            hud_backbuf: None,
             term_x,
             term_y,
             cols,
@@ -328,7 +330,7 @@ impl GfxConsole {
         let text_y = 8;
         let mut x = 12;
 
-        self.draw_str_at(x, text_y, "VexelOS v0.5.0-m3b", STATUS_ACCENT, STATUS_BG);
+        self.draw_str_at(x, text_y, "VexelOS v0.6.0-m4 ", STATUS_ACCENT, STATUS_BG);
         x += 19 * CELL_W;
 
         let mut buf = StackLine::new();
@@ -549,7 +551,7 @@ impl GfxConsole {
         }
     }
 
-    fn write_str(&mut self, s: &str) {
+    fn write_str(&mut self, s: &str, flush_mmio: bool) {
         let had_cursor = self.cursor_visible;
         if had_cursor {
             self.erase_cursor();
@@ -560,7 +562,260 @@ impl GfxConsole {
         if had_cursor {
             self.draw_cursor();
         }
-        self.flush();
+        if flush_mmio {
+            self.flush();
+        }
+    }
+
+    fn ensure_hud_backbuf(&mut self) {
+        if self.hud_backbuf.is_some() {
+            return;
+        }
+        let total_bytes = self.canvas.total_bytes();
+        if total_bytes <= MAX_CONTIGUOUS_BACKBUF_BYTES {
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(total_bytes).is_ok() {
+                buf.resize(total_bytes, 0);
+                self.hud_backbuf = Some(buf);
+            }
+        }
+    }
+
+    fn release_hud_backbuf(&mut self) {
+        self.hud_backbuf = None;
+    }
+
+    fn blit_full_console_backbuf(&mut self) {
+        let h = self.canvas.height();
+        if let Some(ref back) = self.backbuf {
+            self.canvas.blit_scanlines(back, 0, h);
+        }
+        self.dirty_y_min = usize::MAX;
+        self.dirty_y_max = 0;
+    }
+}
+
+/// 面向 M4 4-Panel GOP Telemetry HUD 的安全双缓冲绘图表面。
+///
+/// 所有绘制均先写入 RAM 后备缓冲（`hud_backbuf`，超限或碎片化时优雅降级为直写），
+/// 并在单次 `blit_scanlines` 中于开中断 (`IF=1`) 任务态 [`TaskMutex`] 下提交至 GOP MMIO，
+/// 杜绝持有 `IrqSpinLock` 关中断刷屏导致的 PIT/PS2 丢中断问题。
+pub struct HudSurface<'a> {
+    canvas: &'a mut FramebufferCanvas<'static>,
+    backbuf: Option<&'a mut [u8]>,
+}
+
+impl<'a> HudSurface<'a> {
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.canvas.width()
+    }
+
+    #[inline]
+    pub fn height(&self) -> usize {
+        self.canvas.height()
+    }
+
+    #[inline]
+    pub fn is_double_buffered(&self) -> bool {
+        self.backbuf.is_some()
+    }
+
+    /// 填充实心矩形（自动裁剪屏幕边界，4 BPP 对齐路径使用快速字宽填充）。
+    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
+        let x_end = x.saturating_add(w).min(self.canvas.width());
+        let y_end = y.saturating_add(h).min(self.canvas.height());
+        if x >= x_end || y >= y_end {
+            return;
+        }
+        let packed = self.canvas.pack_color(color);
+        if let Some(ref mut back) = self.backbuf {
+            let bpp = self.canvas.bytes_per_pixel();
+            let pitch = self.canvas.pitch();
+            let px_bytes = packed.to_le_bytes();
+            if bpp == 4 && pitch.is_multiple_of(4) && (back.as_ptr() as usize).is_multiple_of(4) {
+                let row_words = pitch / 4;
+                let base_ptr = back.as_mut_ptr().cast::<u32>();
+                for py in y..y_end {
+                    let row_start = py * row_words;
+                    for px in x..x_end {
+                        unsafe {
+                            base_ptr.add(row_start + px).write(packed);
+                        }
+                    }
+                }
+            } else {
+                for py in y..y_end {
+                    let mut off = py * pitch + x * bpp;
+                    for _ in x..x_end {
+                        back[off..off + bpp].copy_from_slice(&px_bytes[..bpp]);
+                        off += bpp;
+                    }
+                }
+            }
+        } else {
+            for py in y..y_end {
+                for px in x..x_end {
+                    self.canvas.put_pixel_raw(px, py, packed);
+                }
+            }
+        }
+    }
+
+    /// 绘制 1px 水平线。
+    #[inline]
+    pub fn draw_hline(&mut self, x: usize, y: usize, w: usize, color: Color) {
+        self.fill_rect(x, y, w, 1, color);
+    }
+
+    /// 绘制 1px 垂直线。
+    #[inline]
+    pub fn draw_vline(&mut self, x: usize, y: usize, h: usize, color: Color) {
+        self.fill_rect(x, y, 1, h, color);
+    }
+
+    /// 绘制 1px 矩形边框。
+    pub fn draw_rect_outline(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.fill_rect(x, y, w, 1, color);
+        self.fill_rect(x, y.saturating_add(h - 1), w, 1, color);
+        self.fill_rect(x, y, 1, h, color);
+        self.fill_rect(x.saturating_add(w - 1), y, 1, h, color);
+    }
+
+    /// 绘制单个 8×16 点阵字符（不越界）。
+    pub fn draw_char(&mut self, x: usize, y: usize, ch: char, fg: Color, bg: Option<Color>) {
+        let width = self.canvas.width();
+        let height = self.canvas.height();
+        if x >= width || y >= height {
+            return;
+        }
+        let glyph = font::glyph_for(ch);
+        let fg_packed = self.canvas.pack_color(fg);
+        let bg_packed = bg.map(|c| self.canvas.pack_color(c));
+
+        if let Some(ref mut back) = self.backbuf {
+            let bpp = self.canvas.bytes_per_pixel();
+            let pitch = self.canvas.pitch();
+            let aligned32 = bpp == 4
+                && pitch.is_multiple_of(4)
+                && (back.as_ptr() as usize).is_multiple_of(4);
+            if aligned32 {
+                let row_words = pitch / 4;
+                let base_ptr = back.as_mut_ptr().cast::<u32>();
+                for (row, &bits) in glyph.iter().enumerate() {
+                    let py = y + row;
+                    if py >= height {
+                        break;
+                    }
+                    let row_off = py * row_words;
+                    for col in 0..FONT_WIDTH {
+                        let px = x + col;
+                        if px >= width {
+                            break;
+                        }
+                        let pixel = if (bits & (0x80 >> col)) != 0 {
+                            Some(fg_packed)
+                        } else {
+                            bg_packed
+                        };
+                        if let Some(p) = pixel {
+                            unsafe {
+                                base_ptr.add(row_off + px).write(p);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (row, &bits) in glyph.iter().enumerate() {
+                    let py = y + row;
+                    if py >= height {
+                        break;
+                    }
+                    for col in 0..FONT_WIDTH {
+                        let px = x + col;
+                        if px >= width {
+                            break;
+                        }
+                        let pixel = if (bits & (0x80 >> col)) != 0 {
+                            Some(fg_packed)
+                        } else {
+                            bg_packed
+                        };
+                        if let Some(p) = pixel {
+                            self.canvas.write_pixel_to_backbuf(back, px, py, p);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (row, &bits) in glyph.iter().enumerate() {
+                let py = y + row;
+                if py >= height {
+                    break;
+                }
+                for col in 0..FONT_WIDTH {
+                    let px = x + col;
+                    if px >= width {
+                        break;
+                    }
+                    let pixel = if (bits & (0x80 >> col)) != 0 {
+                        Some(fg_packed)
+                    } else {
+                        bg_packed
+                    };
+                    if let Some(p) = pixel {
+                        self.canvas.put_pixel_raw(px, py, p);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 在 `(x, y)` 处绘制限定最大像素宽度 `max_w` 的单行文本（超出自动截断，杜绝溢出重叠）。
+    pub fn draw_str_clipped(
+        &mut self,
+        x: usize,
+        y: usize,
+        max_w: usize,
+        text: &str,
+        fg: Color,
+        bg: Option<Color>,
+    ) {
+        let limit = x.saturating_add(max_w).min(self.canvas.width());
+        let mut cx = x;
+        for ch in text.chars() {
+            if cx.saturating_add(FONT_WIDTH) > limit {
+                break;
+            }
+            self.draw_char(cx, y, ch, fg, bg);
+            cx += FONT_WIDTH;
+        }
+    }
+
+    /// 零堆分配栈上格式化绘制受宽度裁剪的单行文本。
+    pub fn draw_fmt_clipped(
+        &mut self,
+        x: usize,
+        y: usize,
+        max_w: usize,
+        fg: Color,
+        bg: Option<Color>,
+        args: fmt::Arguments<'_>,
+    ) {
+        let mut buf = StackLine::new();
+        let _ = buf.write_fmt(args);
+        self.draw_str_clipped(x, y, max_w, buf.as_str(), fg, bg);
+    }
+
+    /// 提交整帧 RAM 后备缓冲至 GOP MMIO。
+    fn commit(&mut self) {
+        if let Some(ref back) = self.backbuf {
+            let h = self.canvas.height();
+            self.canvas.blit_scanlines(back, 0, h);
+        }
     }
 }
 
@@ -598,9 +853,10 @@ impl Write for StackLine {
     }
 }
 
-static CONSOLE: IrqSpinLock<Option<GfxConsole>> = IrqSpinLock::new(None);
+static CONSOLE: TaskMutex<Option<GfxConsole>> = TaskMutex::new(None);
 static GFX_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOUBLE_BUFFERED: AtomicBool = AtomicBool::new(false);
+static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 初始化双缓冲 GOP 图形控制台（应在 Buddy/SLUB 就绪后调用以启用 RAM 后备缓冲）。
 ///
@@ -633,9 +889,73 @@ pub fn is_double_buffered() -> bool {
     DOUBLE_BUFFERED.load(Ordering::Acquire)
 }
 
+/// 查询 M4 Telemetry HUD 是否处于前台激活状态。
+#[inline]
+pub fn is_hud_active() -> bool {
+    HUD_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 切换进入 M4 HUD 前台模式（分配独立 HUD 双缓冲并暂停控制台 MMIO 刷新，但完整保留控制台后备缓冲历史）。
+pub fn enter_hud() {
+    if !is_gfx_active() {
+        HUD_ACTIVE.store(true, Ordering::Release);
+        return;
+    }
+    let mut guard = CONSOLE.lock();
+    if let Some(ref mut gfx) = *guard {
+        gfx.ensure_hud_backbuf();
+    }
+    HUD_ACTIVE.store(true, Ordering::Release);
+}
+
+/// 退出 M4 HUD 前台模式：立即释放 HUD 后备缓冲并将完整控制台画面零闪烁恢复至 GOP MMIO。
+pub fn exit_hud() {
+    HUD_ACTIVE.store(false, Ordering::Release);
+    if !is_gfx_active() {
+        return;
+    }
+    {
+        let mut guard = CONSOLE.lock();
+        if let Some(ref mut gfx) = *guard {
+            gfx.release_hud_backbuf();
+            gfx.blit_full_console_backbuf();
+        }
+    }
+    refresh_status_bar();
+}
+
+/// 在任务态开中断 (`IF=1`) [`TaskMutex`] 序列化下渲染一帧 M4 HUD 并单次提交至 GOP MMIO。
+///
+/// 返回 `(rendered, double_buffered, irqs_enabled)` 供自检核验绝未持关中断锁刷屏。
+pub fn render_hud<F>(draw_fn: F) -> (bool, bool, bool)
+where
+    F: FnOnce(&mut HudSurface<'_>),
+{
+    if !is_gfx_active() {
+        return (false, false, arch::are_interrupts_enabled());
+    }
+    let irqs_on = arch::are_interrupts_enabled();
+    let mut guard = CONSOLE.lock();
+    let Some(ref mut gfx) = *guard else {
+        return (false, false, irqs_on);
+    };
+    gfx.ensure_hud_backbuf();
+    let mut surface = HudSurface {
+        canvas: &mut gfx.canvas,
+        backbuf: gfx.hud_backbuf.as_deref_mut(),
+    };
+    let db = surface.is_double_buffered();
+    draw_fn(&mut surface);
+    surface.commit();
+    (true, db, irqs_on)
+}
+
 /// 采集最新硬件与内存遥测快照并刷新顶部实时状态栏。
 pub fn refresh_status_bar() {
-    if !is_gfx_active() {
+    if !is_gfx_active() || is_hud_active() {
+        return;
+    }
+    if sched::is_active() && !arch::are_interrupts_enabled() {
         return;
     }
     let b = buddy::stats();
@@ -659,7 +979,9 @@ pub fn refresh_status_bar() {
     };
 
     if let Some(ref mut gfx) = *CONSOLE.lock() {
-        gfx.render_status_bar(telemetry);
+        if !is_hud_active() {
+            gfx.render_status_bar(telemetry);
+        }
     }
 }
 
@@ -669,19 +991,27 @@ pub fn set_cursor_visible(visible: bool) {
     if !is_gfx_active() {
         return;
     }
+    if sched::is_active() && !arch::are_interrupts_enabled() {
+        return;
+    }
     if let Some(ref mut gfx) = *CONSOLE.lock() {
         if visible {
             gfx.draw_cursor();
         } else {
             gfx.erase_cursor();
         }
-        gfx.flush();
+        if !is_hud_active() {
+            gfx.flush();
+        }
     }
 }
 
 /// 清空控制台正文区域并重绘顶部状态栏。
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
 pub fn clear() {
+    if sched::is_active() && !arch::are_interrupts_enabled() {
+        return;
+    }
     if let Some(ref mut gfx) = *CONSOLE.lock() {
         gfx.clear_terminal();
     }
@@ -691,11 +1021,16 @@ pub fn clear() {
 /// 向双缓冲 GOP 控制台与 COM1 串口同步写入字符串（COM1 自动剥离 ANSI 颜色转义）。
 pub fn write_str(s: &str) {
     serial::write_str_plain(s);
-    if is_gfx_active()
-        && let Some(mut guard) = CONSOLE.try_lock()
-        && let Some(ref mut gfx) = *guard
-    {
-        gfx.write_str(s);
+    if !is_gfx_active() {
+        return;
+    }
+    if sched::is_active() && !arch::are_interrupts_enabled() {
+        return;
+    }
+    let mut guard = CONSOLE.lock();
+    if let Some(ref mut gfx) = *guard {
+        let flush_mmio = !is_hud_active();
+        gfx.write_str(s, flush_mmio);
     }
 }
 

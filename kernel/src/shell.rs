@@ -11,12 +11,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::arch::{cpu, gdt, idt, pit};
+use crate::bench;
 use crate::console;
 use crate::drivers::block;
 use crate::drivers::ps2::{self, KeyEvent};
 use crate::fs;
 use crate::fs::page_cache::{self, CachePolicy};
 use crate::fs::vfs;
+use crate::hud::{HudController, HudPanel};
 use crate::mm::addr::{PAGE_SIZE_4K, VirtAddr, hhdm_offset};
 use crate::mm::{address_space, buddy, slub, vma, vmm};
 use crate::sched::{self, demo, trace};
@@ -42,7 +44,7 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
     };
 
     kprintln!();
-    kprintln!("\x1b[1;36mVexelOS M3b Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m' for commands.");
+    kprintln!("\x1b[1;36mVexelOS M4 Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m' or press \x1b[33mF1-F4\x1b[0m for Telemetry HUD.");
     print_prompt();
     console::set_cursor_visible(true);
     console::refresh_status_bar();
@@ -50,6 +52,8 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
     let mut line = String::with_capacity(MAX_LINE_LEN);
     let mut history: Vec<String> = Vec::new();
     let mut hist_pos: Option<usize> = None;
+    let mut hud = HudController::new(ctx.kernel_virt);
+    let mut prompt_after_hud_exit = false;
     let mut last_status_tick = pit::ticks();
 
     loop {
@@ -61,20 +65,38 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
         // 2. 消费 PS/2 键盘事件（来自 IRQ1 或 100 Hz 轮询兜底）
         while let Some(ev) = ps2::pop_event() {
             got_event = true;
-            handle_key_event(ev, &mut line, &mut history, &mut hist_pos, &ctx);
+            dispatch_key_event(
+                ev,
+                &mut line,
+                &mut history,
+                &mut hist_pos,
+                &ctx,
+                &mut hud,
+                &mut prompt_after_hud_exit,
+            );
         }
 
         // 3. 非阻塞轮询 COM1 串口输入作为便捷回退
         while let Some(byte) = serial::try_read_byte() {
             got_event = true;
             if let Some(ev) = serial_byte_to_key(byte) {
-                handle_key_event(ev, &mut line, &mut history, &mut hist_pos, &ctx);
+                dispatch_key_event(
+                    ev,
+                    &mut line,
+                    &mut history,
+                    &mut hist_pos,
+                    &ctx,
+                    &mut hud,
+                    &mut prompt_after_hud_exit,
+                );
             }
         }
 
-        // 4. 定期刷新顶部实时遥测状态栏
+        // 4. 定期刷新 HUD（~5 Hz）或顶部实时遥测状态栏（4 Hz）
         let now = pit::ticks();
-        if now.saturating_sub(last_status_tick) >= STATUS_REFRESH_TICKS {
+        if hud.is_active() {
+            hud.maybe_refresh(now);
+        } else if now.saturating_sub(last_status_tick) >= STATUS_REFRESH_TICKS {
             last_status_tick = now;
             console::refresh_status_bar();
         }
@@ -114,6 +136,7 @@ fn print_prompt() {
 fn serial_byte_to_key(b: u8) -> Option<KeyEvent> {
     match b {
         b'\r' | b'\n' => Some(KeyEvent::Enter),
+        b'\t' => Some(KeyEvent::Char('\t')),
         0x08 | 0x7F => Some(KeyEvent::Backspace),
         0x0C => Some(KeyEvent::Ctrl('l')),
         0x03 => Some(KeyEvent::Ctrl('c')),
@@ -132,12 +155,46 @@ fn replace_input_line(line: &mut String, new_text: &str) {
     kprint!("{}", line);
 }
 
+fn dispatch_key_event(
+    ev: KeyEvent,
+    line: &mut String,
+    history: &mut Vec<String>,
+    hist_pos: &mut Option<usize>,
+    ctx: &SysMeta<'_>,
+    hud: &mut HudController,
+    prompt_after_hud_exit: &mut bool,
+) {
+    if hud.is_active() {
+        let still_active = hud.handle_key(ev);
+        if !still_active {
+            if *prompt_after_hud_exit {
+                *prompt_after_hud_exit = false;
+                print_prompt();
+            }
+            console::set_cursor_visible(true);
+        }
+        return;
+    }
+
+    if let KeyEvent::Function(n @ 1..=4) = ev
+        && let Some(panel) = HudPanel::from_num(n)
+    {
+        console::set_cursor_visible(false);
+        let _ = hud.open(panel);
+        return;
+    }
+
+    handle_key_event(ev, line, history, hist_pos, ctx, hud, prompt_after_hud_exit);
+}
+
 fn handle_key_event(
     ev: KeyEvent,
     line: &mut String,
     history: &mut Vec<String>,
     hist_pos: &mut Option<usize>,
     ctx: &SysMeta<'_>,
+    hud: &mut HudController,
+    prompt_after_hud_exit: &mut bool,
 ) {
     match ev {
         KeyEvent::Char(ch) if ch != '\t' => {
@@ -199,19 +256,23 @@ fn handle_key_event(
                     }
                     history.push(String::from(cmd));
                 }
-                execute_command(cmd, ctx);
+                execute_command(cmd, ctx, hud);
             }
             line.clear();
             *hist_pos = None;
-            console::refresh_status_bar();
-            print_prompt();
-            console::set_cursor_visible(true);
+            if hud.is_active() {
+                *prompt_after_hud_exit = true;
+            } else {
+                console::refresh_status_bar();
+                print_prompt();
+                console::set_cursor_visible(true);
+            }
         }
         _ => {}
     }
 }
 
-fn execute_command(cmdline: &str, ctx: &SysMeta<'_>) {
+fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
     let mut parts = cmdline.split_whitespace();
     let Some(cmd) = parts.next() else {
         return;
@@ -285,6 +346,10 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>) {
         "cache" => cmd_cache(parts.next()),
         "btrfs" => cmd_btrfs(parts.next(), parts.next()),
         "ext4-journal-demo" => cmd_ext4_journal_demo(),
+        "hud" => cmd_hud(parts.next(), hud),
+        "bench-all" => {
+            let _ = bench::run_all_benchmarks();
+        }
         other => {
             kprintln!(
                 "\x1b[31mUnknown command:\x1b[0m '{}' (type 'help' for available commands)",
@@ -295,8 +360,10 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>) {
 }
 
 fn cmd_help() {
-    kprintln!("\x1b[1;36mVexelOS M3b Kernel Commands:\x1b[0m");
+    kprintln!("\x1b[1;36mVexelOS M4 Kernel Commands:\x1b[0m");
     kprintln!("  \x1b[33mhelp\x1b[0m                      Show this command list");
+    kprintln!("  \x1b[33mhud <1|2|3|4|off>\x1b[0m         Open 4-panel GOP Telemetry HUD (or press F1-F4; Esc/F5/q exits)");
+    kprintln!("  \x1b[33mbench-all\x1b[0m                 Run full M4 RDTSC quantitative microbenchmark suite (4 suites)");
     kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
     kprintln!("  \x1b[33mbuddyinfo\x1b[0m / \x1b[33mslabinfo\x1b[0m      Buddy physical allocator & SLUB heap cache stats");
     kprintln!("  \x1b[33mvma\x1b[0m / \x1b[33mwalk <hex_va>\x1b[0m       List kernel VMAs or 4-level page table walk");
@@ -1164,6 +1231,30 @@ fn cmd_audit() {
                 ev.req_rights,
                 ev.token_id
             );
+        }
+    }
+}
+
+fn cmd_hud(arg: Option<&str>, hud: &mut HudController) {
+    match arg {
+        Some("1") | Some("mem") => {
+            let _ = hud.open(HudPanel::Memory);
+        }
+        Some("2") | Some("vmm") => {
+            let _ = hud.open(HudPanel::Vmm);
+        }
+        Some("3") | Some("sched") => {
+            let _ = hud.open(HudPanel::Sched);
+        }
+        Some("4") | Some("fs") | Some("sec") => {
+            let _ = hud.open(HudPanel::FsSec);
+        }
+        Some("off") => {
+            hud.close();
+            kprintln!("\x1b[32m[HUD]\x1b[0m Returned to interactive vexel> console.");
+        }
+        _ => {
+            kprintln!("\x1b[33mUsage:\x1b[0m hud <1|2|3|4|off>  (or press F1-F4 anytime; Esc/F5/q returns)");
         }
     }
 }

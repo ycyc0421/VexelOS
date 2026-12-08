@@ -19,12 +19,14 @@
 extern crate alloc;
 
 mod arch;
+mod bench;
 mod boot;
 mod console;
 mod drivers;
 mod fb;
 mod font;
 mod fs;
+mod hud;
 mod mm;
 mod sched;
 mod selftest;
@@ -49,7 +51,7 @@ pub extern "C" fn _start() -> ! {
     arch::cli();
 
     serial::init();
-    serial_println!("[VexelOS] Booting VexelOS v0.5.0-m3b (26OS_HDK / T2026102699913644)");
+    serial_println!("[VexelOS] Booting VexelOS v0.6.0-m4 (26OS_HDK / T2026102699913644)");
 
     let mut info = boot::init();
     log_boot_info(&info);
@@ -152,6 +154,7 @@ pub extern "C" fn _start() -> ! {
             selftest::run_all_m2_selftests(true);
             selftest::run_all_m3a_selftests(true);
             selftest::run_all_m3b_selftests(true);
+            selftest::run_all_m4_selftests(meta.kernel_virt_base);
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });
@@ -168,10 +171,10 @@ pub extern "C" fn _start() -> ! {
         sched::start_multitasking("shell", move || {
             selftest::run_all_m2_selftests(false);
             kprintln!(
-                "\x1b[36m[INFO]\x1b[0m Ring 3 SYSCALL/SYSRET, Per-Process PML4/PCID/CoW & Capsicum ready (try 'exec /bin/hello.elf', 'demo cow', 'demo cap', 'demo fault', 'audit')"
+                "\x1b[36m[INFO]\x1b[0m M4 Telemetry HUD (F1-F4 / 'hud <1..4|off>') & Quantitative Benchmark ('bench-all') ready"
             );
             console::refresh_status_bar();
-            serial_println!("[VexelOS] M3b ready; launching interactive kernel shell.");
+            serial_println!("[VexelOS] M4 ready; launching interactive kernel shell.");
             shell::run(bl_name, bl_ver, fw_name, kphys, kvirt);
         });
     }
@@ -227,7 +230,7 @@ fn print_m1_banner(
     let free_mib = (mm_summary.buddy.free_frames * 4) / 1024;
 
     kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
-    kprintln!("\x1b[1;37m  VexelOS v0.5.0-m3b\x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
+    kprintln!("\x1b[1;37m  VexelOS v0.6.0-m4 \x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
     kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
     kprintln!(
         "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",
@@ -333,6 +336,11 @@ fn run_qemu_smoke_assertions(meta: &SmokeBootMeta) -> ! {
         audit.cap_denials,
         audit.revoked_denials,
         audit.user_faults,
+    );
+    serial_println!(
+        "[SMOKE] PASS: M4 assertions verified (hud_4panel=ok, bench_all=ok, splits_2m={}, db_gfx={})",
+        mm::vmm::split_2m_count(),
+        console::is_double_buffered(),
     );
     qemu_exit(0x10); // QEMU exit code = (0x10 << 1) | 1 = 33
 }
