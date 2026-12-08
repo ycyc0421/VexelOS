@@ -220,4 +220,34 @@
   - `vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 产出 `build/vexel-os.iso`（`30,306,304` 字节，SHA-256 `f23a40e379b79fcf398d1b4beefa2881cf1d8a198698b1cd115ad5cbfeb77867`），BIOS+UEFI El Torito 与 `/notices/` 齐全；生产内核 ELF 确认 `xmm=0, crc32=0, out_f4=0, smoke=0`，4 个用户 ELF 均确认 `xmm=0, x87=0`；`make test-smoke` 前后生产 ISO SHA-256 严格一致。
   - `make test-smoke` 五模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none`）全部以退出码 `33` 通过 46/46 串口标记（含 `hello.elf`、`cow_demo.elf` `cow_pf=+3 leaked_frames=0`、`cap_demo.elf` `EACCES=1 EREVOKED=2`、`fault_demo.elf` `exit=-11 leaked_frames=0`、post-QEMU `e2fsck -fn` 退出码 `0` 与 `btrfs check --readonly` 退出码 `0`）。
   - 实时 UEFI `sendkey` 驱动 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault` 与 `audit` 并抓取目检 [`docs/assets/m3b-ring3-preview.png`](./assets/m3b-ring3-preview.png)（`1280x800`）。
-- **对应 Commit**：见 `ycyc/m3-storage-fs` 分支 M3b 实现与文档提交记录。
+- **对应 Commit**：`4fcc95b`（`feat(m3b)`）、`99e17e7`（`docs(m3b)`）。
+
+---
+
+### [M3b-02] Astra M3b 跨模型只读审查与 Ring 3 / VMM / Capsicum / ELF64 全面安全加固（4 P0 + 9 P1 + 5 P2）
+
+- **阶段 / 里程碑**：`M3b`（Ring 3 安全加固收口与自动化产物洁净门禁）
+- **日期**：`2026-12-09`
+- **工具与模型**：
+  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（M3b 只读代码/特权切换/内存配额/Capsicum/ELF64/产物合规审查）
+  - 加固实现、安全回归测试与全量实测验证：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **采纳并落地的 4 项 P0 级修复**：
+     - **P0 #1（统一用户态返回帧校验与清洗）**：在 `arch/syscall.rs` 实现集中式 `sanitize_user_frame(rip, rsp, rflags)`，覆盖 `sysretq`、`fork()`/ELF `iretq` 与全部 Ring 3 IDT 返回路径；在受信任内核栈、`swapgs`/`sysretq`/`iretq` 前验证低半规范 `RIP < USER_LIMIT` 与 `RSP < USER_LIMIT`，并通过显式白名单掩码清洗 `RFLAGS`（强制 `bit1|IF`，清除 `IOPL`/`TF`/`NT`/`RF`/`VM`/`AC` 及高位）。
+     - **P0 #2（每进程内存配额、零快照 `fork()` 与固定 4 KiB 分块 I/O）**：实施 `MAX_USER_VMAS=64`、`MAX_USER_RESIDENT_PAGES=2048`（8 MiB）与 `KERNEL_BUDDY_HEADROOM_FRAMES=256`（1 MiB 内核余量）；`VmaMap::iter()` 支持 `clone_cow()` 零快照迭代；`SYS_READ`/`SYS_WRITE` 改为固定 4 KiB 栈上分块中转缓冲，消除每次调用 64 KiB SLUB 堆分配。
+     - **P0 #3（Capsicum 配额、有界迭代遍历与稳定 `OpenFile`）**：实施 `MAX_CAP_NODES=512` 与 `MAX_CAP_DEPTH=16` 先验配额；`revoke`/`prune`/`release` 改为固定栈数组有界迭代；每个 FD 绑定 `OpenFile = Arc<TaskMutex<OpenFileInner>>`（挂载实例 + `rel_path` + `ino` + `RtMutex` 串行游标偏移），跨 `fork()` 安全共享并经 `*_bound` 接口校验稳定 Inode。
+     - **P0 #4（硬件 Ring 3 FP/SIMD 陷阱策略）**：在 `arch/cpu.rs` 永久强制 `CR0.TS=1, CR0.EM=1, CR0.MP=1, CR4.OSFXSR=0, CR4.OSXMMEXCPT=0, CR4.OSXSAVE=0`（零 `clts`），Ring 3 x87 (`#NM`) 与 SSE (`#UD`) 确定性终止违规任务 (`-4 SIGILL`)。
+  2. **采纳并落地的 9 项 P1 与 5 项 P2 修复**：
+     - **P1 #1**：为 `#NMI` (IST2)、`#DF` (IST1)、`#MC` (IST3) 建立独立无 `swapgs` 非调度诊断桩 `ist_diag_stub` 与无锁串口输出 `serial::write_diag_raw`。
+     - **P1 #2**：`Task` TCB 内联 `initial_user_frame: Option<UserEntryFrame>` 并在跳入 `iretq` 前 `.take()`，彻底消除每次用户启动/`fork()` 的 128B 堆闭包泄露。
+     - **P1 #3**：`waitpid` 严拒 64 位 PID 截断与非直系子进程；新增 `WaitReason::ChildExit` 支持通配 `waitpid(-1)` 任意快子进程唤醒；拆分 `peek`/`consume` 使 `EFAULT` 保留僵尸退出码；父进程退出时清理名下僵尸并孤儿化子进程。
+     - **P1 #4 + P2 #3/#4**：`elf.rs` 先验 `p_filesz <= p_memsz` 再跳过 `p_memsz == 0`，拒绝 `PT_INTERP`/`PT_DYNAMIC`，核验 `e_entry` 严格落于可执行段字节区间并强制 `MAX_ELF_TOTAL_PAGES=512`；`fault_demo.rs` 改用单条内联汇编 `mov rax, [rax]` 探针。
+     - **P1 #5/#6/#9**：`user_reap_queue` 确保用户 `AddressSpace` 仅在开中断任务上下文释放（绝不在 PIT IRQ0 运行）；`destroy_user_half_locked` 先失效 PCID/TLB 再释放页帧、全程零堆分配并显式处理 2M 叶项；`uaccess` 每页拷贝全程持锁钉扎物理页；CoW 仅 `refcount == 1` 就地晋升（`0` 报错）且延迟归还失败引用；无 `EFER.NXE` 时 fail-closed 拒绝创建 Ring 3 进程。
+     - **P1 #7/#8 + P2 #1/#2/#5**：`SYS_OPEN` 直走 `vfs::resolve_from`、先拒只读写/创/截并先预留 FD/令牌防 `EMFILE` 副作用；`SYS_MMAP_ANON` 拒绝 `PROT_NONE` 与未知位返 `EINVAL`；新增 `scripts/verify-iso.sh` 在 `make verify-iso` 中自动化执行 ELF/指令集/`/notices/`/El Torito 全量只读核验。
+- **第三方来源与依赖核验**：
+  - 本次加固零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
+- **人工审查与实测验证**：
+  - `vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 全部自动化检查通过（`build/vexel-os.iso` `30,326,784` 字节，SHA-256 `a3d215f512b4ae0bc634b1e7673c726465e8e0a272e26bac29a14ea937f73ce2`，`xmm=0 crc32=0 out_f4=0 mov_f4=0 smoke=0`，4 用户 ELF `xmm=0 x87=0`），`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+  - `make test-smoke` 五模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none`）全部以退出码 `33` 通过 50/50 标记（含重复 spawn/fork SLUB+Buddy 双零泄露、`waitpid` 通配/`EFAULT` 保留、`Capsicum` 配额、FP `#NM`/`#UD` 与非法 `RIP`/`RSP` 隔离、post-QEMU `e2fsck -fn` 与 `btrfs check --readonly` 退出码 `0`）。
+  - 实时 UEFI `sendkey`（`make screenshot`）端到端运行并人工目检更新后的 [`docs/assets/m3b-ring3-preview.png`](./assets/m3b-ring3-preview.png)。
+- **对应 Commit**：见 `ycyc/m3-storage-fs` 分支 M3b 安全加固收口提交记录。

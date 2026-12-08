@@ -10,10 +10,14 @@
 
 use core::mem::size_of;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::boot::{MemoryRegion, MemoryRegionKind};
 use crate::mm::addr::{PAGE_SHIFT_4K, PAGE_SIZE_4K, PhysAddr, align_down, align_up};
 use crate::sync::IrqSpinLock;
+
+/// 为内核关键路径（中断、页表回收、调度栈等）保留的最小 Buddy 物理帧安全余量（256 帧 = 1 MiB）。
+pub const KERNEL_BUDDY_HEADROOM_FRAMES: usize = 256;
 
 /// 最大伙伴阶数（`Order 10 = 1024 页 = 4 MiB`）。
 pub const MAX_ORDER: usize = 10;
@@ -997,6 +1001,80 @@ pub fn try_dec_page_refcount_and_free(phys: PhysAddr) -> Result<u32, ()> {
         guard.free_order(phys, 0, false);
     }
     Ok(remaining)
+}
+
+/// 为用户态页分配单个清零 4 KiB 物理帧，严格保留至少 `headroom_frames` 个 Buddy 内核余量帧。
+pub fn alloc_user_frame_zeroed(headroom_frames: usize) -> Option<PhysAddr> {
+    let phys = {
+        let mut guard = BUDDY.lock();
+        if !guard.initialized || guard.free_frames <= headroom_frames {
+            return None;
+        }
+        guard.alloc_order(0)?
+    };
+    unsafe {
+        core::ptr::write_bytes(phys.as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+    }
+    Some(phys)
+}
+
+/// 非阻塞尝试为用户态分配单个清零 4 KiB 物理帧（供 `#PF` 使用），严格保留 `headroom_frames` 内核余量。
+pub fn try_alloc_user_frame_zeroed(headroom_frames: usize) -> Result<Option<PhysAddr>, ()> {
+    let Some(mut guard) = BUDDY.try_lock() else {
+        return Err(());
+    };
+    if !guard.initialized || guard.free_frames <= headroom_frames {
+        return Ok(None);
+    }
+    let phys = guard.alloc_order(0);
+    drop(guard);
+    if let Some(pa) = phys {
+        unsafe {
+            core::ptr::write_bytes(pa.as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+        }
+        Ok(Some(pa))
+    } else {
+        Ok(None)
+    }
+}
+
+/// `#PF` CoW 路径遇到 Buddy 锁争用而延迟归还引用的定长无锁槽位（在任务上下文安全排空）。
+const DEFERRED_REF_SLOTS: usize = 32;
+static DEFERRED_REF_RELEASES: [AtomicU64; DEFERRED_REF_SLOTS] =
+    [const { AtomicU64::new(0) }; DEFERRED_REF_SLOTS];
+static DEFERRED_REF_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+/// 记录因 `#PF` 非阻塞锁争用未能立即递减的物理帧引用，稍后于任务上下文安全排空回收。
+pub fn defer_page_refcount_release(phys: PhysAddr) -> bool {
+    let raw = phys.as_u64();
+    if raw == 0 {
+        return false;
+    }
+    for slot in &DEFERRED_REF_RELEASES {
+        if slot
+            .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    DEFERRED_REF_OVERFLOW.fetch_add(1, Ordering::AcqRel);
+    crate::serial_println!(
+        "[Buddy][ERROR] deferred refcount release queue overflow for pa={:#018x} (overflow={})",
+        raw,
+        DEFERRED_REF_OVERFLOW.load(Ordering::Acquire)
+    );
+    false
+}
+
+/// 在任务上下文中排空所有延迟的 CoW 页引用递减请求。
+pub fn drain_deferred_refcount_releases() {
+    for slot in &DEFERRED_REF_RELEASES {
+        let raw = slot.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            let _ = dec_page_refcount_and_free(PhysAddr::new(raw));
+        }
+    }
 }
 
 /// 获取 `/proc/buddyinfo` 风格统计快照。

@@ -19,6 +19,40 @@ use core::ptr::addr_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::{cpu, gdt};
+use crate::mm::addr::USER_LIMIT;
+use crate::serial_println;
+
+/// Ring 3 用户态允许保留的 `RFLAGS` 位白名单掩码：
+/// `CF(0) | PF(2) | AF(4) | ZF(6) | SF(7) | DF(10) | OF(11) | ID(21)`。
+/// 所有特权/调试/保留位（`TF(8)`、`IOPL(12..13)`、`NT(14)`、`RF(16)`、`VM(17)`、`AC(18)`、
+/// `VIF(19)`、`VIP(20)` 与 `[63:22]`）均被严格清零。
+pub const USER_RFLAGS_ALLOW_MASK: u64 =
+    (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11) | (1 << 21);
+
+/// Ring 3 返回帧强制置位的 `RFLAGS` 必选位：架构保留位 1 (`0x0002`) + 中断使能 `IF` (`0x0200`)。
+pub const USER_RFLAGS_FORCE_MASK: u64 = (1 << 1) | (1 << 9);
+
+/// 统一用户态返回帧校验与清洗原语（覆盖 `sysretq`、`fork()`/ELF `iretq` 与全部 Ring 3 IDT 返回路径）：
+/// - 强制要求规范低半用户 `RIP < USER_LIMIT` 且规范低半用户 `RSP < USER_LIMIT`；
+/// - 严格通过显式白名单掩码 [`USER_RFLAGS_ALLOW_MASK`] 清洗 `RFLAGS` 并强制置位 `bit1 | IF`。
+#[inline]
+pub fn sanitize_user_frame(
+    rip: u64,
+    rsp: u64,
+    rflags: u64,
+) -> Result<(u64, u64, u64), &'static str> {
+    if rip >= USER_LIMIT {
+        return Err("CVE-2012-0217 non-canonical or kernel-half user RIP");
+    }
+    if rsp >= USER_LIMIT {
+        return Err("non-canonical or kernel-half user RSP");
+    }
+    let clean_rflags = (rflags & USER_RFLAGS_ALLOW_MASK) | USER_RFLAGS_FORCE_MASK;
+    Ok((rip, rsp, clean_rflags))
+}
+
+/// 供 `Task` TCB 内联持有的用户态初始入口帧类型别名（消除 128B 堆闭包泄露）。
+pub type UserEntryFrame = SyscallFrame;
 
 /// `IA32_EFER` MSR（bit 0 = `SCE` 系统调用扩展使能）。
 const IA32_EFER_MSR: u32 = 0xC000_0080;
@@ -182,19 +216,12 @@ extern "C" fn syscall_entry() {
         "call {dispatch}",
         "cli",
 
-        // 4. CVE-2012-0217 安全校验：
-        //    - 返回地址 rcx ([rsp + 0x58]) 必须严格为低半规范用户地址 (< 0x0000_8000_0000_0000)
-        //    - 返回 RFLAGS r11 ([rsp + 0x30]) 必须满足 IOPL == 0 且 IF == 1（无 TF/NT）
-        "mov rax, [rsp + 0x58]",
-        "shr rax, 47",
-        "jnz 2f",
-        "mov rax, [rsp + 0x30]",
-        "test rax, 0x7100", // IOPL (0x3000) | NT (0x4000) | TF (0x0100)
-        "jnz 2f",
-        "test rax, 0x0200", // IF (0x0200)
-        "jz 2f",
+        // 4. 在受信任内核栈上、执行 swapgs / sysretq 之前统一经 `sanitize_user_frame` 校验 RIP/RSP/RFLAGS；
+        //    非法返回地址或非法用户 RSP 将直接安全终止违规 Ring 3 任务，绝不在 CPL0 故障或破坏 GS_BASE。
+        "mov rdi, rsp",
+        "call {validate_ret}",
 
-        // 5. 快速安全路径：恢复寄存器与用户 RSP，swapgs 后 sysretq 返回 Ring 3
+        // 5. 安全返回路径：恢复寄存器与已校验的用户 RSP，swapgs 后 sysretq 返回 Ring 3
         "pop r15",
         "pop r14",
         "pop r13",
@@ -213,48 +240,100 @@ extern "C" fn syscall_entry() {
         "pop rsp",
         "swapgs",
         "sysretq",
-
-        // 6. CVE-2012-0217 拦截/降级路径：交由 Rust 审计、清洗或经 iretq 安全返回（永不裸执行非法 sysretq）
-        "2:",
-        "mov rdi, rsp",
-        "call {unsafe_ret}",
         dispatch = sym crate::user::syscall::syscall_dispatch,
-        unsafe_ret = sym syscall_unsafe_return_fallback,
+        validate_ret = sym syscall_validate_return,
     );
 }
 
-/// 当 `SYSRET` 返回帧未通过 CVE-2012-0217 规范地址或 `RFLAGS` 校验时的安全兜底处理：
-/// - 若用户返回地址非规范或落入内核空间：记录安全审计事件并终止违规进程 (`-11`)；
-/// - 若仅 `RFLAGS` 异常而返回地址合法：记录审计事件、强制清洗 `RFLAGS` 并经 `iretq` 安全返回 Ring 3。
-extern "C" fn syscall_unsafe_return_fallback(frame: &mut SyscallFrame) -> ! {
-    crate::user::syscall::handle_unsafe_sysret(frame)
+/// `SYSCALL` 返回前的统一校验与清洗钩子（运行于受信任内核栈、`IF=0`、执行 `swapgs` 之前）。
+extern "C" fn syscall_validate_return(frame: &mut SyscallFrame) {
+    match sanitize_user_frame(frame.rcx, frame.user_rsp, frame.r11) {
+        Ok((rip, rsp, clean_rflags)) => {
+            if frame.r11 != clean_rflags {
+                let pid = crate::sched::current_tid_lockfree();
+                crate::user::cap::record_sysret_blocked(
+                    pid,
+                    rip,
+                    "sanitized user RFLAGS on syscall return",
+                );
+            }
+            frame.rcx = rip;
+            frame.user_rsp = rsp;
+            frame.r11 = clean_rflags;
+        }
+        Err(reason) => {
+            let pid = crate::sched::current_tid_lockfree();
+            serial_println!(
+                "[SYSCALL][SECURITY] Blocked invalid user return (pid={}, rip={:#018x}, rsp={:#018x}, reason={}); terminating (-11)",
+                pid,
+                frame.rcx,
+                frame.user_rsp,
+                reason
+            );
+            crate::user::cap::record_sysret_blocked(pid, frame.rcx, reason);
+            crate::user::terminate_current_user_task(-11);
+        }
+    }
 }
 
-/// 通过 `iretq` 将控制权从 Ring 0 安全移交至 Ring 3（用于 ELF 首次进入、`fork()` 子进程恢复及 `SYSRET` 降级）。
+/// 通过 `iretq` 将控制权从 Ring 0 安全移交至 Ring 3（用于 ELF 首次进入与 `fork()` 子进程恢复）。
+///
+/// 严格在受信任内核栈、执行 `swapgs` 与 `iretq` 之前经 [`sanitize_user_frame`] 校验与清洗：
+/// 若用户返回 `RIP`/`RSP` 非法，则记录安全审计并仅终止当前违规 Ring 3 任务，绝不于 CPL0 触发故障。
 ///
 /// # Safety
-/// - `frame` 必须指向有效的 [`SyscallFrame`]，且 `frame.rcx` 必须为合法用户态规范地址；
-/// - 调用前当前任务的 `CR3`、`TSS.RSP0` 与 `PER_CPU.kernel_rsp0` 必须已配置完毕。
+/// 调用前当前任务的 `CR3`、`TSS.RSP0` 与 `PER_CPU.kernel_rsp0` 必须已配置完毕。
+pub unsafe fn return_to_usermode_iretq(frame: &SyscallFrame) -> ! {
+    match sanitize_user_frame(frame.rcx, frame.user_rsp, frame.r11) {
+        Ok((rip, rsp, clean_rflags)) => {
+            if frame.r11 != clean_rflags {
+                let pid = crate::sched::current_tid_lockfree();
+                crate::user::cap::record_sysret_blocked(
+                    pid,
+                    rip,
+                    "sanitized user RFLAGS on iretq return",
+                );
+            }
+            let mut clean_frame = *frame;
+            clean_frame.rcx = rip;
+            clean_frame.user_rsp = rsp;
+            clean_frame.r11 = clean_rflags;
+            unsafe { return_to_usermode_iretq_raw(&clean_frame as *const SyscallFrame) }
+        }
+        Err(reason) => {
+            let pid = crate::sched::current_tid_lockfree();
+            serial_println!(
+                "[IRETQ][SECURITY] Blocked invalid user return (pid={}, rip={:#018x}, rsp={:#018x}, reason={}); terminating (-11)",
+                pid,
+                frame.rcx,
+                frame.user_rsp,
+                reason
+            );
+            crate::user::cap::record_sysret_blocked(pid, frame.rcx, reason);
+            crate::user::terminate_current_user_task(-11);
+        }
+    }
+}
+
+/// 裸汇编 `iretq` 进入 Ring 3（仅由已完成 [`sanitize_user_frame`] 校验清洗的 [`return_to_usermode_iretq`] 调用）。
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn return_to_usermode_iretq(frame: *const SyscallFrame) -> ! {
+unsafe extern "C" fn return_to_usermode_iretq_raw(frame: *const SyscallFrame) -> ! {
     naked_asm!(
         "cli",
         // 在当前栈下方构造 5-qword iretq 帧（绝不覆盖 rdi 指向的高地址 frame）
         "sub rsp, 40",
         // [rsp + 0x20] = SS (USER_DS = 0x1B)
         "mov qword ptr [rsp + 0x20], {user_ds}",
-        // [rsp + 0x18] = RSP (frame.user_rsp)
+        // [rsp + 0x18] = RSP (已校验的 frame.user_rsp)
         "mov rax, [rdi + 0x78]",
         "mov [rsp + 0x18], rax",
-        // [rsp + 0x10] = 清洗后的 RFLAGS（清除 IOPL/TF/NT = 0x7100，强制 IF=1 与保留位 1）
+        // [rsp + 0x10] = RFLAGS (已按白名单清洗的 frame.r11)
         "mov rax, [rdi + 0x30]",
-        "and rax, -0x7101",
-        "or rax, 0x0202",
         "mov [rsp + 0x10], rax",
         // [rsp + 0x08] = CS (USER_CS = 0x23)
         "mov qword ptr [rsp + 0x08], {user_cs}",
-        // [rsp + 0x00] = RIP (frame.rcx)
+        // [rsp + 0x00] = RIP (已校验的 frame.rcx)
         "mov rax, [rdi + 0x58]",
         "mov [rsp + 0x00], rax",
 

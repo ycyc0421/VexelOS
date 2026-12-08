@@ -21,12 +21,24 @@ use crate::sync::IrqSpinLock;
 const IA32_EFER_MSR: u32 = 0xC000_0080;
 /// `IA32_EFER.NXE` (bit 11): 启用页表项 NX 位。
 const EFER_NXE: u64 = 1 << 11;
+/// `CR0.MP` (bit 1): 监控协处理器（配合 `CR0.TS=1` 使 `WAIT`/`FWAIT` 也触发 `#NM`）。
+const CR0_MP: u64 = 1 << 1;
+/// `CR0.EM` (bit 2): 协处理器仿真位（强制全部 x87 指令含 `FNINIT`/`FNSTSW` 确定性触发 `#NM`）。
+const CR0_EM: u64 = 1 << 2;
+/// `CR0.TS` (bit 3): 任务切换位（强制用户态浮点/SIMD 指令触发 `#NM`，杜绝跨进程 FP 状态泄露）。
+const CR0_TS: u64 = 1 << 3;
 /// `CR0.WP` (bit 16): 内核态写保护。
 const CR0_WP: u64 = 1 << 16;
 /// `CR4.PGE` (bit 7): 全局页使能。
 const CR4_PGE: u64 = 1 << 7;
+/// `CR4.OSFXSR` (bit 9): 操作系统 SSE/FXSAVE 支持位（显式清零，阻止用户态访问 XMM/MXCSR 状态）。
+const CR4_OSFXSR: u64 = 1 << 9;
+/// `CR4.OSXMMEXCPT` (bit 10): 未屏蔽 SIMD 浮点异常支持位（显式清零）。
+const CR4_OSXMMEXCPT: u64 = 1 << 10;
 /// `CR4.PCIDE` (bit 17): 进程上下文标识符（PCID）使能。
 const CR4_PCIDE: u64 = 1 << 17;
+/// `CR4.OSXSAVE` (bit 18): XSAVE/AVX 支持位（显式清零，阻止用户态执行 AVX/XGETBV）。
+const CR4_OSXSAVE: u64 = 1 << 18;
 /// `CR4.SMEP` (bit 20): 管理模式执行保护。
 const CR4_SMEP: u64 = 1 << 20;
 
@@ -55,6 +67,7 @@ pub struct CpuActiveState {
     pub pge_enabled: bool,
     pub smep_enabled: bool,
     pub pcide_enabled: bool,
+    pub fp_trap_enabled: bool,
     pub vendor: [u8; 12],
 }
 
@@ -84,12 +97,14 @@ static CPU_INFO: IrqSpinLock<(CpuFeatures, CpuActiveState)> =
         pge_enabled: false,
         smep_enabled: false,
         pcide_enabled: false,
+        fp_trap_enabled: false,
         vendor: *b"Unknown     ",
     }));
 
 static NXE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SMEP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PCIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FP_TRAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 读取 64-bit 模型特定寄存器 (MSR)。
 #[inline]
@@ -289,14 +304,18 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
             state.nxe_enabled = (rdmsr(IA32_EFER_MSR) & EFER_NXE) != 0;
         }
 
-        // 2. 启用 CR0.WP（内核态写保护）
+        // 2. 启用 CR0.WP（内核态写保护）并强制启用 Ring 3 浮点/SIMD 硬件陷阱策略
+        //    (CR0.TS=1, CR0.EM=1, CR0.MP=1)，确保任何 x87 指令确定性触发 #NM (vec 7)
         let mut cr0 = read_cr0();
-        cr0 |= CR0_WP;
+        cr0 |= CR0_WP | CR0_MP | CR0_EM | CR0_TS;
         write_cr0(cr0);
-        state.wp_enabled = (read_cr0() & CR0_WP) != 0;
+        let cr0_final = read_cr0();
+        state.wp_enabled = (cr0_final & CR0_WP) != 0;
 
-        // 3. 启用 CR4.PGE 与 CR4.SMEP
+        // 3. 启用 CR4.PGE 与 CR4.SMEP，同时显式清零 CR4.OSFXSR / CR4.OSXMMEXCPT / CR4.OSXSAVE
+        //    防止 Ring 3 未保存上下文下读写 XMM/YMM/MXCSR 状态，触发确定性异常并终止违规任务
         let mut cr4 = read_cr4();
+        cr4 &= !(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE);
         if features.pge {
             cr4 |= CR4_PGE;
         }
@@ -311,7 +330,7 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
             if (cr3 & 0x0FFF) != 0 {
                 write_cr3(cr3 & !0x0FFF);
             }
-            let cr4_now = read_cr4() | CR4_PCIDE;
+            let cr4_now = (read_cr4() & !(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE)) | CR4_PCIDE;
             write_cr4(cr4_now);
         }
 
@@ -319,11 +338,15 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
         state.pge_enabled = (cr4_final & CR4_PGE) != 0;
         state.smep_enabled = (cr4_final & CR4_SMEP) != 0;
         state.pcide_enabled = (cr4_final & CR4_PCIDE) != 0;
+        state.fp_trap_enabled = (cr0_final & (CR0_TS | CR0_EM | CR0_MP))
+            == (CR0_TS | CR0_EM | CR0_MP)
+            && (cr4_final & (CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE)) == 0;
     }
 
     NXE_ACTIVE.store(state.nxe_enabled, Ordering::Release);
     SMEP_ACTIVE.store(state.smep_enabled, Ordering::Release);
     PCIDE_ACTIVE.store(state.pcide_enabled, Ordering::Release);
+    FP_TRAP_ACTIVE.store(state.fp_trap_enabled, Ordering::Release);
 
     *CPU_INFO.lock() = (features, state);
     (features, state)
@@ -357,4 +380,20 @@ pub fn smep_enabled() -> bool {
 #[inline]
 pub fn pcide_enabled() -> bool {
     PCIDE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 无锁快速查询 Ring 3 FP/SIMD 硬件陷阱策略（`CR0.TS=1, CR0.EM=1, CR4.OSFXSR=0, CR4.OSXMMEXCPT=0`）是否已激活。
+#[inline]
+#[allow(dead_code)]
+pub fn fp_trap_enabled() -> bool {
+    FP_TRAP_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 实时校验硬件控制寄存器是否仍严格维持 Ring 3 FP/SIMD 陷阱策略（供上下文切换与自检核验）。
+#[inline]
+pub fn verify_fp_trap_hw() -> bool {
+    let cr0 = read_cr0();
+    let cr4 = read_cr4();
+    (cr0 & (CR0_TS | CR0_EM | CR0_MP)) == (CR0_TS | CR0_EM | CR0_MP)
+        && (cr4 & (CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE)) == 0
 }

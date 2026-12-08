@@ -18,11 +18,18 @@ use core::fmt;
 use core::ops::{BitAnd, BitOr, BitOrAssign};
 
 use crate::arch::pit;
+use crate::fs::vfs::{FileType, Filesystem};
 use crate::sched::task::Tid;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, TaskMutex};
 
 /// 每个进程最大并发打开文件描述符数。
 pub const MAX_FDS: usize = 32;
+
+/// 全局 Capsicum 能力派生树节点总数上限（防止无限派生/吊销耗尽内核堆或引发长关中断遍历）。
+pub const MAX_CAP_NODES: usize = 512;
+
+/// Capsicum 能力派生最大深度上限（根节点深度为 0，最大允许派生深度为 16）。
+pub const MAX_CAP_DEPTH: u8 = 16;
 
 /// 安全审计环形缓冲区定长容量（零堆分配，防止 `#PF` 与热路径触发分配器重入）。
 pub const AUDIT_RING_CAP: usize = 64;
@@ -109,6 +116,8 @@ pub enum CapError {
     Denied,
     Revoked,
     TableFull,
+    QuotaExceeded,
+    MaxDepth,
 }
 
 /// 全局能力派生树节点。
@@ -116,6 +125,7 @@ struct CapNode {
     parent: Option<CapTokenId>,
     children: Vec<CapTokenId>,
     rights: CapRights,
+    depth: u8,
     revoked: bool,
     open_refs: usize,
 }
@@ -139,7 +149,47 @@ impl CapTree {
         id
     }
 
-    fn create_root(&mut self, rights: CapRights) -> CapTokenId {
+    /// 有界迭代剪枝所有已关闭且无后代的叶子/已吊销死节点（绝不递归、零堆分配栈上遍历）。
+    fn prune_dead_bounded(&mut self) {
+        let mut dead = [0u64; MAX_CAP_NODES];
+        let mut sp = 0usize;
+        for (&id, node) in self.nodes.iter() {
+            if node.open_refs == 0 && node.children.is_empty() && sp < MAX_CAP_NODES {
+                dead[sp] = id;
+                sp += 1;
+            }
+        }
+        let mut steps = 0usize;
+        while sp > 0 && steps < MAX_CAP_NODES {
+            sp -= 1;
+            steps += 1;
+            let nid = dead[sp];
+            let can_prune = self
+                .nodes
+                .get(&nid)
+                .is_some_and(|n| n.open_refs == 0 && n.children.is_empty());
+            if !can_prune {
+                continue;
+            }
+            if let Some(parent_id) = self.nodes.remove(&nid).and_then(|n| n.parent)
+                && let Some(pnode) = self.nodes.get_mut(&parent_id)
+            {
+                pnode.children.retain(|&c| c != nid);
+                if pnode.open_refs == 0 && pnode.children.is_empty() && sp < MAX_CAP_NODES {
+                    dead[sp] = parent_id;
+                    sp += 1;
+                }
+            }
+        }
+    }
+
+    fn create_root(&mut self, rights: CapRights) -> Result<CapTokenId, CapError> {
+        if self.nodes.len() >= MAX_CAP_NODES {
+            self.prune_dead_bounded();
+        }
+        if self.nodes.len() >= MAX_CAP_NODES {
+            return Err(CapError::QuotaExceeded);
+        }
         let id = self.alloc_id();
         self.nodes.insert(
             id,
@@ -147,11 +197,12 @@ impl CapTree {
                 parent: None,
                 children: Vec::new(),
                 rights,
+                depth: 0,
                 revoked: false,
                 open_refs: 1,
             },
         );
-        id
+        Ok(id)
     }
 
     fn clone_ref(&mut self, id: CapTokenId) {
@@ -165,8 +216,8 @@ impl CapTree {
         parent_id: CapTokenId,
         mask: CapRights,
     ) -> Result<(CapTokenId, CapRights), CapError> {
-        let (parent_rights, parent_revoked) = match self.nodes.get(&parent_id) {
-            Some(n) => (n.rights, n.revoked),
+        let (parent_rights, parent_depth, parent_revoked) = match self.nodes.get(&parent_id) {
+            Some(n) => (n.rights, n.depth, n.revoked),
             None => return Err(CapError::BadFd),
         };
         if parent_revoked {
@@ -174,6 +225,15 @@ impl CapTree {
         }
         if !parent_rights.contains(CapRights::DERIVE) {
             return Err(CapError::Denied);
+        }
+        if parent_depth >= MAX_CAP_DEPTH {
+            return Err(CapError::MaxDepth);
+        }
+        if self.nodes.len() >= MAX_CAP_NODES {
+            self.prune_dead_bounded();
+        }
+        if self.nodes.len() >= MAX_CAP_NODES {
+            return Err(CapError::QuotaExceeded);
         }
 
         // 单调衰减：新权限严格为父权限与请求掩码的交集
@@ -185,6 +245,7 @@ impl CapTree {
                 parent: Some(parent_id),
                 children: Vec::new(),
                 rights: new_rights,
+                depth: parent_depth + 1,
                 revoked: false,
                 open_refs: 1,
             },
@@ -207,21 +268,32 @@ impl CapTree {
             return Err(CapError::Denied);
         }
 
-        // 迭代 DFS 级联吊销目标节点及全部传递派生后代
-        let mut stack = Vec::new();
-        stack.push(root_id);
+        // 零堆分配有界迭代 DFS（固定栈上数组上限 MAX_CAP_NODES），绝不递归或长时间关中断垄断 CPU
+        let mut stack = [0u64; MAX_CAP_NODES];
+        let mut sp = 0usize;
+        stack[sp] = root_id;
+        sp += 1;
+
         let mut count = 0usize;
-        while let Some(cur) = stack.pop() {
+        let mut steps = 0usize;
+        while sp > 0 && steps < MAX_CAP_NODES {
+            sp -= 1;
+            steps += 1;
+            let cur = stack[sp];
             if let Some(node) = self.nodes.get_mut(&cur) {
                 if !node.revoked {
                     node.revoked = true;
                     count += 1;
                 }
                 for &ch in &node.children {
-                    stack.push(ch);
+                    if sp < MAX_CAP_NODES {
+                        stack[sp] = ch;
+                        sp += 1;
+                    }
                 }
             }
         }
+        self.prune_dead_bounded();
         Ok((count, rights))
     }
 
@@ -248,7 +320,7 @@ impl CapTree {
         Ok(node.rights)
     }
 
-    /// 递减引用并自底向上剪枝不再有打开 FD 且无活跃后代的死亡节点，确保零泄露。
+    /// 递减引用并执行有界自底向上剪枝（上限 `MAX_CAP_DEPTH + 2`），释放无引用且无后代的死亡/吊销节点。
     fn release(&mut self, id: CapTokenId) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.open_refs = node.open_refs.saturating_sub(1);
@@ -256,7 +328,11 @@ impl CapTree {
             return;
         }
         let mut cur = Some(id);
-        while let Some(nid) = cur {
+        let max_hops = (MAX_CAP_DEPTH as usize) + 2;
+        for _ in 0..max_hops {
+            let Some(nid) = cur else {
+                break;
+            };
             let can_prune = self
                 .nodes
                 .get(&nid)
@@ -277,9 +353,15 @@ impl CapTree {
 
 static CAP_TREE: IrqSpinLock<CapTree> = IrqSpinLock::new(CapTree::new());
 
-/// 创建根能力令牌。
-pub fn create_root_token(rights: CapRights) -> CapTokenId {
+/// 创建根能力令牌（超过全局节点配额时返回 `Err(CapError::QuotaExceeded)`）。
+pub fn create_root_token(rights: CapRights) -> Result<CapTokenId, CapError> {
     CAP_TREE.lock().create_root(rights)
+}
+
+/// 返回全局能力派生树当前活跃节点总数（供诊断与配额自检使用）。
+#[allow(dead_code)]
+pub fn active_node_count() -> usize {
+    CAP_TREE.lock().nodes.len()
 }
 
 /// 递增现有能力令牌的打开引用计数（供 `fork()` 继承使用）。
@@ -315,13 +397,22 @@ pub fn release_token(id: CapTokenId) {
     CAP_TREE.lock().release(id);
 }
 
-/// 已打开 VFS 文件描述符的底层状态（含路径、偏移与打开标志）。
-pub struct OpenVfsFile {
-    pub path: String,
+/// 稳定打开文件描述（绑定打开时的文件系统挂载实例、相对路径与 Inode 身份，并由可休眠 `TaskMutex` / `RtMutex` 串行化游标偏移）。
+pub struct OpenFileInner {
+    pub fs: Arc<dyn Filesystem>,
+    #[allow(dead_code)]
+    pub mountpoint: String,
+    pub rel_path: String,
+    pub ino: u64,
+    #[allow(dead_code)]
+    pub file_type: FileType,
     pub offset: u64,
     #[allow(dead_code)]
     pub open_flags: u32,
 }
+
+/// 跨 `fork()` 安全共享的稳定打开文件描述句柄。
+pub type OpenFile = Arc<TaskMutex<OpenFileInner>>;
 
 /// 文件描述符底层指向目标。
 #[derive(Clone)]
@@ -329,7 +420,7 @@ pub enum FdTarget {
     ConsoleStdin,
     ConsoleStdout,
     ConsoleStderr,
-    VfsFile(Arc<IrqSpinLock<OpenVfsFile>>),
+    VfsFile(OpenFile),
 }
 
 /// 单个带能力令牌的进程文件描述符槽位。
@@ -338,37 +429,60 @@ pub struct CapFdEntry {
     pub target: FdTarget,
 }
 
-/// 每进程 Capsicum 能力文件描述符表（固定 32 槽位）。
+enum CapSlot {
+    Empty,
+    Reserved,
+    Occupied(CapFdEntry),
+}
+
+/// 每进程 Capsicum 能力文件描述符表（固定 32 槽位，支持先占位后提交以消除 `EMFILE` 副作用）。
 pub struct CapTable {
-    entries: [Option<CapFdEntry>; MAX_FDS],
+    entries: [CapSlot; MAX_FDS],
 }
 
 impl CapTable {
     /// 创建带标准输入/输出/错误（fd 0/1/2）的新能力 FD 表。
-    pub fn new_with_stdio() -> Self {
-        let mut entries: [Option<CapFdEntry>; MAX_FDS] = [const { None }; MAX_FDS];
-        entries[0] = Some(CapFdEntry {
-            token_id: create_root_token(CapRights::READ | CapRights::STAT | CapRights::DERIVE),
+    pub fn new_with_stdio() -> Result<Self, CapError> {
+        let t0 = create_root_token(CapRights::READ | CapRights::STAT | CapRights::DERIVE)?;
+        let t1 = match create_root_token(CapRights::WRITE | CapRights::STAT | CapRights::DERIVE) {
+            Ok(id) => id,
+            Err(e) => {
+                release_token(t0);
+                return Err(e);
+            }
+        };
+        let t2 = match create_root_token(CapRights::WRITE | CapRights::STAT | CapRights::DERIVE) {
+            Ok(id) => id,
+            Err(e) => {
+                release_token(t1);
+                release_token(t0);
+                return Err(e);
+            }
+        };
+        let mut entries: [CapSlot; MAX_FDS] = [const { CapSlot::Empty }; MAX_FDS];
+        entries[0] = CapSlot::Occupied(CapFdEntry {
+            token_id: t0,
             target: FdTarget::ConsoleStdin,
         });
-        entries[1] = Some(CapFdEntry {
-            token_id: create_root_token(CapRights::WRITE | CapRights::STAT | CapRights::DERIVE),
+        entries[1] = CapSlot::Occupied(CapFdEntry {
+            token_id: t1,
             target: FdTarget::ConsoleStdout,
         });
-        entries[2] = Some(CapFdEntry {
-            token_id: create_root_token(CapRights::WRITE | CapRights::STAT | CapRights::DERIVE),
+        entries[2] = CapSlot::Occupied(CapFdEntry {
+            token_id: t2,
             target: FdTarget::ConsoleStderr,
         });
-        Self { entries }
+        Ok(Self { entries })
     }
 
-    /// 为 `fork()` 克隆整个能力 FD 表：共享同一 `CapTokenId`（递增 `open_refs`）使父进程吊销可实时级联至子进程。
+    /// 为 `fork()` 克隆整个能力 FD 表：共享同一 `CapTokenId`（递增 `open_refs`）与同一 `OpenFile` 描述，
+    /// 使父进程吊销可实时级联至子进程且共享偏移经 `RtMutex` 串行化安全推进。
     pub fn clone_for_fork(&self) -> Self {
-        let mut entries: [Option<CapFdEntry>; MAX_FDS] = [const { None }; MAX_FDS];
+        let mut entries: [CapSlot; MAX_FDS] = [const { CapSlot::Empty }; MAX_FDS];
         for (i, slot) in self.entries.iter().enumerate() {
-            if let Some(entry) = slot {
+            if let CapSlot::Occupied(entry) = slot {
                 clone_token_ref(entry.token_id);
-                entries[i] = Some(CapFdEntry {
+                entries[i] = CapSlot::Occupied(CapFdEntry {
                     token_id: entry.token_id,
                     target: entry.target.clone(),
                 });
@@ -377,20 +491,40 @@ impl CapTable {
         Self { entries }
     }
 
-    /// 分配最低可用 FD 槽位。
-    pub fn alloc_fd(&mut self, token_id: CapTokenId, target: FdTarget) -> Result<usize, CapError> {
+    /// 预留最低可用 FD 槽位（用于 `SYS_OPEN` / `SYS_CAP_DERIVE` 在任何文件系统或树变更前消除 `EMFILE` 副作用）。
+    pub fn reserve_fd(&mut self) -> Result<usize, CapError> {
         for (fd, slot) in self.entries.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(CapFdEntry { token_id, target });
+            if matches!(slot, CapSlot::Empty) {
+                *slot = CapSlot::Reserved;
                 return Ok(fd);
             }
         }
         Err(CapError::TableFull)
     }
 
+    /// 将已预留的 FD 槽位提交为正式打开的能力描述符。
+    pub fn commit_reserved_fd(&mut self, fd: usize, token_id: CapTokenId, target: FdTarget) {
+        if let Some(slot) = self.entries.get_mut(fd) {
+            debug_assert!(matches!(slot, CapSlot::Reserved));
+            *slot = CapSlot::Occupied(CapFdEntry { token_id, target });
+        }
+    }
+
+    /// 取消先前预留的 FD 槽位（当打开或派生中途失败时无副作用回滚）。
+    pub fn cancel_reserved_fd(&mut self, fd: usize) {
+        if let Some(slot) = self.entries.get_mut(fd)
+            && matches!(slot, CapSlot::Reserved)
+        {
+            *slot = CapSlot::Empty;
+        }
+    }
+
     #[inline]
     pub fn get(&self, fd: usize) -> Option<&CapFdEntry> {
-        self.entries.get(fd).and_then(|s| s.as_ref())
+        match self.entries.get(fd) {
+            Some(CapSlot::Occupied(e)) => Some(e),
+            _ => None,
+        }
     }
 
     /// 关闭指定 FD 并释放其能力令牌引用。
@@ -398,18 +532,26 @@ impl CapTable {
         let Some(slot) = self.entries.get_mut(fd) else {
             return Err(CapError::BadFd);
         };
-        let Some(entry) = slot.take() else {
-            return Err(CapError::BadFd);
-        };
-        release_token(entry.token_id);
-        Ok(())
+        let prev = core::mem::replace(slot, CapSlot::Empty);
+        match prev {
+            CapSlot::Occupied(entry) => {
+                release_token(entry.token_id);
+                Ok(())
+            }
+            CapSlot::Reserved => {
+                // 还原并发预留槽位并拒绝关闭未就绪 FD
+                *slot = CapSlot::Reserved;
+                Err(CapError::BadFd)
+            }
+            CapSlot::Empty => Err(CapError::BadFd),
+        }
     }
 }
 
 impl Drop for CapTable {
     fn drop(&mut self) {
         for slot in &mut self.entries {
-            if let Some(entry) = slot.take() {
+            if let CapSlot::Occupied(entry) = core::mem::replace(slot, CapSlot::Empty) {
                 release_token(entry.token_id);
             }
         }

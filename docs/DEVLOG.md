@@ -333,3 +333,45 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
   - `/bin/fault_demo.elf` 非法读取 `0xffff_8000_0000_0000` 被安全捕获并终止为 `-11` (`SIGSEGV`)，内核健康且 **`leaked_frames=0`**；
   - Post-QEMU `e2fsck -fn` 退出码 `0`（含 `/cap_test.txt` 18B 持久化核验），`btrfs check --readonly` 退出码 `0`。
 - [x] **实时 UEFI `sendkey` 交互与 GOP 控制台视觉核验**：[`docs/assets/m3b-ring3-preview.png`](./assets/m3b-ring3-preview.png)（`1280x800`）已抓取并人工目检，清晰展示 `VexelOS v0.5.0-m3b` 顶部状态栏及经 PS/2 `sendkey` 实时执行的 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault` 与 `audit`（6 条结构化安全审计日志）完整输出。
+
+### Astra M3b 跨模型只读交叉审查与全面安全加固（4 P0 + 9 P1 + 5 P2）
+
+在 M3b 主体提交（`99e17e7`）后，引入独立跨模型只读审查（`Astra`）覆盖 Ring 3 返回帧/特权切换、每进程资源配额、Capsicum 派生树与文件句柄模型、硬件 FP/SIMD 隔离、IST 异常安全、TCB 堆闭包生命周期、`waitpid` 语义、ELF64 解析边界、`AddressSpace` 销毁与 `uaccess` 锁纪律及产物自动化洁净检查。全部 **4 项 P0 + 9 项 P1 + 5 项 P2** 发现均已完成整改并通过全量实测：
+
+1. **统一用户态返回帧校验与清洗（P0 #1 + P2 #1，`arch/syscall.rs`、`user/syscall.rs`、`arch/idt.rs`）**：
+   - 在 `arch/syscall.rs` 建立唯一权威校验原语 `sanitize_user_frame(rip, rsp, rflags)`，统一覆盖 `sysretq`、`fork()`/ELF `iretq` 与全部 Ring 3 IDT 返回路径：严格要求规范低半用户 `RIP < USER_LIMIT` 与 `RSP < USER_LIMIT`，按显式白名单掩码 `USER_RFLAGS_ALLOW_MASK`（`CF|PF|AF|ZF|SF|DF|OF|ID`）清洗 `RFLAGS` 并强制置位 `bit1 | IF`（剥离 `IOPL`/`TF`/`NT`/`RF`/`VM`/`AC`/高位保留位）。
+   - 所有校验均在受信任内核栈、执行 `swapgs`/`sysretq`/`iretq` **之前**完成；非法返回地址或非法用户 `RSP` 仅干净终止违规 Ring 3 任务（`-11`）并记入 `SYSRET_BLK` 审计，绝不在 CPL0 故障或破坏 `GS_BASE`。
+2. **每进程配额、零快照 `fork()` 与固定 4 KiB 分块 I/O（P0 #2 + P2 #2，`mm/address_space.rs`、`mm/vma.rs`、`mm/buddy.rs`、`mm/vmm.rs`、`user/syscall.rs`）**：
+   - 强制每进程资源配额：`MAX_USER_VMAS = 64`、`MAX_USER_RESIDENT_PAGES = 2048`（8 MiB），并在用户页帧及用户页表分配中通过 `KERNEL_BUDDY_HEADROOM_FRAMES = 256`（1 MiB）保留 Buddy 内核安全余量，超限优雅返回 `ENOMEM` 而绝不触发 OOM Panic。
+   - `VmaMap::iter()` 供 `AddressSpace::clone_cow()` 直接零快照遍历 VMA，消除 `fork()` 期间构造临时 `Vec<VmaArea>` 快照。
+   - `SYS_READ`/`SYS_WRITE` 改为栈上固定 `4 KiB` 分块中转缓冲（`IO_BOUNCE_SIZE = 4096`），消除每次系统调用的 `64 KiB` SLUB 堆分配；`SYS_MMAP_ANON` 严格拒绝 `PROT_NONE (0)` 及未知保护位返回 `EINVAL`。
+3. **Capsicum 树配额、有界遍历、稳定 `OpenFile` 描述与无副作用 `SYS_OPEN`（P0 #3 + P1 #7/#8，`user/cap.rs`、`user/syscall.rs`、`fs/vfs.rs`、`fs/ext4.rs`）**：
+   - 强制全局节点上限 `MAX_CAP_NODES = 512` 与最大派生深度 `MAX_CAP_DEPTH = 16`（先验后发布）；`revoke_cascade`/`prune_dead_bounded`/`release` 全部改为固定栈数组有界迭代遍历与剪枝（零堆分配、无递归、无长关中断垄断）。
+   - 每个打开 FD 绑定稳定 `OpenFile = Arc<TaskMutex<OpenFileInner>>`（持有不可变挂载实例 `Arc<dyn Filesystem>`、`rel_path`、`ino` 及受可休眠 `RtMutex` 串行化的游标偏移），跨 `fork()` 安全共享并经 `stat_bound`/`read_bound`/`write_bound` 校验稳定 Inode 身份，彻底消除路径替换重定向与并发偏移竞态。
+   - `SYS_OPEN` 直接对原始用户路径执行 `vfs::resolve_from` 逐分量校验（保留中间目录与末尾 `/` 检查），在任何变更前先拒绝只读挂载点写/创建/截断（`EROFS`），并先预留 FD 槽位与能力令牌再创建/截断文件，确保 `EMFILE` / 配额满零副作用。
+4. **硬件 Ring 3 FP/SIMD 陷阱策略（P0 #4，`arch/cpu.rs`、`arch/idt.rs`、`sched/switch.rs`、`sched/mod.rs`）**：
+   - 在 `arch/cpu.rs` 永久强制置位 `CR0.TS=1, CR0.EM=1, CR0.MP=1` 并清零 `CR4.OSFXSR=0, CR4.OSXMMEXCPT=0, CR4.OSXSAVE=0`，调度上下文切换全程保持（零 `clts`）。任何 Ring 3 任务执行 x87（`#NM` vector 7）或 SSE/SIMD（`#UD` vector 6）均确定性被内核捕获并仅终止违规进程（`-4 SIGILL`），杜绝跨进程浮点状态泄露。
+5. **独立 `#NMI` / `#MC` / `#DF` 非调度 IST 诊断桩（P1 #1，`arch/idt.rs`、`serial.rs`）**：
+   - 为 `#NMI`（vector 2, IST2）、`#DF`（vector 8, IST1）与 `#MC`（vector 18, IST3）提供独立无 `swapgs` 的 `ist_diag_stub` 与无锁串口输出 `serial::write_diag_raw`，绝不在 IST 栈上调用调度/任务退出，亦绝不因打断 `swapgs` 切换窗口而破坏 `GS_BASE`。
+6. **消除每次 Spawn/`fork()` 128 字节堆闭包泄露（P1 #2，`sched/task.rs`、`sched/mod.rs`、`user/mod.rs`、`user/syscall.rs`）**：
+   - 在 `Task` TCB 中内联存储 `initial_user_frame: Option<UserEntryFrame>`，`task_entry_trampoline` 在跳入 `return_to_usermode_iretq` 前将其 `.take()` 至受保护内核栈，彻底消除发散路径遗弃的 128B `Box<dyn FnOnce()>` 闭包泄露。
+7. **`waitpid` 归属、全宽 PID、僵尸保留与通配子进程唤醒（P1 #3，`user/mod.rs`、`user/syscall.rs`、`sched/mod.rs`、`sched/task.rs`）**：
+   - 正 `waitpid(pid)` 经 `Tid::try_from` 严拒 64 位高位截断并强校验直系父子归属；引入 `WaitReason::ChildExit(parent_tid)` 使通配 `waitpid(-1)` 在任意直系子进程退出时即刻唤醒（不阻塞于最老子进程）；拆分 `waitpid_peek_for_parent` 与 `consume_zombie` 确保 `copy_to_user` 返回 `EFAULT` 时保留僵尸退出码；父进程退出时清理名下僵尸并孤儿化尚存子进程。
+8. **硬化 ELF64 加载器与显式内联汇编故障探针（P1 #4 + P2 #3/#4，`user/elf.rs`、`user/src/bin/fault_demo.rs`）**：
+   - 在跳过 `p_memsz == 0` 之前校验 `p_filesz <= p_memsz`；拒绝 `PT_INTERP`/`PT_DYNAMIC`；要求 `e_entry` 严格落于某可执行 `PT_LOAD` 字节区间 `[p_vaddr, p_vaddr + p_memsz)`（排除页对齐填充区）；强制累计段页预算 `MAX_ELF_TOTAL_PAGES = 512`（2 MiB）。
+   - `fault_demo.rs` 改用单条显式内联汇编 `mov rax, [rax]`（`inout("rax") 0xffff_8000_0000_0000u64 => _`），反汇编确认位于 `0x400020` 不可被编译器优化。
+9. **任务上下文零堆分配 `AddressSpace` 销毁、严格 `uaccess` 页钉扎与 Fail-Closed NX（P1 #5/#6/#9，`mm/vmm.rs`、`mm/address_space.rs`、`user/uaccess.rs`、`sched/mod.rs`）**：
+   - 分离 `user_reap_queue`，确保用户 `AddressSpace` 仅在开中断任务上下文 `reap_exited()` 中销毁（绝不在 PIT IRQ0 内运行）；`destroy_user_half_locked` 先失效 PCID 与 TLB 再释放叶帧与页表帧，全程零堆分配（移除全部临时 `Vec`）并显式检测/处理任何用户 2M 大页叶项；`map_2m` 拒绝 `PageFlags::USER`。
+   - `uaccess` 每 4 KiB 拷贝步全程持有 `AddressSpace` 锁钉扎物理页（`copy_user_str` 改用 256B 栈缓冲零持锁堆分配）；CoW 仅当 `refcount == 1` 时就地晋升（`refcount == 0` 报错拒绝），`#PF` 遇锁争用延迟归还引用经无锁队列在任务上下文排空；无 `EFER.NXE` 时 fail-closed 拒绝创建 Ring 3 进程。
+10. **自动化 ISO/ELF/指令集与合规产物检查（P2 #5，`scripts/verify-iso.sh`、`Makefile`）**：
+    - `make verify-iso` 升级调用只读脚本 `scripts/verify-iso.sh`，自动化核验 BIOS+UEFI El Torito、`/notices/` 字节级一致性、生产内核 ELF（`xmm=0 crc32=0 out_f4=0 mov_f4=0 smoke=0`）与全部用户 ELF（静态 `W^X`、`xmm=0 x87=0`）。
+
+- **M3b 安全加固后全量复验结果**：
+  - **零警告构建与自动化产物洁净**：`vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译（零新增外部 crate）；`make verify-iso` 全部自动断言通过，产出 `build/vexel-os.iso`（`30,326,784` 字节，SHA-256 `a3d215f512b4ae0bc634b1e7673c726465e8e0a272e26bac29a14ea937f73ce2`），`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+  - **全量冒烟测试通过（50/50 标记，退出码 33）**：BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none` 五模式全过，新增 4 项安全加固回归全绿：
+    - `Ring 3 Spawn/Fork Zero-Leak (4x hello+cow)`：重复派生与 `fork()` 后 **SLUB 活跃对象 (`86==86`/`144==144`) 与 Buddy 空闲帧 (`57005==57005`/`44776==44776`) 双零泄露**；
+    - `waitpid & Syscall Hardening`：非子进程/64位截断拒绝 (`ECHILD`)、通配 `waitpid(-1)` 快子进程先唤醒、`EFAULT` 僵尸保留重取退出码 `42`、`PROT_NONE`/未知位拒绝 (`EINVAL`) 全通过；
+    - `Capsicum Quotas`：`max_depth=16` 与 `max_nodes=512` 精确拦截，有界吊销与剪枝零泄露；
+    - `Ring 3 FP/SIMD Trap & Return-Frame Containment`：`CR0.TS=1` 下 x87 `#NM (-4)`、SSE `#UD (-4)`、内核态非法 `RSP` 系统调用返回 (`-11`) 与非规范 `RIP` `iretq` 返回 (`-11`) 均安全隔离零泄露；
+    - Post-QEMU `e2fsck -fn` 退出码 `0`，`btrfs check --readonly` 退出码 `0`。
+  - **实时 UEFI `sendkey` 交互与 GOP 目检**：`make screenshot` 实时 UEFI `sendkey` 驱动 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault`（精确在 `rip=0x400020` 内联汇编处捕获 `-11`）与 `audit` 全部通过并已目检 [`docs/assets/m3b-ring3-preview.png`](./assets/m3b-ring3-preview.png)。

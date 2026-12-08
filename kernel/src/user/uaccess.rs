@@ -7,12 +7,11 @@
 //! 3. 经由内核 HHDM 物理直映完成字节拷贝，天然 immune 于 SMAP/SMEP 与无效用户指针崩溃。
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use crate::mm::addr::{PAGE_SIZE_4K, USER_LIMIT, USER_MIN_ADDR};
 use crate::mm::address_space::AddressSpace;
 use crate::sync::IrqSpinLock;
-use crate::user::syscall::EFAULT;
+use crate::user::syscall::{EFAULT, EINVAL};
 
 /// 路径字符串最大拷贝长度（含 NUL 字节上限）。
 pub const MAX_USER_STR_LEN: usize = 256;
@@ -50,16 +49,16 @@ pub fn copy_from_user(
         let page_off = (cur_va & (PAGE_SIZE_4K - 1)) as usize;
         let chunk = ((PAGE_SIZE_4K as usize) - page_off).min(dst.len() - copied);
 
-        let pa = {
-            let mut as_guard = as_lock.lock();
-            as_guard
-                .resolve_user_page_for_uaccess(cur_va, false)
-                .map_err(|_| EFAULT)?
-        };
+        // 全程在持有 `AddressSpace` 锁的临界区内完成单页解析与 HHDM 拷贝，确保目标物理页被严格钉住（pin）
+        let mut as_guard = as_lock.lock();
+        let pa = as_guard
+            .resolve_user_page_for_uaccess(cur_va, false)
+            .map_err(|_| EFAULT)?;
         let src_ptr = (pa.to_virt().as_u64() as *const u8).wrapping_add(page_off);
         unsafe {
             core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr().add(copied), chunk);
         }
+        drop(as_guard);
 
         copied += chunk;
         cur_va += chunk as u64;
@@ -84,16 +83,16 @@ pub fn copy_to_user(
         let page_off = (cur_va & (PAGE_SIZE_4K - 1)) as usize;
         let chunk = ((PAGE_SIZE_4K as usize) - page_off).min(src.len() - copied);
 
-        let pa = {
-            let mut as_guard = as_lock.lock();
-            as_guard
-                .resolve_user_page_for_uaccess(cur_va, true)
-                .map_err(|_| EFAULT)?
-        };
+        // 全程在持有 `AddressSpace` 锁的临界区内完成单页 CoW/按需解析与写入，防止跨步竞态解除映射
+        let mut as_guard = as_lock.lock();
+        let pa = as_guard
+            .resolve_user_page_for_uaccess(cur_va, true)
+            .map_err(|_| EFAULT)?;
         let dst_ptr = (pa.to_virt().as_u64() as *mut u8).wrapping_add(page_off);
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr().add(copied), dst_ptr, chunk);
         }
+        drop(as_guard);
 
         copied += chunk;
         cur_va += chunk as u64;
@@ -111,22 +110,21 @@ pub fn copy_user_str(
         return Err(EFAULT);
     }
     let limit = max_len.min(MAX_USER_STR_LEN);
-    let mut buf = Vec::with_capacity(64);
+    let mut stack_buf = [0u8; MAX_USER_STR_LEN];
+    let mut len = 0usize;
     let mut cur_va = user_ptr;
 
-    while buf.len() < limit {
+    while len < limit {
         if cur_va >= USER_LIMIT {
             return Err(EFAULT);
         }
         let page_off = (cur_va & (PAGE_SIZE_4K - 1)) as usize;
-        let avail = ((PAGE_SIZE_4K as usize) - page_off).min(limit - buf.len());
+        let avail = ((PAGE_SIZE_4K as usize) - page_off).min(limit - len);
 
-        let pa = {
-            let mut as_guard = as_lock.lock();
-            as_guard
-                .resolve_user_page_for_uaccess(cur_va, false)
-                .map_err(|_| EFAULT)?
-        };
+        let mut as_guard = as_lock.lock();
+        let pa = as_guard
+            .resolve_user_page_for_uaccess(cur_va, false)
+            .map_err(|_| EFAULT)?;
         let src = unsafe {
             core::slice::from_raw_parts(
                 (pa.to_virt().as_u64() as *const u8).wrapping_add(page_off),
@@ -134,12 +132,17 @@ pub fn copy_user_str(
             )
         };
         if let Some(nul_pos) = src.iter().position(|&b| b == 0) {
-            buf.extend_from_slice(&src[..nul_pos]);
-            return String::from_utf8(buf).map_err(|_| crate::user::syscall::EINVAL);
+            stack_buf[len..len + nul_pos].copy_from_slice(&src[..nul_pos]);
+            len += nul_pos;
+            drop(as_guard);
+            let s = core::str::from_utf8(&stack_buf[..len]).map_err(|_| EINVAL)?;
+            return Ok(String::from(s));
         }
-        buf.extend_from_slice(src);
+        stack_buf[len..len + avail].copy_from_slice(src);
+        len += avail;
+        drop(as_guard);
         cur_va = cur_va.checked_add(avail as u64).ok_or(EFAULT)?;
     }
 
-    Err(crate::user::syscall::EINVAL)
+    Err(EINVAL)
 }

@@ -32,6 +32,7 @@ DEFAULT_ISO_DEPS := \
 	boot/limine.conf \
 	scripts/build-iso.sh \
 	scripts/gen-disk-images.sh \
+	scripts/verify-iso.sh \
 	LICENSE \
 	docs/LICENSE-DOCS.md \
 	docs/THIRD_PARTY.md \
@@ -69,7 +70,7 @@ iso-smoke:
 	$(DOCKER_RUN) bash scripts/build-iso.sh --mode smoke
 
 verify-iso: $(DEFAULT_ISO)
-	$(DOCKER_RUN) xorriso -indev $(DEFAULT_ISO) -report_el_torito plain
+	$(DOCKER_RUN) bash scripts/verify-iso.sh $(DEFAULT_ISO)
 
 run: run-uefi
 

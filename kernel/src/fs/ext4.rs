@@ -2847,45 +2847,21 @@ impl Ext4Fs {
     }
 }
 
-impl Filesystem for Ext4Fs {
-    fn fs_type(&self) -> &'static str {
-        "ext4"
-    }
-
-    fn read_only(&self) -> bool {
-        self.inner.lock().read_only
-    }
-
-    fn statfs(&self) -> Result<StatFs, VfsError> {
-        let g = self.inner.lock();
-        Ok(StatFs {
-            fs_type: "ext4",
-            block_size: g.sb.block_size,
-            total_blocks: g.sb.blocks_count as u64,
-            free_blocks: g.sb.free_blocks_count as u64,
-            total_inodes: g.sb.inodes_count as u64,
-            free_inodes: g.sb.free_inodes_count as u64,
-            read_only: g.read_only,
-        })
-    }
-
-    fn lookup(&self, rel_path: &str) -> Result<Metadata, VfsError> {
+impl Ext4Fs {
+    fn read_at_checked(
+        &self,
+        rel_path: &str,
+        expected_ino: Option<u64>,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, VfsError> {
         let g = self.inner.lock();
         let ino = g.resolve_path(rel_path)?;
-        Ok(ino.to_metadata())
-    }
-
-    fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
-        let g = self.inner.lock();
-        let dir = g.resolve_path(rel_path)?;
-        let mut entries = g.dir_entries(&dir)?;
-        entries.retain(|e| e.name != "." && e.name != "..");
-        Ok(entries)
-    }
-
-    fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        let g = self.inner.lock();
-        let ino = g.resolve_path(rel_path)?;
+        if let Some(exp) = expected_ino
+            && (ino.ino as u64) != exp
+        {
+            return Err(VfsError::NotFound);
+        }
         if ino.is_dir() {
             return Err(VfsError::IsDir);
         }
@@ -2923,12 +2899,23 @@ impl Filesystem for Ext4Fs {
         Ok(done)
     }
 
-    fn write_at(&self, rel_path: &str, offset: u64, data: &[u8]) -> Result<usize, VfsError> {
+    fn write_at_checked(
+        &self,
+        rel_path: &str,
+        expected_ino: Option<u64>,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, VfsError> {
         let mut g = self.inner.lock();
         if g.read_only {
             return Err(VfsError::ReadOnly);
         }
         let mut ino = g.resolve_path(rel_path)?;
+        if let Some(exp) = expected_ino
+            && (ino.ino as u64) != exp
+        {
+            return Err(VfsError::NotFound);
+        }
         if ino.is_dir() {
             return Err(VfsError::IsDir);
         }
@@ -3051,6 +3038,80 @@ impl Filesystem for Ext4Fs {
         g.write_inode(&ino)?;
         g.commit_tx()?;
         Ok(done)
+    }
+}
+
+impl Filesystem for Ext4Fs {
+    fn fs_type(&self) -> &'static str {
+        "ext4"
+    }
+
+    fn read_only(&self) -> bool {
+        self.inner.lock().read_only
+    }
+
+    fn statfs(&self) -> Result<StatFs, VfsError> {
+        let g = self.inner.lock();
+        Ok(StatFs {
+            fs_type: "ext4",
+            block_size: g.sb.block_size,
+            total_blocks: g.sb.blocks_count as u64,
+            free_blocks: g.sb.free_blocks_count as u64,
+            total_inodes: g.sb.inodes_count as u64,
+            free_inodes: g.sb.free_inodes_count as u64,
+            read_only: g.read_only,
+        })
+    }
+
+    fn lookup(&self, rel_path: &str) -> Result<Metadata, VfsError> {
+        let g = self.inner.lock();
+        let ino = g.resolve_path(rel_path)?;
+        Ok(ino.to_metadata())
+    }
+
+    fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
+        let g = self.inner.lock();
+        let dir = g.resolve_path(rel_path)?;
+        let mut entries = g.dir_entries(&dir)?;
+        entries.retain(|e| e.name != "." && e.name != "..");
+        Ok(entries)
+    }
+
+    fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        self.read_at_checked(rel_path, None, offset, buf)
+    }
+
+    fn write_at(&self, rel_path: &str, offset: u64, data: &[u8]) -> Result<usize, VfsError> {
+        self.write_at_checked(rel_path, None, offset, data)
+    }
+
+    fn stat_bound(&self, rel_path: &str, expected_ino: u64) -> Result<Metadata, VfsError> {
+        let g = self.inner.lock();
+        let ino = g.resolve_path(rel_path)?;
+        if (ino.ino as u64) != expected_ino {
+            return Err(VfsError::NotFound);
+        }
+        Ok(ino.to_metadata())
+    }
+
+    fn read_bound(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        self.read_at_checked(rel_path, Some(expected_ino), offset, buf)
+    }
+
+    fn write_bound(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, VfsError> {
+        self.write_at_checked(rel_path, Some(expected_ino), offset, data)
     }
 
     fn create(&self, rel_path: &str, mode: u16) -> Result<Metadata, VfsError> {

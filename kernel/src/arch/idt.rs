@@ -103,6 +103,11 @@ static mut IDT: IdtTable = IdtTable([IdtEntry::missing(); 256]);
 
 static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
 static DEMAND_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Ring 3 `#NM` (vector 7) 浮点/SIMD 硬件陷阱拦截计数。
+static NM_TRAP_COUNT: AtomicU64 = AtomicU64::new(0);
+/// `#NMI` (IST2) 与 `#MC` (IST3) 独立诊断计数。
+static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
+static MC_COUNT: AtomicU64 = AtomicU64::new(0);
 /// `#PF` 异常重入/递归深度守卫，防止缺页处理或诊断路径自身触发嵌套 `#PF` 导致无限递归或死锁。
 static PF_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
@@ -180,6 +185,83 @@ extern "C" fn trap_common_stub() {
     );
 }
 
+/// 专用于 `#NMI` (IST2)、`#DF` (IST1) 与 `#MC` (IST3) 的非调度诊断陷阱桩：
+/// - 绝不执行 `swapgs`（无论打断 Ring 3、Ring 0 还是 `swapgs` 切换窗口，均严格保持 `GS_BASE`/`KERNEL_GS_BASE` 不变）；
+/// - 绝不在 IST 栈上调度或调用任务终止。
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+extern "C" fn ist_diag_stub() {
+    naked_asm!(
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rdi, rsp",
+        "cld",
+        "call {diag_dispatch}",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "add rsp, 16",
+        "iretq",
+        diag_dispatch = sym ist_diag_dispatch,
+    );
+}
+
+/// 生成使用独立非调度诊断桩的 IST 异常桩（无硬件错误码：`#NMI`, `#MC`）。
+macro_rules! define_ist_diag_no_err {
+    ($name:ident, $vec:expr) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            naked_asm!(
+                "push 0",
+                "push {vec}",
+                "jmp {common}",
+                vec = const $vec,
+                common = sym ist_diag_stub,
+            );
+        }
+    };
+}
+
+/// 生成使用独立非调度诊断桩的 IST 异常桩（带硬件错误码：`#DF`）。
+macro_rules! define_ist_diag_err {
+    ($name:ident, $vec:expr) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            naked_asm!(
+                "push {vec}",
+                "jmp {common}",
+                vec = const $vec,
+                common = sym ist_diag_stub,
+            );
+        }
+    };
+}
+
 /// 生成无硬件错误码的中断/异常桩（压入伪错误码 0 与向量号）。
 macro_rules! define_isr_no_err {
     ($name:ident, $vec:expr) => {
@@ -212,25 +294,25 @@ macro_rules! define_isr_err {
 }
 
 // 0..31: x86_64 架构异常向量
-define_isr_no_err!(isr_0, 0);   // #DE Divide Error
-define_isr_no_err!(isr_1, 1);   // #DB Debug
-define_isr_no_err!(isr_2, 2);   // #NMI Non-Maskable Interrupt (IST2)
-define_isr_no_err!(isr_3, 3);   // #BP Breakpoint
-define_isr_no_err!(isr_4, 4);   // #OF Overflow
-define_isr_no_err!(isr_5, 5);   // #BR Bound Range Exceeded
-define_isr_no_err!(isr_6, 6);   // #UD Invalid Opcode
-define_isr_no_err!(isr_7, 7);   // #NM Device Not Available
-define_isr_err!(isr_8, 8);      // #DF Double Fault (IST1)
-define_isr_no_err!(isr_9, 9);   // Coprocessor Segment Overrun
-define_isr_err!(isr_10, 10);    // #TS Invalid TSS
-define_isr_err!(isr_11, 11);    // #NP Segment Not Present
-define_isr_err!(isr_12, 12);    // #SS Stack-Segment Fault
-define_isr_err!(isr_13, 13);    // #GP General Protection Fault
-define_isr_err!(isr_14, 14);    // #PF Page Fault
-define_isr_no_err!(isr_15, 15); // Reserved
-define_isr_no_err!(isr_16, 16); // #MF x87 FPU Floating-Point Error
-define_isr_err!(isr_17, 17);    // #AC Alignment Check
-define_isr_no_err!(isr_18, 18); // #MC Machine Check (IST3)
+define_isr_no_err!(isr_0, 0);          // #DE Divide Error
+define_isr_no_err!(isr_1, 1);          // #DB Debug
+define_ist_diag_no_err!(isr_2, 2);     // #NMI Non-Maskable Interrupt (IST2, no-swapgs, non-scheduling)
+define_isr_no_err!(isr_3, 3);          // #BP Breakpoint
+define_isr_no_err!(isr_4, 4);          // #OF Overflow
+define_isr_no_err!(isr_5, 5);          // #BR Bound Range Exceeded
+define_isr_no_err!(isr_6, 6);          // #UD Invalid Opcode
+define_isr_no_err!(isr_7, 7);          // #NM Device Not Available
+define_ist_diag_err!(isr_8, 8);        // #DF Double Fault (IST1, no-swapgs, non-scheduling)
+define_isr_no_err!(isr_9, 9);          // Coprocessor Segment Overrun
+define_isr_err!(isr_10, 10);           // #TS Invalid TSS
+define_isr_err!(isr_11, 11);           // #NP Segment Not Present
+define_isr_err!(isr_12, 12);           // #SS Stack-Segment Fault
+define_isr_err!(isr_13, 13);           // #GP General Protection Fault
+define_isr_err!(isr_14, 14);           // #PF Page Fault
+define_isr_no_err!(isr_15, 15);        // Reserved
+define_isr_no_err!(isr_16, 16);        // #MF x87 FPU Floating-Point Error
+define_isr_err!(isr_17, 17);           // #AC Alignment Check
+define_ist_diag_no_err!(isr_18, 18);   // #MC Machine Check (IST3, no-swapgs, non-scheduling)
 define_isr_no_err!(isr_19, 19); // #XM SIMD Floating-Point Exception
 define_isr_no_err!(isr_20, 20); // #VE Virtualization Exception
 define_isr_err!(isr_21, 21);    // #CP Control Protection Exception
@@ -344,6 +426,62 @@ pub fn inc_demand_fault_count() {
     DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
+/// 返回 Ring 3 `#NM` (Vector 7) 浮点/SIMD 硬件陷阱拦截总次数。
+#[inline]
+#[allow(dead_code)]
+pub fn nm_trap_count() -> u64 {
+    NM_TRAP_COUNT.load(Ordering::Acquire)
+}
+
+/// 专用于 `#NMI` (IST2)、`#DF` (IST1) 与 `#MC` (IST3) 的非调度、无锁诊断分发器：
+/// 绝不调用 `terminate_current_user_task` / 调度器，绝不获取自旋锁或修改 `GS_BASE`。
+extern "C" fn ist_diag_dispatch(frame: &TrapFrame) {
+    match frame.vector {
+        2 => {
+            let count = NMI_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+            crate::serial::write_diag_raw(core::format_args!(
+                "[IDT][IST2] #NMI diagnostic (count={}, cs={:#x}, rip={:#018x}, rsp={:#018x}, rflags={:#018x})\n",
+                count,
+                frame.cs,
+                frame.rip,
+                frame.rsp,
+                frame.rflags
+            ));
+        }
+        18 => {
+            let count = MC_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+            crate::serial::write_diag_raw(core::format_args!(
+                "[IDT][IST3] FATAL #MC Machine Check (count={}, cs={:#x}, rip={:#018x}, rsp={:#018x}, rflags={:#018x})\n",
+                count,
+                frame.cs,
+                frame.rip,
+                frame.rsp,
+                frame.rflags
+            ));
+            fatal_exception_halt();
+        }
+        8 => {
+            crate::serial::write_diag_raw(core::format_args!(
+                "[IDT][IST1] FATAL #DF Double Fault: err={:#x} cs={:#x} rip={:#018x} rsp={:#018x} rflags={:#018x}\n",
+                frame.error_code,
+                frame.cs,
+                frame.rip,
+                frame.rsp,
+                frame.rflags
+            ));
+            fatal_exception_halt();
+        }
+        other => {
+            crate::serial::write_diag_raw(core::format_args!(
+                "[IDT][IST] FATAL unexpected IST vector={} rip={:#018x}\n",
+                other,
+                frame.rip
+            ));
+            fatal_exception_halt();
+        }
+    }
+}
+
 /// 异常向量名称辅助映射。
 fn exception_name(vec: u64) -> &'static str {
     match vec {
@@ -386,18 +524,38 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         }
         // #PF Page Fault: 先尝试按需调页，否则输出完整诊断信息并停机
         14 => handle_page_fault(frame),
-        // #DF Double Fault (IST1)
-        8 => {
+        // #UD (6) / #NM (7) Ring 3 浮点/SIMD 硬件陷阱与非法指令：仅终止违规用户任务 (-4 SIGILL)
+        6 | 7 => {
+            if (frame.cs & 3) == 3 {
+                if frame.vector == 7 {
+                    NM_TRAP_COUNT.fetch_add(1, Ordering::AcqRel);
+                }
+                let pid = crate::sched::current_tid_lockfree();
+                let name = exception_name(frame.vector);
+                serial_println!(
+                    "[USER] Trapped Ring 3 FP/SIMD/Illegal exception [{}] (pid={}, vec={}, rip={:#018x}); terminating task (-4 SIGILL)",
+                    name,
+                    pid,
+                    frame.vector,
+                    frame.rip
+                );
+                crate::user::cap::try_record_user_fault(pid, 0, frame.rip, name);
+                crate::user::terminate_current_user_task(-4);
+            }
             serial_println!(
-                "[IDT] FATAL #DF Double Fault (IST1): err={:#x} rip={:#018x} rsp={:#018x} rflags={:#018x}",
+                "[IDT] FATAL CPU EXCEPTION [{}] (vec={}): err={:#x} rip={:#018x} cs={:#x} rsp={:#018x} ss={:#x} rflags={:#018x}",
+                exception_name(frame.vector),
+                frame.vector,
                 frame.error_code,
                 frame.rip,
+                frame.cs,
                 frame.rsp,
+                frame.ss,
                 frame.rflags
             );
             fatal_exception_halt();
         }
-        // 0..31 其余 CPU 异常
+        // 0..31 其余 CPU 异常（#NMI/#DF/#MC 已由独立 ist_diag_stub 接管，绝不进入此处）
         0..=31 => {
             if (frame.cs & 3) == 3 {
                 let pid = crate::sched::current_tid_lockfree();
@@ -434,23 +592,22 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         // 32..47: 8259A PIC 硬件 IRQ0..IRQ15
         32..=47 => {
             let irq = (frame.vector - pic::PIC1_OFFSET as u64) as u8;
-            if pic::handle_spurious(irq) {
-                return;
-            }
-            match irq {
-                0 => {
-                    pit::on_tick();
-                    // 严格在可能触发抢占式上下文切换之前发送 8259A EOI，防止切入新任务后 IRQ0 永久屏蔽
-                    pic::send_eoi(0);
-                    crate::sched::on_timer_tick();
-                }
-                1 => {
-                    drivers::ps2::on_irq1();
-                    pic::send_eoi(1);
-                    crate::sched::on_input_irq();
-                }
-                _ => {
-                    pic::send_eoi(irq);
+            if !pic::handle_spurious(irq) {
+                match irq {
+                    0 => {
+                        pit::on_tick();
+                        // 严格在可能触发抢占式上下文切换之前发送 8259A EOI，防止切入新任务后 IRQ0 永久屏蔽
+                        pic::send_eoi(0);
+                        crate::sched::on_timer_tick();
+                    }
+                    1 => {
+                        drivers::ps2::on_irq1();
+                        pic::send_eoi(1);
+                        crate::sched::on_input_irq();
+                    }
+                    _ => {
+                        pic::send_eoi(irq);
+                    }
                 }
             }
         }
@@ -461,6 +618,33 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 frame.vector,
                 frame.rip
             );
+        }
+    }
+
+    // 统一 Ring 3 IDT 返回帧校验与清洗（在受信任内核栈、swapgs 与 iretq 之前执行）：
+    // 若用户返回 RIP 或 RSP 非规范/越界，绝不执行 swapgs/iretq，仅安全终止违规 Ring 3 任务。
+    if (frame.cs & 3) == 3 {
+        match crate::arch::syscall::sanitize_user_frame(frame.rip, frame.rsp, frame.rflags) {
+            Ok((rip, rsp, clean_rflags)) => {
+                frame.rip = rip;
+                frame.rsp = rsp;
+                frame.rflags = clean_rflags;
+                frame.cs = gdt::USER_CS as u64;
+                frame.ss = gdt::USER_DS as u64;
+            }
+            Err(reason) => {
+                let pid = crate::sched::current_tid_lockfree();
+                serial_println!(
+                    "[IDT][SECURITY] Blocked invalid Ring 3 iretq frame (pid={}, vec={}, rip={:#018x}, rsp={:#018x}, reason={}); terminating (-11)",
+                    pid,
+                    frame.vector,
+                    frame.rip,
+                    frame.rsp,
+                    reason
+                );
+                crate::user::cap::record_sysret_blocked(pid, frame.rip, reason);
+                crate::user::terminate_current_user_task(-11);
+            }
         }
     }
 }

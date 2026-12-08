@@ -50,6 +50,7 @@ pub enum WaitReason {
     Semaphore(u64),
     RtMutex(u64),
     TaskJoin(Tid),
+    ChildExit(Tid),
 }
 
 impl fmt::Display for WaitReason {
@@ -58,6 +59,7 @@ impl fmt::Display for WaitReason {
             Self::Semaphore(id) => write!(f, "Sem#{}", id),
             Self::RtMutex(id) => write!(f, "RtMtx#{}", id),
             Self::TaskJoin(tid) => write!(f, "Join#{}", tid),
+            Self::ChildExit(pid) => write!(f, "WaitChild#{}", pid),
         }
     }
 }
@@ -384,7 +386,9 @@ pub struct Task {
     pub pml4_phys: PhysAddr,
     pub pcid: u16,
     pub user_proc: Option<Arc<crate::user::UserProcess>>,
-    // 硬件上下文、受保护栈与一次性入口闭包
+    /// 内联存储的 Ring 3 初始入口帧（在跳入 `iretq` 前 `.take()` 至当前受保护内核栈，彻底消除 128B 堆闭包泄露）。
+    pub initial_user_frame: Option<crate::arch::syscall::UserEntryFrame>,
+    // 硬件上下文、受保护栈与一次性内核入口闭包
     pub ctx: CpuContext,
     pub stack: Option<GuardedStack>,
     pub entry: Option<Box<dyn FnOnce() + Send + 'static>>,
@@ -456,9 +460,84 @@ impl Task {
             pml4_phys: vmm::kernel_pml4_phys(),
             pcid: 0,
             user_proc: None,
+            initial_user_frame: None,
             ctx,
             stack: Some(stack),
             entry: Some(entry),
+        }
+    }
+
+    /// 构造 Ring 3 用户态任务控制块：内联存储 `initial_user_frame`（`entry = None`，零堆闭包分配）。
+    ///
+    /// # Safety
+    /// - `stack` 必须是新近分配、已映射且当前未被任何执行上下文使用的受保护内核栈；
+    /// - `trampoline_addr` 必须是合法的内核入口地址（遵循 System V AMD64 `rsp % 16 == 8` 进入约定）。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_user(
+        tid: Tid,
+        name: &str,
+        cfg: SpawnConfig,
+        weight: u64,
+        init_vruntime: u64,
+        init_vdeadline: u64,
+        init_quantum: u64,
+        stack: GuardedStack,
+        trampoline_addr: u64,
+        pml4_phys: PhysAddr,
+        pcid: u16,
+        user_proc: Arc<crate::user::UserProcess>,
+        initial_user_frame: crate::arch::syscall::UserEntryFrame,
+    ) -> Self {
+        let mut name_buf = [0u8; TASK_NAME_CAP];
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(TASK_NAME_CAP);
+        name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+
+        let initial_rsp = stack.stack_top_va().as_u64() - 8;
+        unsafe {
+            (initial_rsp as *mut u64).write(0);
+        }
+
+        let ctx = CpuContext {
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rsp: initial_rsp,
+            rip: trampoline_addr,
+        };
+
+        Self {
+            tid,
+            name_buf,
+            name_len: copy_len,
+            state: TaskState::Ready,
+            base_prio: cfg.base_prio,
+            effective_prio: cfg.base_prio,
+            nice: cfg.nice,
+            weight,
+            slice_ticks: cfg.slice_ticks.clamp(1, MAX_SLICE_TICKS),
+            vruntime: init_vruntime,
+            eligible_time: init_vruntime,
+            vdeadline: init_vdeadline,
+            vtime_rem: 0,
+            vlag: 0,
+            mlfq_level: 0,
+            quantum_remaining: init_quantum.max(1),
+            ticks_run: 0,
+            switches: 0,
+            owned_mutexes: Vec::new(),
+            waiting_on: None,
+            pi_saved_prio: cfg.base_prio,
+            pml4_phys,
+            pcid,
+            user_proc: Some(user_proc),
+            initial_user_frame: Some(initial_user_frame),
+            ctx,
+            stack: Some(stack),
+            entry: None,
         }
     }
 

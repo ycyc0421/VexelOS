@@ -136,6 +136,7 @@ pub enum VmaError {
     Unaligned,
     Overlapping,
     NotFound,
+    QuotaExceeded,
 }
 
 /// 非重叠虚拟内存区域集合（以区间起址为键存入 `BTreeMap`）。
@@ -213,7 +214,14 @@ impl VmaMap {
         self.areas.remove(&start)
     }
 
-    /// 导出当前全部 VMA 的有序快照（便于无锁打印、CoW 克隆或 HUD 渲染）。
+    /// 零分配直接迭代当前全部有序 VMA（供 `fork()` 避免构造大 `Vec` 快照）。
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &VmaArea> {
+        self.areas.values()
+    }
+
+    /// 导出当前全部 VMA 的有序快照（便于无锁打印或 HUD 渲染）。
+    #[cfg_attr(feature = "qemu-test", allow(dead_code))]
     pub fn snapshot(&self) -> Vec<VmaArea> {
         self.areas.values().copied().collect()
     }

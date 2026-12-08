@@ -16,17 +16,17 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::arch::syscall::{self as arch_syscall, SyscallFrame};
+use crate::arch::syscall::UserEntryFrame;
 use crate::fs::vfs;
 use crate::mm::address_space::AddressSpace;
 use crate::sched;
-use crate::sched::task::Tid;
+use crate::sched::task::{Tid, WaitReason};
 use crate::sync::IrqSpinLock;
 use crate::user::cap::CapTable;
-use crate::user::syscall::ECHILD;
+use crate::user::syscall::{ECHILD, EINVAL};
 
-/// 静态定长退出状态槽位数（零堆分配记录退出状态，供 `#PF` 安全调用且无残留堆泄露）。
-const EXIT_TABLE_CAP: usize = 64;
+/// 静态定长退出状态槽位数（对齐 `MAX_TASKS = 256`，零堆分配记录退出状态且绝不驱逐活跃父进程的僵尸记录）。
+const EXIT_TABLE_CAP: usize = sched::MAX_TASKS;
 
 #[derive(Clone, Copy)]
 struct ExitRecord {
@@ -49,18 +49,20 @@ impl ExitRecord {
 
 struct ExitTable {
     slots: [ExitRecord; EXIT_TABLE_CAP],
-    evict_cursor: usize,
 }
 
 impl ExitTable {
     const fn new() -> Self {
         Self {
             slots: [ExitRecord::empty(); EXIT_TABLE_CAP],
-            evict_cursor: 0,
         }
     }
 
     fn record(&mut self, pid: Tid, parent_pid: Tid, exit_code: i32) {
+        // 孤儿进程（parent_pid == 0）自动立即回收，不留僵尸记录
+        if parent_pid == 0 {
+            return;
+        }
         for slot in &mut self.slots {
             if !slot.used || slot.pid == pid {
                 *slot = ExitRecord {
@@ -72,33 +74,46 @@ impl ExitTable {
                 return;
             }
         }
-        let idx = self.evict_cursor % EXIT_TABLE_CAP;
-        self.evict_cursor = (idx + 1) % EXIT_TABLE_CAP;
-        self.slots[idx] = ExitRecord {
-            used: true,
-            pid,
-            parent_pid,
-            exit_code,
-        };
     }
 
-    fn take(&mut self, parent_pid: Tid, target_pid: i64) -> Option<(Tid, i32)> {
-        for slot in &mut self.slots {
-            if !slot.used {
+    /// 严格按 `parent_pid` 校验直系父子归属并只读查看匹配僵尸记录（不移除，待 `copy_to_user` 成功后消费）。
+    fn peek(&self, parent_pid: Tid, exact_child: Option<Tid>) -> Option<(Tid, i32)> {
+        for slot in &self.slots {
+            if !slot.used || slot.parent_pid != parent_pid {
                 continue;
             }
-            let match_target = if target_pid > 0 {
-                slot.pid == (target_pid as Tid)
+            if let Some(target) = exact_child {
+                if slot.pid == target {
+                    return Some((slot.pid, slot.exit_code));
+                }
             } else {
-                slot.parent_pid == parent_pid
-            };
-            if match_target {
-                let res = (slot.pid, slot.exit_code);
-                *slot = ExitRecord::empty();
-                return Some(res);
+                return Some((slot.pid, slot.exit_code));
             }
         }
         None
+    }
+
+    /// 消费并移除指定父进程拥有的僵尸记录。
+    fn consume(&mut self, parent_pid: Tid, child_pid: Tid) -> bool {
+        for slot in &mut self.slots {
+            if slot.used && slot.parent_pid == parent_pid && slot.pid == child_pid {
+                *slot = ExitRecord::empty();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 当父进程退出时，清理其名下所有尚未被 `waitpid` 回收的孤儿僵尸记录。
+    fn reap_children_of(&mut self, dying_parent_pid: Tid) {
+        if dying_parent_pid == 0 {
+            return;
+        }
+        for slot in &mut self.slots {
+            if slot.used && slot.parent_pid == dying_parent_pid {
+                *slot = ExitRecord::empty();
+            }
+        }
     }
 }
 
@@ -139,6 +154,11 @@ impl UserProcess {
         self.parent_pid.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn mark_orphaned(&self) {
+        self.parent_pid.store(0, Ordering::Release);
+    }
+
     pub fn register_child(&self, child_pid: Tid) {
         self.children.lock().push(child_pid);
     }
@@ -147,24 +167,40 @@ impl UserProcess {
         self.children.lock().retain(|&c| c != child_pid);
     }
 
-    pub fn first_child(&self) -> Option<Tid> {
-        self.children.lock().first().copied()
+    pub fn has_child(&self, child_pid: Tid) -> bool {
+        self.children.lock().contains(&child_pid)
+    }
+
+    pub fn has_any_child(&self) -> bool {
+        !self.children.lock().is_empty()
     }
 }
 
-/// 终止当前 Ring 3 进程：记录退出状态、唤醒等待中的父进程并永久切离（由安全回收路径释放栈与地址空间）。
+/// 终止当前 Ring 3 进程：清理本进程名下孤儿僵尸、孤儿化尚存子进程、记录退出状态、唤醒等待中的父进程并永久切离。
 pub fn terminate_current_user_task(exit_code: i32) -> ! {
     let pid = sched::current_tid_lockfree();
-    let parent_pid = sched::current_user_proc().map_or(0, |p| p.parent_pid());
-    EXIT_TABLE.lock().record(pid, parent_pid, exit_code);
+    let parent_pid = {
+        let p = sched::current_user_proc();
+        p.as_ref().map_or(0, |proc| proc.parent_pid())
+    };
+    // 孤儿化尚存直系子进程，防止父进程退出后子进程成为永久僵尸
+    sched::reparent_children_to_orphan(pid);
+    {
+        let mut tbl = EXIT_TABLE.lock();
+        tbl.reap_children_of(pid);
+        if parent_pid != 0 {
+            tbl.record(pid, parent_pid, exit_code);
+        }
+    }
+    if parent_pid != 0 {
+        sched::wake_parent_for_child_exit(parent_pid);
+    }
     sched::exit_current();
 }
 
-/// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务，返回新进程 PID。
-pub fn exec_elf_from_vfs(path: &str) -> Result<Tid, &'static str> {
-    let raw = vfs::read_to_vec(path).map_err(|_| "failed to read ELF binary from VFS")?;
-    let loaded = elf::load_elf64(&raw).map_err(|e| e.as_str())?;
-    drop(raw);
+/// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（内联 TCB 入口帧，零 128B 堆闭包），返回新进程 PID。
+pub fn exec_elf_from_bytes(name: &str, raw: &[u8]) -> Result<Tid, &'static str> {
+    let loaded = elf::load_elf64(raw).map_err(|e| e.as_str())?;
 
     let pml4_phys = loaded.address_space.pml4_phys();
     let pcid = loaded.address_space.pcid();
@@ -172,80 +208,106 @@ pub fn exec_elf_from_vfs(path: &str) -> Result<Tid, &'static str> {
     let user_rsp = loaded.user_rsp;
     let parent_pid = sched::current_tid();
 
-    let cap_table = CapTable::new_with_stdio();
+    let cap_table =
+        CapTable::new_with_stdio().map_err(|_| "failed to allocate stdio capability table")?;
     let proc = Arc::new(UserProcess::new(parent_pid, loaded.address_space, cap_table));
 
-    let short_name = path.rsplit('/').next().unwrap_or("user-elf");
-
-    let mut initial_frame = SyscallFrame::default();
+    let mut initial_frame = UserEntryFrame::default();
     initial_frame.rcx = entry_rip;
     initial_frame.r11 = 0x0202; // IF=1, reserved bit1=1, IOPL=0
     initial_frame.user_rsp = user_rsp;
 
-    let tid = sched::spawn_user_task(short_name, pml4_phys, pcid, proc, move || {
-        let local_frame = initial_frame;
-        // SAFETY: 调度器已切换至该进程的独立 PML4/PCID、TSS.RSP0 与受保护内核栈。
-        unsafe {
-            arch_syscall::return_to_usermode_iretq(&local_frame as *const SyscallFrame);
-        }
-    })
-    .map_err(|_| "failed to spawn Ring 3 task (out of stack slots or memory)")?;
+    let tid = sched::spawn_user_task(name, pml4_phys, pcid, proc, initial_frame)
+        .map_err(|_| "failed to spawn Ring 3 task (out of stack slots or memory)")?;
 
     Ok(tid)
 }
 
-/// 阻塞等待指定子进程（`target_pid > 0`）或任意子进程（`target_pid <= 0`）退出并确保回收。
-pub fn waitpid_for_parent(
+/// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务，返回新进程 PID。
+pub fn exec_elf_from_vfs(path: &str) -> Result<Tid, &'static str> {
+    let raw = vfs::read_to_vec(path).map_err(|_| "failed to read ELF binary from VFS")?;
+    let short_name = path.rsplit('/').next().unwrap_or("user-elf");
+    let res = exec_elf_from_bytes(short_name, &raw);
+    drop(raw);
+    res
+}
+
+/// 阻塞等待指定直系子进程（`target_pid > 0`，严禁 `u64->u32` 静默截断）或任意直系子进程（`target_pid == -1`），
+/// 仅只读窥视并返回 `(child_pid, exit_code)`，保留僵尸记录直到调用方完成 `copy_to_user` 后再调用 [`consume_zombie`]。
+pub fn waitpid_peek_for_parent(
     parent_pid: Tid,
     target_pid: i64,
     parent_proc: Option<&Arc<UserProcess>>,
 ) -> Result<(Tid, i32), i64> {
-    if target_pid > 0 {
-        let child_tid = target_pid as Tid;
-        if let Some(res) = EXIT_TABLE.lock().take(parent_pid, target_pid) {
-            if let Some(p) = parent_proc {
-                p.remove_child(res.0);
-            }
-            sched::reap_exited();
-            return Ok(res);
-        }
-        sched::join(child_tid);
-        sched::reap_exited();
-        if let Some(res) = EXIT_TABLE.lock().take(parent_pid, target_pid) {
-            if let Some(p) = parent_proc {
-                p.remove_child(res.0);
-            }
-            return Ok(res);
-        }
-        return Err(ECHILD);
-    }
+    let exact_child: Option<Tid> = if target_pid == -1 {
+        None
+    } else if target_pid > 0 {
+        let cid = Tid::try_from(target_pid).map_err(|_| ECHILD)?;
+        Some(cid)
+    } else {
+        return Err(EINVAL);
+    };
 
-    // target_pid <= 0: 等待任意子进程
+    // 校验直系父子归属（正 PID 必须属于本父进程，通配 -1 必须存在至少一个直系子进程或已就绪僵尸）
     loop {
-        if let Some(res) = EXIT_TABLE.lock().take(parent_pid, -1) {
-            if let Some(p) = parent_proc {
-                p.remove_child(res.0);
-            }
-            sched::reap_exited();
+        if let Some(res) = EXIT_TABLE.lock().peek(parent_pid, exact_child) {
             return Ok(res);
         }
-        let Some(p) = parent_proc else {
-            return Err(ECHILD);
+
+        let has_matching_child = match (exact_child, parent_proc) {
+            (Some(cid), Some(p)) => p.has_child(cid),
+            (Some(cid), None) => sched::is_direct_user_child(parent_pid, cid),
+            (None, Some(p)) => p.has_any_child(),
+            (None, None) => sched::has_any_direct_user_child(parent_pid),
         };
-        let Some(child_tid) = p.first_child() else {
+
+        if !has_matching_child {
+            // 二次核验：防止子进程恰好在两次检查之间完成退出登记
+            if let Some(res) = EXIT_TABLE.lock().peek(parent_pid, exact_child) {
+                return Ok(res);
+            }
             return Err(ECHILD);
-        };
-        sched::join(child_tid);
+        }
+
+        // 在 SCHED 锁保护下原子复核僵尸表并阻塞于 `ChildExit(parent_pid)`，任意直系子进程退出即刻唤醒
+        sched::block_current_if(WaitReason::ChildExit(parent_pid), |_| {
+            EXIT_TABLE.lock().peek(parent_pid, exact_child).is_none()
+        });
         sched::reap_exited();
     }
+}
+
+/// 在退出状态成功写回用户空间（或内核调用方接收）后正式消费僵尸记录并彻底回收子进程内核栈与地址空间。
+pub fn consume_zombie(
+    parent_pid: Tid,
+    child_pid: Tid,
+    parent_proc: Option<&Arc<UserProcess>>,
+) {
+    let _ = EXIT_TABLE.lock().consume(parent_pid, child_pid);
+    if let Some(p) = parent_proc {
+        p.remove_child(child_pid);
+    }
+    sched::join(child_pid);
+    sched::reap_exited();
 }
 
 /// 前台运行指定 VFS 路径的 Ring 3 ELF64 程序并等待其退出与彻底资源回收，返回 `(pid, exit_code)`。
 pub fn run_elf_and_wait(path: &str) -> Result<(Tid, i32), &'static str> {
     let parent_pid = sched::current_tid();
     let pid = exec_elf_from_vfs(path)?;
-    let (_, exit_code) = waitpid_for_parent(parent_pid, pid as i64, None)
+    let (waited_pid, exit_code) = waitpid_peek_for_parent(parent_pid, pid as i64, None)
         .map_err(|_| "waitpid failed for spawned Ring 3 process")?;
-    sched::reap_exited();
-    Ok((pid, exit_code))
+    consume_zombie(parent_pid, waited_pid, None);
+    Ok((waited_pid, exit_code))
+}
+
+/// 仅限 `qemu-test`：运行内存构造的合成 ELF64 探测程序并等待其退出与彻底回收。
+#[cfg(feature = "qemu-test")]
+pub fn run_elf_bytes_and_wait(name: &str, raw: &[u8]) -> Result<(Tid, i32), &'static str> {
+    let parent_pid = sched::current_tid();
+    let pid = exec_elf_from_bytes(name, raw)?;
+    let (waited_pid, exit_code) = waitpid_peek_for_parent(parent_pid, pid as i64, None)
+        .map_err(|_| "waitpid failed for synthetic Ring 3 probe")?;
+    consume_zombie(parent_pid, waited_pid, None);
+    Ok((waited_pid, exit_code))
 }

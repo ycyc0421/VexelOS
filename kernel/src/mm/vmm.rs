@@ -376,10 +376,21 @@ fn validate_global_flag(va: VirtAddr, flags: PageFlags) -> Result<(), VmmError> 
     Ok(())
 }
 
-/// 分配一个清零 4 KiB 页表帧（支持普通阻塞与 `#PF` 非阻塞两种模式）。
+/// 分配一个清零 4 KiB 页表帧（支持普通阻塞与 `#PF` 非阻塞两种模式，用户页表强制遵守内核余量配额）。
 #[inline]
-fn alloc_table_frame(nonblocking: bool) -> Result<PhysAddr, VmmError> {
-    if nonblocking {
+fn alloc_table_frame(nonblocking: bool, enforce_user_headroom: bool) -> Result<PhysAddr, VmmError> {
+    if enforce_user_headroom {
+        if nonblocking {
+            match buddy::try_alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES) {
+                Ok(Some(pa)) => Ok(pa),
+                Ok(None) => Err(VmmError::OutOfMemory),
+                Err(()) => Err(VmmError::LockContended),
+            }
+        } else {
+            buddy::alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES)
+                .ok_or(VmmError::OutOfMemory)
+        }
+    } else if nonblocking {
         match buddy::try_alloc_frame_zeroed() {
             Ok(Some(pa)) => Ok(pa),
             Ok(None) => Err(VmmError::OutOfMemory),
@@ -418,7 +429,7 @@ unsafe fn get_or_alloc_next_table(
         return Ok((unsafe { table_at(next_phys) }, old_entry, None));
     }
 
-    let new_phys = alloc_table_frame(nonblocking)?;
+    let new_phys = alloc_table_frame(nonblocking, propagate_user)?;
     let mut parent_flags = PageFlags::PRESENT | PageFlags::WRITABLE;
     if propagate_user {
         parent_flags |= PageFlags::USER;
@@ -755,9 +766,9 @@ pub fn clone_user_pages_cow(src_pml4_phys: PhysAddr, dst_pml4_phys: PhysAddr) ->
 }
 
 /// 销毁指定用户 PML4 低半区 (`0..256`) 的内部实现（调用方已持有 `VMM_LOCK`）：
-/// 1. 仅遍历用户半区 `0..256`，绝不触碰共享高半核 `256..512`；
-/// 2. 逐个递减叶帧 `PageMeta.refcount`（归零时释放至 Buddy，CoW 共享帧为存续进程保留）；
-/// 3. 严格先失效 PCID 与 TLB，再将用户 PT/PD/PDPT（及可选 PML4 自身）归还 Buddy。
+/// 1. 严格先失效目标 PCID 与 TLB 代际，再释放任何用户数据帧与页表物理帧；
+/// 2. 全程**零堆分配**（无 `Vec`）原地自底向上回收用户 PT/PD/PDPT（及可选 PML4 自身），绝不触碰高半核 `256..512`；
+/// 3. 显式检测并处理任何意外存在的用户态 2 MiB 大页叶项（若为 Buddy Order-9 自有帧则安全释放并告警，绝不静默跳过）。
 fn destroy_user_half_locked(pml4_phys: PhysAddr, pcid: u16, free_pml4_self: bool) {
     assert_ne!(
         pml4_phys,
@@ -770,10 +781,14 @@ fn destroy_user_half_locked(pml4_phys: PhysAddr, pcid: u16, free_pml4_self: bool
         "destroy_user_half: refused to destroy currently active CR3 PML4"
     );
 
-    let mut pt_frames = alloc::vec::Vec::new();
-    let mut pd_frames = alloc::vec::Vec::new();
-    let mut pdpt_frames = alloc::vec::Vec::new();
+    // Step 1: 严格在释放任何用户数据帧或页表帧之前失效目标 PCID 与全局 TLB 代际
+    if pcid != 0 {
+        invalidate_pcid(pcid);
+    }
+    invalidate_all_pcids();
+    flush_tlb_current();
 
+    // Step 2: 零堆分配直接遍历用户半区 0..256，递减叶帧引用并逐级回收空页表帧
     unsafe {
         let pml4 = table_at(pml4_phys);
         for pml4_idx in 0..256usize {
@@ -791,6 +806,12 @@ fn destroy_user_half_locked(pml4_phys: PhysAddr, pcid: u16, free_pml4_self: bool
                 }
                 pdpt.entries[pdpt_idx] = 0;
                 if (pdpte & PageFlags::HUGE_PAGE.bits()) != 0 {
+                    crate::serial_println!(
+                        "[VMM][ERROR] destroy_user_half: unexpected 1G leaf at pml4[{}] pdpt[{}] ({:#018x})",
+                        pml4_idx,
+                        pdpt_idx,
+                        pdpte
+                    );
                     continue;
                 }
                 let pd_phys = PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K);
@@ -802,6 +823,26 @@ fn destroy_user_half_locked(pml4_phys: PhysAddr, pcid: u16, free_pml4_self: bool
                     }
                     pd.entries[pd_idx] = 0;
                     if (pde & PageFlags::HUGE_PAGE.bits()) != 0 {
+                        let leaf_2m = PhysAddr::new(pde & PHYS_ADDR_MASK_2M);
+                        let pfn = leaf_2m.pfn();
+                        if matches!(
+                            buddy::inspect_page(pfn),
+                            Some((buddy::PageState::Allocated, ord, _)) if ord as usize == buddy::ORDER_2M
+                        ) {
+                            crate::serial_println!(
+                                "[VMM][WARN] destroy_user_half: reclaiming owned user 2M leaf pa={:#018x}",
+                                leaf_2m.as_u64()
+                            );
+                            buddy::free_order(leaf_2m, buddy::ORDER_2M);
+                        } else {
+                            crate::serial_println!(
+                                "[VMM][ERROR] destroy_user_half: unexpected non-Buddy 2M leaf at pml4[{}] pdpt[{}] pd[{}] ({:#018x})",
+                                pml4_idx,
+                                pdpt_idx,
+                                pd_idx,
+                                pde
+                            );
+                        }
                         continue;
                     }
                     let pt_phys = PhysAddr::new(pde & PHYS_ADDR_MASK_4K);
@@ -815,30 +856,14 @@ fn destroy_user_half_locked(pml4_phys: PhysAddr, pcid: u16, free_pml4_self: bool
                         let leaf_pa = PhysAddr::new(pte & PHYS_ADDR_MASK_4K);
                         let _ = buddy::dec_page_refcount_and_free(leaf_pa);
                     }
-                    pt_frames.push(pt_phys);
+                    buddy::free_frame(pt_phys);
                 }
-                pd_frames.push(pd_phys);
+                buddy::free_frame(pd_phys);
             }
-            pdpt_frames.push(pdpt_phys);
+            buddy::free_frame(pdpt_phys);
         }
     }
 
-    // 严格先失效目标 PCID 与 TLB，再归还页表物理帧与 PML4 帧给 Buddy
-    if pcid != 0 {
-        invalidate_pcid(pcid);
-    }
-    invalidate_all_pcids();
-    flush_tlb_current();
-
-    for pa in pt_frames {
-        buddy::free_frame(pa);
-    }
-    for pa in pd_frames {
-        buddy::free_frame(pa);
-    }
-    for pa in pdpt_frames {
-        buddy::free_frame(pa);
-    }
     if free_pml4_self {
         buddy::free_frame(pml4_phys);
     }
@@ -1021,6 +1046,9 @@ pub fn map_2m(va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> Result<(), VmmErr
     }
     if !va.is_aligned(PAGE_SIZE_2M) || !pa.is_aligned(PAGE_SIZE_2M) {
         return Err(VmmError::UnalignedAddress);
+    }
+    if flags.contains(PageFlags::USER) {
+        return Err(VmmError::InvalidFlags);
     }
     validate_global_flag(va, flags)?;
 

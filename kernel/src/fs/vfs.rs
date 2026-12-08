@@ -165,6 +165,42 @@ pub trait Filesystem: Send + Sync {
     fn sync(&self) -> Result<(), VfsError> {
         Ok(())
     }
+    /// 按已绑定的稳定 `(rel_path, expected_ino)` 查询元数据（拒绝路径替换重定向）。
+    fn stat_bound(&self, rel_path: &str, expected_ino: u64) -> Result<Metadata, VfsError> {
+        let meta = self.lookup(rel_path)?;
+        if meta.ino != expected_ino {
+            return Err(VfsError::NotFound);
+        }
+        Ok(meta)
+    }
+    /// 按已绑定的稳定 `(rel_path, expected_ino)` 读取数据（拒绝路径替换重定向）。
+    fn read_bound(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        let meta = self.lookup(rel_path)?;
+        if meta.ino != expected_ino {
+            return Err(VfsError::NotFound);
+        }
+        self.read_at(rel_path, offset, buf)
+    }
+    /// 按已绑定的稳定 `(rel_path, expected_ino)` 写入数据（拒绝路径替换重定向）。
+    fn write_bound(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, VfsError> {
+        let meta = self.lookup(rel_path)?;
+        if meta.ino != expected_ino {
+            return Err(VfsError::NotFound);
+        }
+        self.write_at(rel_path, offset, data)
+    }
 }
 
 /// 挂载条目描述（用于 `/proc/mounts` 与 `mount` 命令）。
@@ -254,6 +290,7 @@ pub fn mount(mountpoint: &str, source: &str, fs: Arc<dyn Filesystem>) -> Result<
 /// 经逐分量目录校验与挂载点匹配解析后的 VFS 路径结果（面向 M3b 受限命名空间根路径解析）。
 pub struct ResolvedVfsPath {
     pub abs_path: String,
+    pub mountpoint: String,
     pub fs: Arc<dyn Filesystem>,
     pub rel_path: String,
     pub trailing_slash: bool,
@@ -282,21 +319,21 @@ pub fn list_mounts() -> Vec<MountInfo> {
     list
 }
 
-/// 根据规范化绝对路径匹配最长挂载点，返回 `(Filesystem, rel_path)`。
-fn resolve_mount(abs_path: &str) -> Result<(Arc<dyn Filesystem>, String), VfsError> {
+/// 根据规范化绝对路径匹配最长挂载点，返回 `(mountpoint, Filesystem, rel_path)`。
+fn resolve_mount(abs_path: &str) -> Result<(String, Arc<dyn Filesystem>, String), VfsError> {
     let table = MOUNTS.lock();
     for entry in table.iter() {
         if entry.mountpoint == "/" {
             let rel = abs_path.trim_start_matches('/');
-            return Ok((Arc::clone(&entry.fs), String::from(rel)));
+            return Ok((entry.mountpoint.clone(), Arc::clone(&entry.fs), String::from(rel)));
         }
         if abs_path == entry.mountpoint {
-            return Ok((Arc::clone(&entry.fs), String::new()));
+            return Ok((entry.mountpoint.clone(), Arc::clone(&entry.fs), String::new()));
         }
         if let Some(rest) = abs_path.strip_prefix(entry.mountpoint.as_str())
             && let Some(rel) = rest.strip_prefix('/')
         {
-            return Ok((Arc::clone(&entry.fs), String::from(rel)));
+            return Ok((entry.mountpoint.clone(), Arc::clone(&entry.fs), String::from(rel)));
         }
     }
     Err(VfsError::NotFound)
@@ -331,7 +368,7 @@ fn child_mount_dirs(abs_dir: &str) -> Vec<String> {
 
 /// 校验规范化绝对路径 `abs_dir` 存在且为目录（兼容位于其下的虚拟挂载点前缀目录）。
 fn ensure_is_dir_abs(abs_dir: &str) -> Result<(), VfsError> {
-    let (fs, rel) = resolve_mount(abs_dir)?;
+    let (_, fs, rel) = resolve_mount(abs_dir)?;
     match fs.lookup(&rel) {
         Ok(meta) => {
             if meta.file_type == FileType::Dir {
@@ -394,9 +431,10 @@ pub fn resolve_from(root: &str, path: &str) -> Result<ResolvedVfsPath, VfsError>
     }
 
     let abs_path = join_root_and_parts(&norm_root, &rel_parts);
-    let (fs, rel_path) = resolve_mount(&abs_path)?;
+    let (mountpoint, fs, rel_path) = resolve_mount(&abs_path)?;
     Ok(ResolvedVfsPath {
         abs_path,
+        mountpoint,
         fs,
         rel_path,
         trailing_slash,

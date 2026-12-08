@@ -9,12 +9,13 @@
 //! - 核验入口 `e_entry` 落于已加载的可执行 `PT_LOAD` 段内；
 //! - 映射带底端 4 KiB 未映射 Guard Page 的 16 KiB 用户态栈（`USER | WRITABLE | NX`）。
 
+use crate::arch::cpu;
 use crate::mm::addr::{
     PAGE_SIZE_4K, USER_MIN_ADDR, USER_STACK_GUARD_VA, USER_STACK_PAGES, USER_STACK_TOP, VirtAddr,
     align_down, align_up,
 };
 use crate::mm::address_space::{AddressSpace, vma_to_page_flags};
-use crate::mm::buddy;
+use crate::mm::buddy::{self, KERNEL_BUDDY_HEADROOM_FRAMES};
 use crate::mm::vma::{VmaArea, VmaFlags, VmaKind};
 use crate::mm::vmm::PageFlags;
 
@@ -25,6 +26,8 @@ const EV_CURRENT: u8 = 1;
 const ET_EXEC: u16 = 2;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 
 const PF_X: u32 = 1 << 0;
 const PF_W: u32 = 1 << 1;
@@ -33,6 +36,8 @@ const PF_R: u32 = 1 << 2;
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
 const MAX_ELF_PHDRS: usize = 64;
+/// 单个静态 ELF64 镜像全部 `PT_LOAD` 段累计映射页数预算上限（512 页 = 2 MiB）。
+const MAX_ELF_TOTAL_PAGES: usize = 512;
 
 /// ELF64 加载失败错误分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +45,8 @@ pub enum ElfError {
     Truncated,
     InvalidHeader,
     UnsupportedArchOrType,
+    DynamicNotSupported,
+    NxRequired,
     BoundsViolation,
     WriteExecuteViolation,
     OverlappingSegments,
@@ -54,11 +61,13 @@ impl ElfError {
             Self::Truncated => "ELF binary truncated",
             Self::InvalidHeader => "invalid ELF64 header",
             Self::UnsupportedArchOrType => "unsupported ELF type or machine (expected ET_EXEC x86_64)",
+            Self::DynamicNotSupported => "dynamic ELF (PT_INTERP/PT_DYNAMIC) is not supported",
+            Self::NxRequired => "hardware NXE required to launch Ring 3 ELF64",
             Self::BoundsViolation => "ELF segment bounds or arithmetic overflow",
             Self::WriteExecuteViolation => "ELF segment violates strict W^X (PF_W|PF_X)",
             Self::OverlappingSegments => "ELF PT_LOAD segments overlap",
-            Self::InvalidEntryPoint => "ELF entry point outside executable PT_LOAD segment",
-            Self::OutOfMemory => "out of physical memory loading ELF64",
+            Self::InvalidEntryPoint => "ELF entry point outside executable PT_LOAD byte range",
+            Self::OutOfMemory => "out of physical memory or ELF page budget exceeded",
             Self::MapFailed => "page table mapping failed loading ELF64",
         }
     }
@@ -138,6 +147,10 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         return Err(ElfError::BoundsViolation);
     }
 
+    if !cpu::nxe_enabled() {
+        return Err(ElfError::NxRequired);
+    }
+
     if !(USER_MIN_ADDR..USER_STACK_GUARD_VA).contains(&e_entry) {
         return Err(ElfError::InvalidEntryPoint);
     }
@@ -145,10 +158,16 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
     let mut addr_space = AddressSpace::new_user().map_err(|_| ElfError::OutOfMemory)?;
     let mut segments_loaded = 0usize;
     let mut pages_mapped = 0usize;
+    let mut total_budget_pages = 0usize;
+    let mut entry_in_exec_segment = false;
 
     for i in 0..e_phnum {
         let ph = ph_off_usize + i * ELF64_PHDR_SIZE;
         let p_type = read_u32_le(bytes, ph);
+        // 拒绝动态链接器/解释器段（仅支持静态 ELF64）
+        if p_type == PT_INTERP || p_type == PT_DYNAMIC {
+            return Err(ElfError::DynamicNotSupported);
+        }
         if p_type != PT_LOAD {
             continue;
         }
@@ -158,6 +177,10 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         let p_filesz = read_u64_le(bytes, ph + 32);
         let p_memsz = read_u64_le(bytes, ph + 40);
 
+        // 严格在跳过 p_memsz == 0 之前校验 p_filesz <= p_memsz，防止畸形段绕过检查
+        if p_filesz > p_memsz {
+            return Err(ElfError::BoundsViolation);
+        }
         if p_memsz == 0 {
             continue;
         }
@@ -171,9 +194,6 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         }
 
         // 严格文件边界与虚拟地址范围溢出检查
-        if p_filesz > p_memsz {
-            return Err(ElfError::BoundsViolation);
-        }
         let file_end_u64 = p_offset
             .checked_add(p_filesz)
             .ok_or(ElfError::BoundsViolation)?;
@@ -197,6 +217,20 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         }
         if addr_space.has_vma_overlap(page_start, page_end) {
             return Err(ElfError::OverlappingSegments);
+        }
+
+        // 强校验全部 PT_LOAD 段累计映射页预算上限，防止超大 .bss 耗尽物理内存
+        let seg_pages = ((page_end - page_start) / PAGE_SIZE_4K) as usize;
+        total_budget_pages = total_budget_pages
+            .checked_add(seg_pages)
+            .ok_or(ElfError::BoundsViolation)?;
+        if total_budget_pages > MAX_ELF_TOTAL_PAGES {
+            return Err(ElfError::OutOfMemory);
+        }
+
+        // 精确核验入口点 e_entry 落于某可执行 PT_LOAD 的字节区间 [p_vaddr, p_vaddr + p_memsz)（排除页对齐填充区）
+        if (p_flags & PF_X) != 0 && (p_vaddr..seg_end).contains(&e_entry) {
+            entry_in_exec_segment = true;
         }
 
         let mut vma_flags = VmaFlags::USER | VmaFlags::READ;
@@ -229,7 +263,8 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
 
         let mut page_va = page_start;
         while page_va < page_end {
-            let frame_pa = buddy::alloc_frame_zeroed().ok_or(ElfError::OutOfMemory)?;
+            let frame_pa = buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES)
+                .ok_or(ElfError::OutOfMemory)?;
             let page_next = page_va + PAGE_SIZE_4K;
 
             // 计算该页与文件初始化内容 `[p_vaddr, p_vaddr + p_filesz)` 的交集（其余自动保持全零，涵盖 .bss）
@@ -266,7 +301,10 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         return Err(ElfError::InvalidHeader);
     }
 
-    // 验证入口点 e_entry 必须落入已加载的可执行用户 VMA
+    // 严格核验入口点 e_entry 落于已加载的可执行 PT_LOAD 字节区间（而非页对齐填充区）
+    if !entry_in_exec_segment {
+        return Err(ElfError::InvalidEntryPoint);
+    }
     let Some(entry_vma) = addr_space.find_vma(e_entry) else {
         return Err(ElfError::InvalidEntryPoint);
     };
@@ -300,7 +338,8 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
     for i in 0..USER_STACK_PAGES {
         let page_va = VirtAddr::new(stack_base + i * PAGE_SIZE_4K);
-        let frame_pa = buddy::alloc_frame_zeroed().ok_or(ElfError::OutOfMemory)?;
+        let frame_pa = buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES)
+            .ok_or(ElfError::OutOfMemory)?;
         if addr_space
             .map_user_page(page_va, frame_pa, stack_flags)
             .is_err()

@@ -161,13 +161,17 @@ run_case() {
         "[SMOKE] PASS: M2 assertions verified"
         "[SMOKE] PASS: M3a assertions verified"
         "ext4=${expected_src}, btrfs=${expected_src}"
-        "[PASS] ELF64 Loader Hardening: W^X + bounds + zero-leak verified"
+        "[PASS] ELF64 Loader Hardening: W^X + bounds + PT_INTERP/DYNAMIC + entry-range + budget + zero-leak verified"
         "[PASS] Ring 3 /bin/hello.elf:"
         "[PASS] Ring 3 CoW fork() (/bin/cow_demo.elf):"
         "leaked_frames=0"
         "[PASS] Capsicum Capability FD (/bin/cap_demo.elf):"
         "[PASS] Ring 3 Fault Containment (/bin/fault_demo.elf):"
         "exit=-11 (SIGSEGV)"
+        "[PASS] Ring 3 Spawn/Fork Zero-Leak ("
+        "[PASS] waitpid & Syscall Hardening:"
+        "[PASS] Capsicum Quotas:"
+        "[PASS] Ring 3 FP/SIMD Trap & Return-Frame Containment:"
         "[SMOKE] PASS: M3b assertions verified"
     )
 

@@ -200,6 +200,15 @@ pub fn _print(args: fmt::Arguments<'_>) {
     let _ = writer.write_fmt(args);
 }
 
+/// 完全无锁、不触碰 `IRQ_DISABLE_DEPTH` 的底层诊断串口输出（专供 `#NMI`/`#MC`/`#DF` IST 异常路径使用）。
+pub fn write_diag_raw(args: fmt::Arguments<'_>) {
+    if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut writer = SerialWriterUnlocked;
+    let _ = writer.write_fmt(args);
+}
+
 /// 向 COM1 串口格式化输出文本（不自动换行）。
 #[macro_export]
 macro_rules! serial_print {

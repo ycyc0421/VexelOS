@@ -10,14 +10,20 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::arch::cpu;
 use crate::mm::addr::{
     PAGE_SIZE_4K, PhysAddr, USER_LIMIT, USER_MIN_ADDR, USER_MMAP_BASE, USER_MMAP_LIMIT, VirtAddr,
     align_up,
 };
-use crate::mm::buddy;
+use crate::mm::buddy::{self, KERNEL_BUDDY_HEADROOM_FRAMES};
 use crate::mm::vma::{VmaArea, VmaError, VmaFlags, VmaKind, VmaMap};
 use crate::mm::vmm::{self, PageFlags, PageSize, VmmError};
 use crate::sync::IrqSpinLock;
+
+/// 单用户进程最大 VMA 数量配额（防止恶意无限 mmap 耗尽内核堆）。
+pub const MAX_USER_VMAS: usize = 64;
+/// 单用户进程最大常驻物理页数配额（2048 页 = 8 MiB）。
+pub const MAX_USER_RESIDENT_PAGES: usize = 2048;
 
 /// 全局 Copy-on-Write 写时复制缺页处理成功次数。
 static COW_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -93,18 +99,24 @@ pub enum UserPfOutcome {
     Denied(&'static str),
 }
 
-/// 单进程隔离用户地址空间（独占用户半区 PML4 + PCID + 进程私有 VMA 表）。
+/// 单进程隔离用户地址空间（独占用户半区 PML4 + PCID + 进程私有 VMA 表 + 常驻页配额计数）。
 pub struct AddressSpace {
     pml4_phys: PhysAddr,
     pcid: u16,
     vmas: VmaMap,
     next_mmap_va: u64,
+    resident_pages: usize,
 }
 
 impl AddressSpace {
-    /// 创建全新的隔离用户地址空间（分配 4 KiB PML4、克隆高半核 `256..512`、分配 PCID）。
+    /// 创建全新的隔离用户地址空间（强校验硬件 `EFER.NXE` 开启、遵守 Buddy 1 MiB 内核余量、克隆高半核 `256..512`、分配 PCID）。
     pub fn new_user() -> Result<Self, VmmError> {
-        let pml4_phys = buddy::alloc_frame_zeroed().ok_or(VmmError::OutOfMemory)?;
+        // Fail-closed：若硬件不支持或未激活 NX，禁止创建 Ring 3 进程（无法保证 W^X 硬件不可执行边界）
+        if !cpu::nxe_enabled() {
+            return Err(VmmError::PermissionDenied);
+        }
+        let pml4_phys = buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES)
+            .ok_or(VmmError::OutOfMemory)?;
         vmm::clone_higher_half_into(pml4_phys);
         let pcid = PCID_ALLOC.lock().alloc();
         Ok(Self {
@@ -112,6 +124,7 @@ impl AddressSpace {
             pcid,
             vmas: VmaMap::new(),
             next_mmap_va: USER_MMAP_BASE,
+            resident_pages: 0,
         })
     }
 
@@ -125,10 +138,13 @@ impl AddressSpace {
         self.pcid
     }
 
-    /// 注册一个用户 VMA 区间（严格要求位于 `[USER_MIN_ADDR, USER_LIMIT)`）。
+    /// 注册一个用户 VMA 区间（严格要求位于 `[USER_MIN_ADDR, USER_LIMIT)` 且未超出每进程 VMA 配额）。
     pub fn insert_vma(&mut self, area: VmaArea) -> Result<(), VmaError> {
         if area.start < USER_MIN_ADDR || area.end > USER_LIMIT {
             return Err(VmaError::InvalidRange);
+        }
+        if self.vmas.len() >= MAX_USER_VMAS {
+            return Err(VmaError::QuotaExceeded);
         }
         self.vmas.insert(area)
     }
@@ -145,7 +161,7 @@ impl AddressSpace {
         self.vmas.has_overlap(start, end)
     }
 
-    /// 在本地址空间用户半区映射单个 4 KiB 物理页。
+    /// 在本地址空间用户半区映射单个 4 KiB 物理页（并强制计入每进程常驻页配额）。
     pub fn map_user_page(
         &mut self,
         va: VirtAddr,
@@ -158,7 +174,12 @@ impl AddressSpace {
         if !flags.contains(PageFlags::USER) || flags.contains(PageFlags::GLOBAL) {
             return Err(VmmError::InvalidFlags);
         }
-        vmm::map_4k_in(self.pml4_phys, va, pa, flags)
+        if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+            return Err(VmmError::OutOfMemory);
+        }
+        vmm::map_4k_in(self.pml4_phys, va, pa, flags)?;
+        self.resident_pages += 1;
+        Ok(())
     }
 
     /// 为 `SYS_MMAP_ANON` 注册按需调页匿名用户 VMA（懒分配物理页，首次访问触发 `#PF`）。
@@ -168,13 +189,19 @@ impl AddressSpace {
         prot_flags: VmaFlags,
         name: &'static str,
     ) -> Result<u64, VmmError> {
-        const MAX_ANON_MMAP_BYTES: u64 = 16 * 1024 * 1024; // 单次上限 16 MiB
+        const MAX_ANON_MMAP_BYTES: u64 = (MAX_USER_RESIDENT_PAGES as u64) * PAGE_SIZE_4K; // 8 MiB
         if len == 0 || len > MAX_ANON_MMAP_BYTES {
+            return Err(VmmError::InvalidFlags);
+        }
+        if prot_flags == VmaFlags::EMPTY {
             return Err(VmmError::InvalidFlags);
         }
         // 强制 W^X：严禁匿名映射同时具备 WRITE 与 EXEC
         if prot_flags.contains(VmaFlags::WRITE | VmaFlags::EXEC) {
             return Err(VmmError::PermissionDenied);
+        }
+        if self.vmas.len() >= MAX_USER_VMAS {
+            return Err(VmmError::OutOfMemory);
         }
         let aligned_len = align_up(len, PAGE_SIZE_4K);
         if aligned_len < len {
@@ -220,20 +247,24 @@ impl AddressSpace {
     }
 
     /// Copy-on-Write `fork()` 克隆整个用户地址空间：
-    /// 1. 分配子地址空间（新 PML4 + 高半核克隆 + 新 PCID）；
-    /// 2. 标记父子双方全部可写用户 VMA 为 `VmaFlags::COW`；
+    /// 1. 分配子地址空间（新 PML4 + 高半核克隆 + 新 PCID，强校验 NX 与 Buddy 余量）；
+    /// 2. 标记父子双方全部可写用户 VMA 为 `VmaFlags::COW`，直接迭代 `VmaMap::iter()`（零 `Vec` 快照分配）；
     /// 3. 将父进程用户区所有已映射叶页以只读共享方式克隆至子 PML4 并递增 `PageMeta.refcount`，
     ///    同步降级父进程可写 PTE 为只读并刷新父 TLB。
     pub fn clone_cow(&mut self) -> Result<Self, VmmError> {
+        if self.vmas.len() > MAX_USER_VMAS || self.resident_pages > MAX_USER_RESIDENT_PAGES {
+            return Err(VmmError::OutOfMemory);
+        }
         let mut child = Self::new_user()?;
         self.vmas.mark_writable_user_cow();
-        for area in self.vmas.snapshot() {
+        for &area in self.vmas.iter() {
             child
                 .vmas
                 .insert(area)
                 .map_err(|_| VmmError::AlreadyMapped)?;
         }
         child.next_mmap_va = self.next_mmap_va;
+        child.resident_pages = self.resident_pages;
         vmm::clone_user_pages_cow(self.pml4_phys, child.pml4_phys)?;
         Ok(child)
     }
@@ -263,12 +294,17 @@ impl AddressSpace {
             if !area.flags.contains(VmaFlags::DEMAND) {
                 return Err("user page not present and not demand-paged");
             }
-            let frame_pa = buddy::alloc_frame_zeroed().ok_or("OOM on uaccess demand page")?;
+            if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+                return Err("user resident page quota exceeded on uaccess");
+            }
+            let frame_pa = buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES)
+                .ok_or("OOM/headroom on uaccess demand page")?;
             let page_flags = vma_to_page_flags(area.flags);
             if vmm::map_4k_in(self.pml4_phys, page_va, frame_pa, page_flags).is_err() {
                 buddy::free_frame(frame_pa);
                 return Err("failed to map demand page in uaccess");
             }
+            self.resident_pages += 1;
             crate::arch::idt::inc_demand_fault_count();
             return Ok(frame_pa);
         }
@@ -284,13 +320,22 @@ impl AddressSpace {
             }
             let new_flags = vma_to_page_flags(area.flags) | PageFlags::WRITABLE;
             let rc = buddy::page_refcount(cur_pa);
-            if rc <= 1 {
+            if rc == 0 {
+                crate::serial_println!(
+                    "[MM][ERROR] uaccess CoW on pa={:#018x} (va={:#018x}) observed invalid refcount==0!",
+                    cur_pa.as_u64(),
+                    page_va.as_u64()
+                );
+                return Err("corrupt zero refcount on CoW page");
+            }
+            if rc == 1 {
                 vmm::remap_cow_4k_in(self.pml4_phys, page_va, None, new_flags)
                     .map_err(|_| "uaccess CoW promote failed")?;
                 inc_cow_fault_count();
                 return Ok(cur_pa);
             }
-            let new_pa = buddy::alloc_frame_zeroed().ok_or("OOM on uaccess CoW copy")?;
+            let new_pa = buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES)
+                .ok_or("OOM/headroom on uaccess CoW copy")?;
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     cur_pa.as_mut_ptr::<u8>() as *const u8,
@@ -367,10 +412,18 @@ impl AddressSpace {
                 Ok(rc) => rc,
                 Err(()) => return Err("Buddy lock contended during CoW #PF"),
             };
+            if refcount == 0 {
+                crate::serial_println!(
+                    "[MM][ERROR] CoW #PF on pa={:#018x} (va={:#018x}) observed invalid refcount==0!",
+                    old_pa.as_u64(),
+                    page_va.as_u64()
+                );
+                return Ok(UserPfOutcome::Denied("corrupt zero refcount on CoW #PF"));
+            }
 
             let new_flags = vma_to_page_flags(area.flags) | PageFlags::WRITABLE;
-            if refcount <= 1 {
-                // 独占引用：直接就地将 PTE 晋升为可写并 invlpg
+            if refcount == 1 {
+                // 仅当严格 refcount == 1（唯一独占引用）时就地将 PTE 晋升为可写并 invlpg
                 match vmm::try_remap_cow_4k_in_from_pf(self.pml4_phys, page_va, None, new_flags) {
                     Ok(_) => {
                         inc_cow_fault_count();
@@ -381,10 +434,10 @@ impl AddressSpace {
                 }
             }
 
-            // 共享引用（refcount > 1）：分配新 4 KiB 帧、通过 HHDM 拷贝 4 KiB、重映射 PTE + invlpg、递减旧帧引用
-            let new_pa = match buddy::try_alloc_frame_zeroed() {
+            // 共享引用（refcount > 1）：保留内核余量后分配新 4 KiB 帧、拷贝 4 KiB、重映射 PTE + invlpg、递减旧帧引用
+            let new_pa = match buddy::try_alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES) {
                 Ok(Some(pa)) => pa,
-                Ok(None) => return Err("out of memory during CoW #PF"),
+                Ok(None) => return Err("out of memory/headroom during CoW #PF"),
                 Err(()) => return Err("Buddy lock contended during CoW #PF alloc"),
             };
             unsafe {
@@ -397,35 +450,49 @@ impl AddressSpace {
             if let Err(err) =
                 vmm::try_remap_cow_4k_in_from_pf(self.pml4_phys, page_va, Some(new_pa), new_flags)
             {
-                let _ = buddy::try_free_frame(new_pa);
+                if !buddy::try_free_frame(new_pa) {
+                    let _ = buddy::defer_page_refcount_release(new_pa);
+                }
                 return match err {
                     VmmError::LockContended => Err("VMM lock contended during CoW remap"),
                     _ => Ok(UserPfOutcome::Denied("CoW remap failed")),
                 };
             }
-            let _ = buddy::try_dec_page_refcount_and_free(old_pa);
+            if buddy::try_dec_page_refcount_and_free(old_pa).is_err() {
+                crate::serial_println!(
+                    "[MM][WARN] CoW #PF deferred refcount release for pa={:#018x} due to Buddy contention",
+                    old_pa.as_u64()
+                );
+                let _ = buddy::defer_page_refcount_release(old_pa);
+            }
             inc_cow_fault_count();
             return Ok(UserPfOutcome::CowResolved);
         }
 
-        // 2. 用户态按需调页（P=0 且 VMA 标记 DEMAND）
+        // 2. 用户态按需调页（P=0 且 VMA 标记 DEMAND，严格遵守常驻页配额与 Buddy 内核余量）
         if !present && area.flags.contains(VmaFlags::DEMAND) {
-            let frame_pa = match buddy::try_alloc_frame_zeroed() {
+            if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+                return Ok(UserPfOutcome::Denied("user resident page quota exceeded"));
+            }
+            let frame_pa = match buddy::try_alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES) {
                 Ok(Some(pa)) => pa,
-                Ok(None) => return Err("out of memory during user demand #PF"),
+                Ok(None) => return Err("out of memory/headroom during user demand #PF"),
                 Err(()) => return Err("Buddy lock contended during user demand #PF"),
             };
             let page_flags = vma_to_page_flags(area.flags);
             if let Err(err) =
                 vmm::try_map_4k_in_from_pf(self.pml4_phys, page_va, frame_pa, page_flags)
             {
-                let _ = buddy::try_free_frame(frame_pa);
+                if !buddy::try_free_frame(frame_pa) {
+                    let _ = buddy::defer_page_refcount_release(frame_pa);
+                }
                 return match err {
                     VmmError::LockContended => Err("VMM/Buddy lock contended during user demand #PF"),
                     VmmError::OutOfMemory => Err("OOM allocating user page table during demand #PF"),
                     _ => Ok(UserPfOutcome::Denied("user demand map failed")),
                 };
             }
+            self.resident_pages += 1;
             return Ok(UserPfOutcome::DemandPaged);
         }
 

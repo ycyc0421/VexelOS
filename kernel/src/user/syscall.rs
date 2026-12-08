@@ -17,20 +17,18 @@
 //! - `201` `SYS_CAP_REVOKE(fd)`
 //! - `202` `SYS_CAP_RIGHTS(fd)`
 
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::syscall::{self, SyscallFrame};
+use crate::arch::syscall::SyscallFrame;
 use crate::fs::vfs::{self, FileType, VfsError};
-use crate::mm::addr::{USER_LIMIT, USER_MIN_ADDR};
 use crate::mm::vma::VmaFlags;
+use crate::mm::vmm::VmmError;
 use crate::sched;
-use crate::sync::IrqSpinLock;
-use crate::user::cap::{self, AuditEventKind, CapError, CapRights, FdTarget, OpenVfsFile};
+use crate::sync::TaskMutex;
+use crate::user::cap::{self, AuditEventKind, CapError, CapRights, FdTarget, OpenFileInner};
 use crate::user::{self, UserProcess, uaccess};
-use crate::{kprint, serial_println};
+use crate::kprint;
 
 // 系统调用号常量
 pub const SYS_READ: u64 = 0;
@@ -79,9 +77,12 @@ const O_TRUNC: u32 = 0x200;
 const PROT_READ: u64 = 1 << 0;
 const PROT_WRITE: u64 = 1 << 1;
 const PROT_EXEC: u64 = 1 << 2;
+const PROT_ALLOWED: u64 = PROT_READ | PROT_WRITE | PROT_EXEC;
 
-/// 单次 `SYS_READ`/`SYS_WRITE` 最大字节数上限（防止超大分配或长时间占用内核）。
+/// 单次 `SYS_READ`/`SYS_WRITE` 最大字节数上限（按固定 4 KiB 栈上分块缓冲流式执行，零 SLUB 堆分配）。
 const MAX_IO_CHUNK: usize = 64 * 1024;
+/// `SYS_READ`/`SYS_WRITE` 固定 4 KiB 分块中转缓冲大小。
+const IO_BOUNCE_SIZE: usize = 4096;
 
 /// 暴露给用户态 `SYS_STAT` 的固定 `#[repr(C)]` 元数据结构（24 字节）。
 #[repr(C)]
@@ -124,6 +125,8 @@ fn cap_err_to_errno(e: CapError) -> i64 {
         CapError::Denied => EACCES,
         CapError::Revoked => EREVOKED,
         CapError::TableFull => EMFILE,
+        CapError::QuotaExceeded => ENOMEM,
+        CapError::MaxDepth => EINVAL,
     }
 }
 
@@ -176,27 +179,6 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     };
 
     frame.rax = ret as u64;
-}
-
-/// CVE-2012-0217 安全回退处理：拦截非规范返回地址或清洗异常 `RFLAGS` 后经 `iretq` 返回。
-pub fn handle_unsafe_sysret(frame: &mut SyscallFrame) -> ! {
-    let pid = sched::current_tid_lockfree();
-    let rip = frame.rcx;
-    if !(USER_MIN_ADDR..USER_LIMIT).contains(&rip) {
-        serial_println!(
-            "[SYSCALL][SECURITY] Blocked non-canonical/kernel SYSRET RIP={:#018x} for pid={}; terminating (-11)",
-            rip,
-            pid
-        );
-        cap::record_sysret_blocked(pid, rip, "CVE-2012-0217 non-canonical/kernel RIP");
-        user::terminate_current_user_task(-11);
-    }
-
-    // 返回地址合法但 RFLAGS 异常（如 IOPL!=0 或 IF=0）：审计并清洗后改用 iretq 返回
-    cap::record_sysret_blocked(pid, rip, "sanitized user RFLAGS via iretq fallback");
-    frame.r11 = (frame.r11 & !0x7100) | 0x0202;
-    let local_frame = *frame;
-    unsafe { syscall::return_to_usermode_iretq(&local_frame as *const SyscallFrame) }
 }
 
 /// 校验 FD 能力并在被拒绝/已吊销时记录结构化 Capsicum 安全审计事件。
@@ -257,22 +239,38 @@ fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
         FdTarget::ConsoleStdin => 0, // 非阻塞 EOF
         FdTarget::ConsoleStdout | FdTarget::ConsoleStderr => EBADF,
         FdTarget::VfsFile(file_arc) => {
-            let (path, off) = {
-                let f = file_arc.lock();
-                (f.path.clone(), f.offset)
-            };
-            let mut kbuf = vec![0u8; len];
-            let n = match vfs::read_at(&path, off, &mut kbuf) {
-                Ok(n) => n,
-                Err(e) => return vfs_err_to_errno(e),
-            };
-            if n > 0 {
-                if let Err(e) = uaccess::copy_to_user(&proc.address_space, buf_ptr, &kbuf[..n]) {
-                    return e;
+            // 持有可休眠 RtMutex 串行化共享 OpenFile 游标偏移，并以固定 4 KiB 栈上中转缓冲分块读取（零 SLUB 分配）
+            let mut f = file_arc.lock();
+            let mut kbuf = [0u8; IO_BOUNCE_SIZE];
+            let mut total = 0usize;
+            while total < len {
+                let chunk = (len - total).min(IO_BOUNCE_SIZE);
+                let n = match f.fs.read_bound(&f.rel_path, f.ino, f.offset, &mut kbuf[..chunk]) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        return if total > 0 {
+                            total as i64
+                        } else {
+                            vfs_err_to_errno(e)
+                        };
+                    }
+                };
+                if n == 0 {
+                    break;
                 }
-                file_arc.lock().offset = off.saturating_add(n as u64);
+                let Some(dst_va) = buf_ptr.checked_add(total as u64) else {
+                    return if total > 0 { total as i64 } else { EFAULT };
+                };
+                if let Err(e) = uaccess::copy_to_user(&proc.address_space, dst_va, &kbuf[..n]) {
+                    return if total > 0 { total as i64 } else { e };
+                }
+                f.offset = f.offset.saturating_add(n as u64);
+                total += n;
+                if n < chunk {
+                    break;
+                }
             }
-            n as i64
+            total as i64
         }
     }
 }
@@ -287,73 +285,96 @@ fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
         return 0;
     }
 
-    let mut kbuf = vec![0u8; len];
-    if let Err(e) = uaccess::copy_from_user(&proc.address_space, buf_ptr, &mut kbuf) {
-        return e;
-    }
-
+    let mut kbuf = [0u8; IO_BOUNCE_SIZE];
     match target {
         FdTarget::ConsoleStdout | FdTarget::ConsoleStderr => {
-            // 将 Ring 3 控制台输出镜像至 GOP 双缓冲控制台与 COM1 串口
-            if let Ok(s) = core::str::from_utf8(&kbuf) {
-                kprint!("{}", s);
-            } else {
-                for &b in &kbuf {
-                    if b.is_ascii_graphic() || b == b' ' || b == b'\n' || b == b'\t' {
-                        kprint!("{}", b as char);
+            let mut total = 0usize;
+            while total < len {
+                let chunk = (len - total).min(IO_BOUNCE_SIZE);
+                let Some(src_va) = buf_ptr.checked_add(total as u64) else {
+                    return if total > 0 { total as i64 } else { EFAULT };
+                };
+                if let Err(e) =
+                    uaccess::copy_from_user(&proc.address_space, src_va, &mut kbuf[..chunk])
+                {
+                    return if total > 0 { total as i64 } else { e };
+                }
+                // 将 Ring 3 控制台输出镜像至 GOP 双缓冲控制台与 COM1 串口
+                if let Ok(s) = core::str::from_utf8(&kbuf[..chunk]) {
+                    kprint!("{}", s);
+                } else {
+                    for &b in &kbuf[..chunk] {
+                        if b.is_ascii_graphic() || b == b' ' || b == b'\n' || b == b'\t' {
+                            kprint!("{}", b as char);
+                        }
                     }
                 }
+                total += chunk;
             }
-            len as i64
+            total as i64
         }
         FdTarget::ConsoleStdin => EBADF,
         FdTarget::VfsFile(file_arc) => {
-            let (path, off) = {
-                let f = file_arc.lock();
-                (f.path.clone(), f.offset)
-            };
-            let written = match vfs::write_at(&path, off, &kbuf) {
-                Ok(n) => n,
-                Err(e) => return vfs_err_to_errno(e),
-            };
-            file_arc.lock().offset = off.saturating_add(written as u64);
-            written as i64
+            // 持有可休眠 RtMutex 串行化共享 OpenFile 游标偏移，并以固定 4 KiB 栈上中转缓冲分块写入（零 SLUB 分配）
+            let mut f = file_arc.lock();
+            let mut total = 0usize;
+            while total < len {
+                let chunk = (len - total).min(IO_BOUNCE_SIZE);
+                let Some(src_va) = buf_ptr.checked_add(total as u64) else {
+                    return if total > 0 { total as i64 } else { EFAULT };
+                };
+                if let Err(e) =
+                    uaccess::copy_from_user(&proc.address_space, src_va, &mut kbuf[..chunk])
+                {
+                    return if total > 0 { total as i64 } else { e };
+                }
+                let written =
+                    match f.fs.write_bound(&f.rel_path, f.ino, f.offset, &kbuf[..chunk]) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            return if total > 0 {
+                                total as i64
+                            } else {
+                                vfs_err_to_errno(e)
+                            };
+                        }
+                    };
+                f.offset = f.offset.saturating_add(written as u64);
+                total += written;
+                if written < chunk {
+                    break;
+                }
+            }
+            total as i64
         }
     }
 }
 
 fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
-    let raw_path = match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let norm_path = match vfs::normalize_path(&raw_path) {
-        Ok(p) => p,
-        Err(e) => return vfs_err_to_errno(e),
-    };
-
     let acc = flags & O_ACCMODE;
+    if acc == 3 || (flags & !(O_ACCMODE | O_CREAT | O_TRUNC)) != 0 {
+        return EINVAL;
+    }
     let want_read = acc == O_RDONLY || acc == O_RDWR;
     let want_write = acc == O_WRONLY || acc == O_RDWR;
+    let want_creat = (flags & O_CREAT) != 0;
+    let want_trunc = (flags & O_TRUNC) != 0;
 
-    match vfs::stat(&norm_path) {
-        Ok(meta) => {
-            if meta.file_type == FileType::Dir {
-                return EISDIR;
-            }
-            if want_write && (flags & O_TRUNC) != 0
-                && let Err(e) = vfs::truncate(&norm_path, 0)
-            {
-                return vfs_err_to_errno(e);
-            }
-        }
-        Err(VfsError::NotFound) if (flags & O_CREAT) != 0 => {
-            let create_mode = if mode == 0 { 0o644 } else { mode & 0o777 };
-            if let Err(e) = vfs::create(&norm_path, create_mode) {
-                return vfs_err_to_errno(e);
-            }
-        }
+    let raw_path =
+        match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+
+    // 直接通过 VFS 逐分量路径解析原始用户路径（保留中间目录校验与末尾 `/` 检查，绝不先折叠）
+    let resolved = match vfs::resolve_from("/", &raw_path) {
+        Ok(r) => r,
         Err(e) => return vfs_err_to_errno(e),
+    };
+
+    // 在任何文件创建/截断或 FD 分配之前先拒绝只读挂载点上的写/创建/截断请求
+    if resolved.fs.read_only() && (want_write || want_creat || want_trunc) {
+        return EROFS;
     }
 
     let mut rights = CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE;
@@ -364,20 +385,74 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
         rights |= CapRights::WRITE;
     }
 
-    let token_id = cap::create_root_token(rights);
-    let target = FdTarget::VfsFile(Arc::new(IrqSpinLock::new(OpenVfsFile {
-        path: norm_path,
+    // 严格在任何 create/truncate 文件系统变更之前先预留 FD 槽位与能力令牌，确保 EMFILE / 配额满零副作用
+    let fd = match proc.cap_table.lock().reserve_fd() {
+        Ok(fd) => fd,
+        Err(e) => return cap_err_to_errno(e),
+    };
+    let token_id = match cap::create_root_token(rights) {
+        Ok(id) => id,
+        Err(e) => {
+            proc.cap_table.lock().cancel_reserved_fd(fd);
+            return cap_err_to_errno(e);
+        }
+    };
+
+    let meta = match resolved.fs.lookup(&resolved.rel_path) {
+        Ok(m) => {
+            if m.file_type == FileType::Dir {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return EISDIR;
+            }
+            if resolved.trailing_slash {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return ENOTDIR;
+            }
+            if want_write && want_trunc
+                && let Err(e) = resolved.fs.truncate(&resolved.rel_path, 0)
+            {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return vfs_err_to_errno(e);
+            }
+            m
+        }
+        Err(VfsError::NotFound) if want_creat => {
+            if resolved.trailing_slash || resolved.leaf_is_dot_or_dotdot {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return if resolved.trailing_slash { ENOTDIR } else { EINVAL };
+            }
+            let create_mode = if mode == 0 { 0o644 } else { mode & 0o777 };
+            match resolved.fs.create(&resolved.rel_path, create_mode) {
+                Ok(m) => m,
+                Err(e) => {
+                    cap::release_token(token_id);
+                    proc.cap_table.lock().cancel_reserved_fd(fd);
+                    return vfs_err_to_errno(e);
+                }
+            }
+        }
+        Err(e) => {
+            cap::release_token(token_id);
+            proc.cap_table.lock().cancel_reserved_fd(fd);
+            return vfs_err_to_errno(e);
+        }
+    };
+
+    let target = FdTarget::VfsFile(Arc::new(TaskMutex::new(OpenFileInner {
+        fs: resolved.fs,
+        mountpoint: resolved.mountpoint,
+        rel_path: resolved.rel_path,
+        ino: meta.ino,
+        file_type: meta.file_type,
         offset: 0,
         open_flags: flags,
     })));
-
-    match proc.cap_table.lock().alloc_fd(token_id, target) {
-        Ok(fd) => fd as i64,
-        Err(e) => {
-            cap::release_token(token_id);
-            cap_err_to_errno(e)
-        }
-    }
+    proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
+    fd as i64
 }
 
 fn sys_close(proc: &UserProcess, fd_raw: u64) -> i64 {
@@ -404,8 +479,8 @@ fn sys_stat(proc: &UserProcess, fd_raw: u64, stat_buf_ptr: u64) -> i64 {
             file_type: 3, // CharDev
         },
         FdTarget::VfsFile(file_arc) => {
-            let path = file_arc.lock().path.clone();
-            match vfs::stat(&path) {
+            let f = file_arc.lock();
+            match f.fs.stat_bound(&f.rel_path, f.ino) {
                 Ok(m) => UserStat {
                     ino: m.ino,
                     size: m.size,
@@ -435,6 +510,10 @@ fn sys_stat(proc: &UserProcess, fd_raw: u64, stat_buf_ptr: u64) -> i64 {
 }
 
 fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64) -> i64 {
+    // 严格拒绝 PROT_NONE (0) 与未知保护位，绝不静默转为可读映射
+    if prot == 0 || (prot & !PROT_ALLOWED) != 0 {
+        return EINVAL;
+    }
     let mut flags = VmaFlags::EMPTY;
     if (prot & PROT_READ) != 0 {
         flags |= VmaFlags::READ;
@@ -453,6 +532,8 @@ fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64) -> i64 {
     let mut as_guard = proc.address_space.lock();
     match as_guard.alloc_anon_vma(len, flags, "user.mmap.anon") {
         Ok(va) => va as i64,
+        Err(VmmError::InvalidFlags) => EINVAL,
+        Err(VmmError::PermissionDenied) => EACCES,
         Err(_) => ENOMEM,
     }
 }
@@ -470,19 +551,12 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     let mut child_frame = *parent_frame;
     child_frame.rax = 0; // fork() 在子进程中返回 0
 
-    let child_name = String::from("user-fork");
     let child_tid = match sched::spawn_user_task(
-        &child_name,
+        "user-fork",
         child_pml4,
         child_pcid,
         Arc::clone(&child_proc),
-        move || {
-            let local_frame = child_frame;
-            // SAFETY: 当前已运行于子进程独立的 CR3/PML4、PCID、TSS.RSP0 与受保护内核栈上。
-            unsafe {
-                syscall::return_to_usermode_iretq(&local_frame as *const SyscallFrame);
-            }
-        },
+        child_frame,
     ) {
         Ok(tid) => tid,
         Err(_) => return ENOMEM,
@@ -493,17 +567,20 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
 }
 
 fn sys_waitpid(proc: &Arc<UserProcess>, target_pid: i64, status_ptr: u64) -> i64 {
-    let (waited_pid, exit_code) = match user::waitpid_for_parent(proc.pid(), target_pid, Some(proc)) {
-        Ok(pair) => pair,
-        Err(e) => return e,
-    };
+    let (waited_pid, exit_code) =
+        match user::waitpid_peek_for_parent(proc.pid(), target_pid, Some(proc)) {
+            Ok(pair) => pair,
+            Err(e) => return e,
+        };
 
     if status_ptr != 0 {
         let bytes = exit_code.to_le_bytes();
         if let Err(e) = uaccess::copy_to_user(&proc.address_space, status_ptr, &bytes) {
+            // 保留父进程持有的僵尸记录，确保 EFAULT 绝不丢弃子进程退出状态
             return e;
         }
     }
+    user::consume_zombie(proc.pid(), waited_pid, Some(proc));
     waited_pid as i64
 }
 
@@ -519,10 +596,17 @@ fn sys_cap_derive(proc: &UserProcess, fd_raw: u64, mask_bits: u32) -> i64 {
         (entry.token_id, entry.target.clone())
     };
 
+    // 先预留目标 FD 槽位，避免 EMFILE 时污染全局能力派生树
+    let new_fd = match proc.cap_table.lock().reserve_fd() {
+        Ok(slot) => slot,
+        Err(e) => return cap_err_to_errno(e),
+    };
+
     let req_mask = CapRights::from_bits_truncate(mask_bits);
     let (child_token, new_rights) = match cap::derive_token(parent_token, req_mask) {
         Ok(v) => v,
         Err(CapError::Revoked) => {
+            proc.cap_table.lock().cancel_reserved_fd(new_fd);
             cap::record_cap_event(
                 proc.pid(),
                 AuditEventKind::CapRevokedDenied,
@@ -535,6 +619,7 @@ fn sys_cap_derive(proc: &UserProcess, fd_raw: u64, mask_bits: u32) -> i64 {
             return EREVOKED;
         }
         Err(CapError::Denied) => {
+            proc.cap_table.lock().cancel_reserved_fd(new_fd);
             let cur = cap::query_rights(parent_token).unwrap_or(CapRights::EMPTY);
             cap::record_cap_event(
                 proc.pid(),
@@ -547,15 +632,22 @@ fn sys_cap_derive(proc: &UserProcess, fd_raw: u64, mask_bits: u32) -> i64 {
             );
             return EACCES;
         }
-        Err(e) => return cap_err_to_errno(e),
+        Err(e) => {
+            proc.cap_table.lock().cancel_reserved_fd(new_fd);
+            return cap_err_to_errno(e);
+        }
     };
 
-    // 为派生出的文件能力句柄创建独立的读取/写入游标（初始 offset=0），避免无 lseek 时读到末尾
+    // 为派生出的文件能力句柄创建绑定同一稳定 (fs, rel_path, ino) 的独立游标（初始 offset=0），避免无 lseek 时读到末尾
     let child_target = match parent_target {
         FdTarget::VfsFile(orig_arc) => {
             let orig = orig_arc.lock();
-            FdTarget::VfsFile(Arc::new(IrqSpinLock::new(OpenVfsFile {
-                path: orig.path.clone(),
+            FdTarget::VfsFile(Arc::new(TaskMutex::new(OpenFileInner {
+                fs: Arc::clone(&orig.fs),
+                mountpoint: orig.mountpoint.clone(),
+                rel_path: orig.rel_path.clone(),
+                ino: orig.ino,
+                file_type: orig.file_type,
                 offset: 0,
                 open_flags: orig.open_flags,
             })))
@@ -563,24 +655,19 @@ fn sys_cap_derive(proc: &UserProcess, fd_raw: u64, mask_bits: u32) -> i64 {
         other => other,
     };
 
-    match proc.cap_table.lock().alloc_fd(child_token, child_target) {
-        Ok(new_fd) => {
-            cap::record_cap_event(
-                proc.pid(),
-                AuditEventKind::CapDerive,
-                new_fd as i32,
-                child_token,
-                new_rights,
-                req_mask,
-                "cap_derive ok",
-            );
-            new_fd as i64
-        }
-        Err(e) => {
-            cap::release_token(child_token);
-            cap_err_to_errno(e)
-        }
-    }
+    proc.cap_table
+        .lock()
+        .commit_reserved_fd(new_fd, child_token, child_target);
+    cap::record_cap_event(
+        proc.pid(),
+        AuditEventKind::CapDerive,
+        new_fd as i32,
+        child_token,
+        new_rights,
+        req_mask,
+        "cap_derive ok",
+    );
+    new_fd as i64
 }
 
 fn sys_cap_revoke(proc: &UserProcess, fd_raw: u64) -> i64 {

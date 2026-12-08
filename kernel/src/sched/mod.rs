@@ -118,8 +118,10 @@ struct Scheduler {
     pi_mutexes: BTreeMap<u64, PiMutexState>,
     /// 刚通过 `exit_current` 切出的待移交任务 TID（在切入侧 `finish_task_switch` 中摘除并入回收队列）。
     pending_exited_tid: Option<Tid>,
-    /// 已完全切离、等待在无锁安全上下文释放受保护栈的已退出任务队列。
+    /// 已完全切离、等待释放的纯内核任务队列（可在无锁安全点或 IRQ0 尾部有界回收）。
     reap_queue: Vec<(GuardedStack, Box<Task>)>,
+    /// 已完全切离的用户态任务回收队列（严格仅在任务上下文 `reap_exited()` 中释放 `AddressSpace`，绝不在 PIT IRQ0 中销毁）。
+    user_reap_queue: Vec<(GuardedStack, Box<Task>)>,
     total_switches: u64,
 }
 
@@ -140,6 +142,7 @@ impl Scheduler {
             pi_mutexes: BTreeMap::new(),
             pending_exited_tid: None,
             reap_queue: Vec::new(),
+            user_reap_queue: Vec::new(),
             total_switches: 0,
         }
     }
@@ -157,6 +160,7 @@ impl Scheduler {
         TOTAL_SWITCHES.store(self.total_switches, Ordering::Release);
         ACTIVE_POLICY_CODE.store(policy_to_u8(self.policy), Ordering::Release);
         REAP_PENDING.store(self.reap_queue.len(), Ordering::Release);
+        USER_REAP_PENDING.store(self.user_reap_queue.len(), Ordering::Release);
     }
 
     /// 碰撞检测 TID 分配：严格限制并发任务数 <= `MAX_TASKS`，环绕跳过活跃 TID，绝不覆盖现存 TCB。
@@ -381,8 +385,10 @@ static TOTAL_SWITCHES: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_POLICY_CODE: AtomicU8 = AtomicU8::new(0);
 /// 当外层已持有其他 `IrqSpinLock`（`entry_depth > 0`）无法立即切换时置位的延迟重调度标志。
 static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
-/// `reap_queue` 中等待安全回收的已退出任务栈计数（零锁快路径判定）。
+/// `reap_queue` 中等待安全回收的已退出纯内核任务栈计数（零锁快路径判定）。
 static REAP_PENDING: AtomicUsize = AtomicUsize::new(0);
+/// `user_reap_queue` 中等待在任务上下文回收的已退出用户进程计数（绝不在 IRQ0 回收）。
+static USER_REAP_PENDING: AtomicUsize = AtomicUsize::new(0);
 /// 当前正在阻塞等待键盘输入的 Shell TID（`NO_TID_SENTINEL` 表示无等待者，受 `SCHED` 锁同步）。
 static INPUT_WAITER_TID: AtomicU32 = AtomicU32::new(NO_TID_SENTINEL);
 /// 当前正在运行任务的无锁只读 TID 镜像（供 `#PF`/异常审计路径避免获取 `SCHED` 锁）。
@@ -466,7 +472,11 @@ fn finish_task_switch_locked(sched: &mut Scheduler) {
         && let Some(mut boxed_task) = sched.tasks.remove(&exited_tid)
         && let Some(stack) = boxed_task.stack.take()
     {
-        sched.reap_queue.push((stack, boxed_task));
+        if boxed_task.user_proc.is_some() {
+            sched.user_reap_queue.push((stack, boxed_task));
+        } else {
+            sched.reap_queue.push((stack, boxed_task));
+        }
     }
     sched.sync_atomic_counters();
 }
@@ -475,19 +485,32 @@ fn finish_task_switch_locked(sched: &mut Scheduler) {
 ///
 /// 约定：进入时由前序任务经 `switch_context` / `enter_first_task` 交接持有 `SCHED` 锁
 /// （`IF == 0`、`IRQ_DISABLE_DEPTH == 1`）；本入口负责完成 `finish_task_switch`、
-/// 将本任务恢复状态设为开中断（`true`）并释放 `SCHED` 锁，随后执行任务闭包并在返回后调用 [`exit_current`]。
+/// 将本任务恢复状态设为开中断（`true`）并释放 `SCHED` 锁：
+/// - 若为 Ring 3 用户任务：直接 `.take()` TCB 内联的 `initial_user_frame` 并跳转至 `return_to_usermode_iretq`（零堆闭包泄露）；
+/// - 若为内核任务：执行任务闭包并在返回后调用 [`exit_current`]。
 extern "C" fn task_entry_trampoline() -> ! {
-    let entry_fn = unsafe {
+    let (entry_fn, user_frame) = unsafe {
         let sched = &mut *SCHED.data_ptr_held();
         finish_task_switch_locked(sched);
         let cur_tid = sched.current_tid;
-        let entry = sched.tasks.get_mut(&cur_tid).and_then(|t| t.entry.take());
+        let pair = match sched.tasks.get_mut(&cur_tid) {
+            Some(t) => (t.entry.take(), t.initial_user_frame.take()),
+            None => (None, None),
+        };
         spinlock::set_outermost_irq_enabled(true);
         SCHED.unlock_raw();
-        entry
+        pair
     };
 
     reap_exited();
+
+    if let Some(frame) = user_frame {
+        // SAFETY: `frame` 已从 TCB 内联 `.take()` 到当前受保护内核栈，无任何遗弃堆闭包；
+        // `return_to_usermode_iretq` 将先执行统一 `sanitize_user_frame` 校验再 `swapgs` + `iretq`。
+        unsafe {
+            arch::syscall::return_to_usermode_iretq(&frame);
+        }
+    }
 
     if let Some(f) = entry_fn {
         f();
@@ -571,6 +594,10 @@ unsafe fn switch_locked(sched_ptr: *mut Scheduler, reason: SchedReason, requeue_
     if next_pml4 != prev_pml4 || next_pcid != prev_pcid {
         vmm::switch_cr3(next_pml4, next_pcid, true);
     }
+    debug_assert!(
+        arch::cpu::verify_fp_trap_hw(),
+        "CR0/CR4 FP/SIMD trap policy must remain active across context switches"
+    );
     CURRENT_TID_LOCKFREE.store(next_tid, Ordering::Release);
     CURRENT_USER_PROC_PTR.store(next_user_ptr, Ordering::Release);
 
@@ -723,6 +750,7 @@ where
         sched.rr.reserve(MAX_TASKS);
         sched.sleepers.reserve(MAX_TASKS);
         sched.reap_queue.reserve(MAX_TASKS);
+        sched.user_reap_queue.reserve(MAX_TASKS);
 
         sched.tasks.insert(IDLE_TID, idle_task);
         sched.tasks.insert(INIT_TID, init_task);
@@ -757,35 +785,6 @@ pub fn spawn_with_config<F>(name: &str, cfg: SpawnConfig, entry: F) -> Result<Ti
 where
     F: FnOnce() + Send + 'static,
 {
-    spawn_internal(name, cfg, vmm::kernel_pml4_phys(), 0, None, entry)
-}
-
-/// 派生绑定独立用户地址空间与 Ring 3 进程控制块 (`UserProcess`) 的用户态任务。
-pub fn spawn_user_task<F>(
-    name: &str,
-    pml4_phys: PhysAddr,
-    pcid: u16,
-    user_proc: Arc<crate::user::UserProcess>,
-    entry: F,
-) -> Result<Tid, VmmError>
-where
-    F: FnOnce() + Send + 'static,
-{
-    spawn_internal(name, SpawnConfig::default(), pml4_phys, pcid, Some(user_proc), entry)
-}
-
-/// 统一内部任务派生实现（同时服务内核线程与 M3b Ring 3 进程）。
-fn spawn_internal<F>(
-    name: &str,
-    cfg: SpawnConfig,
-    pml4_phys: PhysAddr,
-    pcid: u16,
-    user_proc: Option<Arc<crate::user::UserProcess>>,
-    entry: F,
-) -> Result<Tid, VmmError>
-where
-    F: FnOnce() + Send + 'static,
-{
     // 在持有 SCHED 锁之前先回收旧栈并分配新栈（严格遵守无锁序冲突）
     reap_exited();
     let stack = GuardedStack::alloc()?;
@@ -794,13 +793,12 @@ where
     let vslice = calc_vslice(cfg.slice_ticks, weight);
     let entry_depth = spinlock::irq_disable_depth();
 
-    let result = unsafe {
+    unsafe {
         let sched_ptr = SCHED.lock_raw();
         let sched = &mut *sched_ptr;
 
         let Some(tid) = sched.alloc_tid_locked() else {
             SCHED.unlock_raw();
-            // 释放未挂载的栈并返回明确容量耗尽错误，绝不覆盖活跃 TCB
             stack.free();
             return Err(VmmError::NoVirtualSpace);
         };
@@ -813,8 +811,7 @@ where
             SchedPolicy::Eevdf => cfg.slice_ticks.clamp(1, task::MAX_SLICE_TICKS),
         };
 
-        // SAFETY: `stack` 为刚分配的独占受保护栈，`tramp` 为合法内核入口。
-        let mut task = Box::new(Task::new(
+        let task = Box::new(Task::new(
             tid,
             name,
             cfg,
@@ -826,12 +823,6 @@ where
             tramp,
             Box::new(entry),
         ));
-        task.pml4_phys = pml4_phys;
-        task.pcid = pcid;
-        if let Some(ref proc) = user_proc {
-            proc.bind_pid(tid);
-        }
-        task.user_proc = user_proc;
         sched.tasks.insert(tid, task);
         sched.enqueue_ready_locked(tid);
         sched.sync_atomic_counters();
@@ -843,9 +834,71 @@ where
             SCHED.unlock_raw();
         }
         Ok(tid)
-    };
+    }
+}
 
-    result
+/// 派生绑定独立用户地址空间、Ring 3 进程控制块 (`UserProcess`) 与内联初始入口帧的用户态任务（零 128B 闭包堆分配）。
+pub fn spawn_user_task(
+    name: &str,
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Arc<crate::user::UserProcess>,
+    initial_frame: arch::syscall::UserEntryFrame,
+) -> Result<Tid, VmmError> {
+    reap_exited();
+    let cfg = SpawnConfig::default();
+    let stack = GuardedStack::alloc()?;
+    let tramp = task_entry_trampoline as *const () as usize as u64;
+    let weight = weight_for_nice(cfg.nice);
+    let vslice = calc_vslice(cfg.slice_ticks, weight);
+    let entry_depth = spinlock::irq_disable_depth();
+
+    unsafe {
+        let sched_ptr = SCHED.lock_raw();
+        let sched = &mut *sched_ptr;
+
+        let Some(tid) = sched.alloc_tid_locked() else {
+            SCHED.unlock_raw();
+            stack.free();
+            return Err(VmmError::NoVirtualSpace);
+        };
+
+        let running_fair = sched.running_fair_tid();
+        let cur_avg_v = sched.eevdf.update_avg_vruntime(&sched.tasks, running_fair);
+        let init_quantum = match sched.policy {
+            SchedPolicy::Mlfq => MlfqRunQueue::quantum_for_level(0),
+            SchedPolicy::Rr => RR_QUANTUM_TICKS,
+            SchedPolicy::Eevdf => cfg.slice_ticks.clamp(1, task::MAX_SLICE_TICKS),
+        };
+
+        user_proc.bind_pid(tid);
+        let task = Box::new(Task::new_user(
+            tid,
+            name,
+            cfg,
+            weight,
+            cur_avg_v,
+            cur_avg_v.saturating_add(vslice),
+            init_quantum,
+            stack,
+            tramp,
+            pml4_phys,
+            pcid,
+            user_proc,
+            initial_frame,
+        ));
+        sched.tasks.insert(tid, task);
+        sched.enqueue_ready_locked(tid);
+        sched.sync_atomic_counters();
+        trace::record(sched.current_tid, tid, sched.policy, SchedReason::Wake);
+
+        if sched.should_preempt_for_rt() {
+            switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake);
+        } else {
+            SCHED.unlock_raw();
+        }
+        Ok(tid)
+    }
 }
 
 /// 主动让出当前 CPU，重新排入就绪队列并触发调度切换。
@@ -858,7 +911,7 @@ pub fn yield_now() {
         NEED_RESCHED.store(true, Ordering::Release);
         return;
     }
-    if REAP_PENDING.load(Ordering::Acquire) > 0 {
+    if REAP_PENDING.load(Ordering::Acquire) > 0 || USER_REAP_PENDING.load(Ordering::Acquire) > 0 {
         reap_exited();
     }
     unsafe {
@@ -1093,20 +1146,39 @@ pub fn join(target_tid: Tid) {
     reap_exited();
 }
 
-/// 在安全上下文（开中断且未持有任何 `IrqSpinLock`）下彻底释放全部已退出任务的受保护内核栈与 TCB。
+/// 在安全任务上下文（开中断且未持有任何 `IrqSpinLock`）下彻底释放全部已退出任务的受保护内核栈、TCB 与用户 `AddressSpace`。
 pub fn reap_exited() {
     if !arch::are_interrupts_enabled() || spinlock::irq_disable_depth() != 0 {
         return;
     }
-    if REAP_PENDING.load(Ordering::Acquire) == 0 {
+    crate::mm::buddy::drain_deferred_refcount_releases();
+    if REAP_PENDING.load(Ordering::Acquire) == 0 && USER_REAP_PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    reap_exited_bounded(usize::MAX);
+    reap_kernel_only_bounded(usize::MAX);
+    // 严格仅在开中断任务上下文释放用户 AddressSpace / PML4 / PCID，绝不在 PIT IRQ0 中销毁！
+    loop {
+        let item = {
+            let mut sched = SCHED.lock();
+            let popped = sched.user_reap_queue.pop();
+            USER_REAP_PENDING.store(sched.user_reap_queue.len(), Ordering::Release);
+            popped
+        };
+        match item {
+            Some((stack, boxed_task)) => {
+                // SAFETY: 目标用户任务已通过 `finish_task_switch` 完全切离，CR3 已切走，当前处于任务上下文。
+                unsafe {
+                    stack.free();
+                }
+                drop(boxed_task);
+            }
+            None => break,
+        }
+    }
 }
 
-/// 在已确认无任何 `IrqSpinLock` 持有（`irq_disable_depth() == 0`）的上下文中，
-/// 按有界配额回收已退出任务的受保护内核栈与 TCB（亦供 IRQ0 抢占尾端使用，防止纯 CPU 任务饿死栈回收）。
-fn reap_exited_bounded(limit: usize) {
+/// 仅回收纯内核任务栈（绝不触碰 `user_reap_queue` / 用户 `AddressSpace`），可供 IRQ0 抢占尾端安全调用。
+fn reap_kernel_only_bounded(limit: usize) {
     if spinlock::irq_disable_depth() != 0 {
         return;
     }
@@ -1120,7 +1192,11 @@ fn reap_exited_bounded(limit: usize) {
         };
         match item {
             Some((stack, boxed_task)) => {
-                // SAFETY: 目标任务已通过 `finish_task_switch` 完全切离，CPU 不再使用该栈。
+                debug_assert!(
+                    boxed_task.user_proc.is_none(),
+                    "reap_kernel_only_bounded must never teardown user AddressSpace"
+                );
+                // SAFETY: 目标内核任务已通过 `finish_task_switch` 完全切离，CPU 不再使用该栈。
                 unsafe {
                     stack.free();
                 }
@@ -1341,12 +1417,12 @@ pub fn on_timer_tick() {
     }
 
     // 若本 IRQ0 中断发生于无任何 IrqSpinLock 持有的上下文（entry_depth == 0），
-    // 顺手按有界配额回收待释放栈，确保即使任务退出至纯 CPU 密集循环也不会滞留栈槽位。
+    // 仅回收纯内核任务栈（严格禁止在 IRQ0 中销毁任何用户 AddressSpace）
     if entry_depth == 0
         && spinlock::irq_disable_depth() == 0
         && REAP_PENDING.load(Ordering::Acquire) > 0
     {
-        reap_exited_bounded(4);
+        reap_kernel_only_bounded(4);
     }
 }
 
@@ -1738,6 +1814,71 @@ pub fn current_tid() -> Tid {
 #[inline]
 pub fn current_tid_lockfree() -> Tid {
     CURRENT_TID_LOCKFREE.load(Ordering::Acquire)
+}
+
+/// 唤醒正在 `waitpid` (`WaitReason::ChildExit(parent_tid)`) 阻塞等待任意子进程退出的父进程。
+pub fn wake_parent_for_child_exit(parent_tid: Tid) {
+    if !is_active() || parent_tid == IDLE_TID {
+        return;
+    }
+    let entry_depth = spinlock::irq_disable_depth();
+    unsafe {
+        let sched_ptr = SCHED.lock_raw();
+        let sched = &mut *sched_ptr;
+        let woke = sched.wake_task_for_reason_locked(
+            parent_tid,
+            WakeTarget::Blocked(WaitReason::ChildExit(parent_tid)),
+        );
+        sched.sync_atomic_counters();
+        if woke && sched.should_preempt_for_rt() {
+            switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake);
+        } else {
+            SCHED.unlock_raw();
+        }
+    }
+}
+
+/// 查询 `child_tid` 是否为 `parent_tid` 的活跃直接用户子进程。
+pub fn is_direct_user_child(parent_tid: Tid, child_tid: Tid) -> bool {
+    if !is_active() {
+        return false;
+    }
+    let sched = SCHED.lock();
+    sched.tasks.get(&child_tid).is_some_and(|t| {
+        t.state != TaskState::Exited
+            && t.user_proc
+                .as_ref()
+                .is_some_and(|p| p.parent_pid() == parent_tid)
+    })
+}
+
+/// 查询 `parent_tid` 当前是否存在任意活跃直接用户子进程。
+pub fn has_any_direct_user_child(parent_tid: Tid) -> bool {
+    if !is_active() {
+        return false;
+    }
+    let sched = SCHED.lock();
+    sched.tasks.values().any(|t| {
+        t.state != TaskState::Exited
+            && t.user_proc
+                .as_ref()
+                .is_some_and(|p| p.parent_pid() == parent_tid)
+    })
+}
+
+/// 当父进程退出时，将其全部尚存的直接子进程标记为孤儿（`parent_pid = 0`），以便子进程退出后自动回收零僵尸泄露。
+pub fn reparent_children_to_orphan(dying_parent_tid: Tid) {
+    if !is_active() || dying_parent_tid == IDLE_TID {
+        return;
+    }
+    let sched = SCHED.lock();
+    for t in sched.tasks.values() {
+        if let Some(ref proc) = t.user_proc
+            && proc.parent_pid() == dying_parent_tid
+        {
+            proc.mark_orphaned();
+        }
+    }
 }
 
 /// 获取当前运行任务的 Ring 3 进程控制块句柄（内核线程返回 `None`）。
