@@ -55,4 +55,24 @@
 - **人工审查与实测验证**：
   - 重建 `vexelos-builder:latest` 镜像并验证 Limine tag/commit 断言通过。
   - 在干净工作区执行生产构建与 `make verify-iso`、`make test-smoke`，核验 BIOS+UEFI El Torito、ISO `/notices/` 完整包含、生产 ELF 不含 `0xf4` 冒烟退出路径、UEFI 冒烟无损保留 `8` 条可用区 / `32` 条总区域（`truncated=false`），且冒烟测试后生产 `build/vexel-os.iso` 完好无损。
-- **对应 Commit**：本次 M0 加固提交（见 `git log` 对应 `hardening(m0)` / `fix(m0)` 提交记录）。
+- **对应 Commit**：`049c426`（`fix(m0)` 加固收口提交）。
+
+---
+
+### [M1-01] 中断体系、100 Hz 时钟、Linux Buddy/SLUB、4K/2M 混合分页 + PCID 与双缓冲控制台
+
+- **阶段 / 里程碑**：`M1`（中断、时钟、工业级内存管理全栈、PS/2 输入与交互式控制台）
+- **日期**：`2026-12-08`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景**：
+  1. 编写中断安全同步原语 `kernel/src/sync.rs`（`IrqSpinLock`）与 `kernel/src/arch/` 全套底层模块（`cpu.rs` CPUID 与 NXE/WP/PGE/SMEP/PCIDE 激活、`gdt.rs` `SYSRET` 序 64-bit GDT 与 IST1/2/3 TSS、`idt.rs` 256 项 `naked_asm!` 统一 `TrapFrame` 入口与 `#BP`/`#PF` 分发、`pic.rs` 双 8259A 重映射与伪中断处理、`pit.rs` 100 Hz 时钟与 TSC 标定）。
+  2. 编写 `kernel/src/mm/` 零外部依赖工业级内存管理栈：`addr.rs`、`buddy.rs`（Linux Buddy Order `0..=10` 与 `PageMeta`）、`slub.rs`（Linux SLUB `#[global_allocator]` `kmalloc-16..2048` + 大块直通 Buddy）、`vmm.rs`（4 级页表、`map_2m`、`split_2m_page`、`walk_va`、PCID 感知 `switch_cr3` 与 IST1 Guard Page 保护栈）、`vma.rs`（`BTreeMap` 区间管理器与 `#PF` 按需调页）。
+  3. 编写 `kernel/src/drivers/ps2.rs`（有界初始化 i8042 Scancode Set 1 键盘驱动）、`kernel/src/console.rs`（RAM 双缓冲 GOP 图形控制台、ANSI SGR 彩色、顶部实时状态栏与纯串口优雅降级）、`kernel/src/selftest.rs` 与 `kernel/src/shell.rs`（10 条 M1 交互式内核命令）。
+  4. 更新 `kernel/linker.ld`（导出内核段边界符号供 VMA 登记）、`Makefile`、`boot/limine*.conf`、`scripts/smoke-test.sh`、`scripts/capture-screenshot.sh` 与 `docs/DEVLOG.md`。
+- **第三方来源与依赖核验**：
+  - 本里程碑零新增外部 Cargo crate（继续沿用锁定 `Cargo.lock` 的 `limine = "0.5.0"` 与 Rust 内置 `core`/`alloc`），无需修改 `Cargo.lock` 或 `docs/THIRD_PARTY.md`。
+- **人工审查与实测验证**：
+  - 排查并修复了 `gdt::init()` 中 `retfq` 内联汇编 `lateout(reg)` 寄存器别名导致的 `#GP`（改为 `out(reg)` 与 `const` 选择子），使 `prod` 与 `smoke` 均达到 release 零警告编译。
+  - 在 Docker (`vexelos-builder:latest`) 中完整通过 `make verify-iso`（BIOS+UEFI El Torito、`/notices/` 完整、生产 ELF 无 `0xf4`/`qemu_exit`/`[SMOKE]`）、`make test-smoke`（BIOS + UEFI 双模式退出码 `33`，18/18 串口自检标记通过）、`-serial none` 无串口 BIOS+UEFI 双模式退出码 `33`、KVM `-cpu host` 实测、交互式 `vexel> ` 全部命令端到端实测，且冒烟测试前后 `build/vexel-os.iso` SHA-256（`355817ef3e8b6b27e9a8959ec41c28f613c198ac26cab00b66dda6d314ea7bf7`）完全一致。
+  - 抓取并人工目检 [`docs/assets/m1-console-preview.png`](./assets/m1-console-preview.png)（`1280x800`），确认双缓冲 GOP 控制台、顶部状态栏、9 项 `[PASS]` 自检输出与 `vexel> ` 提示符渲染清晰无异常。
+- **对应 Commit**：见本次 M1 提交记录（`git log` 对应 `feat(m1)` 与 `docs(m1)` 提交）。
