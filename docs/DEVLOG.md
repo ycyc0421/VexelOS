@@ -289,3 +289,47 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
   - **零警告构建、ISO 合规与 ELF 隔离**：`prod` 与 `smoke` 均 `--locked` **0 warnings** 编译（零新增外部 crate）；`make verify-iso` 产出 `build/vexel-os.iso`（`30,154,752` 字节，SHA-256 `d2b8a8e9a1aa10a644d880dd6739fb8329ecce7ab58d72789eb7f84159067f6b`），BIOS+UEFI El Torito 与 `/notices/` 齐全；生产 ELF 经 `objdump -d` / `strings` 确认 `xmm=0, crc32=0, out_f4=0, mov_f4=0, smoke=0`；`make test-smoke` 前后生产 ISO SHA-256 完全一致。
   - **全量冒烟测试通过（38/38 标记，退出码 33）**：BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS `-serial none` 与 UEFI `-serial none` 五模式全过；一次性临时 ATA `ext4` 盘退出后 **`e2fsck -fn` 退出码 0（`22/2048 files, 1533/2048 blocks`）**，且 `debugfs` 验证 `verified.txt`、`extent_depth1_a.bin` (`24576B`)、`unwritten.bin` (`12288B`)、`interior_split.bin` (`2777096B`，340->341 满叶内部空洞对称分裂) 完整落盘，干净基线夹具毫发无损；**`btrfs check --readonly` 退出码 0（`found 81920 bytes used, no error found`）**，验证 `subvols=3 (root_refs=2, rw+ro verified)` 与 231 个已校验 B-Tree 节点。
   - **生产启动防误改与回退实测**：挂载带未支持 `64bit,metadata_csum` 特性的 ATA `ext4` 盘启动生产 ISO，内核干净告警回退至 `ram-ext4(limine-ramdisk)` 并直接进入 `vexel>`，原 ATA 镜像 SHA-256 前后 100% 保持不变。
+
+---
+
+## M3b：Ring 3 `SYSCALL/SYSRET`、每进程 PML4/PCID/VMA、静态 ELF64、CoW `fork()` 与 Capsicum 能力描述符
+
+- **日期**：2026-12-08
+- **目标**：在不引入任何新增外部 Cargo crate（仅 `core` + `alloc` + 既有 `limine`/`bitflags`）的前提下，完整实现硬件隔离的 Ring 3 用户态执行环境、每进程独立地址空间与 Copy-on-Write `fork()`、FreeBSD Capsicum 风格能力文件描述符与安全审计环形缓冲、4 个真实 `no_std` Rust Ring 3 ELF64 用户程序及交互式 Shell 演示命令。
+
+### 关键架构设计与实现
+
+1. **每进程隔离 `AddressSpace`、VMM 多 PML4 与 Buddy 引用计数（`mm/address_space.rs`、`mm/vmm.rs`、`mm/buddy.rs`、`mm/vma.rs`、`mm/addr.rs`）**：
+   - `vmm.rs` 在 `mm::init()` 锁定主内核 PML4（含 `IST1` 所在 `PML4[480]`），新增显式 PML4 参数化接口（`map_4k_in`、`try_map_4k_in_from_pf`、`try_remap_cow_4k_in_from_pf`、`remap_cow_4k_in`、`walk_va_in`、`clone_higher_half_into`、`clone_user_pages_cow`、`destroy_user_address_space`）。
+   - `address_space.rs` 为每个用户进程分配独立低半区 PML4（`0..256` 完全隔离、`256..512` 克隆内核高半区）、独立 12-bit PCID（`1..=4095`，分配/释放均经 `invalidate_pcid` 强制 `NOFLUSH=0` 刷新，PCID `0` 保留给内核线程）与私有 `VmaMap`；`Drop` 仅遍历用户半区 `0..256`，经 `buddy::dec_page_refcount_and_free` 递减叶帧引用计数（归零方回收至 Buddy，确保 CoW 共享页为存续进程保留），先失效 PCID 与 TLB 再归还用户 PT/PD/PDPT/PML4 帧。
+   - `Task` 直接持有 `pml4_phys`、`pcid` 与 `Option<Arc<UserProcess>>`；调度器 `switch_locked` 在上下文切换时无锁同步 `CR3`（`vmm::switch_cr3`）、`TSS.RSP0`、每 CPU `SYSCALL` 内核栈顶与无锁 `#PF` 进程镜像 `CURRENT_USER_PROC_PTR`。
+2. **`SYSCALL/SYSRET`、对称 `swapgs` 与 Ring 3 异常隔离（`arch/syscall.rs`、`arch/idt.rs`、`user/syscall.rs`）**：
+   - 启用 `IA32_EFER.SCE`，按 M1 `SYSRET` 序 GDT 配置 `IA32_STAR`（`0x08`/`0x10` -> `0x18|3`/`0x20|3`）、`IA32_LSTAR` 与 `IA32_FMASK`；严格维护 Ring 0 (`GS_BASE=&PER_CPU`) / Ring 3 (`KERNEL_GS_BASE=&PER_CPU`) 对称 `swapgs` 不变式（覆盖 `SYSCALL` 入口、`SYSRET`/`iretq` 出口与 `trap_common_stub` 中 `(cs & 3) == 3` 的全部硬件中断与异常）。
+   - `syscall_entry` 在受保护内核栈上保存 128 字节完整 `SyscallFrame` 并在 `sysretq` 前强制执行 **CVE-2012-0217 规范地址（`rcx < 0x0000_8000_0000_0000`）与 `RFLAGS`（`IF=1, IOPL=0`）校验**，异常帧拦截审计或经 `return_to_usermode_iretq` 安全降级返回。
+   - 升级 `#PF` 与 `0..=31` 异常处理：Ring 3 `P=1 && W=1` 命中 `COW|WRITE` VMA 时按 `refcount==1` 就地晋升或 `refcount>1` 拷贝新 4 KiB 帧并重映射 + `invlpg`；`P=0` 命中 `DEMAND` VMA 时懒分配零页；非法用户态内存访问（含越界读内核地址 `0xffff_8000_0000_0000`）绝不停机内核，释放 `PfDepthGuard` 后记录结构化 `USER_FAULT` 审计事件并仅终止违规进程（退出码 `-11` `SIGSEGV`）。
+   - 提供安全跨特权级拷贝 `uaccess`（`copy_from_user` / `copy_to_user` / `copy_user_str`），逐页验证用户边界与 VMA/页表权限（自动透明触发 Demand Paging 与 CoW）并经内核 HHDM 完成拷贝。
+   - 实现 15 个精炼系统调用：`SYS_READ (0)`、`SYS_WRITE (1)`、`SYS_OPEN (2)`、`SYS_CLOSE (3)`、`SYS_STAT (4)`、`SYS_MMAP_ANON (9)`、`SYS_YIELD (24)`、`SYS_SLEEP (35)`、`SYS_GETPID (39)`、`SYS_FORK (57)`、`SYS_EXIT (60)`、`SYS_WAITPID (61)`、`SYS_CAP_DERIVE (200)`、`SYS_CAP_REVOKE (201)`、`SYS_CAP_RIGHTS (202)`。
+3. **FreeBSD Capsicum 风格能力描述符与安全审计环形缓冲（`user/cap.rs`）**：
+   - 实现 `CapRights`（`READ | WRITE | EXEC | STAT | DERIVE | REVOKE`）与全局能力派生树 `CAP_TREE`：`CAP_DERIVE` 强制单调衰减（`parent.rights & mask`）；`CAP_REVOKE` 迭代 DFS 级联吊销目标句柄及其全部传递派生后代（跨同进程与 `fork()` 子进程生效）；进程退出/关闭 FD 时自动剪枝死亡节点实现零泄露。
+   - 实现 64 项定长静态安全审计环形缓冲区（零堆分配、`#PF` 非阻塞安全写入），记录派生、吊销、`EACCES`、`EREVOKED`、`USER_FAULT` 与 `SYSRET_BLK` 事件。
+4. **静态 ELF64 加载器与 4 个真实 `no_std` Rust Ring 3 二进制（`user/elf.rs`、`user/`、`scripts/`）**：
+   - `elf.rs` 严格校验 ELF64 头、检查算术边界、强制 **`W^X`**（拒绝 `PF_W|PF_X`，非可执行段置 `NX`）、校验 `e_entry` 落于可执行段、自动零填充 `.bss` 并映射带 4 KiB 未映射 Guard Page 的 16 KiB 用户栈。
+   - 新增工作区成员 `user/`（零外部依赖、`user/linker.ld` 链接于 `0x0040_0000`、严格 `W^X` 分段、零 XMM/x87 指令），构建 4 个真实 ELF64 打包入 `/boot/initrd.tar` `/bin/`：`/bin/hello.elf`、`/bin/cow_demo.elf`、`/bin/cap_demo.elf`、`/bin/fault_demo.elf`。
+   - `shell.rs` 新增 `exec <path>`、`demo cow`、`demo cap`、`demo fault` 与 `audit` 命令。
+
+### 关键排障记录
+
+- **工作区 `user/` Thin LTO `Code Model` 冲突**：`x86_64-unknown-none` 预编译 `core` 使用 `code-model=kernel`，而用户态程序位于低半地址 `0x0040_0000`（`code-model=small`），开启 Thin LTO 时 LLVM 报模块标志冲突。在 `scripts/build-iso.sh` 仅针对 `user/` 构建设置 `CARGO_PROFILE_RELEASE_LTO=false` + `-C code-model=small` 后零警告编译通过，且全部 4 个用户 ELF 均验证 `xmm=0, x87=0`。
+- **`SYS_EXIT` 发散路径 (`-> !`) 栈上 `Arc<UserProcess>` 未析构导致的 32 帧泄露**：M3b `cow_demo` 零帧泄露自检首次运行即精准捕获 `before=57025, after=56993 (leaked=32)`；定位为 `syscall_dispatch` 局部变量 `proc: Arc<UserProcess>` 在调用 `-> !` 的 `terminate_current_user_task` 时不会展开栈帧，导致 `Arc` 引用计数恒残留为 1、`AddressSpace::drop` 未触发。在 `SYS_EXIT` 分支显式调用 `drop(proc)` 后，父子进程全部 32 帧（PML4 + 页表 + ELF + 栈 + Demand/CoW 帧）100% 回收，`leaked_frames=0` 精确通过。
+
+### M3b 实测验证摘要
+
+- [x] **零警告构建、ISO 合规与 ELF 洁净核验**：`vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译（零新增外部 crate）；`make verify-iso` 产出 `build/vexel-os.iso`（`30,306,304` 字节，SHA-256 `f23a40e379b79fcf398d1b4beefa2881cf1d8a198698b1cd115ad5cbfeb77867`），BIOS+UEFI El Torito 与 `/notices/` 完整；生产内核 ELF 确认 `xmm=0, crc32=0, out_f4=0, smoke=0`，4 个用户 ELF 均确认 `xmm=0, x87=0`；`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+- [x] **全量冒烟测试通过（46/46 标记，退出码 33）**：BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS `-serial none` 与 UEFI `-serial none` 五模式全过：
+  - `ELF64 Loader Hardening` 拒绝 `W^X` 与内核越界段且零帧泄露；
+  - `/bin/hello.elf` Ring 3 执行 18 次系统调用（`getpid` + `/README.txt` + `/proc/meminfo`）退出码 `0`；
+  - `/bin/cow_demo.elf` 实测 `demand_pf=+2, cow_pf=+3`，父子值严格隔离（`0x564558454c5f434f` vs `0x4348494c445f4f4b`），退出码 `0` 且 **`leaked_frames=0`**；
+  - `/bin/cap_demo.elf` 验证 `/mnt/ext4/cap_test.txt` 写入、`CAP_DERIVE(READ|STAT)` 拒绝写入 (`EACCES=-13`) 与 `CAP_REVOKE` 级联拒绝读写/属性查询 (`EREVOKED=-128`)，退出码 `0` 且审计记录匹配；
+  - `/bin/fault_demo.elf` 非法读取 `0xffff_8000_0000_0000` 被安全捕获并终止为 `-11` (`SIGSEGV`)，内核健康且 **`leaked_frames=0`**；
+  - Post-QEMU `e2fsck -fn` 退出码 `0`（含 `/cap_test.txt` 18B 持久化核验），`btrfs check --readonly` 退出码 `0`。
+- [x] **实时 UEFI `sendkey` 交互与 GOP 控制台视觉核验**：[`docs/assets/m3b-ring3-preview.png`](./assets/m3b-ring3-preview.png)（`1280x800`）已抓取并人工目检，清晰展示 `VexelOS v0.5.0-m3b` 顶部状态栏及经 PS/2 `sendkey` 实时执行的 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault` 与 `audit`（6 条结构化安全审计日志）完整输出。

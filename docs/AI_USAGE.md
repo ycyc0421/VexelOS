@@ -199,4 +199,25 @@
 - **人工审查与实测验证**：
   - `prod` 与 `smoke` 均 `--locked` **0 warnings** 编译；`make verify-iso` 产出 `build/vexel-os.iso`（`30,154,752` 字节，SHA-256 `d2b8a8e9a1aa10a644d880dd6739fb8329ecce7ab58d72789eb7f84159067f6b`），BIOS+UEFI El Torito 与 `/notices/` 完整，生产 ELF 确认 `xmm=0, crc32=0, out_f4=0, mov_f4=0, smoke=0`，`make test-smoke` 前后生产 ISO SHA-256 严格一致。
   - `make test-smoke` 五模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none`）全部以退出码 `33` 通过 38/38 标记，一次性 ATA `ext4` 退出后 `e2fsck -fn` 退出码 `0`（含 340->341 满叶内部空洞分裂与未写入区间），`btrfs check --readonly` 退出码 `0`（真实 `ROOT_REF` RW+RO 子卷验证）；生产 ISO 挂载未支持 `64bit,metadata_csum` ATA 盘实测原盘哈希零变化并干净回退 RAMDisk 启动至 `vexel>`。
-- **对应 Commit**：见 `ycyc/m3-storage-fs` 分支 M3a 加固收口提交记录。
+- **对应 Commit**：`ea3f8b8`（`fix(m3a)` M3a 加固收口提交）。
+
+---
+
+### [M3b-01] Ring 3 `SYSCALL/SYSRET`、每进程 PML4/PCID/CoW、静态 ELF64、Capsicum 能力描述符与 4 个用户态二进制
+
+- **阶段 / 里程碑**：`M3b`（Ring 3 用户态隔离、CoW `fork()`、ELF64 加载器、Capsicum Capability FD 与安全审计环）
+- **日期**：`2026-12-08`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景**：
+  1. 扩展内存管理层：`mm/addr.rs`（用户空间/栈/mmap 边界常量）、`mm/buddy.rs`（原子/非阻塞 `refcount` 递减回收原语）、`mm/vma.rs`（用户态 VMA 分类与 CoW 批量标记）、`mm/vmm.rs`（多 PML4 参数化映射、CoW 页表克隆与先刷 TLB/失效 PCID 的安全低半区销毁）、新增 `mm/address_space.rs`（独立 PML4 + 12-bit PCID 分配器 + 私有 `VmaMap` + `#PF` 非阻塞 Demand/CoW 处理器）。
+  2. 实现硬件特权切换与调度器集成：新增 `arch/syscall.rs`（`EFER.SCE`/`STAR`/`LSTAR`/`FMASK`、对称 `swapgs`、128B `SyscallFrame`、CVE-2012-0217 规范地址与 `RFLAGS` 核验及 `return_to_usermode_iretq`），升级 `arch/idt.rs`（Ring 3 `swapgs` 对称桩、`#PF` CoW/Demand 分发与 `-11` `SIGSEGV` 进程级隔离），更新 `sched/task.rs` 与 `sched/mod.rs`（任务级 `CR3`/PCID/`TSS.RSP0`/`SYSCALL` 栈顶同步与无锁 `#PF` 地址空间访问）。
+  3. 新增 `kernel/src/user/` 全套子系统：`cap.rs`（FreeBSD Capsicum 能力派生树、`CAP_DERIVE` 单调衰减、`CAP_REVOKE` 级联吊销与 64 项定长零分配安全审计环形缓冲）、`uaccess.rs`（经 VMA/HHDM 的安全跨态拷贝）、`elf.rs`（严格 `W^X` 与溢出检查的静态 ELF64 加载器）、`syscall.rs`（15 个精炼系统调用与 CoW `fork()`）及 `mod.rs`（进程控制块与 `exec`/`waitpid` 生命周期）。
+  4. 新增零外部依赖工作区子包 `user/`（`linker.ld` @ `0x0040_0000`、`src/lib.rs` 及 `hello`/`cow_demo`/`cap_demo`/`fault_demo` 4 个 `no_std` ELF64 二进制），更新 `scripts/build-iso.sh`、`scripts/gen-disk-images.sh`、`Makefile`、`shell.rs`（`exec`/`demo cow`/`demo cap`/`demo fault`/`audit`）、`console.rs`、`selftest.rs`、`scripts/smoke-test.sh`、`scripts/capture-screenshot.sh` 与 `docs/DEVLOG.md`。
+- **第三方来源与依赖核验**：
+  - 零新增外部 Cargo crate（仅在 `Cargo.lock` 中登记本地零依赖工作区成员 `vexel-user 0.1.0`，全部外部依赖维持既有 `limine 0.5.0` 与 `bitflags 2.13.2`）。
+- **人工审查与实测验证**：
+  - 通过 M3b 零帧泄露自检发现并修复了 `SYS_EXIT` 发散调用前未 `drop(proc: Arc<UserProcess>)` 导致的 32 帧地址空间残留问题，实现 `leaked_frames=0` 精确守恒。
+  - `vexel-user`、`vexel-kernel` prod 与 smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 产出 `build/vexel-os.iso`（`30,306,304` 字节，SHA-256 `f23a40e379b79fcf398d1b4beefa2881cf1d8a198698b1cd115ad5cbfeb77867`），BIOS+UEFI El Torito 与 `/notices/` 齐全；生产内核 ELF 确认 `xmm=0, crc32=0, out_f4=0, smoke=0`，4 个用户 ELF 均确认 `xmm=0, x87=0`；`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+  - `make test-smoke` 五模式（BIOS+ATA、UEFI+ATA、UEFI ISO-Only、BIOS/UEFI `-serial none`）全部以退出码 `33` 通过 46/46 串口标记（含 `hello.elf`、`cow_demo.elf` `cow_pf=+3 leaked_frames=0`、`cap_demo.elf` `EACCES=1 EREVOKED=2`、`fault_demo.elf` `exit=-11 leaked_frames=0`、post-QEMU `e2fsck -fn` 退出码 `0` 与 `btrfs check --readonly` 退出码 `0`）。
+  - 实时 UEFI `sendkey` 驱动 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault` 与 `audit` 并抓取目检 [`docs/assets/m3b-ring3-preview.png`](./assets/m3b-ring3-preview.png)（`1280x800`）。
+- **对应 Commit**：见 `ycyc/m3-storage-fs` 分支 M3b 实现与文档提交记录。
