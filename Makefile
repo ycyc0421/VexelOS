@@ -24,14 +24,28 @@ OVMF_DOCKER := /usr/share/OVMF/OVMF_CODE_4M.fd
 DEFAULT_ISO := build/vexel-os.iso
 SMOKE_ISO := build/vexel-os-smoke.iso
 
-.PHONY: help docker-image iso iso-smoke verify-iso run-bios run-uefi test-smoke screenshot clean
+DEFAULT_ISO_DEPS := \
+	Cargo.toml \
+	Cargo.lock \
+	rust-toolchain.toml \
+	.cargo/config.toml \
+	boot/limine.conf \
+	scripts/build-iso.sh \
+	LICENSE \
+	docs/LICENSE-DOCS.md \
+	docs/THIRD_PARTY.md \
+	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker.ld kernel/src/*.rs)
+
+.PHONY: help docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke screenshot clean
 
 help:
 	@echo "VexelOS M0 Makefile targets:"
 	@echo "  make docker-image  Build reproducible Docker builder & QEMU/OVMF image"
+	@echo "  make build         Alias for 'make iso' (build production hybrid ISO)"
 	@echo "  make iso           Build hybrid UEFI + BIOS ISO (build/vexel-os.iso)"
-	@echo "  make iso-smoke     Build headless smoke-test ISO (with qemu-test feature)"
+	@echo "  make iso-smoke     Build headless smoke-test ISO (isolated target/smoke)"
 	@echo "  make verify-iso    Inspect El Torito BIOS + EFI boot entries via xorriso"
+	@echo "  make run           Alias for 'make run-uefi'"
 	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
 	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
 	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests"
@@ -41,6 +55,11 @@ help:
 docker-image:
 	docker build -t $(DOCKER_IMAGE) .
 
+$(DEFAULT_ISO): $(DEFAULT_ISO_DEPS)
+	$(DOCKER_RUN) bash scripts/build-iso.sh --mode default
+
+build: iso
+
 iso:
 	$(DOCKER_RUN) bash scripts/build-iso.sh --mode default
 
@@ -49,6 +68,8 @@ iso-smoke:
 
 verify-iso: $(DEFAULT_ISO)
 	$(DOCKER_RUN) xorriso -indev $(DEFAULT_ISO) -report_el_torito plain
+
+run: run-uefi
 
 run-bios: $(DEFAULT_ISO)
 ifneq ($(QEMU_HOST),)

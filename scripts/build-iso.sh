@@ -22,18 +22,20 @@ if [[ ! -x "${LIMINE_DIR}/limine" ]]; then
     exit 1
 fi
 
-CARGO_ARGS=(build --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-none)
+CARGO_ARGS=(build --locked --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-none)
 case "${MODE}" in
     default)
+        export CARGO_TARGET_DIR="target/prod"
         LIMINE_CONF="boot/limine.conf"
         OUT_ISO="build/vexel-os.iso"
-        STAGE_DIR="build/.iso_root_default"
+        STAGE_DIR="build/staging-prod"
         ;;
     smoke)
+        export CARGO_TARGET_DIR="target/smoke"
         CARGO_ARGS+=(--features qemu-test)
         LIMINE_CONF="boot/limine-smoke.conf"
         OUT_ISO="build/vexel-os-smoke.iso"
-        STAGE_DIR="build/.iso_root_smoke"
+        STAGE_DIR="build/staging-smoke"
         ;;
     *)
         echo "ERROR: Unsupported mode '${MODE}' (expected 'default' or 'smoke')" >&2
@@ -41,23 +43,26 @@ case "${MODE}" in
         ;;
 esac
 
+TMP_ISO="${OUT_ISO}.tmp.$$"
+
 cleanup() {
     rm -rf "${STAGE_DIR}"
+    rm -f "${TMP_ISO}"
 }
 trap cleanup EXIT
 
-echo "==> [build-iso] Compiling VexelOS kernel (mode=${MODE})..."
+echo "==> [build-iso] Compiling VexelOS kernel (mode=${MODE}, target_dir=${CARGO_TARGET_DIR})..."
 cargo "${CARGO_ARGS[@]}"
 
-KERNEL_ELF="target/x86_64-unknown-none/release/vexel-kernel"
+KERNEL_ELF="${CARGO_TARGET_DIR}/x86_64-unknown-none/release/vexel-kernel"
 if [[ ! -f "${KERNEL_ELF}" ]]; then
     echo "ERROR: Expected kernel ELF not found at ${KERNEL_ELF}" >&2
     exit 1
 fi
 
-echo "==> [build-iso] Staging hybrid ISO filesystem..."
+echo "==> [build-iso] Staging hybrid ISO filesystem (${STAGE_DIR})..."
 rm -rf "${STAGE_DIR}"
-mkdir -p build "${STAGE_DIR}/boot/limine" "${STAGE_DIR}/EFI/BOOT"
+mkdir -p build "${STAGE_DIR}/boot/limine" "${STAGE_DIR}/EFI/BOOT" "${STAGE_DIR}/notices"
 
 cp "${KERNEL_ELF}" "${STAGE_DIR}/boot/vexel-os"
 cp "${LIMINE_CONF}" "${STAGE_DIR}/boot/limine/limine.conf"
@@ -69,17 +74,22 @@ cp "${LIMINE_DIR}/BOOTX64.EFI" \
    "${LIMINE_DIR}/BOOTIA32.EFI" \
    "${STAGE_DIR}/EFI/BOOT/"
 
-echo "==> [build-iso] Generating hybrid ISO: ${OUT_ISO}"
-rm -f "${OUT_ISO}"
+# Bundle repository license & third-party attribution notices into the ISO image
+cp LICENSE docs/LICENSE-DOCS.md docs/THIRD_PARTY.md "${STAGE_DIR}/notices/"
+
+echo "==> [build-iso] Generating temporary hybrid ISO: ${TMP_ISO}"
+rm -f "${TMP_ISO}"
 xorriso -as mkisofs \
     -b boot/limine/limine-bios-cd.bin \
     -no-emul-boot -boot-load-size 4 -boot-info-table \
     --efi-boot boot/limine/limine-uefi-cd.bin \
     -efi-boot-part --efi-boot-image --protective-msdos-label \
-    "${STAGE_DIR}" -o "${OUT_ISO}"
+    "${STAGE_DIR}" -o "${TMP_ISO}"
 
-echo "==> [build-iso] Installing Limine BIOS stage onto ${OUT_ISO}..."
-"${LIMINE_DIR}/limine" bios-install "${OUT_ISO}"
+echo "==> [build-iso] Installing Limine BIOS stage onto ${TMP_ISO}..."
+"${LIMINE_DIR}/limine" bios-install "${TMP_ISO}"
+
+mv -f "${TMP_ISO}" "${OUT_ISO}"
 
 ISO_SIZE=$(stat -c '%s' "${OUT_ISO}")
 echo "==> [build-iso] Ready: ${OUT_ISO} (${ISO_SIZE} bytes)"

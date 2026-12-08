@@ -4,9 +4,17 @@
 //! 供 GOP Framebuffer 文本控制台无依赖绘制字符。
 //!
 //! - **字库来源**：Spleen 8x16 v2.3.0 (<https://github.com/fcambus/spleen>)
-//! - **版权与许可**：Copyright (c) 2018-2026, Frederic Cambus，BSD-2-Clause License
-//!   （完整第三方来源与许可登记见仓库 `docs/THIRD_PARTY.md`）。
 //! - **编码格式**：每个字符占 16 字节（自上而下 16 行），每字节最高位（bit 7）对应最左侧像素。
+//!
+//! # Upstream Attribution (BSD-2-Clause)
+//!
+//! SPDX-License-Identifier: BSD-2-Clause
+//! Copyright (c) 2018-2026, Frederic Cambus
+//! All rights reserved.
+//!
+//! Redistribution and use in source and binary forms, with or without modification,
+//! are permitted under the terms of the BSD 2-Clause License (full license text and
+//! warranty disclaimer are preserved in `docs/THIRD_PARTY.md` and `/notices/THIRD_PARTY.md`).
 
 /// 单个字形的像素宽度。
 pub const FONT_WIDTH: usize = 8;

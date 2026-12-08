@@ -2,9 +2,20 @@
 
 Copyright (c) 2026 VexelOS Team (`T2026102699913644`).
 
-除另有说明外，本仓库 `docs/` 目录下的全部设计文档、开发日志、测试报告、架构图与配图均采用 **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)** 许可协议发布。
+## 适用范围划分（代码 vs 文档）
 
-## 协议摘要
+为确保源代码再分发与文档署名共享的法律边界清晰，本仓库采用**代码与文档分协议许可**策略：
+
+1. **文档内容 — CC BY-SA 4.0**（本文件适用范围）：
+   - 包括仓库 `docs/` 目录下的全部设计文档、开发日志（`DEVLOG.md`）、AI 披露台账（`AI_USAGE.md`）、测试报告、架构图与配图（`docs/assets/`），以及根目录 `README.md` 中的说明性正文。
+   - 均采用 **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)** 许可协议发布。
+2. **源代码与构建工程 — MIT License**：
+   - 包括 `kernel/` 下的全部 Rust 源码、链接脚本与构建脚本、`boot/` 引导配置、`scripts/` 自动化脚本，以及 `Makefile`、`Dockerfile`、`Cargo.toml`、`.cargo/config.toml`、`rust-toolchain.toml` 等工程配置文件。
+   - 均遵循仓库根目录标准 [LICENSE](../LICENSE)（MIT License）。
+3. **第三方组件与字体资源**：
+   - 内核静态嵌入的点阵字库（`kernel/src/font.rs` 源自 Spleen 8x16，BSD-2-Clause）、打包进 ISO 的 Limine 引导器（BSD-2-Clause）以及 Rust 依赖 Crate（MIT OR Apache-2.0）分别保留其原有许可证条款，完整文本详见 [THIRD_PARTY.md](./THIRD_PARTY.md)（并随生产 ISO 打包至 `/notices/`）。
+
+## CC BY-SA 4.0 协议摘要
 
 您可以自由地：
 
@@ -19,8 +30,3 @@ Copyright (c) 2026 VexelOS Team (`T2026102699913644`).
 
 完整法律文本请参阅：
 <https://creativecommons.org/licenses/by-sa/4.0/legalcode>
-
-## 代码与第三方组件说明
-
-- 源代码部分遵循仓库根目录 [LICENSE](../LICENSE)（MIT License）。
-- 第三方引导器、依赖 Crate 与点阵字体等组件的来源与协议详见 [THIRD_PARTY.md](./THIRD_PARTY.md)。

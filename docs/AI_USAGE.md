@@ -4,8 +4,8 @@
 
 ## 记录规范
 
-1. 每次借助 AI 完成设计、脚手架、代码、构建脚本或文档时，均需在本台账追加条目，并与 Git Commit 保持对应。
-2. 仓库已配置提交模板 [`.gitmessage`](../.gitmessage)，所有提交均显式标注 `AI-Assisted`、`AI-Tool` 与 `AI-Scope` 字段。
+1. 每次借助 AI 完成设计、脚手架、代码、构建脚本、交叉审查或文档时，均需在本台账追加条目，并与 Git Commit 保持对应。
+2. 仓库已配置提交模板 [`.gitmessage`](../.gitmessage)，所有提交均显式标注 `AI-Assisted`、`AI-Tool` 与 `AI-Scope` 字段（模板强制使用 `<REQUIRED: ...>` 占位符防止漏填）。
 3. 所有 AI 辅助产出均须经过人工代码审查、协议与许可证合规核查，并在真实构建环境与模拟器/虚拟机测试通过后方可合入。
 
 ---
@@ -28,4 +28,31 @@
   - 完成全量代码与链接脚本审查，确认默认构建零 VirtIO 依赖且不触碰 QEMU 专属 `0xf4` 退出端口。
   - 在 Docker 中执行 `make docker-image`、`make iso`（产出 `4,161,536` 字节 `build/vexel-os.iso`）、`make verify-iso`（El Torito 确认同时含 BIOS `/boot/limine/limine-bios-cd.bin` 与 UEFI `/boot/limine/limine-uefi-cd.bin` 引导项）与 `make test-smoke`（BIOS `X86BIOS` 与 UEFI `UEFI64` 双模式退出码 `33`、9/9 串口标记全量通过）。
   - 使用 `make screenshot` 抓取默认镜像 UEFI GOP 启动画面 [`docs/assets/m0-boot-preview.png`](./assets/m0-boot-preview.png)（`1280x800`）并人工核验色彩、布局与字符渲染无花屏。
-- **对应 Commit**：`4389c10`（合规基线）、`a46a850`（Docker/Makefile 流水线）、`0319e69`（最小内核）及本验证归档提交。
+- **对应 Commit**：`4389c10`（合规基线）、`a46a850`（Docker/Makefile 流水线）、`0319e69`（最小内核）、`425091d`（验证归档）。
+
+---
+
+### [M0-02] Astra M0 跨模型只读审查与安全/构建/合规加固
+
+- **阶段 / 里程碑**：`M0`（M0 加固收口，为 M1 PMM/VMM/IDT 奠定安全基线）
+- **日期**：`2026-12-08`
+- **工具与模型**：
+  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（只读代码/构建/合规审查）
+  - 加固实现与验证：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **采纳并落地的 P0/P1 安全与兼容性加固**：
+     - `kernel/src/fb.rs`：增加帧缓冲空指针、非 RGB 模型、分辨率/bpp（16/24/32）、`width * bpp/8 <= pitch`、`pitch * height <= isize::MAX` 与 RGB 掩码范围校验；修正任意位宽通道线性缩放（兼容 RGB565 及 >8-bit 通道无移位 UB）；按对齐严格分派 `u32`/`u16`/`u8` `write_volatile`，畸形格式输出串口警告并优雅跳过绘屏。
+     - `kernel/src/serial.rs`：增加 COM1 浮空总线 (`LSR == 0xFF`) 检测、Scratch 寄存器 (`0x3FF`) 读写验证与 16550 Loopback 自检；引入 `SERIAL_AVAILABLE` 状态位，无串口 VMware 环境下零延迟返回；发送超时或浮空总线时优雅丢弃字节。
+     - `kernel/src/boot.rs`：移除 6 条可用区截断，改为 `MAX_MEMORY_REGIONS = 256` 定长全量存储全部 8 种 Limine 内存类型，记录 `total_entries` 与 `truncated`，提供 `memory_regions()` / `usable_regions()` / `usable_bytes()` / `usable_region_count()` 接口供 M1 PMM/VMM 直接复用。
+  2. **采纳并落地的构建隔离与可复现加固**：
+     - `scripts/build-iso.sh`：生产与冒烟构建严格隔离 `CARGO_TARGET_DIR`（`target/prod` vs `target/smoke`）与 staging 目录（`build/staging-prod` vs `build/staging-smoke`）；强制 `cargo build --locked`；临时 ISO + `limine bios-install` + 原子 `mv -f` 替换；向 ISO `/notices/` 打包 `LICENSE`、`docs/LICENSE-DOCS.md`、`docs/THIRD_PARTY.md`。
+     - `Makefile`：为 `build/vexel-os.iso` 增加显式构建规则与依赖追踪，保证全新检出目录执行 `make verify-iso` / `make run` / `make run-uefi` / `make screenshot` 均可自动产出 ISO。
+     - `Dockerfile`：将 Limine 锁定到精确验证标签与 Commit（`v9.6.7-binary` / `ee5d29cd0a8034612dcd1df3f00052480db785c5`）。
+  3. **采纳并落地的合规与文档完善**：
+     - `docs/THIRD_PARTY.md` 补齐 Limine 与 Spleen 8x16 完整 BSD-2-Clause 原文及免责声明，并补充 `Cargo.lock` 依赖摘要；`kernel/src/font.rs` 增加 BSD-2-Clause 归属头；`docs/LICENSE-DOCS.md` 与 `README.md` 明确 MIT 代码与 CC-BY-SA 4.0 文档边界；`.gitmessage` 改为 `<REQUIRED: ...>` 强制占位符；`docs/DEVLOG.md` 记录 `x86_64-unknown-none` target spec 检查结果（`disable-redzone`、SIMD/soft-float）。
+  4. **经评估延后至 M5（终版冻结打包）的建议**：
+     - 离线 Cargo Crate `vendor/` 目录打包与 Ubuntu `apt` 全量包版本精确锁定延后至 M5 赛事终版归档阶段实施，避免在 M0-M4 频繁迭代期引入过大仓库体积与基础镜像维护负担。
+- **人工审查与实测验证**：
+  - 重建 `vexelos-builder:latest` 镜像并验证 Limine tag/commit 断言通过。
+  - 在干净工作区执行生产构建与 `make verify-iso`、`make test-smoke`，核验 BIOS+UEFI El Torito、ISO `/notices/` 完整包含、生产 ELF 不含 `0xf4` 冒烟退出路径、UEFI 冒烟无损保留 `8` 条可用区 / `32` 条总区域（`truncated=false`），且冒烟测试后生产 `build/vexel-os.iso` 完好无损。
+- **对应 Commit**：本次 M0 加固提交（见 `git log` 对应 `hardening(m0)` / `fix(m0)` 提交记录）。

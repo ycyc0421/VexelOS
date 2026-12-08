@@ -1,11 +1,12 @@
 //! Limine GOP / 线性帧缓冲绘屏驱动模块。
 //!
-//! 本模块基于 Limine 提供的帧缓冲元信息，动态依据 `red_mask_shift`、
-//! `green_mask_shift`、`blue_mask_shift` 及对应位宽打包像素值，兼容 RGB / BGR
-//! 等不同通道排列，确保在 QEMU 与 VMware 虚拟机下呈现一致的色彩。
+//! 本模块基于 Limine 提供的帧缓冲元信息，严格校验地址、分辨率、行跨度（pitch）、
+//! 位深（16/24/32 bpp）与 RGB 通道掩码范围，动态按位宽缩放并打包像素值，兼容
+//! RGB / BGR / RGB565 / 10-bit 等不同通道排列；同时严格保证写操作对齐安全，
+//! 杜绝未对齐 `u16`/`u32` `write_volatile` 及越界/溢出未定义行为。
 
 use core::fmt::{self, Write};
-use limine::framebuffer::Framebuffer;
+use limine::framebuffer::{Framebuffer, MemoryModel};
 
 use crate::font::{self, FONT_HEIGHT, FONT_WIDTH};
 
@@ -28,13 +29,23 @@ impl Color {
     }
 }
 
+/// 像素写入策略：仅在严格满足对齐与位宽条件时使用宽 volatile 写入，否则退回逐字节写入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PixelWriteMode {
+    AlignedU32,
+    AlignedU16,
+    Bytes,
+}
+
 /// 帧缓冲绘屏上下文封装。
 pub struct FramebufferCanvas<'a> {
     fb: Framebuffer<'a>,
+    base_ptr: *mut u8,
     width: usize,
     height: usize,
     pitch: usize,
     bytes_per_pixel: usize,
+    write_mode: PixelWriteMode,
     red_shift: u8,
     red_size: u8,
     green_shift: u8,
@@ -44,16 +55,46 @@ pub struct FramebufferCanvas<'a> {
 }
 
 impl<'a> FramebufferCanvas<'a> {
-    /// 由 Limine [`Framebuffer`] 构造绘屏上下文。
+    /// 由 Limine [`Framebuffer`] 校验并构造绘屏上下文。
     ///
-    /// 若固件返回的色深低于 24bpp 或分辨率为 0，返回 `None`。
-    pub fn new(fb: Framebuffer<'a>) -> Option<Self> {
-        let width = fb.width() as usize;
-        let height = fb.height() as usize;
-        let pitch = fb.pitch() as usize;
-        let bpp = fb.bpp() as usize;
-        if width == 0 || height == 0 || (bpp != 24 && bpp != 32) {
-            return None;
+    /// 若固件返回的帧缓冲参数畸形、不安全或不受支持（空地址、零尺寸、不支持的 bpp、
+    /// pitch 小于行有效字节、总大小溢出、非 RGB 模型、非法 RGB 掩码偏移/位宽），
+    /// 返回包含诊断原因的 `Err(&'static str)`，由调用方优雅降级跳过绘屏。
+    pub fn new(fb: Framebuffer<'a>) -> Result<Self, &'static str> {
+        let base_ptr = fb.addr();
+        if base_ptr.is_null() {
+            return Err("null framebuffer address");
+        }
+
+        if fb.memory_model() != MemoryModel::RGB {
+            return Err("unsupported non-RGB framebuffer memory model");
+        }
+
+        let width = usize::try_from(fb.width()).map_err(|_| "width overflows usize")?;
+        let height = usize::try_from(fb.height()).map_err(|_| "height overflows usize")?;
+        let pitch = usize::try_from(fb.pitch()).map_err(|_| "pitch overflows usize")?;
+        if width == 0 || height == 0 {
+            return Err("zero framebuffer dimension");
+        }
+
+        let bpp = fb.bpp();
+        if !matches!(bpp, 16 | 24 | 32) {
+            return Err("unsupported bpp (expected 16, 24, or 32)");
+        }
+        let bytes_per_pixel = (bpp / 8) as usize;
+
+        let min_row_bytes = width
+            .checked_mul(bytes_per_pixel)
+            .ok_or("row byte size overflow")?;
+        if min_row_bytes > pitch {
+            return Err("pitch smaller than width * bytes_per_pixel");
+        }
+
+        let total_bytes = pitch
+            .checked_mul(height)
+            .ok_or("framebuffer byte size overflow")?;
+        if total_bytes > isize::MAX as usize {
+            return Err("framebuffer size exceeds isize::MAX");
         }
 
         let red_shift = fb.red_mask_shift();
@@ -63,12 +104,30 @@ impl<'a> FramebufferCanvas<'a> {
         let blue_shift = fb.blue_mask_shift();
         let blue_size = fb.blue_mask_size();
 
-        Some(Self {
+        if !valid_channel_mask(red_shift, red_size, bpp)
+            || !valid_channel_mask(green_shift, green_size, bpp)
+            || !valid_channel_mask(blue_shift, blue_size, bpp)
+        {
+            return Err("invalid RGB channel mask size or shift");
+        }
+
+        let addr_usize = base_ptr as usize;
+        let write_mode = if bpp == 32 && addr_usize.is_multiple_of(4) && pitch.is_multiple_of(4) {
+            PixelWriteMode::AlignedU32
+        } else if bpp == 16 && addr_usize.is_multiple_of(2) && pitch.is_multiple_of(2) {
+            PixelWriteMode::AlignedU16
+        } else {
+            PixelWriteMode::Bytes
+        };
+
+        Ok(Self {
             fb,
+            base_ptr,
             width,
             height,
             pitch,
-            bytes_per_pixel: bpp / 8,
+            bytes_per_pixel,
+            write_mode,
             red_shift,
             red_size,
             green_shift,
@@ -108,31 +167,39 @@ impl<'a> FramebufferCanvas<'a> {
         (self.red_shift, self.green_shift, self.blue_shift)
     }
 
-    /// 按当前帧缓冲的像素掩码与位移规则，将标准 RGB 颜色编码为硬件像素值。
+    /// 按当前帧缓冲的像素掩码与位移规则，将标准 8-bit RGB 颜色编码为硬件像素值。
     #[inline]
     pub fn pack_color(&self, color: Color) -> u32 {
-        let r = scale_channel(color.r, self.red_size) << self.red_shift;
-        let g = scale_channel(color.g, self.green_size) << self.green_shift;
-        let b = scale_channel(color.b, self.blue_size) << self.blue_shift;
+        let r = scale_channel(color.r, self.red_size) << (self.red_shift as u32);
+        let g = scale_channel(color.g, self.green_size) << (self.green_shift as u32);
+        let b = scale_channel(color.b, self.blue_size) << (self.blue_shift as u32);
         r | g | b
     }
 
-    /// 写入单个像素（自动执行边界裁剪）。
+    /// 写入单个像素（自动执行边界裁剪，并保证绝对不发生未对齐 volatile 写）。
     #[inline]
     pub fn put_pixel_raw(&mut self, x: usize, y: usize, packed: u32) {
         if x >= self.width || y >= self.height {
             return;
         }
+        // 已在 `new()` 中校验 `width * bytes_per_pixel <= pitch` 且 `pitch * height <= isize::MAX`，
+        // 故此处字节偏移绝对无溢出且处于帧缓冲有效边界内。
         let offset = y * self.pitch + x * self.bytes_per_pixel;
         unsafe {
-            let ptr = self.fb.addr().add(offset);
-            if self.bytes_per_pixel == 4 {
-                ptr.cast::<u32>().write_volatile(packed);
-            } else {
-                // 24bpp 小端三字节写入
-                ptr.write_volatile((packed & 0xFF) as u8);
-                ptr.add(1).write_volatile(((packed >> 8) & 0xFF) as u8);
-                ptr.add(2).write_volatile(((packed >> 16) & 0xFF) as u8);
+            let ptr = self.base_ptr.add(offset);
+            match self.write_mode {
+                PixelWriteMode::AlignedU32 => {
+                    ptr.cast::<u32>().write_volatile(packed);
+                }
+                PixelWriteMode::AlignedU16 => {
+                    ptr.cast::<u16>().write_volatile(packed as u16);
+                }
+                PixelWriteMode::Bytes => {
+                    for byte_idx in 0..self.bytes_per_pixel {
+                        ptr.add(byte_idx)
+                            .write_volatile(((packed >> (byte_idx * 8)) & 0xFF) as u8);
+                    }
+                }
             }
         }
     }
@@ -163,9 +230,9 @@ impl<'a> FramebufferCanvas<'a> {
             return;
         }
         self.fill_rect(x, y, w, 1, color);
-        self.fill_rect(x, y + h - 1, w, 1, color);
+        self.fill_rect(x, y.saturating_add(h - 1), w, 1, color);
         self.fill_rect(x, y, 1, h, color);
-        self.fill_rect(x + w - 1, y, 1, h, color);
+        self.fill_rect(x.saturating_add(w - 1), y, 1, h, color);
     }
 
     /// 绘制单行水平分割线。
@@ -191,17 +258,17 @@ impl<'a> FramebufferCanvas<'a> {
         for (row, &bits) in glyph.iter().enumerate() {
             for col in 0..FONT_WIDTH {
                 let is_on = (bits & (0x80 >> col)) != 0;
-                let pixel = if is_on {
-                    Some(fg_packed)
-                } else {
-                    bg_packed
-                };
+                let pixel = if is_on { Some(fg_packed) } else { bg_packed };
                 if let Some(packed) = pixel {
-                    let base_x = x + col * scale;
-                    let base_y = y + row * scale;
+                    let base_x = x.saturating_add(col.saturating_mul(scale));
+                    let base_y = y.saturating_add(row.saturating_mul(scale));
                     for dy in 0..scale {
                         for dx in 0..scale {
-                            self.put_pixel_raw(base_x + dx, base_y + dy, packed);
+                            self.put_pixel_raw(
+                                base_x.saturating_add(dx),
+                                base_y.saturating_add(dy),
+                                packed,
+                            );
                         }
                     }
                 }
@@ -220,14 +287,17 @@ impl<'a> FramebufferCanvas<'a> {
         scale: usize,
     ) {
         let scale = scale.max(1);
-        let step_x = FONT_WIDTH * scale;
+        let step_x = FONT_WIDTH.saturating_mul(scale);
         let mut cursor_x = x;
         for ch in text.chars() {
-            if cursor_x + step_x > self.width {
+            let Some(next_x) = cursor_x.checked_add(step_x) else {
+                break;
+            };
+            if next_x > self.width {
                 break;
             }
             self.draw_char_scaled(cursor_x, y, ch, fg, bg, scale);
-            cursor_x += step_x;
+            cursor_x = next_x;
         }
     }
 
@@ -238,7 +308,14 @@ impl<'a> FramebufferCanvas<'a> {
     }
 
     /// 使用栈上固定缓冲区格式化并绘制单行文本，避免任何堆分配。
-    pub fn draw_fmt(&mut self, x: usize, y: usize, fg: Color, bg: Option<Color>, args: fmt::Arguments<'_>) {
+    pub fn draw_fmt(
+        &mut self,
+        x: usize,
+        y: usize,
+        fg: Color,
+        bg: Option<Color>,
+        args: fmt::Arguments<'_>,
+    ) {
         let mut buf = LineBuffer::new();
         let _ = buf.write_fmt(args);
         self.draw_str(x, y, buf.as_str(), fg, bg);
@@ -251,14 +328,22 @@ impl<'a> FramebufferCanvas<'a> {
     }
 }
 
-/// 将 8-bit 通道值按目标掩码位宽进行缩放。
+/// 校验单个 RGB 通道掩码：`mask_size > 0` 且 `mask_shift + mask_size <= bpp`。
 #[inline]
-fn scale_channel(value: u8, mask_size: u8) -> u32 {
-    if mask_size == 0 || mask_size >= 8 {
-        value as u32
-    } else {
-        (value as u32) >> (8 - mask_size)
+const fn valid_channel_mask(mask_shift: u8, mask_size: u8, bpp: u16) -> bool {
+    mask_size > 0 && (mask_shift as u16) + (mask_size as u16) <= bpp
+}
+
+/// 将 8-bit 颜色通道值精确线性缩放到任意 `mask_size` 位宽（支持 `< 8` 如 RGB565 及 `> 8` 如 10-bit），
+/// 全程使用 `u64` 运算避免移位或乘法溢出。
+#[inline]
+const fn scale_channel(value: u8, mask_size: u8) -> u32 {
+    if mask_size == 0 {
+        return 0;
     }
+    let bits = if mask_size > 32 { 32 } else { mask_size as u32 };
+    let max_val = (1u64 << bits) - 1;
+    (((value as u64) * max_val + 127) / 255) as u32
 }
 
 /// 零堆分配的固定容量行字符串缓冲（用于帧缓冲文本格式化）。

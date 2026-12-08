@@ -1,10 +1,10 @@
 //! VexelOS M0 最小 `no_std` x86_64 内核入口。
 //!
 //! 负责在 Limine 引导完成后执行最小早期初始化：
-//! 1. 关闭中断并初始化标准 COM1 (`0x3F8`) 串口；
-//! 2. 解析并校验 Limine 启动协议响应（BaseRevision、Framebuffer、HHDM、MemoryMap、KernelAddress）；
+//! 1. 关闭中断并探测/初始化标准 COM1 (`0x3F8`) 串口；
+//! 2. 解析并校验 Limine 启动协议响应（BaseRevision、Framebuffer、HHDM、完整 MemoryMap、KernelAddress）；
 //! 3. 向串口输出结构化启动日志；
-//! 4. 在 GOP Framebuffer 上绘制 VexelOS M0 系统信息看板；
+//! 4. 校验 GOP Framebuffer 参数并在其上绘制 VexelOS M0 系统信息看板（畸形格式时优雅降级）；
 //! 5. 默认构建进入低功耗 `hlt` 循环供 VMware 实机展示；仅在启用 `qemu-test` feature 时
 //!    执行冒烟断言并向 `0xf4` 写入 QEMU `isa-debug-exit` 退出码。
 
@@ -31,6 +31,9 @@ const COLOR_OK: Color = Color::rgb(52, 211, 153);
 const COLOR_AMBER: Color = Color::rgb(251, 191, 36);
 const COLOR_TEXT: Color = Color::rgb(241, 245, 249);
 const COLOR_MUTED: Color = Color::rgb(148, 163, 184);
+
+/// 看板中最多展示的可用物理内存区域预览行数。
+const DASHBOARD_USABLE_PREVIEW_LIMIT: usize = 6;
 
 /// 预期的 Higher-Half 内核虚拟加载基址（与 `kernel/linker.ld` 一致）。
 #[cfg(feature = "qemu-test")]
@@ -65,9 +68,17 @@ pub extern "C" fn _start() -> ! {
             fb_owned.blue_mask_shift(),
             fb_owned.blue_mask_size(),
         );
-        if let Some(mut canvas) = FramebufferCanvas::new(fb_owned) {
-            render_dashboard(&mut canvas, &info);
-            fb_rendered = true;
+        match FramebufferCanvas::new(fb_owned) {
+            Ok(mut canvas) => {
+                render_dashboard(&mut canvas, &info);
+                fb_rendered = true;
+            }
+            Err(reason) => {
+                serial_println!(
+                    "[VexelOS] Framebuffer: WARNING unsupported or malformed GOP format ({}); skipping framebuffer rendering",
+                    reason
+                );
+            }
         }
     } else {
         serial_println!("[VexelOS] Framebuffer: unavailable");
@@ -89,8 +100,8 @@ pub extern "C" fn _start() -> ! {
 
 /// 将解析后的 Limine 关键信息以结构化格式输出到 COM1 串口。
 fn log_boot_info(info: &BootInfo<'_>) {
-    let usable_mib = info.memory.usable_bytes / (1024 * 1024);
-    let usable_kib = info.memory.usable_bytes / 1024;
+    let usable_mib = info.usable_bytes() / (1024 * 1024);
+    let usable_kib = info.usable_bytes() / 1024;
 
     serial_println!(
         "[VexelOS] Bootloader: {} {}",
@@ -106,11 +117,13 @@ fn log_boot_info(info: &BootInfo<'_>) {
         info.kernel_phys_base
     );
     serial_println!(
-        "[VexelOS] MemoryMap: usable={} MiB ({} KiB), usable_regions={}, total_regions={}",
+        "[VexelOS] MemoryMap: usable={} MiB ({} KiB), usable_regions={}, stored_regions={}, total_entries={}, truncated={}",
         usable_mib,
         usable_kib,
-        info.memory.usable_regions,
-        info.memory.total_regions
+        info.usable_region_count(),
+        info.memory_regions().len(),
+        info.memory_map.total_entries,
+        info.memory_map.truncated
     );
 }
 
@@ -134,7 +147,14 @@ fn render_dashboard(canvas: &mut FramebufferCanvas<'_>, info: &BootInfo<'_>) {
     canvas.draw_rect_outline(left_x, header_y, content_w, header_h, COLOR_BORDER);
     canvas.fill_rect(left_x, header_y, 5, header_h, COLOR_ACCENT);
 
-    canvas.draw_str_scaled(left_x + 22, header_y + 14, "VexelOS  v0.1.0-m0", COLOR_TEXT, None, 2);
+    canvas.draw_str_scaled(
+        left_x + 22,
+        header_y + 14,
+        "VexelOS  v0.1.0-m0",
+        COLOR_TEXT,
+        None,
+        2,
+    );
     canvas.draw_str(
         left_x + 22,
         header_y + 54,
@@ -149,12 +169,23 @@ fn render_dashboard(canvas: &mut FramebufferCanvas<'_>, info: &BootInfo<'_>) {
     let card1_h = 44 + lh * 7 + 14;
     canvas.fill_rect(left_x, card1_y, content_w, card1_h, COLOR_PANEL);
     canvas.draw_rect_outline(left_x, card1_y, content_w, card1_h, COLOR_BORDER);
-    canvas.draw_str(left_x + 20, card1_y + 14, "BOOT & PLATFORM TELEMETRY", COLOR_ACCENT, None);
-    canvas.draw_hline(left_x + 20, card1_y + 36, content_w.saturating_sub(40), COLOR_BORDER);
+    canvas.draw_str(
+        left_x + 20,
+        card1_y + 14,
+        "BOOT & PLATFORM TELEMETRY",
+        COLOR_ACCENT,
+        None,
+    );
+    canvas.draw_hline(
+        left_x + 20,
+        card1_y + 36,
+        content_w.saturating_sub(40),
+        COLOR_BORDER,
+    );
 
     let (rs, gs, bs) = canvas.channel_shifts();
-    let usable_mib = info.memory.usable_bytes / (1024 * 1024);
-    let usable_kib = info.memory.usable_bytes / 1024;
+    let usable_mib = info.usable_bytes() / (1024 * 1024);
+    let usable_kib = info.usable_bytes() / 1024;
     let mut row_y = card1_y + 46;
     let label_x = left_x + 20;
     let val_x = left_x + 172;
@@ -165,12 +196,22 @@ fn render_dashboard(canvas: &mut FramebufferCanvas<'_>, info: &BootInfo<'_>) {
         row_y,
         COLOR_TEXT,
         None,
-        core::format_args!("{} {}  (BaseRevision 3 OK)", info.bootloader_name, info.bootloader_version),
+        core::format_args!(
+            "{} {}  (BaseRevision 3 OK)",
+            info.bootloader_name,
+            info.bootloader_version
+        ),
     );
     row_y += lh;
 
     canvas.draw_str(label_x, row_y, "Firmware", COLOR_MUTED, None);
-    canvas.draw_fmt(val_x, row_y, COLOR_OK, None, core::format_args!("{}", info.firmware_name));
+    canvas.draw_fmt(
+        val_x,
+        row_y,
+        COLOR_OK,
+        None,
+        core::format_args!("{}", info.firmware_name),
+    );
     row_y += lh;
 
     canvas.draw_str(label_x, row_y, "Framebuffer", COLOR_MUTED, None);
@@ -193,15 +234,33 @@ fn render_dashboard(canvas: &mut FramebufferCanvas<'_>, info: &BootInfo<'_>) {
     row_y += lh;
 
     canvas.draw_str(label_x, row_y, "HHDM Offset", COLOR_MUTED, None);
-    canvas.draw_fmt(val_x, row_y, COLOR_AMBER, None, core::format_args!("{:#018x}", info.hhdm_offset));
+    canvas.draw_fmt(
+        val_x,
+        row_y,
+        COLOR_AMBER,
+        None,
+        core::format_args!("{:#018x}", info.hhdm_offset),
+    );
     row_y += lh;
 
     canvas.draw_str(label_x, row_y, "Kernel Virt", COLOR_MUTED, None);
-    canvas.draw_fmt(val_x, row_y, COLOR_AMBER, None, core::format_args!("{:#018x}", info.kernel_virt_base));
+    canvas.draw_fmt(
+        val_x,
+        row_y,
+        COLOR_AMBER,
+        None,
+        core::format_args!("{:#018x}", info.kernel_virt_base),
+    );
     row_y += lh;
 
     canvas.draw_str(label_x, row_y, "Kernel Phys", COLOR_MUTED, None);
-    canvas.draw_fmt(val_x, row_y, COLOR_AMBER, None, core::format_args!("{:#018x}", info.kernel_phys_base));
+    canvas.draw_fmt(
+        val_x,
+        row_y,
+        COLOR_AMBER,
+        None,
+        core::format_args!("{:#018x}", info.kernel_phys_base),
+    );
     row_y += lh;
 
     canvas.draw_str(label_x, row_y, "Usable RAM", COLOR_MUTED, None);
@@ -214,14 +273,14 @@ fn render_dashboard(canvas: &mut FramebufferCanvas<'_>, info: &BootInfo<'_>) {
             "{} MiB ({} KiB)  |  {} usable / {} total regions",
             usable_mib,
             usable_kib,
-            info.memory.usable_regions,
-            info.memory.total_regions
+            info.usable_region_count(),
+            info.memory_map.total_entries
         ),
     );
 
     // 3. 可用物理内存区域预览卡片（若屏幕高度允许）
     let card2_y = card1_y + card1_h + 18;
-    let preview_rows = info.memory.preview_len.min(6);
+    let preview_rows = info.usable_region_count().min(DASHBOARD_USABLE_PREVIEW_LIMIT);
     let card2_h = 44 + lh * preview_rows.max(1) + 12;
     let status_h = 44;
 
@@ -235,11 +294,15 @@ fn render_dashboard(canvas: &mut FramebufferCanvas<'_>, info: &BootInfo<'_>) {
             COLOR_ACCENT,
             None,
         );
-        canvas.draw_hline(left_x + 20, card2_y + 36, content_w.saturating_sub(40), COLOR_BORDER);
+        canvas.draw_hline(
+            left_x + 20,
+            card2_y + 36,
+            content_w.saturating_sub(40),
+            COLOR_BORDER,
+        );
 
         let mut ry = card2_y + 46;
-        for idx in 0..preview_rows {
-            let seg = info.memory.preview[idx];
+        for (idx, seg) in info.usable_regions().take(preview_rows).enumerate() {
             let end = seg.base.saturating_add(seg.length);
             let kib = seg.length / 1024;
             canvas.draw_fmt(
@@ -263,13 +326,12 @@ fn render_dashboard(canvas: &mut FramebufferCanvas<'_>, info: &BootInfo<'_>) {
     canvas.fill_rect(left_x, status_y, content_w, status_h, COLOR_PANEL);
     canvas.draw_rect_outline(left_x, status_y, content_w, status_h, COLOR_BORDER);
     canvas.fill_rect(left_x, status_y, 5, status_h, COLOR_OK);
-    canvas.draw_str(
-        left_x + 20,
-        status_y + 14,
-        "[OK] M0 Bootstrap Complete  |  COM1 0x3F8 Active  |  VMware-Ready (No VirtIO)  |  HLT",
-        COLOR_OK,
-        None,
-    );
+    let status_text = if serial::is_available() {
+        "[OK] M0 Bootstrap Complete  |  COM1 0x3F8 Active  |  VMware-Ready (No VirtIO)  |  HLT"
+    } else {
+        "[OK] M0 Bootstrap Complete  |  COM1 Absent (Safe)  |  VMware-Ready (No VirtIO)  |  HLT"
+    };
+    canvas.draw_str(left_x + 20, status_y + 14, status_text, COLOR_OK, None);
 }
 
 /// 仅在 `qemu-test` feature 下启用：执行 M0 冒烟自检并通过 `isa-debug-exit` 优雅退出。
@@ -282,11 +344,30 @@ fn run_qemu_smoke_checks(info: &BootInfo<'_>, fb_rendered: bool) {
         "Kernel virtual base does not match Higher-Half linker address"
     );
     assert!(
-        info.memory.usable_bytes > 0 && info.memory.usable_regions > 0,
+        info.usable_bytes() > 0 && info.usable_region_count() > 0,
         "Usable physical memory must be non-empty"
     );
+    assert!(
+        !info.memory_map.truncated,
+        "Physical memory map was unexpectedly truncated"
+    );
+    assert_eq!(
+        info.memory_regions().len(),
+        info.memory_map.total_entries,
+        "Stored memory map length must match total Limine entries when untruncated"
+    );
+    assert_eq!(
+        info.usable_regions().count(),
+        info.usable_region_count(),
+        "Usable region iterator count must match usable_region_count"
+    );
 
-    serial_println!("[SMOKE] PASS: M0 assertions verified (fb_rendered=true)");
+    serial_println!(
+        "[SMOKE] PASS: M0 assertions verified (fb_rendered=true, regions={}/{}, truncated={})",
+        info.usable_region_count(),
+        info.memory_map.total_entries,
+        info.memory_map.truncated
+    );
     qemu_exit(0x10); // QEMU exit code = (0x10 << 1) | 1 = 33
 }
 

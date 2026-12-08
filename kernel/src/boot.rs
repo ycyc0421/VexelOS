@@ -7,7 +7,7 @@
 //! - [`BaseRevision`]（Base Revision 3）
 //! - [`FramebufferRequest`]（GOP / VBE 线性帧缓冲）
 //! - [`HhdmRequest`]（Higher-Half Direct Map 物理内存直映偏移）
-//! - [`MemoryMapRequest`]（物理内存区域分布表）
+//! - [`MemoryMapRequest`]（完整物理内存区域分布表，为 M1 PMM/VMM 提供无损基础）
 //! - [`KernelAddressRequest`]（Limine v9 / `limine` 0.5 对应 `ExecutableAddressRequest`）
 //! - [`BootloaderInfoRequest`]、[`FirmwareTypeRequest`] 与 [`StackSizeRequest`]
 
@@ -27,8 +27,8 @@ pub type KernelAddressRequest = ExecutableAddressRequest;
 /// 请求 Limine 为内核入口分配的安全栈大小（256 KiB）。
 const KERNEL_STACK_SIZE: u64 = 256 * 1024;
 
-/// 看板与日志汇总中保留的可用物理内存段最大预览数量。
-pub const MAX_USABLE_PREVIEW: usize = 6;
+/// 内核静态保留的完整物理内存映射表最大条目容量（面向 M1 PMM/VMM）。
+pub const MAX_MEMORY_REGIONS: usize = 256;
 
 // --- Limine 请求段起止标记 ---
 
@@ -74,28 +74,97 @@ static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 #[unsafe(link_section = ".limine_requests")]
 static KERNEL_ADDRESS_REQUEST: KernelAddressRequest = KernelAddressRequest::new();
 
-/// 单条可用物理内存区域摘要。
-#[derive(Clone, Copy, Debug, Default)]
+/// Limine 物理内存区域类型分类（完整覆盖全部协议条目类型）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryRegionKind {
+    /// 可供内核物理帧分配器自由分配的常规 RAM。
+    Usable,
+    /// 固件或硬件永久保留的内存区域（亦作为未知类型的保守默认项）。
+    #[default]
+    Reserved,
+    /// ACPI 表占用的可回收内存区域。
+    AcpiReclaimable,
+    /// ACPI NVS 永久保留区域。
+    AcpiNvs,
+    /// 硬件标记的坏内存区域。
+    BadMemory,
+    /// 引导器占用的可回收内存区域（解析完响应后可回收）。
+    BootloaderReclaimable,
+    /// 内核镜像与启动模块占用的保留区域。
+    ExecutableAndModules,
+    /// 帧缓冲设备映射的保留区域。
+    Framebuffer,
+}
+
+impl MemoryRegionKind {
+    /// 将 Limine [`EntryType`] 映射为强类型 [`MemoryRegionKind`]。
+    #[inline]
+    fn from_limine(entry_type: EntryType) -> Self {
+        match entry_type {
+            EntryType::USABLE => Self::Usable,
+            EntryType::RESERVED => Self::Reserved,
+            EntryType::ACPI_RECLAIMABLE => Self::AcpiReclaimable,
+            EntryType::ACPI_NVS => Self::AcpiNvs,
+            EntryType::BAD_MEMORY => Self::BadMemory,
+            EntryType::BOOTLOADER_RECLAIMABLE => Self::BootloaderReclaimable,
+            EntryType::EXECUTABLE_AND_MODULES => Self::ExecutableAndModules,
+            EntryType::FRAMEBUFFER => Self::Framebuffer,
+            // 对未来协议扩展的未知条目类型保守按 Reserved 处理，避免误分配。
+            _ => Self::Reserved,
+        }
+    }
+}
+
+/// 单条物理内存区域描述（保留起止地址、长度与类型）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryRegion {
     /// 物理起始地址。
     pub base: u64,
     /// 区域字节长度。
     pub length: u64,
+    /// 物理内存区域类型。
+    pub kind: MemoryRegionKind,
 }
 
-/// 物理内存映射统计摘要。
+/// 完整物理内存映射表（定长无堆存储，支持截断检测与统计访问）。
 #[derive(Clone, Copy, Debug)]
-pub struct MemorySummary {
-    /// 所有 `USABLE` 区域累计字节数。
-    pub usable_bytes: u64,
-    /// `USABLE` 区域数量。
-    pub usable_regions: usize,
-    /// 内存映射表总条目数。
-    pub total_regions: usize,
-    /// 最多前 `MAX_USABLE_PREVIEW` 条可用内存区域，供看板展示。
-    pub preview: [MemoryRegion; MAX_USABLE_PREVIEW],
-    /// `preview` 中有效条目数。
-    pub preview_len: usize,
+pub struct MemoryMap {
+    entries: [MemoryRegion; MAX_MEMORY_REGIONS],
+    stored_entries: usize,
+    /// Limine 实际返回的物理内存映射表总条目数。
+    pub total_entries: usize,
+    /// 若 Limine 返回的条目数超过 [`MAX_MEMORY_REGIONS`] 则为 `true`。
+    pub truncated: bool,
+    usable_bytes: u64,
+    usable_region_count: usize,
+}
+
+impl MemoryMap {
+    /// 返回已保留的全部物理内存区域切片（包含全部区域类型）。
+    #[inline]
+    pub fn memory_regions(&self) -> &[MemoryRegion] {
+        &self.entries[..self.stored_entries]
+    }
+
+    /// 返回所有类型为 [`MemoryRegionKind::Usable`] 的物理内存区域迭代器。
+    #[inline]
+    pub fn usable_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
+        self.memory_regions()
+            .iter()
+            .filter(|region| region.kind == MemoryRegionKind::Usable)
+    }
+
+    /// 返回所有 `Usable` 区域的累计字节数。
+    #[inline]
+    pub fn usable_bytes(&self) -> u64 {
+        self.usable_bytes
+    }
+
+    /// 返回 `Usable` 区域的总数量。
+    #[inline]
+    pub fn usable_region_count(&self) -> usize {
+        self.usable_region_count
+    }
 }
 
 /// 解析后的内核启动上下文。
@@ -112,10 +181,36 @@ pub struct BootInfo<'a> {
     pub kernel_phys_base: u64,
     /// 内核虚拟映射基址（预期为 `0xffffffff80000000`）。
     pub kernel_virt_base: u64,
-    /// 物理内存统计信息。
-    pub memory: MemorySummary,
+    /// 完整物理内存映射表。
+    pub memory_map: MemoryMap,
     /// 首个可用的线性帧缓冲设备（若固件未提供则为 `None`）。
     pub framebuffer: Option<Framebuffer<'a>>,
+}
+
+impl BootInfo<'_> {
+    /// 返回完整保留的物理内存区域切片（覆盖全部 Limine 内存类型）。
+    #[inline]
+    pub fn memory_regions(&self) -> &[MemoryRegion] {
+        self.memory_map.memory_regions()
+    }
+
+    /// 返回全部 `Usable` 物理内存区域的迭代器。
+    #[inline]
+    pub fn usable_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
+        self.memory_map.usable_regions()
+    }
+
+    /// 返回 `Usable` 物理内存累计字节数。
+    #[inline]
+    pub fn usable_bytes(&self) -> u64 {
+        self.memory_map.usable_bytes()
+    }
+
+    /// 返回 `Usable` 物理内存区域数量。
+    #[inline]
+    pub fn usable_region_count(&self) -> usize {
+        self.memory_map.usable_region_count()
+    }
 }
 
 /// 校验 Limine 基础协议版本并解析全部启动响应。
@@ -162,7 +257,7 @@ pub fn init() -> BootInfo<'static> {
     let memmap_resp = MEMORY_MAP_REQUEST
         .get_response()
         .expect("Missing Limine MemoryMap response");
-    let memory = summarize_memory(memmap_resp.entries());
+    let memory_map = parse_memory_map(memmap_resp.entries());
 
     let framebuffer = FRAMEBUFFER_REQUEST
         .get_response()
@@ -175,37 +270,43 @@ pub fn init() -> BootInfo<'static> {
         hhdm_offset,
         kernel_phys_base: kernel_addr.physical_base(),
         kernel_virt_base: kernel_addr.virtual_base(),
-        memory,
+        memory_map,
         framebuffer,
     }
 }
 
-/// 汇总 Limine 提供的物理内存映射表，提取可用总容量与预览段。
-fn summarize_memory(entries: &[&Entry]) -> MemorySummary {
+/// 完整解析 Limine 物理内存映射表，无损保留全部区域类型并统计可用内存。
+fn parse_memory_map(raw_entries: &[&Entry]) -> MemoryMap {
+    let mut entries = [MemoryRegion::default(); MAX_MEMORY_REGIONS];
+    let mut stored_entries: usize = 0;
     let mut usable_bytes: u64 = 0;
-    let mut usable_regions: usize = 0;
-    let mut preview = [MemoryRegion::default(); MAX_USABLE_PREVIEW];
-    let mut preview_len: usize = 0;
+    let mut usable_region_count: usize = 0;
 
-    for entry in entries {
-        if entry.entry_type == EntryType::USABLE {
+    for entry in raw_entries {
+        let kind = MemoryRegionKind::from_limine(entry.entry_type);
+        if kind == MemoryRegionKind::Usable {
             usable_bytes = usable_bytes.saturating_add(entry.length);
-            if preview_len < MAX_USABLE_PREVIEW {
-                preview[preview_len] = MemoryRegion {
-                    base: entry.base,
-                    length: entry.length,
-                };
-                preview_len += 1;
-            }
-            usable_regions += 1;
+            usable_region_count += 1;
+        }
+        if stored_entries < MAX_MEMORY_REGIONS {
+            entries[stored_entries] = MemoryRegion {
+                base: entry.base,
+                length: entry.length,
+                kind,
+            };
+            stored_entries += 1;
         }
     }
 
-    MemorySummary {
+    let total_entries = raw_entries.len();
+    let truncated = total_entries > MAX_MEMORY_REGIONS;
+
+    MemoryMap {
+        entries,
+        stored_entries,
+        total_entries,
+        truncated,
         usable_bytes,
-        usable_regions,
-        total_regions: entries.len(),
-        preview,
-        preview_len,
+        usable_region_count,
     }
 }

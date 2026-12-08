@@ -4,7 +4,8 @@ FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG RUST_TOOLCHAIN=nightly-2026-12-08
-ARG LIMINE_BRANCH=v9.x-binary
+ARG LIMINE_TAG=v9.6.7-binary
+ARG LIMINE_COMMIT=ee5d29cd0a8034612dcd1df3f00052480db785c5
 
 # Install build tools, ISO creation tools, QEMU (x86_64), OVMF (UEFI), and Python/PIL
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -37,9 +38,10 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
     && mkdir -p /cargo-cache \
     && chmod 1777 /cargo-cache
 
-# Pre-fetch and build fixed Limine binary branch for completely offline ISO packaging
-RUN git clone --branch "${LIMINE_BRANCH}" --depth 1 \
+# Pre-fetch and build pinned Limine binary tag/commit for completely offline ISO packaging
+RUN git clone --branch "${LIMINE_TAG}" --depth 1 \
         https://github.com/limine-bootloader/limine.git /opt/limine \
+    && test "$(git -C /opt/limine rev-parse HEAD)" = "${LIMINE_COMMIT}" \
     && make -C /opt/limine \
     && chmod -R a+rX /opt/limine
 

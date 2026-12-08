@@ -6,7 +6,7 @@
 - **目标架构**：`x86_64`（Higher-Half 内核，`0xffffffff80000000`）
 - **开发语言**：Rust (`no_std`, Edition 2024, 固定 Nightly 工具链)
 - **引导方式**：[Limine v9.x](https://limine-bootloader.org/) 混合 ISO（同时支持 **UEFI** 与 **Legacy BIOS**）
-- **硬件兼容原则**：不依赖 QEMU 专属 VirtIO 设备；图形输出走标准 Limine GOP Framebuffer，串口日志走标准 16550 COM1 (`0x3F8`)，默认 ISO 面向 **VMware Workstation / ESXi / Player** 与 **QEMU** 开箱即用。
+- **硬件兼容原则**：不依赖 QEMU 专属 VirtIO 设备；图形输出走标准 Limine GOP Framebuffer（严格校验边界/对齐与 RGB 掩码位宽），串口日志走标准 16550 COM1 (`0x3F8`，带浮空总线/Scratch/Loopback 探测与超时安全丢弃），默认 ISO 面向 **VMware Workstation / ESXi / Player** 与 **QEMU** 开箱即用。
 
 ---
 
@@ -52,21 +52,24 @@ vexel-os/
 # 1. 构建可复现构建与测试镜像（首次需拉取依赖，约 2-5 分钟）
 make docker-image
 
-# 2. 编译 x86_64 内核并生成 UEFI + BIOS 混合可引导 ISO（产出 build/vexel-os.iso）
-make iso
+# 2. 编译 x86_64 内核并生成 UEFI + BIOS 混合可引导 ISO（产出 build/vexel-os.iso，内置 /notices/ 合规声明）
+make build   # 等价于 make iso
 
-# 3. 校验 ISO 混合引导表（确认同时包含 BIOS 与 EFI 引导项）
+# 3. 校验 ISO 混合引导表（若尚未构建 ISO 将自动触发构建，确认同时包含 BIOS 与 EFI 引导项）
 make verify-iso
 
-# 4. 运行 BIOS + UEFI (OVMF) 双模式自动化无头串口冒烟测试
+# 4. 运行 BIOS + UEFI (OVMF) 双模式自动化无头串口冒烟测试（使用独立 target/smoke，不覆盖生产 ISO）
 make test-smoke
 ```
 
 ### 在 QEMU 中交互运行
 
-`Makefile` 会优先调用宿主机已安装的 `qemu-system-x86_64`（若 `/dev/kvm` 可用将自动启用 KVM），未安装时自动回退到 Docker 镜像内的 QEMU：
+`Makefile` 会优先调用宿主机已安装的 `qemu-system-x86_64`（若 `/dev/kvm` 可用将自动启用 KVM），未安装时自动回退到 Docker 镜像内的 QEMU；若在全新检出目录直接执行下列命令，将自动构建 `build/vexel-os.iso`：
 
 ```bash
+# 默认以 UEFI (OVMF) 模式启动
+make run      # 等价于 make run-uefi
+
 # Legacy BIOS 模式启动
 make run-bios
 
@@ -94,8 +97,10 @@ make run-uefi
 
 ## 开源协议与合规披露
 
-- **源代码协议**：[MIT License](./LICENSE)
-- **文档协议**：[CC-BY-SA 4.0](./docs/LICENSE-DOCS.md)
-- **第三方组件台账**：[docs/THIRD_PARTY.md](./docs/THIRD_PARTY.md)
+本仓库采用**源代码与文档分协议许可**，同时在生产 ISO 镜像的 `/notices/` 目录随镜像打包完整许可与第三方声明文件：
+
+- **源代码与构建工程协议**：[MIT License](./LICENSE)（适用于 `kernel/`、`boot/`、`scripts/`、`Makefile`、`Dockerfile`、`Cargo.toml` 等全部源码与构建脚本）
+- **文档与图示协议**：[CC-BY-SA 4.0](./docs/LICENSE-DOCS.md)（适用于 `docs/` 全部设计/日志/合规文档、配图及 `README.md` 说明正文）
+- **第三方组件台账与完整 BSD-2-Clause 条款**：[docs/THIRD_PARTY.md](./docs/THIRD_PARTY.md)（含 Limine `v9.6.7-binary`、Spleen 8x16 `v2.3.0` 与 `Cargo.lock` Crate 汇总）
 - **AI 辅助开发披露台账**：[docs/AI_USAGE.md](./docs/AI_USAGE.md)（严格遵循赛事章程第八条）
 - **开发日志**：[docs/DEVLOG.md](./docs/DEVLOG.md)
