@@ -62,7 +62,10 @@ fi
 
 echo "==> [build-iso] Staging hybrid ISO filesystem (${STAGE_DIR})..."
 rm -rf "${STAGE_DIR}"
+echo "==> [build-iso] Generating M3a InitRD, ext4 (JBD2) & Btrfs disk images..."
+IMG_DIR="${STAGE_DIR}/boot"
 mkdir -p build "${STAGE_DIR}/boot/limine" "${STAGE_DIR}/EFI/BOOT" "${STAGE_DIR}/notices"
+bash scripts/gen-disk-images.sh "${IMG_DIR}"
 
 cp "${KERNEL_ELF}" "${STAGE_DIR}/boot/vexel-os"
 cp "${LIMINE_CONF}" "${STAGE_DIR}/boot/limine/limine.conf"

@@ -17,7 +17,8 @@ use limine::framebuffer::Framebuffer;
 use limine::memory_map::{Entry, EntryType};
 use limine::request::{
     BootloaderInfoRequest, ExecutableAddressRequest, FirmwareTypeRequest, FramebufferRequest,
-    HhdmRequest, MemoryMapRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
+    HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker,
+    StackSizeRequest,
 };
 
 /// Limine v9 与 `limine` 0.5 crate 将原 `KernelAddressRequest` 重命名为 `ExecutableAddressRequest`。
@@ -29,6 +30,9 @@ const KERNEL_STACK_SIZE: u64 = 256 * 1024;
 
 /// 内核静态保留的完整物理内存映射表最大条目容量（面向 M1 PMM/VMM）。
 pub const MAX_MEMORY_REGIONS: usize = 256;
+
+/// 内核静态保留的 Limine 启动模块最大条目容量（面向 M3 InitRD / RAMDisk 镜像）。
+pub const MAX_BOOT_MODULES: usize = 8;
 
 // --- Limine 请求段起止标记 ---
 
@@ -73,6 +77,10 @@ static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static KERNEL_ADDRESS_REQUEST: KernelAddressRequest = KernelAddressRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 
 /// Limine 物理内存区域类型分类（完整覆盖全部协议条目类型）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,6 +176,42 @@ impl MemoryMap {
     }
 }
 
+/// Limine 随 ISO 加载的单个启动模块描述符（位于 `ExecutableAndModules` 保留区，生命周期 `'static`）。
+#[derive(Clone, Copy, Debug)]
+pub struct BootModule {
+    /// 模块在 HHDM 虚拟空间中的起始地址。
+    pub addr: u64,
+    /// 模块字节长度。
+    pub size: usize,
+    /// Limine 模块路径（如 `"/boot/initrd.tar"`）。
+    pub path: &'static str,
+    /// Limine 模块附加字符串（`module_string` / `cmdline`）。
+    pub cmdline: &'static str,
+}
+
+impl BootModule {
+    const fn empty() -> Self {
+        Self {
+            addr: 0,
+            size: 0,
+            path: "",
+            cmdline: "",
+        }
+    }
+
+    /// 返回该模块对应的只读静态字节切片。
+    #[inline]
+    pub fn as_bytes(&self) -> &'static [u8] {
+        if self.addr == 0 || self.size == 0 {
+            &[]
+        } else {
+            // SAFETY: Limine 将模块加载在 `ExecutableAndModules` 保留物理内存并已映射至 HHDM，
+            // Buddy 分配器永不回收此区域，内容在整个内核生命周期内有效。
+            unsafe { core::slice::from_raw_parts(self.addr as *const u8, self.size) }
+        }
+    }
+}
+
 /// 解析后的内核启动上下文。
 pub struct BootInfo<'a> {
     /// 引导器名称（如 `"Limine"`）。
@@ -186,6 +230,9 @@ pub struct BootInfo<'a> {
     pub memory_map: MemoryMap,
     /// 首个可用的线性帧缓冲设备（若固件未提供则为 `None`）。
     pub framebuffer: Option<Framebuffer<'a>>,
+    /// Limine 加载的启动模块表（InitRD、ext4/btrfs 回退镜像等）。
+    modules: [BootModule; MAX_BOOT_MODULES],
+    module_count: usize,
 }
 
 impl BootInfo<'_> {
@@ -212,6 +259,12 @@ impl BootInfo<'_> {
     #[inline]
     pub fn usable_region_count(&self) -> usize {
         self.memory_map.usable_region_count()
+    }
+
+    /// 返回 Limine 加载的全部启动模块切片。
+    #[inline]
+    pub fn modules(&self) -> &[BootModule] {
+        &self.modules[..self.module_count]
     }
 }
 
@@ -265,6 +318,25 @@ pub fn init() -> BootInfo<'static> {
         .get_response()
         .and_then(|resp| resp.framebuffers().next());
 
+    let mut modules = [BootModule::empty(); MAX_BOOT_MODULES];
+    let mut module_count = 0usize;
+    if let Some(mod_resp) = MODULE_REQUEST.get_response() {
+        for file in mod_resp.modules() {
+            if module_count >= MAX_BOOT_MODULES {
+                break;
+            }
+            let path = file.path().to_str().unwrap_or("");
+            let cmdline = file.string().to_str().unwrap_or("");
+            modules[module_count] = BootModule {
+                addr: file.addr() as u64,
+                size: file.size() as usize,
+                path,
+                cmdline,
+            };
+            module_count += 1;
+        }
+    }
+
     BootInfo {
         bootloader_name,
         bootloader_version,
@@ -274,6 +346,8 @@ pub fn init() -> BootInfo<'static> {
         kernel_virt_base: kernel_addr.virtual_base(),
         memory_map,
         framebuffer,
+        modules,
+        module_count,
     }
 }
 

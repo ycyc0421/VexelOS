@@ -24,6 +24,7 @@ mod console;
 mod drivers;
 mod fb;
 mod font;
+mod fs;
 mod mm;
 mod sched;
 mod selftest;
@@ -47,7 +48,7 @@ pub extern "C" fn _start() -> ! {
     arch::cli();
 
     serial::init();
-    serial_println!("[VexelOS] Booting VexelOS v0.3.0-m2 (26OS_HDK / T2026102699913644)");
+    serial_println!("[VexelOS] Booting VexelOS v0.4.0-m3a (26OS_HDK / T2026102699913644)");
 
     let mut info = boot::init();
     log_boot_info(&info);
@@ -118,6 +119,20 @@ pub extern "C" fn _start() -> ! {
     selftest::run_all_boot_selftests(cfg!(feature = "qemu-test"));
     console::refresh_status_bar();
 
+    // 5.5 探测存储子系统（ATA PIO 优先，Limine 模块 RAMDisk 回退）并挂载统一 VFS（/, /proc, /mnt/ext4, /mnt/btrfs）
+    drivers::block::init(info.modules());
+    let fs_summary = fs::init();
+    kprintln!(
+        "  \x1b[36mStorage\x1b[0m  : InitRD={} entries  |  ext4={}({})  |  btrfs={}({})  |  PageCache={}",
+        fs_summary.initrd_entries,
+        if fs_summary.ext4_mounted { "RW" } else { "NO" },
+        fs_summary.ext4_source_kind,
+        if fs_summary.btrfs_mounted { "RO" } else { "NO" },
+        fs_summary.btrfs_source_kind,
+        fs::page_cache::current_policy()
+    );
+    console::refresh_status_bar();
+
     // 6. 启动 M2 抢占式多任务调度器（TID 0 `idle` + TID 1 `shell` / `smoke-init`，均运行于 20 KiB 受保护栈）
     #[cfg(feature = "qemu-test")]
     {
@@ -129,9 +144,11 @@ pub extern "C" fn _start() -> ! {
             stored_regions: info.memory_regions().len(),
             total_entries: info.memory_map.total_entries,
             truncated: info.memory_map.truncated,
+            fs_summary,
         };
         sched::start_multitasking("smoke-init", move || {
             selftest::run_all_m2_selftests(true);
+            selftest::run_all_m3a_selftests(true);
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });
@@ -147,8 +164,9 @@ pub extern "C" fn _start() -> ! {
 
         sched::start_multitasking("shell", move || {
             selftest::run_all_m2_selftests(false);
+            selftest::run_all_m3a_selftests(false);
             console::refresh_status_bar();
-            serial_println!("[VexelOS] M2 ready; launching interactive kernel shell.");
+            serial_println!("[VexelOS] M3a ready; launching interactive kernel shell.");
             shell::run(bl_name, bl_ver, fw_name, kphys, kvirt);
         });
     }
@@ -181,6 +199,17 @@ fn log_boot_info(info: &BootInfo<'_>) {
         info.memory_map.total_entries,
         info.memory_map.truncated
     );
+    serial_println!("[VexelOS] Modules: count={}", info.modules().len());
+    for (idx, m) in info.modules().iter().enumerate() {
+        serial_println!(
+            "[VexelOS]   mod[{}]: path='{}' cmdline='{}' size={} bytes addr={:#018x}",
+            idx,
+            m.path,
+            m.cmdline,
+            m.size,
+            m.addr
+        );
+    }
 }
 
 /// 向双缓冲 GOP 控制台与串口输出 M1 工程摘要横幅。
@@ -193,7 +222,7 @@ fn print_m1_banner(
     let free_mib = (mm_summary.buddy.free_frames * 4) / 1024;
 
     kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
-    kprintln!("\x1b[1;37m  VexelOS v0.3.0-m2\x1b[0m  \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
+    kprintln!("\x1b[1;37m  VexelOS v0.4.0-m3a\x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
     kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
     kprintln!(
         "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",
@@ -230,6 +259,7 @@ struct SmokeBootMeta {
     stored_regions: usize,
     total_entries: usize,
     truncated: bool,
+    fs_summary: fs::FsInitSummary,
 }
 
 /// 仅在 `qemu-test` feature 下启用：最终断言并向 `0xf4` 写入 QEMU `isa-debug-exit` 成功码。
@@ -274,6 +304,20 @@ fn run_qemu_smoke_assertions(meta: &SmokeBootMeta) -> ! {
         st.trace.total_events,
         st.trace.pip_inherits,
         st.trace.pip_restores,
+    );
+    let pc = fs::page_cache::stats();
+    assert!(meta.fs_summary.ext4_mounted, "ext4 must be mounted");
+    assert!(meta.fs_summary.btrfs_mounted, "btrfs must be mounted");
+    serial_println!(
+        "[SMOKE] PASS: M3a assertions verified (initrd={}, ext4={}, btrfs={}, cache_policy={}, hits={}, misses={}, evictions={}, writebacks={})",
+        meta.fs_summary.initrd_entries,
+        meta.fs_summary.ext4_source_kind,
+        meta.fs_summary.btrfs_source_kind,
+        pc.policy,
+        pc.hits,
+        pc.misses,
+        pc.evictions,
+        pc.writebacks,
     );
     qemu_exit(0x10); // QEMU exit code = (0x10 << 1) | 1 = 33
 }

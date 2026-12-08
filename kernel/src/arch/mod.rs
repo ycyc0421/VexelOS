@@ -110,6 +110,34 @@ pub unsafe fn inb(port: u16) -> u8 {
     value
 }
 
+/// 向指定 x86 I/O 端口写入 2 字节（16-bit，供 ATA PIO 数据端口使用）。
+#[inline]
+pub unsafe fn outw(port: u16, value: u16) {
+    unsafe {
+        asm!(
+            "out dx, ax",
+            in("dx") port,
+            in("ax") value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+/// 从指定 x86 I/O 端口读取 2 字节（16-bit，供 ATA PIO 数据端口使用）。
+#[inline]
+pub unsafe fn inw(port: u16) -> u16 {
+    let value: u16;
+    unsafe {
+        asm!(
+            "in ax, dx",
+            out("ax") value,
+            in("dx") port,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+
 /// 传统 x86 I/O 总线微小延迟（向 POST 诊断端口 `0x80` 写入 0），用于 8259A PIC 编程时序。
 #[inline]
 pub unsafe fn io_wait() {

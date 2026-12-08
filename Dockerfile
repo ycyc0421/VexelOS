@@ -7,12 +7,14 @@ ARG RUST_TOOLCHAIN=nightly-2026-12-08
 ARG LIMINE_TAG=v9.6.7-binary
 ARG LIMINE_COMMIT=ee5d29cd0a8034612dcd1df3f00052480db785c5
 
-# Install build tools, ISO creation tools, QEMU (x86_64), OVMF (UEFI), and Python/PIL
+# Install build tools, ISO creation tools, filesystem tools, QEMU (x86_64), OVMF (UEFI), and Python/PIL
 RUN apt-get update && apt-get install -y --no-install-recommends \
+        btrfs-progs \
         build-essential \
         ca-certificates \
         curl \
         dosfstools \
+        e2fsprogs \
         git \
         make \
         mtools \

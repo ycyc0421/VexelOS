@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Headless QEMU BIOS + UEFI (OVMF) serial smoke test for VexelOS M0.
+# Headless QEMU BIOS + UEFI (OVMF) serial smoke test for VexelOS M3a
+# Includes real ATA PIO ext4 mutation + post-QEMU e2fsck -fn validation,
+# real Btrfs CRC32C/B-Tree check + btrfs check --readonly, and zero-ATA VMware fallback check.
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os-smoke.iso}"
-TIMEOUT_SECS="${SMOKE_TIMEOUT:-30}"
+TIMEOUT_SECS="${SMOKE_TIMEOUT:-45}"
 EXPECTED_EXIT_CODE=33 # isa-debug-exit: (0x10 << 1) | 1
 
 if [[ ! -f "${ISO_PATH}" ]]; then
@@ -11,10 +13,12 @@ if [[ ! -f "${ISO_PATH}" ]]; then
     exit 1
 fi
 
-if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
-    echo "ERROR: qemu-system-x86_64 is not installed in PATH" >&2
-    exit 1
-fi
+for tool in qemu-system-x86_64 e2fsck btrfs mkfs.ext4 mkfs.btrfs; do
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+        echo "ERROR: required tool '${tool}' is not installed in PATH" >&2
+        exit 1
+    fi
+done
 
 find_ovmf() {
     local candidates=(
@@ -45,18 +49,45 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     KVM_ARGS=(-enable-kvm)
 fi
 
+WORK_DIR="$(mktemp -d /tmp/vexel-smoke-m3a.XXXXXX)"
+cleanup() {
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+echo "==> [smoke-test] Generating fresh ATA ext4 & Btrfs test disk images..."
+bash scripts/gen-disk-images.sh "${WORK_DIR}/base"
+
+echo "==> [smoke-test] Verifying baseline btrfs.img via 'btrfs check --readonly'..."
+btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
+
 run_case() {
     local mode="$1"
     local expected_fw="$2"
-    shift 2
+    local attach_ata="$3"
+    shift 3
     local extra_args=("$@")
 
-    local log_file
-    log_file="$(mktemp /tmp/vexel-smoke-${mode}.XXXXXX.log)"
-    trap 'rm -f "${log_file}"' RETURN
+    local log_file="${WORK_DIR}/smoke-${mode}.log"
+    local ata_args=()
+    local ext4_work=""
+    local expected_src="limine-ramdisk"
+
+    if [[ "${attach_ata}" == "ata" ]]; then
+        ext4_work="${WORK_DIR}/ext4-${mode}.img"
+        cp "${WORK_DIR}/base/ext4.img" "${ext4_work}"
+        ata_args=(
+            -device isa-ide,id=ide0
+            -drive "id=ataext4,file=${ext4_work},format=raw,if=none"
+            -device ide-hd,drive=ataext4,bus=ide0.0,unit=0
+            -drive "id=atabtrfs,file=${WORK_DIR}/base/btrfs.img,format=raw,if=none,snapshot=on"
+            -device ide-hd,drive=atabtrfs,bus=ide0.0,unit=1
+        )
+        expected_src="ata-pio"
+    fi
 
     echo "============================================================"
-    echo "==> [smoke-test] Running ${mode^^} boot test (${ISO_PATH})"
+    echo "==> [smoke-test] Running ${mode^^} boot test (storage=${expected_src}, iso=${ISO_PATH})"
     echo "============================================================"
 
     set +e
@@ -72,6 +103,7 @@ run_case() {
         -no-shutdown \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         "${KVM_ARGS[@]}" \
+        "${ata_args[@]}" \
         "${extra_args[@]}" >"${log_file}" 2>&1
     local rc=$?
     set -e
@@ -110,8 +142,15 @@ run_case() {
         "[PASS] EEVDF Precision & Lag:"
         "[PASS] TSS.RSP0 Tracking:"
         "[PASS] Steady-State Bench-Sched (EEVDF):"
+        "[PASS] VFS + InitRD + /proc:"
+        "[PASS] Page Cache (LRU vs Clock):"
+        "[PASS] ext4 RW + Extent Tree:"
+        "[PASS] ext4 JBD2 Recovery:"
+        "[PASS] Btrfs CRC32C + B-Tree:"
         "[SMOKE] PASS: M1 assertions verified"
         "[SMOKE] PASS: M2 assertions verified"
+        "[SMOKE] PASS: M3a assertions verified"
+        "ext4=${expected_src}, btrfs=${expected_src}"
     )
 
     for marker in "${required_markers[@]}"; do
@@ -121,12 +160,22 @@ run_case() {
         fi
     done
 
+    if [[ "${attach_ata}" == "ata" ]]; then
+        echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' on VexelOS-mutated ATA ext4 image (${mode})..."
+        e2fsck -fn "${ext4_work}"
+        echo "==> [smoke-test] Verifying persisted files on ATA ext4 via debugfs..."
+        debugfs -R "stat /m3a_smoke/verified.txt" "${ext4_work}" | grep -Fq "Type: regular"
+        debugfs -R "stat /m3a_smoke/extent_depth1_a.bin" "${ext4_work}" | grep -Fq "Size: 24576"
+        echo "PASS [${mode^^}]: post-QEMU e2fsck -fn exited 0 & persisted ext4 extents verified!"
+    fi
+
     echo "PASS [${mode^^}]: exit code ${rc}, all ${#required_markers[@]} serial markers verified."
 }
 
-run_case "bios" "X86BIOS" -boot d
-run_case "uefi" "UEFI" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
+run_case "bios" "X86BIOS" "ata" -boot d
+run_case "uefi" "UEFI" "ata" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
+run_case "uefi-iso-only" "UEFI" "iso-only" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
 
 echo "============================================================"
-echo "==> ALL SMOKE TESTS PASSED (BIOS + UEFI)"
+echo "==> ALL M3a SMOKE TESTS PASSED (BIOS+ATA, UEFI+ATA, UEFI ISO-Only, e2fsck=0, btrfs check=0)"
 echo "============================================================"

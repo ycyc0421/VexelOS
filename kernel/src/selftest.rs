@@ -1694,3 +1694,274 @@ pub fn run_all_m2_selftests(strict_smoke: bool) {
         }
     }
 }
+
+// ============================================================================
+// M3a 存储、统一 VFS、页缓存（LRU/Clock）、/proc、ext4 (JBD2) 与 Btrfs 自检套件
+// ============================================================================
+
+/// M3a-1. 验证统一 VFS 挂载表、POSIX 路径规范化、USTAR InitRD 与全部 6 个动态 `/proc` 文件。
+pub fn test_vfs_initrd_and_procfs() {
+    use crate::fs::vfs;
+
+    // 路径规范化校验
+    assert_eq!(vfs::normalize_path("/proc/../etc/./hostname").unwrap(), "/etc/hostname");
+    assert_eq!(vfs::normalize_path("///mnt//ext4/../btrfs/").unwrap(), "/mnt/btrfs");
+
+    // InitRD USTAR 文件与 /bin/ 占位校验
+    let readme = vfs::read_to_vec("/README.txt").expect("read /README.txt from InitRD");
+    let readme_str = core::str::from_utf8(&readme).expect("InitRD README UTF-8");
+    assert!(readme_str.contains("VexelOS M3a"), "unexpected InitRD README content");
+
+    let host = vfs::read_to_vec("/proc/../etc/./hostname").expect("read /etc/hostname via normalized path");
+    assert_eq!(core::str::from_utf8(&host).unwrap().trim(), "vexel-os");
+
+    let bin_meta = vfs::stat("/bin").expect("stat /bin");
+    assert_eq!(bin_meta.file_type, vfs::FileType::Dir);
+
+    // /proc 全部 6 个动态内核遥测文件校验
+    let proc_files = [
+        ("/proc/meminfo", "MemTotal:"),
+        ("/proc/buddyinfo", "Node 0, zone"),
+        ("/proc/slabinfo", "slabinfo - version"),
+        ("/proc/schedstat", "policy "),
+        ("/proc/mounts", "/mnt/ext4"),
+        ("/proc/cacheinfo", "Policy:"),
+    ];
+    for &(path, needle) in &proc_files {
+        let data = vfs::read_to_vec(path).unwrap_or_else(|e| panic!("read {} failed: {}", path, e));
+        let text = core::str::from_utf8(&data).expect("procfs UTF-8");
+        assert!(
+            text.contains(needle),
+            "{} missing expected token '{}'",
+            path,
+            needle
+        );
+    }
+
+    let root_entries = vfs::readdir("/").expect("readdir /");
+    assert!(root_entries.iter().any(|e| e.name == "proc"));
+    assert!(root_entries.iter().any(|e| e.name == "mnt"));
+
+    // 校验 statfs 与偏移读取 read_at
+    let sfs_root = vfs::statfs("/").expect("statfs /");
+    assert_eq!(sfs_root.fs_type, "initrd");
+    let mut head = [0u8; 7];
+    let n = vfs::read_at("/README.txt", 0, &mut head).expect("vfs::read_at /README.txt");
+    assert_eq!(&head[..n], b"VexelOS");
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m VFS + InitRD + /proc: USTAR root ({} entries) & 6 /proc files verified",
+        root_entries.len()
+    );
+}
+
+/// M3a-2. 验证 Buddy 页帧后备的页缓存 LRU vs Clock 热切换、淘汰与零页帧泄漏。
+pub fn test_page_cache_lru_clock() {
+    use crate::fs::page_cache::{self, CachePolicy};
+
+    let buddy_before = buddy::stats().free_frames;
+    let res = page_cache::benchmark_lru_vs_clock().expect("page cache benchmark");
+    assert!(res.lru_hits > 0 && res.clock_hits > 0, "Page cache must record hits");
+    assert!(
+        res.lru_evictions > 0 && res.clock_evictions > 0,
+        "Page cache benchmark must exercise evictions"
+    );
+
+    // 校验热切换接口
+    let orig = page_cache::current_policy();
+    page_cache::set_policy(CachePolicy::Clock);
+    assert_eq!(page_cache::current_policy(), CachePolicy::Clock);
+    page_cache::set_policy(CachePolicy::Lru);
+    assert_eq!(page_cache::current_policy(), CachePolicy::Lru);
+    page_cache::set_policy(orig);
+
+    let buddy_after = buddy::stats().free_frames;
+    assert!(
+        buddy_after >= buddy_before,
+        "Page cache benchmark leaked Buddy frames (before={}, after={})",
+        buddy_before,
+        buddy_after
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Page Cache (LRU vs Clock): cap={}p, LRU hits={}/{}, Clock hits={}/{}, evicts={}/{}",
+        res.cache_pages,
+        res.lru_hits,
+        res.total_ops,
+        res.clock_hits,
+        res.total_ops,
+        res.lru_evictions,
+        res.clock_evictions
+    );
+}
+
+/// M3a-3. 验证标准 `ext4` 读写、Extent Tree（含 depth 0 -> depth 1 节点分裂）、目录/截断/删除与 JBD2 崩溃恢复。
+pub fn test_ext4_rw_extents_and_jbd2(strict_smoke: bool) {
+    use crate::fs;
+    use crate::fs::vfs;
+
+    let ext4 = fs::mounted_ext4().expect("ext4 must be mounted at /mnt/ext4");
+
+    // 1. 读取 mkfs.ext4 预置单块与多块文件
+    let welcome = vfs::read_to_vec("/mnt/ext4/welcome.txt").expect("read ext4 welcome.txt");
+    assert!(
+        core::str::from_utf8(&welcome)
+            .unwrap()
+            .contains("VexelOS standard Linux ext4")
+    );
+    let big = vfs::read_to_vec("/mnt/ext4/docs/extent-test.txt").expect("read ext4 extent-test.txt");
+    assert!(big.len() > 16 * 1024, "extent-test.txt must span multiple 4 KiB blocks");
+    assert!(core::str::from_utf8(&big).unwrap().contains("VEXEL-EXT4-BLOCK-LINE-0299"));
+
+    // 2. 创建目录与文件、验证写入/读回、截断、删除与多 Extent (depth 0 -> depth 1) 分裂
+    let base = "/mnt/ext4/m3a_smoke";
+    if vfs::stat(base).is_err() {
+        vfs::mkdir(base, 0o755).expect("mkdir /mnt/ext4/m3a_smoke");
+    }
+
+    let note_path = "/mnt/ext4/m3a_smoke/verified.txt";
+    let payload = b"VexelOS M3a ext4 RW + Extent Tree + JBD2 verified payload!\n";
+    vfs::write_all(note_path, payload).expect("write verified.txt");
+    let back = vfs::read_to_vec(note_path).expect("read back verified.txt");
+    assert_eq!(back.as_slice(), payload, "ext4 readback mismatch");
+
+    // 临时文件与空目录删除测试
+    let tmp_dir = "/mnt/ext4/m3a_smoke/tmp_dir";
+    let tmp_file = "/mnt/ext4/m3a_smoke/tmp_dir/ephemeral.txt";
+    if vfs::stat(tmp_dir).is_err() {
+        vfs::mkdir(tmp_dir, 0o755).expect("mkdir tmp_dir");
+    }
+    vfs::write_all(tmp_file, b"ephemeral-data-to-truncate-and-unlink").expect("write tmp_file");
+    vfs::truncate(tmp_file, 9).expect("truncate tmp_file");
+    let trunc_back = vfs::read_to_vec(tmp_file).expect("read truncated tmp_file");
+    assert_eq!(trunc_back.as_slice(), b"ephemeral");
+    // 非空目录删除必须返回 NotEmpty
+    assert_eq!(vfs::unlink(tmp_dir), Err(vfs::VfsError::NotEmpty));
+    vfs::unlink(tmp_file).expect("unlink tmp_file");
+    vfs::unlink(tmp_dir).expect("rmdir tmp_dir");
+
+    // 交替写入两个文件各 6 个 4 KiB 块，强制物理块交错不连续 -> 突破内联 4 Extent 上限触发 depth 0 -> depth 1 树分裂！
+    let frag_a = "/mnt/ext4/m3a_smoke/extent_depth1_a.bin";
+    let frag_b = "/mnt/ext4/m3a_smoke/extent_depth1_b.bin";
+    let _ = vfs::unlink(frag_a);
+    let _ = vfs::unlink(frag_b);
+    vfs::create(frag_a, 0o644).expect("create frag_a");
+    vfs::create(frag_b, 0o644).expect("create frag_b");
+
+    let mut blk_a = alloc::vec![0u8; 4096];
+    let mut blk_b = alloc::vec![0u8; 4096];
+    for idx in 0u64..6 {
+        blk_a.fill(0xA0u8.wrapping_add(idx as u8));
+        blk_b.fill(0xB0u8.wrapping_add(idx as u8));
+        vfs::write_at(frag_a, idx * 4096, &blk_a).expect("write interleaved frag_a");
+        vfs::write_at(frag_b, idx * 4096, &blk_b).expect("write interleaved frag_b");
+    }
+    let read_a = vfs::read_to_vec(frag_a).expect("read back frag_a");
+    let read_b = vfs::read_to_vec(frag_b).expect("read back frag_b");
+    assert_eq!(read_a.len(), 6 * 4096);
+    assert_eq!(read_b.len(), 6 * 4096);
+    for idx in 0usize..6 {
+        assert_eq!(read_a[idx * 4096], 0xA0u8.wrapping_add(idx as u8));
+        assert_eq!(read_a[idx * 4096 + 4095], 0xA0u8.wrapping_add(idx as u8));
+        assert_eq!(read_b[idx * 4096], 0xB0u8.wrapping_add(idx as u8));
+        assert_eq!(read_b[idx * 4096 + 4095], 0xB0u8.wrapping_add(idx as u8));
+    }
+    if !strict_smoke {
+        // 生产交互模式清理临时交错大文件，保持 /mnt/ext4 整洁；冒烟模式保留给 e2fsck -fn 深度校验 depth=1 树！
+        let _ = vfs::unlink(frag_b);
+    }
+
+    // 刷盘同步（含 JBD2 元数据检查点提交），供 QEMU 退出后 e2fsck -fn 零错误检验
+    vfs::sync_all().expect("vfs::sync_all");
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m ext4 RW + Extent Tree: create/mkdir/write/truncate/unlink + depth0->1 split & sync ok"
+    );
+
+    // 3. JBD2 崩溃恢复测试（隔离叠加层：已提交重放 vs 未提交撕裂回滚）
+    let jrep = ext4.run_journal_recovery_demo().expect("JBD2 recovery demo");
+    assert_eq!(jrep.replayed_txns, 1, "expected 1 committed JBD2 txn replayed");
+    assert_eq!(jrep.replayed_blocks, 1, "expected 1 committed JBD2 block replayed");
+    assert_eq!(jrep.ignored_uncommitted, 1, "expected 1 torn JBD2 txn ignored");
+    assert!(jrep.committed_data_verified, "committed JBD2 data must match after replay");
+    assert!(jrep.torn_data_rolled_back, "uncommitted JBD2 data must stay rolled back");
+    assert!(jrep.journal_clean_after, "JBD2 journal s_start must be 0 after recovery");
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m ext4 JBD2 Recovery: replayed={} txn ({} blk), torn_ignored={}, clean=true",
+        jrep.replayed_txns,
+        jrep.replayed_blocks,
+        jrep.ignored_uncommitted
+    );
+}
+
+/// M3a-4. 验证原生只读 Linux `Btrfs` 超级块与多级 B-Tree CRC32C 校验、Inline/Regular Extent 读取及只读保护。
+pub fn test_btrfs_crc32c_and_btree() {
+    use crate::fs;
+    use crate::fs::vfs;
+
+    let btrfs = fs::mounted_btrfs().expect("btrfs must be mounted at /mnt/btrfs");
+    let info = btrfs.volume_info();
+    assert!(info.sb_crc_ok, "Btrfs superblock CRC32C must verify");
+    assert!(info.chunk_count >= 1, "Btrfs chunk mappings must be non-empty");
+    assert!(info.subvol_count >= 1, "Btrfs root tree must enumerate FS_TREE");
+
+    // 1. 内联 Extent 文件读取与结构检查
+    let readme = vfs::read_to_vec("/mnt/btrfs/README.txt").expect("read btrfs README.txt");
+    assert!(
+        core::str::from_utf8(&readme)
+            .unwrap()
+            .contains("VexelOS Native Btrfs")
+    );
+    let rep_inline = btrfs.inspect_path("README.txt").expect("inspect btrfs README.txt");
+    assert!(rep_inline.visited_nodes.iter().all(|n| n.crc_ok));
+    assert!(!rep_inline.extents.is_empty());
+
+    // 2. 常规多块 Extent 文件读取与多级 B-Tree 轨迹校验
+    let large = vfs::read_to_vec("/mnt/btrfs/docs/large-extent.txt")
+        .expect("read btrfs docs/large-extent.txt");
+    assert!(large.len() > 10 * 1024, "btrfs large-extent.txt must span multiple blocks");
+    assert!(
+        core::str::from_utf8(&large)
+            .unwrap()
+            .contains("VEXEL-BTRFS-REG-EXTENT-0199")
+    );
+    let rep_reg = btrfs
+        .inspect_path("docs/large-extent.txt")
+        .expect("inspect btrfs docs/large-extent.txt");
+    assert!(
+        rep_reg.extents.iter().any(|e| !e.inline && !e.sparse && e.physical > 0),
+        "expected regular physical extent mapping on large-extent.txt"
+    );
+    assert!(
+        rep_reg.visited_nodes.iter().all(|n| n.crc_ok),
+        "all visited B-Tree nodes must pass CRC32C"
+    );
+
+    // 3. 验证深层样本目录与只读保护
+    let s16 = vfs::read_to_vec("/mnt/btrfs/samples/item_16.txt").expect("read btrfs item_16.txt");
+    assert!(core::str::from_utf8(&s16).unwrap().contains("#16"));
+    assert_eq!(
+        vfs::create("/mnt/btrfs/forbidden.txt", 0o644),
+        Err(vfs::VfsError::ReadOnly)
+    );
+
+    let after = btrfs.volume_info();
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Btrfs CRC32C + B-Tree: sb_crc={:#010x} OK, depth={}, nodes_verified={}, chunks={}, subvols={}",
+        after.sb_crc32c,
+        rep_reg.btree_depth,
+        after.verified_nodes,
+        after.chunk_count,
+        after.subvol_count
+    );
+}
+
+/// 在多任务 TID 1 中执行 M3a 存储与文件系统全栈自检套件。
+pub fn run_all_m3a_selftests(strict_smoke: bool) {
+    kprintln!("\x1b[1;36m--- VexelOS M3a Storage, VFS, Page Cache, ext4 & Btrfs Self-Tests ---\x1b[0m");
+    test_vfs_initrd_and_procfs();
+    test_page_cache_lru_clock();
+    test_ext4_rw_extents_and_jbd2(strict_smoke);
+    test_btrfs_crc32c_and_btree();
+}
