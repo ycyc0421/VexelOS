@@ -243,7 +243,16 @@ impl HudController {
         }
     }
 
-    /// 处理 HUD 前台模式下的键盘事件（带长按自动重复过滤、退出键真正消费与 `P` 冷却防抖）。
+    /// 交互式 HUD 退出收敛点：关闭面板并恢复控制台后，同步排空退出时刻及之前已入队的全部残留 PS/2 事件，
+    /// 防止排在退出键前的历史按键或当下批次 HUD 事件回流进 `shell::readline`。
+    #[cfg_attr(feature = "qemu-test", allow(dead_code))]
+    fn exit_interactive(&mut self) -> HudKeyOutcome {
+        let console_dirty = self.close();
+        ps2::drain_pending_events();
+        HudKeyOutcome::Exited { console_dirty }
+    }
+
+    /// 处理 HUD 前台模式下的键盘事件（带长按自动重复过滤、退出清队与 `P` 冷却防抖）。
     #[cfg_attr(feature = "qemu-test", allow(dead_code))]
     pub fn handle_key_ex(&mut self, ev: KeyEvent, is_repeat: bool) -> HudKeyOutcome {
         let Some(panel) = self.active_panel else {
@@ -258,14 +267,8 @@ impl HudController {
         }
 
         match ev {
-            KeyEvent::Escape | KeyEvent::Function(5) => {
-                let console_dirty = self.close();
-                HudKeyOutcome::Exited { console_dirty }
-            }
-            KeyEvent::Char('q') | KeyEvent::Char('Q') => {
-                let console_dirty = self.close();
-                HudKeyOutcome::Exited { console_dirty }
-            }
+            KeyEvent::Escape | KeyEvent::Function(5) => self.exit_interactive(),
+            KeyEvent::Char('q') | KeyEvent::Char('Q') => self.exit_interactive(),
             KeyEvent::Function(n @ 1..=4) => {
                 if let Some(target) = HudPanel::from_num(n) {
                     let _ = self.open(target);
@@ -307,13 +310,10 @@ impl HudController {
                 let policy = sched::current_policy();
                 match demo::run_pip_trial(false) {
                     Ok(off) => {
-                        // 在两轮试验间隙主动检查并真正消费退出键（Esc/F5/q），确保 'q' 绝不残留回流进 Shell 输入行
-                        ps2::poll();
+                        // 在两轮试验间隙原子检查退出键（Esc/F5/q），命中则同步清排全部积压事件并立即退出 HUD
                         if ps2::consume_hud_exit_pending() {
                             self.last_pip_tick = pit::ticks();
-                            ps2::discard_pending_char_ci('p');
-                            let console_dirty = self.close();
-                            return HudKeyOutcome::Exited { console_dirty };
+                            return self.exit_interactive();
                         }
                         match demo::run_pip_trial(true) {
                             Ok(on) => {
@@ -330,6 +330,10 @@ impl HudController {
                     }
                 }
                 self.last_pip_tick = pit::ticks();
+                // 若在第二轮试验期间按下退出键，同样立即退出并排空全部残留 PS/2 事件
+                if ps2::consume_hud_exit_pending() {
+                    return self.exit_interactive();
+                }
                 ps2::discard_pending_char_ci('p');
                 let _ = self.render_now();
                 HudKeyOutcome::StayActive
@@ -1502,6 +1506,224 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
 // F3 面板：EEVDF / MLFQ / RR Trace Gantt Chart + Live Task Table + PIP
 // ============================================================================
 
+/// 640×480 窄屏下 F3 Live Task Table 单行可用最大字符宽：`((640 - 24) - 24) / 8 = 74`。
+const NARROW_TASK_ROW_MAX_CHARS: usize = 74;
+/// 窄屏（`cw < 840`）F3 Live Task Table 固定 72 列头（`576px <= 592px`），保证 `TICKS` 与 `SWITCHES` 完整可见。
+const NARROW_TASK_HEADER: &str =
+    " TID NAME      STATE      PRIO  Q         VRT        VDL  TICKS SWITCHES";
+
+const _: () = {
+    assert!(NARROW_TASK_HEADER.len() == 72);
+    assert!(NARROW_TASK_HEADER.len() <= NARROW_TASK_ROW_MAX_CHARS);
+};
+
+#[inline]
+const fn decimal_digits_u64(mut v: u64) -> usize {
+    let mut digits = 1usize;
+    while v >= 10 {
+        v /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// 零堆分配定宽紧凑无符号整数格式化器（要求 `width >= 4`）：
+/// - 若十进制位数 `<= width`，右对齐输出精确十进制值；
+/// - 若超出 `width`，按 SI 千进位（`k`/`M`/`G`/`T`/`P`/`E`）紧凑缩放并右对齐至恰好 `width` 字符，
+///   保证任意 `u64`（含 `u64::MAX`）均不撑破 640px 窄屏单行宽度上限。
+struct CompactU64 {
+    val: u64,
+    width: usize,
+}
+
+impl CompactU64 {
+    #[inline]
+    const fn new(val: u64, width: usize) -> Self {
+        Self { val, width }
+    }
+}
+
+impl core::fmt::Display for CompactU64 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let w = self.width;
+        if decimal_digits_u64(self.val) <= w {
+            return write!(f, "{:>width$}", self.val, width = w);
+        }
+
+        const UNITS: &[(u64, char)] = &[
+            (1_000, 'k'),
+            (1_000_000, 'M'),
+            (1_000_000_000, 'G'),
+            (1_000_000_000_000, 'T'),
+            (1_000_000_000_000_000, 'P'),
+            (1_000_000_000_000_000_000, 'E'),
+        ];
+
+        let max_num_digits = w.saturating_sub(1);
+        for &(div, suffix) in UNITS {
+            let scaled = self.val / div;
+            if decimal_digits_u64(scaled) <= max_num_digits {
+                return write!(f, "{:>num_w$}{}", scaled, suffix, num_w = max_num_digits);
+            }
+        }
+        write!(
+            f,
+            "{:>num_w$}E",
+            self.val / 1_000_000_000_000_000_000,
+            num_w = max_num_digits
+        )
+    }
+}
+
+/// 零堆分配格式化窄屏 F3 任务表数据行（严格定宽 72 字符 `<= 74` 字符，最右侧 `SWITCHES` 绝不截断）。
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fmt_narrow_task_fields(
+    f: &mut impl core::fmt::Write,
+    tid: Tid,
+    name: &str,
+    state_label: &str,
+    base_prio: u8,
+    effective_prio: u8,
+    mlfq_level: u8,
+    vruntime: u64,
+    vdeadline: u64,
+    ticks_run: u64,
+    switches: u64,
+) -> core::fmt::Result {
+    write!(
+        f,
+        "{} {:<9.9} {:<8.8} {:3}/{:<3} Q{} {} {} {} {}",
+        CompactU64::new(tid as u64, 4),
+        name,
+        state_label,
+        base_prio,
+        effective_prio,
+        mlfq_level.min(9),
+        CompactU64::new(vruntime, 10),
+        CompactU64::new(vdeadline, 10),
+        CompactU64::new(ticks_run, 6),
+        CompactU64::new(switches, 8),
+    )
+}
+
+struct NarrowTaskRow<'a>(&'a TaskSnapshot);
+
+impl core::fmt::Display for NarrowTaskRow<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let t = self.0;
+        fmt_narrow_task_fields(
+            f,
+            t.tid,
+            t.name(),
+            t.state.short_label(),
+            t.base_prio,
+            t.effective_prio,
+            t.mlfq_level,
+            t.vruntime,
+            t.vdeadline,
+            t.ticks_run,
+            t.switches,
+        )
+    }
+}
+
+/// 冒烟自检辅助：核验窄屏 F3 任务表在常规与极大值（`u32::MAX`/`u64::MAX`/`u8::MAX`）下均严格满足 `len <= 74` 且 `SWITCHES` 无截断。
+#[cfg(feature = "qemu-test")]
+pub fn verify_narrow_task_row_bounds() {
+    use core::fmt::Write as _;
+
+    struct FixedBuf {
+        buf: [u8; 96],
+        len: usize,
+    }
+    impl FixedBuf {
+        const fn new() -> Self {
+            Self {
+                buf: [0; 96],
+                len: 0,
+            }
+        }
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        }
+    }
+    impl core::fmt::Write for FixedBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() {
+                if self.len < self.buf.len() {
+                    self.buf[self.len] = b;
+                    self.len += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let cases: &[(Tid, &str, &str, u8, u8, u8, u64, u64, u64, u64, &str)] = &[
+        (0, "idle", "Ready", 0, 0, 0, 0, 0, 0, 0, "       0"),
+        (
+            1,
+            "shell_very_long_name",
+            "Sleeping",
+            10,
+            60,
+            3,
+            9_999_999_999,
+            10_000_000_000,
+            1_234_567,
+            123_456_789,
+            " 123456k",
+        ),
+        (
+            u32::MAX,
+            "extreme_overflow_task",
+            "Sleeping",
+            u8::MAX,
+            u8::MAX,
+            u8::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            "  18446P",
+        ),
+    ];
+
+    for &(tid, name, state, bp, ep, q, vrt, vdl, ticks, sw, expected_sw) in cases {
+        let mut line = FixedBuf::new();
+        fmt_narrow_task_fields(&mut line, tid, name, state, bp, ep, q, vrt, vdl, ticks, sw)
+            .expect("format narrow F3 task row");
+        let s = line.as_str();
+        let chars = s.chars().count();
+        assert!(
+            chars <= NARROW_TASK_ROW_MAX_CHARS,
+            "narrow F3 task row exceeded 74 chars: len={} row='{}'",
+            chars,
+            s
+        );
+        assert_eq!(chars, NARROW_TASK_HEADER.len(), "narrow F3 row column misalignment");
+        assert!(
+            s.ends_with(expected_sw),
+            "narrow F3 SWITCHES column mismatch/clipped: got '{}' expected suffix '{}'",
+            s,
+            expected_sw
+        );
+    }
+
+    // 同时核验真实运行态所有任务快照
+    for t in sched::task_snapshots() {
+        let mut line = FixedBuf::new();
+        let _ = write!(&mut line, "{}", NarrowTaskRow(&t));
+        let chars = line.as_str().chars().count();
+        assert!(
+            chars <= NARROW_TASK_ROW_MAX_CHARS,
+            "live narrow F3 task row exceeded 74 chars: len={}",
+            chars
+        );
+    }
+}
+
 fn draw_panel_sched(
     fb: &mut HudSurface<'_>,
     st: &SchedStatus,
@@ -1731,8 +1953,8 @@ fn draw_panel_sched(
 
     let th_y = tbl_y + 30;
     let tbl_header = if narrow_tbl {
-        // 69 chars = 552px <= 584px available inside 640x480 card: keeps TICKS and SWITCHES fully visible
-        "TID NAME      STATE    PRIO  Q         VRT        VDL  TICKS SWITCHES"
+        // 72 chars = 576px <= 592px (74 chars) available inside 640x480 card: keeps TICKS and SWITCHES unclipped
+        NARROW_TASK_HEADER
     } else {
         "TID   NAME             STATE      PRIO(B/E)  MLFQ   VRUNTIME       VDEADLINE      TICKS    SWITCHES"
     };
@@ -1766,19 +1988,7 @@ fn draw_panel_sched(
                 cw.saturating_sub(24),
                 col,
                 Some(BG_CARD),
-                format_args!(
-                    "{:3} {:<9.9} {:<8.8} {:2}/{:<2} Q{} {:10} {:10} {:6} {:8}",
-                    t.tid,
-                    t.name(),
-                    t.state.short_label(),
-                    t.base_prio,
-                    t.effective_prio,
-                    t.mlfq_level,
-                    t.vruntime,
-                    t.vdeadline,
-                    t.ticks_run,
-                    t.switches,
-                ),
+                format_args!("{}", NarrowTaskRow(t)),
             );
         } else {
             fb.draw_fmt_clipped(

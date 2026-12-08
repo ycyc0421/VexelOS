@@ -2900,6 +2900,7 @@ pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
         "M4 HUD leaked Buddy frames ({} -> {})",
         buddy_before, buddy_after
     );
+    crate::hud::verify_narrow_task_row_bounds();
 
     kprintln!(
         "\x1b[32m[PASS]\x1b[0m M4 Telemetry HUD (F1-F4): double-buffered IF=1 render/switch & zero-leak exit verified (buddy {}=={})",
@@ -2974,6 +2975,12 @@ pub fn test_m4_bench_all() {
             );
             assert_eq!(after.size, orig.size, "bench-all modified pre-existing size!");
             assert_eq!(after.mode, orig.mode, "bench-all modified pre-existing mode!");
+            assert_eq!(after.nlink, orig.nlink, "bench-all modified pre-existing nlink!");
+            assert_eq!(
+                after.fs_type, orig.fs_type,
+                "bench-all changed pre-existing fs_type!"
+            );
+            assert_eq!(after, orig, "bench-all modified pre-existing stat metadata!");
             if orig.file_type == FileType::File && prefix_len > 0 {
                 let mut check = [0u8; 32];
                 let rn = vfs::read_bound(SENTINEL_PATH, orig.ino, 0, &mut check)

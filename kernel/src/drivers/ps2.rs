@@ -114,41 +114,43 @@ impl Ps2State {
         item
     }
 
-    /// 检查并真正消费缓冲队列中首个待处理的 HUD 退出键（`Esc`/`F5`/`q`/`Q`）及其自动重复副本，
-    /// 杜绝仅 peek 导致退出键 `'q'` 回流进 Shell 未提交输入行；返回 `true` 表示命中并已消费。
+    /// 清空软件事件环形队列中当前积压的全部已解码键盘事件（保留修饰键与按键按下态，避免丢 release 导致卡键）。
+    #[cfg_attr(feature = "qemu-test", allow(dead_code))]
+    fn clear_pending_events(&mut self) {
+        for slot in &mut self.ring {
+            *slot = None;
+        }
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
+    }
+
+    /// 检查缓冲队列中是否存在待处理的 HUD 退出键（非重复的 `Esc`/`F5`/`q`/`Q`）。
+    /// 一旦命中，立即清空截至退出时刻已入队的全部积压事件（含退出键之前的历史按键与同批残留事件），
+    /// 杜绝残留事件回流进 `shell::readline`；返回 `true` 表示命中并已清排。
     #[cfg_attr(feature = "qemu-test", allow(dead_code))]
     fn consume_hud_exit_pending(&mut self) -> bool {
-        let mut exit_key: Option<KeyEvent> = None;
-        let mut kept: [Option<(KeyEvent, bool)>; RING_CAPACITY] = [None; RING_CAPACITY];
-        let mut new_count = 0usize;
+        let mut found_exit = false;
         for i in 0..self.count {
             let idx = (self.tail + i) % RING_CAPACITY;
-            if let Some((ev, rep)) = self.ring[idx].take() {
-                if exit_key.is_none()
-                    && !rep
-                    && matches!(
-                        ev,
-                        KeyEvent::Escape
-                            | KeyEvent::Function(5)
-                            | KeyEvent::Char('q')
-                            | KeyEvent::Char('Q')
-                    )
-                {
-                    exit_key = Some(ev);
-                    continue;
-                }
-                if rep && exit_key == Some(ev) {
-                    continue;
-                }
-                kept[new_count] = Some((ev, rep));
-                new_count += 1;
+            if let Some((ev, rep)) = self.ring[idx]
+                && !rep
+                && matches!(
+                    ev,
+                    KeyEvent::Escape
+                        | KeyEvent::Function(5)
+                        | KeyEvent::Char('q')
+                        | KeyEvent::Char('Q')
+                )
+            {
+                found_exit = true;
+                break;
             }
         }
-        self.ring = kept;
-        self.tail = 0;
-        self.head = new_count % RING_CAPACITY;
-        self.count = new_count;
-        exit_key.is_some()
+        if found_exit {
+            self.clear_pending_events();
+        }
+        found_exit
     }
 
     #[cfg_attr(feature = "qemu-test", allow(dead_code))]
@@ -682,10 +684,26 @@ pub fn pop_event_ex() -> Option<(KeyEvent, bool)> {
     PS2.lock().pop_event_ex()
 }
 
-/// 检查并原子消费缓冲队列中待处理的 HUD 退出键（`Esc`/`F5`/`q`/`Q`），确保退出键绝不回流进 Shell 输入行。
+/// 同步排空 i8042 硬件缓冲（解码维护修饰/按下态）并清空软件环形队列中截至当前时刻已入队的全部 PS/2 事件。
+/// 供 HUD 退出收敛点调用，防止退出时刻及之前的历史按键或同批 HUD 快捷键回流进 `shell::readline`。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub fn drain_pending_events() {
+    let mut state = PS2.lock();
+    if PS2_PRESENT.load(Ordering::Acquire) {
+        drain_and_decode_locked(&mut state);
+    }
+    state.clear_pending_events();
+}
+
+/// 同步轮询并检查缓冲队列中是否存在待处理的 HUD 退出键（`Esc`/`F5`/`q`/`Q`）；
+/// 若命中则在同一把 `PS2` 锁内清排截至退出时刻的全部积压事件，确保无残留键码回流进 Shell 输入行。
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
 pub fn consume_hud_exit_pending() -> bool {
-    PS2.lock().consume_hud_exit_pending()
+    let mut state = PS2.lock();
+    if PS2_PRESENT.load(Ordering::Acquire) {
+        drain_and_decode_locked(&mut state);
+    }
+    state.consume_hud_exit_pending()
 }
 
 /// 清除缓冲队列中残留的指定字符按键（不区分大小写），保留 `Esc`/`F1-F5` 等控制键。

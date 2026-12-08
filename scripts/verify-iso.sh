@@ -35,7 +35,7 @@ scan_objdump_asm() {
     awk -F'\t' '
     BEGIN {
         xmm = 0; x87 = 0; crc32 = 0; out_f4 = 0; in_f4 = 0; mov_f4 = 0;
-        # Every x86-64 mnemonic beginning with "f" is x87/FP/3DNow! (zero integer x86-64 mnemonics start with "f"),
+        # Every x86-64 mnemonic beginning with "f" is x87/FP/3DNow! (after stripping x86 segment/lock/rep/rex prefixes),
         # plus explicit x87/SSE control mnemonics (wait, fxsave*, fxrstor*, ldmxcsr, stmxcsr, emms).
         x87_re = "^(f[a-z0-9]+|wait|fxsave|fxsave64|fxrstor|fxrstor64|ldmxcsr|stmxcsr|emms)$";
         # AVX/SSE/MMX mnemonics including zero-operand AVX vector instructions (vzeroupper, vzeroall)
@@ -50,14 +50,14 @@ scan_objdump_asm() {
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", ins);
         if (ins == "") next;
 
-        # Strip optional x86 instruction prefixes (lock/rep/repz/repnz/notrack/data16/rex*)
+        # Strip optional x86 instruction prefixes (lock/rep/repz/repnz/notrack/data16/addr32/bnd/segment overrides/rex*)
         mnem = "";
         ops = "";
         n = split(ins, tok, /[[:space:]]+/);
         idx = 1;
         while (idx <= n) {
             t = tolower(tok[idx]);
-            if (t == "lock" || t == "rep" || t == "repz" || t == "repe" || t == "repnz" || t == "repne" || t == "notrack" || t == "data16" || t == "addr32" || t == "bnd" || t ~ /^rex(\.[a-z]+)?$/) {
+            if (t == "lock" || t == "rep" || t == "repz" || t == "repe" || t == "repnz" || t == "repne" || t == "notrack" || t == "data16" || t == "addr32" || t == "bnd" || t == "cs" || t == "ds" || t == "es" || t == "fs" || t == "gs" || t == "ss" || t ~ /^rex(\.[a-z]+)?$/) {
                 idx++;
                 continue;
             }
@@ -112,9 +112,11 @@ run_scanner_selftest() {
     printf '0000000000400000 <xmm0_fstp_crc32_out_0xf4_vzeroupper_symbol>:\n' >"${clean_asm}"
     printf '  400000:\t48 89 d8             \tmov    rax,rbx\n' >>"${clean_asm}"
     printf '  400003:\tf3 a5                \trep movs DWORD PTR es:[rdi],DWORD PTR ds:[rsi]\n' >>"${clean_asm}"
-    printf '  400005:\t0f ae e8             \tlfence \n' >>"${clean_asm}"
-    printf '  400008:\t0f 31                \trdtsc  \n' >>"${clean_asm}"
-    printf '  40000a:\tc3                   \tret    \n' >>"${clean_asm}"
+    printf '  400005:\t64 90                \tfs nop \n' >>"${clean_asm}"
+    printf '  400007:\t65 48 8b 04 25 00 00 \tgs mov rax,QWORD PTR gs:0x0\n' >>"${clean_asm}"
+    printf '  40000e:\t0f ae e8             \tlfence \n' >>"${clean_asm}"
+    printf '  400011:\t0f 31                \trdtsc  \n' >>"${clean_asm}"
+    printf '  400013:\tc3                   \tret    \n' >>"${clean_asm}"
 
     printf '  400010:\t0f 28 c1             \tmovaps xmm0,xmm1\n' >"${bad_xmm}"
     printf '  400013:\tc5 fc 57 c0          \tvxorps ymm0,ymm0,ymm0\n' >>"${bad_xmm}"
@@ -165,7 +167,7 @@ run_scanner_selftest() {
         exit 1
     fi
 
-    echo "PASS [verify-iso]: awk objdump scanner self-tests verified (clean=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3)"
+    echo "PASS [verify-iso]: awk objdump scanner self-tests verified (clean[incl. fs nop/gs mov]=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3)"
 }
 
 run_scanner_selftest

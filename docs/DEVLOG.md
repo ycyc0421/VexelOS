@@ -400,7 +400,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
    - `bench-all` 与 `make bench` 顺序执行 4 大套件（Memory 冷 TLB 4K vs 2M + Buddy O0/O9 + SLUB 64B/512B；Scheduler RR/MLFQ/EEVDF + Mars Pathfinder PIP；Storage LRU vs Clock + ext4 128 KiB 顺序读写并彻底清理临时文件；Ring 3 `bench_syscall.elf` + Buddy/SLUB 零泄露核验），由 `scripts/run-bench.sh` 自动驱动生产 ISO（UEFI/OVMF + KVM `-cpu host`）解析真实实测数据写入 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) 并复核 `e2fsck -fn == 0`。
 
 ### 关键排障记录
-- **`ext4` 删除时间戳 `i_dtime = 1` 被 `e2fsck -fn` 误判为损坏孤儿链表**：M4 `bench-all` 在临时测试文件顺序读写后执行 `unlink + sync_all`，成为退出前最后一个被释放且未被复用的 inode，`e2fsck -fn` 立即捕获 `Inode 24 was part of the orphaned inode list`。根因为原 `ext4.rs::unlink` 写入 `target.dtime = 1`，而 `e2fsck` 将满足 `0 < i_dtime <= s_inodes_count` 的小非零值视作孤儿链表 next-inode 指针。在尚无 CMOS/RTC 墙钟驱动前，现使用确定性合成非零删除时间戳（`EXT4_SYNTHETIC_DELETE_DTIME = 1_765_200_000`，远大于 `s_inodes_count`）合法标记已删除 inode，任意 `unlink` 后的 `e2fsck -fn` 均稳定退出码 `0`。
+- **`ext4` 删除时间戳 `i_dtime = 1` 被 `e2fsck -fn` 误判为损坏孤儿链表**：M4 `bench-all` 在临时测试文件顺序读写后执行 `unlink + sync_all`，成为退出前最后一个被释放且未被复用的 inode，`e2fsck -fn` 立即捕获 `Inode 24 was part of the orphaned inode list`。根因为原 `ext4.rs::unlink` 写入 `target.dtime = 1`，而 `e2fsck` 将满足 `0 < i_dtime <= s_inodes_count` 的小非零值视作孤儿链表 next-inode 指针。在尚无 CMOS/RTC 墙钟驱动前，现使用固定合成非零删除时间戳（`EXT4_SYNTHETIC_DELETE_DTIME = 1_765_200_000`，适用于当前教学/实验镜像几何的 `s_inodes_count` 范围）合法标记已删除 inode，当前测试镜像下 `unlink` 后的 `e2fsck -fn` 均稳定退出码 `0`。
 - **AMD Zen 4 3072-entry L2 STLB 掩盖单次刷新下的 4K vs 2M 差异**：将 `bench.rs` 中 Suite 1 4K vs 2M 对比改为 16 轮交替配对冷 TLB 刷新 + 全周期 512 页指针追逐（Hull-Dobell `next = (cur * 21 + 37) mod 512`），在 KVM `-cpu host` 下以极窄四分位距（IQR=25 ticks）稳定复现硬件大页 TLB 优势。
 - **KVM 下 ATA PIO 逐字 VM-Exit 导致 `smoke-test.sh` 341 块测试触及 60s 阈值**：分离 `DOCKER_RUN`（保持 M3b 同款 TCG 使五模式冒烟总耗时约 43s 且提高 `SMOKE_TIMEOUT` 默认至 120s）与 `DOCKER_RUN_KVM`（面向 `make bench` 与 `make screenshot` 自动透传 `/dev/kvm` 测得真实硬件 TSC 与 `SMEP=ON`）。
 
@@ -408,7 +408,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 
 在 M4 主体提交（`29105f7` / `2bca46d`）后，引入独立跨模型只读审查（`Astra`）覆盖 `bench-all` 文件安全与门禁、RDTSC 串行化与 TLB 评测方法、Page Cache 公平隔离、HUD 模态/并发/防抖/时间轴/窄屏布局以及 `verify-iso.sh` 字节码扫描器。全部 **1 项 P0 + 9 项 P1 + 4 项 P2** 发现均已完成整改并通过全量实测：
 
-1. **P0-1（消除 `bench-all` 生产数据误删风险，`kernel/src/bench.rs`、`kernel/src/selftest.rs`、`kernel/src/fs/ext4.rs`、`kernel/src/fs/vfs.rs`）**：`bench-all` 移除固定路径 `/mnt/ext4/m4_bench.tmp` 及测试前无条件 `unlink`，改为基于 `TID + 递增序号 + TSC` 独占创建唯一临时文件（依赖 `ext4::create` 对 `AlreadyExists` 的原子排他保护），并在二审收口中将所有 scratch I/O 与清理全部升级为单锁内原子 inode 绑定原语（`write_bound` / `stat_bound` / `read_bound` / `unlink_bound`）；`selftest.rs` 哨兵回归彻底移除前置 `unlink`：先只读 `stat` 检查 `/mnt/ext4/m4_bench.tmp`，若路径已存在（无论文件或目录）绝不删除/覆写并在 `bench-all` 后核验其元信息与内容原样无损，仅当原本 `NotFound` 时才排他自建唯一哨兵并在验证无损后以原子 `unlink_bound(..., created_ino)` 精准清理（`sentinel-safe=ok`）。
+1. **P0-1（消除 `bench-all` 生产数据误删风险，`kernel/src/bench.rs`、`kernel/src/selftest.rs`、`kernel/src/fs/ext4.rs`、`kernel/src/fs/vfs.rs`）**：`bench-all` 移除固定路径 `/mnt/ext4/m4_bench.tmp` 及测试前无条件 `unlink`，改为基于 `TID + 递增序号 + TSC` 独占创建唯一临时文件（依赖 `ext4::create` 对 `AlreadyExists` 的原子排他保护），并在二审收口中将所有 scratch I/O 与清理全部升级为单锁内原子 inode 绑定原语（`write_bound` / `stat_bound` / `read_bound` / `unlink_bound`）；`selftest.rs` 哨兵回归彻底移除前置 `unlink`：先只读 `stat` 检查 `/mnt/ext4/m4_bench.tmp`，若路径已存在（无论文件或目录）绝不删除/覆写并在 `bench-all` 后核验其完整 `stat` 元信息（`ino`/`file_type`/`size`/`mode`/`nlink`/`fs_type`）与前 32 字节内容原样无损，仅当原本 `NotFound` 时才排他自建唯一哨兵并在验证无损后以原子 `unlink_bound(..., created_ino)` 精准清理（`sentinel-safe=ok`）。
 2. **P1-1（错误传播统一清理、严格 `NotFound` 校验与 Fail-Closed 门禁，`kernel/src/bench.rs`、`scripts/run-bench.sh`）**：创建 scratch 后的所有 I/O 正常/错误路径统一汇聚到 `unlink + sync_all` 清理并以精确 `Err(VfsError::NotFound)` 核验删除；仅当 4 套件全通过、关键不变量满足且真实 Buddy/SLUB 泄露（含受控 Page Cache 增量净核算 `pc_delta`）严格为 `0` 时才输出 `[BENCH][END] status=ok`；`run-bench.sh` 在任何检查失败时非零退出并拒绝覆写 `docs/BENCHMARKS.md`。
 3. **P1-2（严格独立解析存储后端，`scripts/run-bench.sh`、`docs/BENCHMARKS.md`）**：移除缺省 `ata-pio` 回退值，显式分别解析启动日志中的 `ext4=RW(ata-pio)` 与 `btrfs=RO(ata-pio)`（缺失或不匹配直接 fail-closed）；将基准后 `btrfs check --readonly` 精确标注为 base-fixture 只读夹具一致性检查。
 4. **P1-3（`Cached VFS/ext4 Read (incl. verify)` 命名、128 位直接 TSC 吞吐核算与 PIT 标定门控，`kernel/src/bench.rs`、`scripts/run-bench.sh`）**：采用 128 位纯整数由 `(total_bytes, cycles, tsc_hz)` 直接计算 `KiB/s`（消除先向下取整微秒导致的 `1,000,000 KiB/s` 量化失真），同步新增 `Unlink + sync_all` 延迟指标；PIT 未标定时省略 `us`/`KiB/s` 仅输出 cycles。
@@ -456,3 +456,25 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 - **`make test-smoke`**：全部 5 模式通过（3 组全串口 65/65 标记 + 2 组 `-serial none` 退出码 `33`，post-smoke 变更 ATA `ext4` `e2fsck -fn=0`，base-fixture RO `btrfs check --readonly=0`，`test-smoke` 前后 prod ISO SHA-256 严格一致）。
 - **`make bench` -> [`docs/BENCHMARKS.md`](./BENCHMARKS.md)**：匹配最新 prod ISO SHA-256，全量 fail-closed 门控通过（`2495 MHz`；4K vs 2M 中位数 `17,975` vs `15,475` **1.16x**，最长追逐窗 `~16.4 us` 已注明不含 `CR3` flush 且依赖宿主机/负载；Buddy O0/O9 `59/62 cyc/op`、SLUB 64B/512B `123/122 cyc/op`；RR/MLFQ/EEVDF `357/263/326 cyc/sw`，`wake_samples=3/3/3`，PIP `22t -> 2t` **11.0x**；隔离 Page Cache LRU `60.0%` vs Clock `45.0%`；ext4 Write `25 KiB/s`、Cached Read `1,314,955 KiB/s`、Unlink `271,773 us`、`e2fsck -fn=0`；Ring 3 `SYS_GETPID` `106 cyc/call`、4-page CoW `#PF` `2,656 cyc/page`、`buddy_leaked=0, pc_delta=0, slub_leaked=0`）。
 - **HUD 视觉复核与实机边界测试**：人工目检最新 4 张 `1280×800` PNG 及 `640×480` 窄屏 F3 截图，确认 `640px` 下 `TICKS` 与 `SWITCHES` 两列完整显示无截断、TSC 切片与 `PipInherit`/`PipRestore` 竖线同轴精确对齐；实测 PIP 试验中途按 `'q'` 退出 HUD 后 `'q'` 被干净消费不回流 Shell（紧接 `sysinfo` 正常执行），且 `-vga none` 拒入 HUD 并保持 Shell 可交互。
+
+### M4 终版微调收口与工程边界归档
+
+在二审提交（`5aa2fbf`）后完成最后 4 项精准微调（不改动底层 VMM/ext4 架构）：
+
+1. **`scripts/verify-iso.sh` 段覆盖前缀修复**：在 `scan_objdump_asm` 前缀跳过列表中补充 x86 段覆盖前缀 `cs`/`ds`/`es`/`fs`/`gs`/`ss`，避免 `fs nop` / `gs mov` 等合法指令被误判为 `f*` 开头的 x87 指令；在清白负例自测夹具中新增 `fs nop` 与 `gs mov rax,QWORD PTR gs:0x0` 显式验证 `clean[incl. fs nop/gs mov]=0`。
+2. **`kernel/src/hud.rs` & `kernel/src/drivers/ps2.rs` 退出清队与 640px F3 数值封顶**：
+   - 新增 `ps2::drain_pending_events()` 与 `hud::HudController::exit_interactive()`，不论常规按 `Esc`/`F5`/`q` 还是在 Mars Pathfinder PIP 试验（第一/二轮间隙或结束后）触发退出，均在退出收敛点原子排空 i8042 缓冲并清空截至退出时刻已入队的全部残留 PS/2 事件，防止历史按键或同批 HUD 快捷键回流进 `shell::readline`。
+   - 为窄屏（`cw < 840`，含 `640×480`）F3 Live Task Table 引入零堆分配定宽 `CompactU64`（SI 千进位 `k`/`M`/`G`/`T`/`P`/`E` 自动缩放）与 `NarrowTaskRow`，将表头与全部数据行严格定宽于 `72` 字符（`<= 74` 字符上限），并在 `selftest.rs` 中以 `u32::MAX`/`u64::MAX`/`u8::MAX` 极值与实机快照双向校验最右侧 `SWITCHES` 列绝不截断。
+3. **`kernel/src/selftest.rs` 前置哨兵 `stat` 字段全核对**：在 `/mnt/ext4/m4_bench.tmp` 已存在对象的前后对比断言中补全 `nlink`、`fs_type` 及完整 `Metadata` 结构体等值校验。
+4. **日志口径修正与已接受的 M4 收敛工程边界（交由 M5 设计文档说明）**：
+   - 修正上方 `ext4` 合成 `i_dtime` 口径为“适用于当前教学/实验镜像几何”及哨兵比对涵盖 `ino/file_type/size/mode/nlink/fs_type` 与前 32 字节；
+   - 显式归档三项已接受的 M4 收敛工程边界：
+     1. 单核命令行/顺序基准环境下的 `ext4` 唯一路径 + `O_CREAT|O_EXCL` + 锁内原子 `unlink_bound` 模型（未引入磁盘 `i_generation`）；
+     2. 沿用 M1 `VmaRegistry` `BTreeMap` 结构（极端派生 OOM 边界归属 M1 既定设计，M4 不扩改核心 VMM 数据结构）；
+     3. HUD 退出瞬间已清排在退出键前的所有积压事件，退出后物理长按触发的硬件 typematic 键码由正常 Shell 接收。
+
+#### 终版微调全量复验结果
+- **零警告构建与 `make verify-iso`**：`vexel-user`、`vexel-kernel` prod/smoke 均 `--locked` **0 warnings** 编译（零新增外部 crate）；`make verify-iso` 全通（自检 `clean[incl. fs nop/gs mov]=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3`），prod ISO `build/vexel-os.iso` (`30,423,040` bytes, SHA-256 `1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4`) 与 smoke ISO `build/vexel-os-smoke.iso` (`30,484,480` bytes, SHA-256 `0aa44a7273cdd3f3fbf3d0878e3c2c8dbb608e62f2951d194b9f4c8d42825668`) 均洁净通过。
+- **`make test-smoke`**：5 模式全通过（3 组全串口 65/65 标记 + 2 组 `-serial none` 退出码 `33`，含 `verify_narrow_task_row_bounds` 极值校验与前置哨兵 `nlink`/`fs_type` 全字段校验，`e2fsck -fn=0`，base-fixture RO `btrfs check --readonly=0`，`test-smoke` 前后 prod ISO SHA-256 严格不变）。
+- **`make bench` -> [`docs/BENCHMARKS.md`](./BENCHMARKS.md)**：自动匹配最新 prod ISO SHA-256 `1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4`，15/15 结构化标记与 fail-closed 门控全通（`2495 MHz`；4K vs 2M `20,362` vs `17,850` **1.14x**；Buddy O0/O9 `59/61`、SLUB 64B/512B `123/122`；RR/MLFQ/EEVDF `353/269/302 cyc/sw`，PIP `22t -> 2t` **11.0x**；隔离 Page Cache LRU `60.0%` vs Clock `45.0%`；ext4 Write `26 KiB/s`、Cached Read `1,142,534 KiB/s`、Unlink `261,574 us`、`e2fsck -fn=0`；Ring 3 `SYS_GETPID` `106 cyc/call`、4-page CoW `#PF` `1,693 cyc/page`、`buddy_leaked=0, pc_delta=0, slub_leaked=0`）。
+- **`make screenshot` & `640×480`/PIP 退出实测**：重新生成并目检 4 张 `1280×800` PNG；额外抓取 `640×480` F3 实机截图确认定宽 72 列任务表与最右侧 `SWITCHES` 无截断，并实测 PIP 试验中途先后注入 `a`/`b`/`q`/`x` 触发退出后无任何历史键或残留键回流至 Shell（紧接 `sysinfo` 正常执行）。

@@ -309,4 +309,23 @@
 - **人工审查与实测验证**：
   - `vexel-user`、`vexel-kernel` prod/smoke `--locked` **0 warnings** 编译；`make verify-iso` 全通（自检 `clean=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3`，prod ISO SHA-256 `92f64bef00e56cac83029826a9a36e9a5a1b384892090a566ca2b55d66080266`，smoke ISO SHA-256 `0300f00bbe9ad35e041040c3f0bbca097907e38563679f65135869c96d4a4c4b`）。
   - `make test-smoke` 全部 5 模式通过（`e2fsck -fn=0`、`btrfs check --readonly=0`、prod ISO SHA-256 前后一致）；`make bench` 重新生成 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)；`make screenshot` 重抓并人工目检 4 张 `1280×800` PNG 及 `640×480` F3 截图，额外实测 PIP 试验中 `'q'` 消费无回流与 `-vga none` 拒入 HUD。
-- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 二审收口提交记录。
+- **对应 Commit**：`5aa2fbf`。
+
+---
+
+### [M4-04] M4 终版微调收口（AWK 段前缀、HUD 退出清队、640px F3 数值封顶与哨兵全字段校验）
+
+- **阶段 / 里程碑**：`M4`（终版精准微调与收敛工程边界归档，不改动底层 VMM/ext4 架构）
+- **日期**：`2026-12-09`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **`scripts/verify-iso.sh`**：在 `scan_objdump_asm` 指令前缀跳过列表中补充 x86 段覆盖前缀 `cs`/`ds`/`es`/`fs`/`gs`/`ss`，并在清白负例自测夹具中添加 `fs nop` 与 `gs mov rax,QWORD PTR gs:0x0` 验证 `clean[incl. fs nop/gs mov]=0`。
+  2. **`kernel/src/drivers/ps2.rs` & `kernel/src/hud.rs`**：新增 `ps2::drain_pending_events()` 与 `HudController::exit_interactive()`，确保无论常规 `Esc`/`F5`/`q` 还是 PIP 试验中途退出 HUD，均在退出收敛点同步清排截至退出时刻已入队的全部残留 PS/2 事件；为 640px 窄屏 F3 Live Task Table 引入定宽紧凑 `CompactU64`（`k`/`M`/`G`/`T`/`P`/`E` 自动缩放）与 `NarrowTaskRow`，保证数据行宽严格定长 `72 <= 74` 字符且 `SWITCHES` 列绝不截断。
+  3. **`kernel/src/selftest.rs`**：为 `/mnt/ext4/m4_bench.tmp` 已存在前置哨兵补全 `nlink`、`fs_type` 及完整 `Metadata` 等值校验，并增加 `hud::verify_narrow_task_row_bounds()` 极值（`u32::MAX`/`u64::MAX`/`u8::MAX`）与实机行宽断言。
+  4. **`docs/DEVLOG.md` & `docs/AI_USAGE.md`**：修正 `ext4` 合成 `i_dtime` 与前置哨兵描述口径，客观归档 3 项已接受的 M4 收敛工程边界（单核唯一路径 + 锁内 `unlink_bound` 不改盘面 `i_generation`、沿用 M1 `VmaRegistry` `BTreeMap`、HUD 退出清排积压事件而退出后物理长按 typematic 归属正常 Shell）。
+- **第三方来源与依赖核验**：
+  - 零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
+- **人工审查与实测验证**：
+  - `vexel-user`、`vexel-kernel` prod/smoke 均 `--locked` **0 warnings** 编译；`make verify-iso` 全通（自检 `clean[incl. fs nop/gs mov]=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3`，prod ISO SHA-256 `1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4`，smoke ISO SHA-256 `0aa44a7273cdd3f3fbf3d0878e3c2c8dbb608e62f2951d194b9f4c8d42825668`）。
+  - `make test-smoke` 5 模式全通（`e2fsck -fn=0`、`btrfs check --readonly=0`、prod ISO SHA-256 前后一致）；`make bench` 重新生成并匹配最新 prod ISO SHA-256 的 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)；`make screenshot` 重抓并目检 4 张 `1280×800` PNG，额外实测 `640×480` F3 行宽与 PIP 中途注入 `a/b/q/x` 退出零回流。
+- **对应 Commit**：见 `ycyc/m4-hud-bench` 分支 M4 终版微调收口提交记录。
