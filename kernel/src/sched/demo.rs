@@ -1,7 +1,8 @@
 //! M2 教学演示与调度性能评测模块：
-//! 1. `demo pip [off|on|compare]` — 火星探路者（Mars Pathfinder）优先级反转与 PIP 消除饥饿实测；
+//! 1. `demo pip [off|on|compare]` — 火星探路者（Mars Pathfinder）优先级反转与 PIP 消除饥饿实测（确定性原子相位屏障）；
 //! 2. `demo lock` — 多任务有界缓冲 Producer-Consumer（`Semaphore` + `RtMutex`）争用与精确校验和压测；
-//! 3. `bench-sched` — `RR` / `MLFQ` / `EEVDF` 上下文切换 RDTSC 延迟与交互响应性对比评测。
+//! 3. `bench-sched` — `RR` / `MLFQ` / `EEVDF` 稳态上下文切换延迟（排除 spawn/join/reap 开销）
+//!    与基于跟踪环时间戳的真实 runnable-to-dispatch 唤醒延迟对比评测。
 
 use alloc::format;
 use alloc::sync::Arc;
@@ -10,9 +11,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{cpu, pit};
 use crate::kprintln;
-use crate::sched::task::{PRIO_NORMAL, PRIO_RT_HIGH, PRIO_RT_LOW, PRIO_RT_MID, SpawnConfig};
-use crate::sched::trace::{self, SchedPolicy};
 use crate::sched;
+use crate::sched::task::{PRIO_NORMAL, PRIO_RT_HIGH, PRIO_RT_LOW, PRIO_RT_MID, SpawnConfig};
+use crate::sched::trace::{self, SchedPolicy, SchedReason, TRACE_CAPACITY};
 use crate::sync::{RtMutex, Semaphore, pip_enabled, set_pip_enabled};
 
 /// 单次火星探路者优先级反转实验实测结果。
@@ -28,6 +29,9 @@ pub struct PipTrialResult {
 }
 
 /// 执行单次火星探路者优先级反转实验（`enable_pip = false` 演示饥饿，`true` 演示 PIP 消除反转）。
+///
+/// 全程采用确定性原子相位屏障 + 信号量门控（零 `sleep_ticks` 脆弱时序对齐），
+/// 即使在慢速 TCG / 嵌套虚拟化宿主机上亦 100% 确定性复现 `low -> high -> mid` 竞争窗口。
 pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
     let prev_pip = pip_enabled();
     set_pip_enabled(enable_pip);
@@ -36,7 +40,12 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
 
     struct Shared {
         bus_mutex: RtMutex<u64>,
-        low_has_lock: AtomicBool,
+        low_release_gate: Semaphore,
+        low_locked: AtomicBool,
+        high_waiting: AtomicBool,
+        contenders_ready: AtomicBool,
+        race_start_tick: AtomicU64,
+        race_start_tsc: AtomicU64,
         high_wait_ticks: AtomicU64,
         high_wait_cycles: AtomicU64,
         low_ticks: AtomicU64,
@@ -45,14 +54,19 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
 
     let shared = Arc::new(Shared {
         bus_mutex: RtMutex::new(0),
-        low_has_lock: AtomicBool::new(false),
+        low_release_gate: Semaphore::new(0),
+        low_locked: AtomicBool::new(false),
+        high_waiting: AtomicBool::new(false),
+        contenders_ready: AtomicBool::new(false),
+        race_start_tick: AtomicU64::new(0),
+        race_start_tsc: AtomicU64::new(0),
         high_wait_ticks: AtomicU64::new(0),
         high_wait_cycles: AtomicU64::new(0),
         low_ticks: AtomicU64::new(0),
         mid_ticks: AtomicU64::new(0),
     });
 
-    // 1. 派生低优先级任务 low (prio 25)：获取共享总线互斥锁，短暂休眠让出窗口，随后完成 2 ticks 临界区工作
+    // 相位 1：派生低优先级任务 low (prio 25) 获取共享总线互斥锁并在 `low_release_gate` 处等待竞争者就位
     let s_low = Arc::clone(&shared);
     let low_tid = sched::spawn_with_config(
         "mpf-low",
@@ -62,11 +76,20 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
             slice_ticks: 4,
         },
         move || {
-            let mut guard = s_low.bus_mutex.lock();
-            s_low.low_has_lock.store(true, Ordering::Release);
-            // 持锁短暂让出窗口（2 ticks = 20 ms），确保调度演示框架有序拉起 high 与 mid
-            sched::sleep_ticks(2);
-            // 确定性临界区工作（累计运行 2 ticks）
+            let mut guard = s_low
+                .bus_mutex
+                .lock()
+                .expect("demo pip: mpf-low bus_mutex deadlock");
+            s_low.low_locked.store(true, Ordering::Release);
+
+            // 持锁阻塞等待所有竞争者就位信号（释放 CPU 令协调者有序拉起 high 与 mid）
+            s_low.low_release_gate.down();
+            assert!(
+                s_low.contenders_ready.load(Ordering::Acquire),
+                "demo pip: contenders_ready barrier violated"
+            );
+
+            // 确定性临界区计算负载（累计执行 2 ticks）
             let target = sched::current_ticks_run().saturating_add(2);
             let mut acc = *guard;
             while sched::current_ticks_run() < target {
@@ -82,12 +105,12 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
     )
     .expect("demo pip: failed to spawn mpf-low");
 
-    // 确认 low 已持有互斥锁（因 25 > PRIO_NORMAL，low 已在 spawn 时立即抢占并完成加锁）
-    while !shared.low_has_lock.load(Ordering::Acquire) {
+    // 确认 low 已完成加锁并阻塞于 gate（因 25 > PRIO_NORMAL，low 必已抢占执行至此）
+    while !shared.low_locked.load(Ordering::Acquire) {
         sched::yield_now();
     }
 
-    // 2. 派生高优先级任务 high (prio 60)：尝试获取同一互斥锁并测量等待 ticks 与 RDTSC 周期
+    // 相位 2：派生高优先级任务 high (prio 60) 尝试获取同一互斥锁并阻塞于 RtMutex（若 PIP ON 则立即提权 low->60）
     let s_high = Arc::clone(&shared);
     let high_tid = sched::spawn_with_config(
         "mpf-high",
@@ -97,11 +120,15 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
             slice_ticks: 2,
         },
         move || {
-            let t0 = pit::ticks();
-            let c0 = cpu::rdtsc_ordered();
-            let mut guard = s_high.bus_mutex.lock();
+            s_high.high_waiting.store(true, Ordering::Release);
+            let mut guard = s_high
+                .bus_mutex
+                .lock()
+                .expect("demo pip: mpf-high bus_mutex deadlock");
             let t1 = pit::ticks();
             let c1 = cpu::rdtsc_ordered();
+            let t0 = s_high.race_start_tick.load(Ordering::Acquire);
+            let c0 = s_high.race_start_tsc.load(Ordering::Acquire);
             *guard = guard.wrapping_add(0x1000);
             s_high
                 .high_wait_ticks
@@ -114,7 +141,15 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
     )
     .expect("demo pip: failed to spawn mpf-high");
 
-    // 3. 派生中等优先级 CPU 独占任务 mid (prio 40)：纯计算 20 ticks（200 ms），在 PIP OFF 时饿死 low
+    // 确认 high 已进入等待互斥锁（60 > 10，协调者仅在 high 阻塞于 RtMutex 后才会恢复执行）
+    while !shared.high_waiting.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+
+    // 相位 3：派生中等优先级 CPU 独占任务 mid (prio 40)：
+    // 就位后置位 `contenders_ready`、记下竞赛起点时间戳并释放 `low_release_gate`：
+    // - PIP ON : low 有效优先级已提升为 60 > mid (40)，up() 即刻触发 low 抢占 mid，~2 ticks 完成并移交 high！
+    // - PIP OFF: low 有效优先级仍为 25 < mid (40)，mid 继续独占 20 ticks CPU 饿死 low，high 被迫等待 ~22 ticks！
     let s_mid = Arc::clone(&shared);
     let mid_tid = sched::spawn_with_config(
         "mpf-mid",
@@ -124,6 +159,13 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
             slice_ticks: 4,
         },
         move || {
+            s_mid.contenders_ready.store(true, Ordering::Release);
+            s_mid.race_start_tick.store(pit::ticks(), Ordering::Release);
+            s_mid
+                .race_start_tsc
+                .store(cpu::rdtsc_ordered(), Ordering::Release);
+            s_mid.low_release_gate.up();
+
             let target = sched::current_ticks_run().saturating_add(20);
             let mut spin_acc = 0u64;
             while sched::current_ticks_run() < target {
@@ -162,6 +204,12 @@ pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
 /// 交互式 `demo pip [off|on|compare]` 命令实现。
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
 pub fn cmd_demo_pip(arg: Option<&str>) {
+    if !pit::is_calibrated() {
+        kprintln!(
+            "\x1b[33m[WARN]\x1b[0m demo pip requires active 100 Hz PIT IRQ0 ticks (PIT unavailable on this platform)."
+        );
+        return;
+    }
     match arg.unwrap_or("compare") {
         "off" => {
             let r = run_pip_trial(false);
@@ -331,7 +379,7 @@ pub fn run_prod_cons_stress() -> LockStressResult {
                 let item = (((p as u64) + 1) << 32) | ((seq as u64 + 1) * 0x9E37_79B9);
                 s.empty.down();
                 {
-                    let mut buf = s.ring.lock();
+                    let mut buf = s.ring.lock().expect("demo lock: producer mutex deadlock");
                     if (seq & 0x7) == 0 {
                         // 持锁短暂让出以真实制造多任务 RtMutex 争用并检验互斥不破坏缓冲区
                         sched::yield_now();
@@ -357,7 +405,7 @@ pub fn run_prod_cons_stress() -> LockStressResult {
             for seq in 0..ITEMS_PER_CONSUMER {
                 s.filled.down();
                 let item = {
-                    let mut buf = s.ring.lock();
+                    let mut buf = s.ring.lock().expect("demo lock: consumer mutex deadlock");
                     if (seq & 0x7) == 3 {
                         sched::yield_now();
                     }
@@ -430,40 +478,64 @@ pub fn cmd_demo_lock() {
 
 /// 单个调度策略的 `bench-sched` 评测结果。
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
 pub struct PolicyBenchResult {
     pub policy: SchedPolicy,
-    pub switches: u64,
-    pub cycles_per_switch: u64,
-    pub interactive_avg_cycles: u64,
-    pub interactive_total_ticks: u64,
+    /// 稳态乒乓切换样本数（排除任务 spawn/join/reap 栈分配与释放开销）。
+    pub steady_switches: u64,
+    /// 稳态单次上下文切换平均 RDTSC 周期（`steady_cycles / steady_switches`）。
+    pub steady_cycles_per_switch: u64,
+    /// 从 `TRACE_RING` 提取的真实 `Wake -> Dispatch` 唤醒样本数。
+    pub wake_samples: u64,
+    /// 真实 runnable-to-dispatch 平均唤醒延迟（RDTSC 周期）。
+    pub wake_avg_cycles: u64,
+    /// 真实 runnable-to-dispatch 累计唤醒等待滴答数（PIT ticks）。
+    pub wake_total_ticks: u64,
 }
 
-/// 评测单个调度策略的上下文切换开销与背景高负载下的交互响应性。
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
-fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
+/// 评测单个调度策略的**稳态**上下文切换开销与基于跟踪时间戳的真实 runnable-to-dispatch 唤醒延迟。
+pub fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
     let _ = sched::set_policy(policy);
 
-    // 1. Ping-pong 自愿切换延迟测量（RDTSC）
+    // 1. 稳态 Ping-pong 自愿切换延迟测量（RDTSC 严格仅包裹稳态切换循环，完全排除 spawn/join/reap）
+    const WARMUP_ROUNDS: u64 = 4;
     const ROUNDS: u64 = 100;
-    let sw_before = sched::total_switches();
-    let c0 = cpu::rdtsc_ordered();
+    let partner_ready = Arc::new(AtomicBool::new(false));
+    let stop_partner = Arc::new(AtomicBool::new(false));
+
+    let pr = Arc::clone(&partner_ready);
+    let sp = Arc::clone(&stop_partner);
     let partner = sched::spawn("bench-pp", move || {
-        for _ in 0..ROUNDS {
+        pr.store(true, Ordering::Release);
+        while !sp.load(Ordering::Acquire) {
             sched::yield_now();
         }
     })
     .expect("bench-sched: spawn ping-pong failed");
 
+    while !partner_ready.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+    for _ in 0..WARMUP_ROUNDS {
+        sched::yield_now();
+    }
+
+    let sw_before = sched::total_switches();
+    let c0 = cpu::rdtsc_ordered();
     for _ in 0..ROUNDS {
         sched::yield_now();
     }
-    sched::join(partner);
     let c1 = cpu::rdtsc_ordered();
-    let sw_delta = sched::total_switches().saturating_sub(sw_before).max(1);
-    let cycles_per_switch = c1.saturating_sub(c0) / sw_delta;
+    let sw_after = sched::total_switches();
 
-    // 2. 交互式短突发响应性测量（2 个 CPU 密集背景任务干扰下，交互任务执行 3 轮短休眠 + 唤醒响应）
+    stop_partner.store(true, Ordering::Release);
+    sched::join(partner);
+
+    let steady_switches = sw_after.saturating_sub(sw_before).max(1);
+    let steady_cycles_per_switch = c1.saturating_sub(c0) / steady_switches;
+
+    // 2. 真实 runnable-to-dispatch 唤醒延迟测量：
+    //    2 个 CPU 密集背景任务满载干扰下，交互任务执行 3 轮短休眠；
+    //    直接从 `TRACE_RING` 配对每次 `Wake (is_switch=false)` -> `Dispatch (is_switch=true)` 时间戳！
     const BURSTS: u64 = 3;
     let stop_bg = Arc::new(AtomicBool::new(false));
     let mut bg_tids = Vec::new();
@@ -489,10 +561,8 @@ fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
         bg_tids.push(tid);
     }
 
-    let lat_cycles = Arc::new(AtomicU64::new(0));
-    let lat_ticks = Arc::new(AtomicU64::new(0));
-    let lc = Arc::clone(&lat_cycles);
-    let lt = Arc::clone(&lat_ticks);
+    let measure_start_tsc = Arc::new(AtomicU64::new(0));
+    let ms = Arc::clone(&measure_start_tsc);
     let interactive_tid = sched::spawn_with_config(
         "interactive",
         SpawnConfig {
@@ -501,26 +571,17 @@ fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
             slice_ticks: 2,
         },
         move || {
-            let mut sum_cyc = 0u64;
-            let mut sum_ticks = 0u64;
+            // 记录进入首轮 sleep 前的基准 TSC，确保只统计真实 sleep->wake->dispatch 窗口
+            ms.store(cpu::rdtsc_ordered(), Ordering::Release);
             for _ in 0..BURSTS {
                 sched::sleep_ticks(2);
-                let bt0 = pit::ticks();
-                let bc0 = cpu::rdtsc_ordered();
-                // 模拟短交互处理并主动让出一次再继续完成
+                // 模拟极短交互响应处理后再次休眠
                 let mut v = 0u64;
-                for k in 0..2048u64 {
+                for k in 0..512u64 {
                     v = v.wrapping_add(k);
                     core::hint::black_box(v);
                 }
-                sched::yield_now();
-                let bc1 = cpu::rdtsc_ordered();
-                let bt1 = pit::ticks();
-                sum_cyc = sum_cyc.saturating_add(bc1.saturating_sub(bc0));
-                sum_ticks = sum_ticks.saturating_add(bt1.saturating_sub(bt0));
             }
-            lc.store(sum_cyc / BURSTS, Ordering::Release);
-            lt.store(sum_ticks, Ordering::Release);
         },
     )
     .expect("bench-sched: spawn interactive failed");
@@ -531,20 +592,56 @@ fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
         sched::join(tid);
     }
 
+    // 从调度器跟踪环精确配对 `Wake (!is_switch)` 与后续 `Dispatch (is_switch)`
+    let start_tsc = measure_start_tsc.load(Ordering::Acquire);
+    let events = trace::snapshot_recent(TRACE_CAPACITY);
+    let mut pending_wake: Option<(u64, u64)> = None;
+    let mut wake_samples: u64 = 0;
+    let mut wake_cycles_sum: u64 = 0;
+    let mut wake_ticks_sum: u64 = 0;
+
+    for ev in &events {
+        if ev.tsc < start_tsc || ev.to_tid != interactive_tid {
+            continue;
+        }
+        if !ev.is_switch && ev.reason == SchedReason::Wake {
+            pending_wake = Some((ev.tsc, ev.tick));
+        } else if ev.is_switch
+            && let Some((w_tsc, w_tick)) = pending_wake.take()
+        {
+            wake_cycles_sum = wake_cycles_sum.saturating_add(ev.tsc.saturating_sub(w_tsc));
+            wake_ticks_sum = wake_ticks_sum.saturating_add(ev.tick.saturating_sub(w_tick));
+            wake_samples += 1;
+        }
+    }
+
+    let wake_avg_cycles = if wake_samples > 0 {
+        wake_cycles_sum / wake_samples
+    } else {
+        0
+    };
+
     PolicyBenchResult {
         policy,
-        switches: sw_delta,
-        cycles_per_switch,
-        interactive_avg_cycles: lat_cycles.load(Ordering::Acquire),
-        interactive_total_ticks: lat_ticks.load(Ordering::Acquire),
+        steady_switches,
+        steady_cycles_per_switch,
+        wake_samples,
+        wake_avg_cycles,
+        wake_total_ticks: wake_ticks_sum,
     }
 }
 
-/// 交互式 `bench-sched` 命令：对比 `RR` / `MLFQ` / `EEVDF` 切换延迟与交互响应性。
+/// 交互式 `bench-sched` 命令：对比 `RR` / `MLFQ` / `EEVDF` 稳态切换延迟与真实唤醒派发延迟。
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
 pub fn cmd_bench_sched() {
+    if !pit::is_calibrated() {
+        kprintln!(
+            "\x1b[33m[WARN]\x1b[0m bench-sched requires active 100 Hz PIT IRQ0 ticks (PIT unavailable on this platform)."
+        );
+        return;
+    }
     let orig = sched::current_policy();
-    kprintln!("\x1b[1;36m=== Scheduler Comparative Benchmark (RDTSC: RR vs MLFQ vs EEVDF) ===\x1b[0m");
+    kprintln!("\x1b[1;36m=== Scheduler Comparative Benchmark (Steady-State Switch & Trace Wake Latency) ===\x1b[0m");
     let results = [
         bench_one_policy(SchedPolicy::Rr),
         bench_one_policy(SchedPolicy::Mlfq),
@@ -552,15 +649,16 @@ pub fn cmd_bench_sched() {
     ];
     let _ = sched::set_policy(orig);
 
-    kprintln!("  Policy   PingPongSw   SwitchLatency(cyc/sw)   InteractiveAvg(cyc)   InteractiveTicks");
+    kprintln!("  Policy   SteadySw   Switch(cyc/sw)   WakeSamples   Wake2Dispatch(cyc)   WakeTicks");
     for r in &results {
         kprintln!(
-            "  \x1b[33m{:<6}\x1b[0m   {:10}   {:21}   {:19}   {:16}",
+            "  \x1b[33m{:<6}\x1b[0m   {:8}   {:14}   {:11}   {:18}   {:9}",
             r.policy.short_name(),
-            r.switches,
-            r.cycles_per_switch,
-            r.interactive_avg_cycles,
-            r.interactive_total_ticks,
+            r.steady_switches,
+            r.steady_cycles_per_switch,
+            r.wake_samples,
+            r.wake_avg_cycles,
+            r.wake_total_ticks,
         );
     }
     kprintln!("  (Restored active policy to {})", orig);

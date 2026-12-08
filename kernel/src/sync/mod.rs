@@ -10,6 +10,6 @@ pub mod rt_mutex;
 pub mod semaphore;
 pub mod spinlock;
 
-pub use rt_mutex::{RtMutex, pip_enabled, set_pip_enabled};
+pub use rt_mutex::{RtMutex, RtMutexError, pip_enabled, set_pip_enabled};
 pub use semaphore::Semaphore;
 pub use spinlock::{IrqSpinLock, irq_disable_pop, irq_disable_push};

@@ -104,6 +104,8 @@ static mut GDT: GdtTable = GdtTable([
 
 /// 记录当前活跃的 `TSS.ist[0]` (`#DF`) 栈顶地址供诊断与自检读取。
 static ACTIVE_IST1_TOP: AtomicU64 = AtomicU64::new(0);
+/// 记录当前活跃的 `TSS.rsp[0]`（当前任务内核栈顶）供诊断与自检读取。
+static ACTIVE_RSP0_TOP: AtomicU64 = AtomicU64::new(0);
 
 /// 构造 16 字节 64-bit Available TSS 系统描述符（Type = `0x9`, `P=1`, `S=0`, `DPL=0`）。
 const fn encode_tss_descriptor(base: u64, limit: u32) -> (u64, u64) {
@@ -200,14 +202,33 @@ pub unsafe fn set_ist1_stack_top(new_top: u64) {
     crate::sync::irq_disable_pop();
 }
 
-/// 更新内核特权级栈指针 `TSS.rsp[0]`（为 M2/M3 Ring 3 陷阱切换预留）。
-#[allow(dead_code)]
-pub unsafe fn set_kernel_rsp0(rsp0: u64) {
+/// 更新内核特权级栈指针 `TSS.rsp[0]`，确保在 M3 Ring 3 -> Ring 0 中断/陷阱切换时
+/// 硬件始终加载当前活跃任务的受保护内核栈顶。
+///
+/// # Safety
+/// 调用方必须保证 `stack_top` 16 字节对齐且指向当前任务的合法已映射内核栈顶。
+pub unsafe fn set_kernel_stack(stack_top: u64) {
+    assert!(
+        stack_top.is_multiple_of(16),
+        "TSS.RSP0 kernel stack top must be 16-byte aligned"
+    );
     crate::sync::irq_disable_push();
     unsafe {
-        TSS.rsp[0] = rsp0;
+        TSS.rsp[0] = stack_top;
     }
+    ACTIVE_RSP0_TOP.store(stack_top, Ordering::Release);
     crate::sync::irq_disable_pop();
+}
+
+/// 返回当前生效的 `TSS.rsp[0]` 内核栈顶虚拟地址（从硬件 TSS 结构体原子读取核验）。
+#[inline]
+pub fn kernel_stack_top() -> u64 {
+    crate::sync::irq_disable_push();
+    // SAFETY: `TSS` 为静态全局结构且在关中断单核临界区内按对齐字段副本安全读取（`#[repr(C, packed)]` 使用 unaligned copy）。
+    let hw_rsp0 = unsafe { core::ptr::addr_of!(TSS.rsp).read_unaligned()[0] };
+    crate::sync::irq_disable_pop();
+    debug_assert_eq!(hw_rsp0, ACTIVE_RSP0_TOP.load(Ordering::Acquire));
+    hw_rsp0
 }
 
 /// 返回当前生效的 `TSS.ist[0]` 栈顶虚拟地址。

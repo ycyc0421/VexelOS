@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 use core::mem::offset_of;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::addr::{
     PAGE_SIZE_4K, TASK_STACK_MAX_SLOTS, TASK_STACK_PAGES, TASK_STACK_REGION_BASE,
@@ -36,14 +37,16 @@ pub const PRIO_RT_HIGH: u8 = 60;
 
 /// 任务默认时间片（ticks，100 Hz 下 4 ticks = 40 ms）。
 pub const DEFAULT_SLICE_TICKS: u64 = 4;
+/// EEVDF 请求时间片上限（100 ticks = 1.0 s），防止过大时间片引发虚拟时间乘法溢出或饿死。
+pub const MAX_SLICE_TICKS: u64 = 100;
 
 /// 任务名称最大字节长度（栈内定长缓冲，零额外堆分配）。
 const TASK_NAME_CAP: usize = 24;
 
-/// 阻塞原因分类。
+/// 阻塞原因分类（绑定具体同步对象 ID 以支持精确授信唤醒）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitReason {
-    Semaphore,
+    Semaphore(u64),
     RtMutex(u64),
     TaskJoin(Tid),
 }
@@ -51,7 +54,7 @@ pub enum WaitReason {
 impl fmt::Display for WaitReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Semaphore => f.write_str("Sem"),
+            Self::Semaphore(id) => write!(f, "Sem#{}", id),
             Self::RtMutex(id) => write!(f, "RtMtx#{}", id),
             Self::TaskJoin(tid) => write!(f, "Join#{}", tid),
         }
@@ -140,17 +143,54 @@ impl StackSlotAllocator {
 }
 
 static STACK_SLOTS: IrqSpinLock<StackSlotAllocator> = IrqSpinLock::new(StackSlotAllocator::new());
+/// 因 `unmap_4k` 失败而被永久隔离（拒绝复用）的虚拟栈槽位计数。
+static QUARANTINED_STACK_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// 返回因解除映射失败被隔离的虚拟栈槽位总数（正常情况下应恒为 0）。
+#[inline]
+#[allow(dead_code)]
+pub fn quarantined_stack_slots() -> usize {
+    QUARANTINED_STACK_SLOTS.load(Ordering::Acquire)
+}
 
 /// 受保护的 20 KiB 任务内核栈（1 未映射 Guard Page + 4 映射 RW+NX 栈页 = 16 KiB 可用栈）。
-#[derive(Clone, Copy, Debug)]
+///
+/// 显式不实现 `Copy`/`Clone` 且内部地址字段私有，通过独占所有权防止双释或伪造地址释放。
+#[derive(Debug)]
 pub struct GuardedStack {
-    pub slot_idx: usize,
-    pub guard_va: VirtAddr,
-    pub stack_base_va: VirtAddr,
-    pub stack_top_va: VirtAddr,
+    slot_idx: usize,
+    guard_va: VirtAddr,
+    stack_base_va: VirtAddr,
+    stack_top_va: VirtAddr,
 }
 
 impl GuardedStack {
+    /// 只读访问本栈所属槽位索引。
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn slot_idx(&self) -> usize {
+        self.slot_idx
+    }
+
+    /// 只读访问底端未映射 Guard Page 虚拟地址。
+    #[inline]
+    pub const fn guard_va(&self) -> VirtAddr {
+        self.guard_va
+    }
+
+    /// 只读访问可用栈底（第 1 页映射起始）虚拟地址。
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn stack_base_va(&self) -> VirtAddr {
+        self.stack_base_va
+    }
+
+    /// 只读访问 16 KiB 可用栈顶虚拟地址（4 KiB 对齐，适用于 `TSS.RSP0` 与初始栈帧）。
+    #[inline]
+    pub const fn stack_top_va(&self) -> VirtAddr {
+        self.stack_top_va
+    }
+
     /// 分配高半核虚地址槽位、Buddy 物理页帧、VMM `RW+NX` 映射与 VMA 登记。
     pub fn alloc() -> Result<Self, VmmError> {
         let slot_idx = STACK_SLOTS
@@ -170,14 +210,12 @@ impl GuardedStack {
         for i in 0..TASK_STACK_PAGES {
             let page_va = VirtAddr::new(stack_base_va.as_u64() + i * PAGE_SIZE_4K);
             let Some(frame_pa) = buddy::alloc_frame_zeroed() else {
-                rollback_stack_pages(stack_base_va, mapped_pages);
-                STACK_SLOTS.lock().free_slot(slot_idx);
+                release_or_quarantine_slot(slot_idx, rollback_stack_pages(slot_idx, stack_base_va, mapped_pages));
                 return Err(VmmError::OutOfMemory);
             };
             if let Err(err) = vmm::map_4k(page_va, frame_pa, flags) {
                 buddy::free_frame(frame_pa);
-                rollback_stack_pages(stack_base_va, mapped_pages);
-                STACK_SLOTS.lock().free_slot(slot_idx);
+                release_or_quarantine_slot(slot_idx, rollback_stack_pages(slot_idx, stack_base_va, mapped_pages));
                 return Err(err);
             }
             mapped_pages += 1;
@@ -185,8 +223,7 @@ impl GuardedStack {
 
         // 核验 Guard Page 严格未映射
         if vmm::walk_va(guard_va).mapped {
-            rollback_stack_pages(stack_base_va, mapped_pages);
-            STACK_SLOTS.lock().free_slot(slot_idx);
+            release_or_quarantine_slot(slot_idx, rollback_stack_pages(slot_idx, stack_base_va, mapped_pages));
             return Err(VmmError::AlreadyMapped);
         }
 
@@ -200,8 +237,7 @@ impl GuardedStack {
         })
         .is_err()
         {
-            rollback_stack_pages(stack_base_va, mapped_pages);
-            STACK_SLOTS.lock().free_slot(slot_idx);
+            release_or_quarantine_slot(slot_idx, rollback_stack_pages(slot_idx, stack_base_va, mapped_pages));
             return Err(VmmError::AlreadyMapped);
         }
 
@@ -215,8 +251,7 @@ impl GuardedStack {
         .is_err()
         {
             let _ = vma::remove(guard_va.as_u64());
-            rollback_stack_pages(stack_base_va, mapped_pages);
-            STACK_SLOTS.lock().free_slot(slot_idx);
+            release_or_quarantine_slot(slot_idx, rollback_stack_pages(slot_idx, stack_base_va, mapped_pages));
             return Err(VmmError::AlreadyMapped);
         }
 
@@ -229,30 +264,69 @@ impl GuardedStack {
     }
 
     /// 解除全部 4 个栈页映射（含空 PT 自动回收）、归还 Buddy 物理帧、移除 VMA 并释放虚地址槽位。
+    /// 若任意栈页 `unmap_4k` 失败，则高声记录错误并永久隔离该 VA 槽位（拒绝放回空闲池复用）。
     ///
     /// # Safety
     /// 严禁在当前 CPU 仍使用本栈执行时调用；必须仅在切离该任务后于安全上下文调用。
     pub unsafe fn free(self) {
-        let _ = vma::remove(self.stack_base_va.as_u64());
-        let _ = vma::remove(self.guard_va.as_u64());
+        let mut all_unmapped = true;
 
         for i in 0..TASK_STACK_PAGES {
             let page_va = VirtAddr::new(self.stack_base_va.as_u64() + i * PAGE_SIZE_4K);
-            if let Ok(frame_pa) = vmm::unmap_4k(page_va) {
-                buddy::free_frame(frame_pa);
+            match vmm::unmap_4k(page_va) {
+                Ok(frame_pa) => buddy::free_frame(frame_pa),
+                Err(err) => {
+                    all_unmapped = false;
+                    crate::serial_println!(
+                        "[SCHED][ERROR] GuardedStack::free: unmap_4k({:#018x}) failed ({:?}) for slot {}; quarantining VA slot",
+                        page_va.as_u64(),
+                        err,
+                        self.slot_idx
+                    );
+                }
             }
         }
 
-        STACK_SLOTS.lock().free_slot(self.slot_idx);
+        if all_unmapped {
+            let _ = vma::remove(self.stack_base_va.as_u64());
+            let _ = vma::remove(self.guard_va.as_u64());
+            STACK_SLOTS.lock().free_slot(self.slot_idx);
+        } else {
+            QUARANTINED_STACK_SLOTS.fetch_add(1, Ordering::AcqRel);
+            crate::serial_println!(
+                "[SCHED][ERROR] GuardedStack::free: slot {} quarantined (total quarantined={})",
+                self.slot_idx,
+                QUARANTINED_STACK_SLOTS.load(Ordering::Acquire)
+            );
+        }
     }
 }
 
-fn rollback_stack_pages(stack_base_va: VirtAddr, count: u64) {
+fn rollback_stack_pages(slot_idx: usize, stack_base_va: VirtAddr, count: u64) -> bool {
+    let mut all_unmapped = true;
     for j in 0..count {
         let undo_va = VirtAddr::new(stack_base_va.as_u64() + j * PAGE_SIZE_4K);
-        if let Ok(pa) = vmm::unmap_4k(undo_va) {
-            buddy::free_frame(pa);
+        match vmm::unmap_4k(undo_va) {
+            Ok(pa) => buddy::free_frame(pa),
+            Err(err) => {
+                all_unmapped = false;
+                crate::serial_println!(
+                    "[SCHED][ERROR] GuardedStack rollback: unmap_4k({:#018x}) failed ({:?}) for slot {}; quarantining VA slot",
+                    undo_va.as_u64(),
+                    err,
+                    slot_idx
+                );
+            }
         }
+    }
+    all_unmapped
+}
+
+fn release_or_quarantine_slot(slot_idx: usize, all_unmapped: bool) {
+    if all_unmapped {
+        STACK_SLOTS.lock().free_slot(slot_idx);
+    } else {
+        QUARANTINED_STACK_SLOTS.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -282,7 +356,7 @@ pub struct Task {
     pub state: TaskState,
     pub base_prio: u8,
     pub effective_prio: u8,
-    // EEVDF 字段（全整数定点运算）
+    // EEVDF 字段（全整数定点运算，含跨滴答余数进位与休眠/唤醒有界符号 lag）
     #[allow(dead_code)]
     pub nice: i8,
     pub weight: u64,
@@ -290,6 +364,10 @@ pub struct Task {
     pub vruntime: u64,
     pub eligible_time: u64,
     pub vdeadline: u64,
+    /// EEVDF 定点除法跨 tick 余数累加器（`0 <= vtime_rem < weight`），消除混合权重时间片截断漂移。
+    pub vtime_rem: u64,
+    /// EEVDF 休眠/阻塞期间保留的有界符号 lag（`avg_v - vruntime`），唤醒时精确恢复。
+    pub vlag: i64,
     // MLFQ / RR 字段
     pub mlfq_level: u8,
     pub quantum_remaining: u64,
@@ -299,6 +377,8 @@ pub struct Task {
     // RT-Mutex PIP 追踪
     pub owned_mutexes: Vec<u64>,
     pub waiting_on: Option<u64>,
+    /// 动态 `set_pip_enabled` 重建期间记录旧有效优先级的零分配暂存槽。
+    pub(crate) pi_saved_prio: u8,
     // 硬件上下文、受保护栈与一次性入口闭包
     pub ctx: CpuContext,
     pub stack: Option<GuardedStack>,
@@ -306,8 +386,12 @@ pub struct Task {
 }
 
 impl Task {
-    /// 构造带受保护内核栈与初始上下文的新任务。
-    pub fn new(
+    /// 构造带受保护内核栈与初始上下文的新任务（底层栈帧写入构造器）。
+    ///
+    /// # Safety
+    /// - `stack` 必须是新近分配、已映射且当前未被任何执行上下文使用的受保护内核栈；
+    /// - `trampoline_addr` 必须是合法的内核入口地址（遵循 System V AMD64 `rsp % 16 == 8` 进入约定）。
+    pub unsafe fn new(
         tid: Tid,
         name: &str,
         cfg: SpawnConfig,
@@ -326,7 +410,7 @@ impl Task {
 
         // System V AMD64 ABI：进入 `extern "C" fn` 入口时要求 `rsp % 16 == 8`
         // stack_top_va 按 4096 字节对齐，向下预留 8 字节哨兵返回地址 (0) 恰好满足 rsp % 16 == 8。
-        let initial_rsp = stack.stack_top_va.as_u64() - 8;
+        let initial_rsp = stack.stack_top_va().as_u64() - 8;
         unsafe {
             (initial_rsp as *mut u64).write(0);
         }
@@ -351,16 +435,19 @@ impl Task {
             effective_prio: cfg.base_prio,
             nice: cfg.nice,
             weight,
-            slice_ticks: cfg.slice_ticks.max(1),
+            slice_ticks: cfg.slice_ticks.clamp(1, MAX_SLICE_TICKS),
             vruntime: init_vruntime,
             eligible_time: init_vruntime,
             vdeadline: init_vdeadline,
+            vtime_rem: 0,
+            vlag: 0,
             mlfq_level: 0,
             quantum_remaining: init_quantum.max(1),
             ticks_run: 0,
             switches: 0,
             owned_mutexes: Vec::new(),
             waiting_on: None,
+            pi_saved_prio: cfg.base_prio,
             ctx,
             stack: Some(stack),
             entry: Some(entry),
@@ -397,6 +484,7 @@ pub struct TaskSnapshot {
     pub ticks_run: u64,
     pub switches: u64,
     pub guard_va: u64,
+    pub stack_top_va: u64,
 }
 
 impl TaskSnapshot {
@@ -414,7 +502,8 @@ impl TaskSnapshot {
             vdeadline: t.vdeadline,
             ticks_run: t.ticks_run,
             switches: t.switches,
-            guard_va: t.stack.map_or(0, |s| s.guard_va.as_u64()),
+            guard_va: t.stack.as_ref().map_or(0, |s| s.guard_va().as_u64()),
+            stack_top_va: t.stack.as_ref().map_or(0, |s| s.stack_top_va().as_u64()),
         }
     }
 

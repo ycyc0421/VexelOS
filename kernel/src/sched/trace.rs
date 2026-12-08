@@ -82,6 +82,8 @@ pub struct SchedEvent {
     pub to_tid: Tid,
     pub policy: SchedPolicy,
     pub reason: SchedReason,
+    /// `true` 表示实际发生了上下文切换派发（`switch_locked`），`false` 表示唤醒/提权/事件通知。
+    pub is_switch: bool,
 }
 
 impl SchedEvent {
@@ -92,6 +94,7 @@ impl SchedEvent {
         to_tid: 0,
         policy: SchedPolicy::Eevdf,
         reason: SchedReason::Yield,
+        is_switch: false,
     };
 }
 
@@ -141,9 +144,27 @@ static MLFQ_BOOST_COUNT: AtomicU64 = AtomicU64::new(0);
 static PIP_INHERIT_COUNT: AtomicU64 = AtomicU64::new(0);
 static PIP_RESTORE_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// 记录一条调度/同步事件（零堆分配，叶锁安全）。
+/// 记录一条调度/同步通知事件（零堆分配，叶锁安全；`is_switch = false`）。
 #[inline]
 pub fn record(from_tid: Tid, to_tid: Tid, policy: SchedPolicy, reason: SchedReason) {
+    record_inner(from_tid, to_tid, policy, reason, false);
+}
+
+/// 记录一条实际上下文切换派发事件（零堆分配，叶锁安全；`is_switch = true`），
+/// 配合 `Wake` 事件时间戳可精确测算 runnable-to-dispatch 唤醒延迟。
+#[inline]
+pub fn record_switch(from_tid: Tid, to_tid: Tid, policy: SchedPolicy, reason: SchedReason) {
+    record_inner(from_tid, to_tid, policy, reason, true);
+}
+
+#[inline]
+fn record_inner(
+    from_tid: Tid,
+    to_tid: Tid,
+    policy: SchedPolicy,
+    reason: SchedReason,
+    is_switch: bool,
+) {
     match reason {
         SchedReason::TickPreempt => {
             TICK_PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -167,13 +188,13 @@ pub fn record(from_tid: Tid, to_tid: Tid, policy: SchedPolicy, reason: SchedReas
         to_tid,
         policy,
         reason,
+        is_switch,
     };
 
     TRACE_RING.lock().push(ev);
 }
 
 /// 导出最近至多 `limit` 条跟踪事件（按时间从旧到新排列）。
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
 pub fn snapshot_recent(limit: usize) -> Vec<SchedEvent> {
     let ring = TRACE_RING.lock();
     let take = ring.count.min(limit);

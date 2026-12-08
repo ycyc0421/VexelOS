@@ -1,7 +1,6 @@
 //! 经典固定时间片轮转调度器（Round-Robin, FIFO Ready Queue）。
 
 use alloc::collections::VecDeque;
-use alloc::vec::Vec;
 
 use crate::sched::task::Tid;
 
@@ -58,12 +57,15 @@ impl RrRunQueue {
         self.queue.pop_front()
     }
 
-    /// 导出并清空全部就绪任务（供策略热切换无损迁移）。
-    pub fn drain_all(&mut self) -> Vec<Tid> {
-        let mut out = Vec::with_capacity(self.queue.len());
-        while let Some(tid) = self.queue.pop_front() {
-            out.push(tid);
+    /// 原地 `.drain(..)` 导出并清空全部就绪任务，保留预分配容量（零堆分配策略热切换）。
+    pub fn drain_into_slice(&mut self, out: &mut [Tid]) -> usize {
+        let mut count = 0usize;
+        for tid in self.queue.drain(..) {
+            if count < out.len() {
+                out[count] = tid;
+                count += 1;
+            }
         }
-        out
+        count
     }
 }

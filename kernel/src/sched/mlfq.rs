@@ -9,7 +9,6 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::vec::Vec;
 
 use crate::sched::task::{Task, Tid};
 
@@ -114,16 +113,20 @@ impl MlfqRunQueue {
         false
     }
 
-    /// 导出并清空全部队列中的就绪任务（按 Q0->Q3 顺序，供策略热切换无损迁移）。
-    pub fn drain_all(&mut self) -> Vec<Tid> {
-        let mut out = Vec::with_capacity(self.len());
+    /// 原地 `.drain(..)` 导出并清空全部队列中的就绪任务（按 Q0->Q3 顺序），
+    /// 保留各级队列预分配容量（零堆分配策略热切换）。
+    pub fn drain_into_slice(&mut self, out: &mut [Tid]) -> usize {
+        let mut count = 0usize;
         for q in &mut self.queues {
-            while let Some(tid) = q.pop_front() {
-                out.push(tid);
+            for tid in q.drain(..) {
+                if count < out.len() {
+                    out[count] = tid;
+                    count += 1;
+                }
             }
         }
         self.ticks_since_boost = 0;
-        out
+        count
     }
 
     /// 每个 PIT 滴答推进提升计数器；达到 `MLFQ_BOOST_INTERVAL` 时将所有就绪与运行任务重置至 Q0 并返回 `true`。

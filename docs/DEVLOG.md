@@ -168,3 +168,38 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
   - `[SMOKE] PASS: M2 assertions verified (policy=EEVDF, tasks=2, switches=307, trace_events=506, pip_inherits=1, pip_restores=1)`
 - [x] **无串口 `-serial none` 与实时 UEFI `sendkey` 全命令核验**：BIOS 与 UEFI 在 `-serial none` 下均以退出码 `33` 通过；生产 ISO 在 UEFI 下经 QEMU `sendkey` 实时键入 `ps`、`sched status/rr/mlfq/eevdf/trace`、`demo pip compare`、`demo lock`、`bench-sched`、`sysinfo` 全部正常响应（`PS/2_irqs=215` / `40`）。
 - [x] **双缓冲 GOP 控制台视觉核验**：[`docs/assets/m2-sched-preview.png`](./assets/m2-sched-preview.png)（`1280x800`）已实机截图并人工目检，顶部实时遥测栏、M1+M2 全量自检、`demo pip compare` 彩色对比表（`PIP OFF 22t` vs `PIP ON 4t` / `~5.5x` 降延）及 `ps` 实时任务表清晰无花屏。
+
+---
+
+### M2 交叉审查（Astra）与深度安全/调度加固记录
+
+在 M2 初版完成验证（`5f6659f`）后，团队引入 `opencodex/MDKJ/gpt-6.2-astra` 对 M2 同步原语、调度核心、受保护栈管理、EEVDF/MLFQ 精度及基准测试进行了独立只读交叉审查，并逐项采纳落地全部 **5 项 P0 + 6 项 P1 + 3 项高价值 P2** 加固修复：
+
+- **采纳并落地的核心修复**：
+  1. **`RtMutex` / `Semaphore` 并发与死锁安全（P0 #1, #2, #4 + P1 #7；`sync/rt_mutex.rs`、`sync/semaphore.rs`、`sched/mod.rs`）**：
+     - `RtMutexGuard<'a, T>` 新增 `PhantomData<*mut ()>` 显式 `!Send + !Sync`，`RtMutex<T>: Sync` 严格要求 `T: Send`，解锁前校验 `current_tid == mutex.owner` 方可变更持有集与 PI 状态。
+     - 取消无约束公开 `wake_task`，改为基于对象与原因的精确 `WakeTarget`（`Sleeping` / `Blocked(WaitReason)`）；`RtMutex::lock` 与 `Semaphore::down` 在循环中校验 `SCHED` 锁下完成的显式所有权移交 / 令牌授信记录（`SemInner::granted`），任何非授信伪唤醒均安全重阻塞。
+     - `RtMutex::lock` 在插入等待边前遍历 `owner -> waiting_on -> owner` 等待图（上界受 `MAX_TASKS` 约束）检测死锁环路，遇自锁或双任务 AB-BA 环路以 `Err(RtMutexError::Deadlock)` 干净拒绝而不挂死，并修正 `sched/mod.rs` 模块文档描述。
+     - `set_pip_enabled` 运行时切换时在 `SCHED` 锁内对全部已持有 `RtMutex` 执行零分配不动点重算，立即提权/恢复并重排受影响就绪任务。
+  2. **受保护栈独占所有权、保证回收与失败隔离（P0 #3 + P1 #10；`sched/task.rs`、`sched/mod.rs`）**：
+     - 移除 `GuardedStack` 的 `Copy`/`Clone`，字段私有化并提供只读访问器，将写初始栈帧的 `Task::new` 标记为 `unsafe fn`。
+     - 除 `idle`/`spawn`/`yield`/`join`/`exit` 回收点外，在 PIT IRQ0 尾端确认 `entry_depth == 0 && irq_disable_depth() == 0` 时按有界配额回收 `reap_queue`，避免退出至纯 CPU 密集任务时栈槽位滞留；若 `unmap_4k` 失败则高声日志告警并永久隔离该 VA 槽位（拒绝放回空闲位图复用）。
+  3. **生产缺失 PIT 韧性、确定性 `demo pip` 与真实 `bench-sched`（P0 #5 + P2 #14；`main.rs`、`selftest.rs`、`sched/demo.rs`、`shell.rs`）**：
+     - 将强制依赖 PIT 滴答的启动试炼门控于 `#[cfg(feature = "qemu-test")]` 与显式交互命令（`demo pip` / `bench-sched`）；生产启动遇 PIT 缺失时输出清晰 `[WARN]` 且 Shell 自动退化为协作轮询而不阻塞等待滴答，保证必达 `vexel> `。
+     - `demo pip` 移除脆弱的 2-tick `sleep_ticks` 对齐，改为确定性原子相位屏障（`low_locked` / `high_waiting` / `contenders_ready` + `low_release_gate` 信号量），在任意虚拟化宿主机上稳定复现 `PIP OFF 22t (220ms)` vs `PIP ON 2t (20ms)`（`~11.0x` 降延）。
+     - `bench-sched` 拆分为两部分真实指标：（a）仅包裹预热后乒乓 `yield_now()` 循环的**稳态上下文切换延迟**（彻底排除任务 spawn/join/reap 栈分配释放开销）；（b）基于 `TRACE_RING` `Wake (!is_switch)` -> `Dispatch (is_switch)` 时间戳配对的**真实 runnable-to-dispatch 唤醒延迟**。实测 UEFI 生产镜像结果：
+       - `RR`：稳态切换 `1,313 cyc/sw`（`200 sw`），真实唤醒延迟 `149,699,016 cyc`（`18 ticks` / `3 samples`）；
+       - `MLFQ`：稳态切换 `1,357 cyc/sw`（`200 sw`），真实唤醒延迟 `2,058 cyc`（`0 ticks` / `3 samples`）；
+       - `EEVDF`：稳态切换 `1,445 cyc/sw`（`200 sw`），真实唤醒延迟 `18,775 cyc`（`0 ticks` / `3 samples`）。
+  4. **EEVDF 数学与资格精度、零分配热切换、TID 防碰撞与嵌套延迟重调度（P1 #6, #9 + P2 #12, #13；`sched/eevdf.rs`、`mlfq.rs`、`rr.rs`、`mod.rs`）**：
+     - `compute_avg_vruntime` 严格过滤仅纳入公平（非 RT/PIP、非 idle）可运行实体；新增每任务 `vlag: i64` 跨休眠/唤醒保留有界符号 lag（`[-vslice, +vslice]`）；当前公平任务失去资格（`ve > V`）时立即被任意具备资格公平对端抢占（即使后者 `vdeadline` 更晚）；`calc_delta_vruntime` 饱和防护 `u128 -> u64` 防截断回绕、钳位时间片上限 `MAX_SLICE_TICKS = 100`，并经 `vtime_rem` 跨 tick 进位余数消除混合权重切片漂移。
+     - 热切换改用原地 `.drain(..)` 导出至栈上定长数组，保留全部队列按 `MAX_TASKS (256)` 满额预分配的容量（零堆分配热切换及满载 MLFQ Boost）。
+     - TID 分配器引入碰撞检测环绕查找（避开 `0`/`1`/`u32::MAX` 哨兵且耗尽时干净返回错误，绝不覆盖活跃 TCB）；全部唤醒/抢占路径在获取 `SCHED` 前读取入口 `IRQ_DISABLE_DEPTH`，若外层已持有其他 `IrqSpinLock`（`entry_depth > 0`）则置位 `NEED_RESCHED` 延迟重调度而不 Panic。
+  5. **Shell 输入休眠竞态消除与 `TSS.RSP0` 追踪（P1 #8, #11；`sched/mod.rs`、`shell.rs`、`arch/gdt.rs`）**：
+     - 新增 `sleep_for_input_if(ticks, ps2::has_pending_event)`，在 `SCHED` 锁（关中断）内原子复核 PS/2 输入队列为空后再发布 `INPUT_WAITER_TID` 并置位 `Sleeping`，彻底消除休眠前与 PS/2 IRQ1 的丢失唤醒竞态。
+     - 在 `start_multitasking` 首次切入前与 `switch_locked` 每次上下文切换前调用 `arch::gdt::set_kernel_stack(next.stack_top_va)`，确保 `TSS.RSP0` 始终追踪当前活跃任务的受保护内核栈顶，为 M3 Ring 3 中断/系统调用做好硬件准备。
+
+- **M2 加固后复验结果**：
+  - **零警告构建、ISO 合规与 ELF 隔离**：`prod` 与 `smoke` 均 `--locked` 零警告编译（零新增外部 crate）；`make verify-iso` 产出 `build/vexel-os.iso`（`4,648,960` 字节，SHA-256 `ee0be5aaa6978e7bbb903fb47e531db0010bd1a53f293df64fe2c20f9b01b518`），BIOS+UEFI El Torito 与 `/notices/`（`LICENSE`、`LICENSE-DOCS.md`、`THIRD_PARTY.md`）齐全，生产 ELF 经 `strings` 与 `objdump -d` 核验零 `qemu_exit`/`[SMOKE]`/`out %eax,(%dx)`/`xmm` 指令；`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+  - **BIOS + UEFI 双模式全量冒烟通过（28/28 标记，退出码 33）**：保留全部 18 项 M1 与 4 项既有 M2 标记，并全量通过 5 项新增 M2 加固断言（RT-Mutex 自锁+AB-BA 环路拒绝与 Sem/RtMutex 伪唤醒重阻塞、动态 PIP 开关 `25->60->25->60` 重建 + 嵌套锁 `NEED_RESCHED` + TID 环绕防碰撞、EEVDF 混合权重余数零漂移 + 非 RT `V` + 失格抢占 + `+/-vlag`、跨切换 `TSS.RSP0` 精确追踪、稳态 `bench-sched` + 跟踪环唤醒派发延迟）。
+  - **无串口 `-serial none` 与实时 UEFI `sendkey` 复验**：BIOS 与 UEFI 在 `-serial none` 下均以退出码 `33` 通过；生产 ISO 在 UEFI 下经 QEMU `sendkey` 实时键入 `help`、`demo pip compare`、`bench-sched`、`ps`、`sysinfo` 全部正常响应（`PS/2_irqs=91`）。

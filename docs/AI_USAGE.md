@@ -124,4 +124,33 @@
   - 在隔离 worktree（`ycyc/m2-scheduler`）的 Docker (`vexelos-builder:latest`) 环境中完成全量验证：`prod` 与 `smoke` 均 `--locked` 零警告编译，`make verify-iso` 产出 `4,589,568` 字节生产 ISO（SHA-256 `04031b08ebecc2f5a3c6db81ac155cd6748f8f78a6d979aa2cd45a3f00ab29e8`），El Torito BIOS+UEFI 与 `/notices/` 齐全，生产 ELF 零 `0xf4`/`qemu_exit`/`[SMOKE]` 且零 `xmm` SSE/FP 指令，`make test-smoke` 前后生产 ISO SHA-256 完全一致。
   - `make test-smoke` 在 BIOS 与 UEFI 下均以退出码 `33` 通过 23/23 串口标记（含 RR/MLFQ/EEVDF 抢占热切换、`128/128` Producer-Consumer 精确校验和、火星探路者 `off_wait=22t` vs `on_wait=4t` 及 `PipInherit=1/PipRestore=1`、6x 受保护任务栈 Buddy 零泄漏 `63575==63575` / `51765==51765`）；`-serial none`（BIOS + UEFI）双模式退出码 `33`；UEFI 生产镜像经 QEMU `sendkey` 端到端实测全部新增 M2 命令正常响应。
   - 抓取并人工目检 [`docs/assets/m2-sched-preview.png`](./assets/m2-sched-preview.png)（`1280x800`），确认双缓冲 GOP 控制台、顶部 M2 状态栏、火星探路者对比表与 `ps` 任务表显示清晰准确。
-- **对应 Commit**：见 `ycyc/m2-scheduler` 分支 M2 提交记录。
+- **对应 Commit**：`6099cd5`（`feat(m2)`）、`5f6659f`（`docs(m2)`）。
+
+---
+
+### [M2-02] Astra M2 跨模型只读审查与调度/同步/栈安全加固
+
+- **阶段 / 里程碑**：`M2`（M2 调度与同步子系统加固收口及 M3 Ring 3 `TSS.RSP0` 就绪）
+- **日期**：`2026-12-08`
+- **工具与模型**：
+  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（M2 只读代码/并发安全/调度算法/基准评测审查）
+  - 加固实现、新增冒烟验证与文档更新：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **采纳并落地的 5 项 P0 级修复**：
+     - `RtMutexGuard<'a, T>` 显式标记 `!Send + !Sync`（`PhantomData<*mut ()>`），`RtMutex<T>: Sync` 严格约束 `T: Send`，解锁前强制核验 `current_tid == owner`。
+     - 取消无约束公开 `wake_task`，改为基于 `WakeTarget` 的精确唤醒；`RtMutex::lock` 与 `Semaphore::down` 在循环中校验 `SCHED` 锁下的显式所有权移交与令牌授信（`SemInner::granted`），免疫非授信伪唤醒。
+     - `RtMutex::lock` 在插入等待边前遍历 `owner -> waiting_on -> owner` 等待图（有界上限 `MAX_TASKS`）检测自锁与 AB-BA 死锁环路，以 `Err(RtMutexError::Deadlock)` 干净拒绝并修正 `sched/mod.rs` 文档注释。
+     - `GuardedStack` 移除 `Copy`/`Clone` 并私有化地址字段提供只读访问器，`Task::new` 标记为 `unsafe fn`。
+     - 生产启动对缺失 PIT 优雅降级：强制 tick 依赖试炼门控于 `qemu-test` 与显式交互命令（`demo pip` / `bench-sched`），PIT 不可用时清晰告警且 Shell 自动切入协作轮询不挂死。
+  2. **采纳并落地的 6 项 P1 与 3 项高价值 P2 修复**：
+     - 动态 `set_pip_enabled` 在 `SCHED` 锁内零分配不动点重算全部已持有互斥锁的活跃 PI 捐赠并重排受影响就绪任务。
+     - EEVDF 严格仅由公平（非 RT/PIP）可运行实体计算 `avg_vruntime`，跨休眠/唤醒保留有界符号 `vlag`，当前任务失格（`ve > V`）即触发抢占（即使对端 `vdeadline` 更晚），饱和防护 `u128 -> u64` 转换、钳位 `MAX_SLICE_TICKS = 100` 并通过 `vtime_rem` 跨 tick 进位余数消除混合权重漂移。
+     - 热切换改用原地 `.drain(..)` 导出至栈数组保留预分配容量，全部调度队列按 `MAX_TASKS (256)` 满额预留；TID 分配器改为碰撞检测环绕分配且耗尽干净报错；唤醒/抢占路径在获取 `SCHED` 前检查 `IRQ_DISABLE_DEPTH`，外层持锁（`> 0`）时经 `NEED_RESCHED` 延迟重调度而不 Panic。
+     - Shell 输入休眠改为 `sleep_for_input_if` 在 `SCHED` 锁（关中断）内原子复核 PS/2 队列为空后再发布 waiter 并休眠；IRQ0 尾部无锁安全点按配额回收 `reap_queue` 防止纯 CPU 负载滞留栈槽位，`unmap_4k` 失败时高声日志并永久隔离 VA 槽位；首次任务入口与每次切换前同步调用 `gdt::set_kernel_stack` 追踪 `TSS.RSP0`。
+     - `demo pip` 改用确定性原子相位屏障替代 2-tick 休眠对齐；`bench-sched` 拆分为稳态上下文切换延迟与基于 `TRACE_RING` 时间戳的真实 runnable-to-dispatch 唤醒延迟。
+- **第三方来源与依赖核验**：
+  - 零新增外部 Cargo crate（继续 `--locked` 沿用既有 `Cargo.lock`）。
+- **人工审查与实测验证**：
+  - `prod` 与 `smoke` 均 `--locked` 零警告编译；`make verify-iso` 产出 `build/vexel-os.iso`（`4,648,960` 字节，SHA-256 `ee0be5aaa6978e7bbb903fb47e531db0010bd1a53f293df64fe2c20f9b01b518`），BIOS+UEFI El Torito 与 `/notices/` 齐全，生产 ELF 零 `0xf4`/`qemu_exit`/`[SMOKE]`/`xmm`，冒烟测试前后生产 ISO SHA-256 保持完全一致。
+  - `make test-smoke`（BIOS + UEFI）以退出码 `33` 全部通过 `28/28` 串口标记（含 5 项新增 M2 加固测试）；`-serial none`（BIOS + UEFI）退出码 `33`；实时 UEFI `sendkey` 端到端实测 `help`、`demo pip compare`（`22t` vs `2t` / `~11.0x`）、`bench-sched`（稳态 `1,313~1,445 cyc/sw`，`Wake2Dispatch` `RR 149.7M` vs `MLFQ 2,058` vs `EEVDF 18,775 cyc`）、`ps`、`sysinfo`（`PS/2_irqs=91`）全部正常响应。
+- **对应 Commit**：见 `ycyc/m2-scheduler` 分支 M2 加固收口提交记录。

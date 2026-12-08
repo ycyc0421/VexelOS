@@ -105,6 +105,11 @@ run_case() {
         "[PASS] Sync Producer-Consumer:"
         "[PASS] Mars Pathfinder PIP:"
         "[PASS] Guarded Task Stacks:"
+        "[PASS] RT-Mutex Deadlock & Spurious Wake:"
+        "[PASS] Dynamic PIP Rebuild & Defer:"
+        "[PASS] EEVDF Precision & Lag:"
+        "[PASS] TSS.RSP0 Tracking:"
+        "[PASS] Steady-State Bench-Sched (EEVDF):"
         "[SMOKE] PASS: M1 assertions verified"
         "[SMOKE] PASS: M2 assertions verified"
     )

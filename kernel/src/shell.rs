@@ -80,9 +80,16 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
             if ps2::has_pending_event() {
                 continue;
             }
-            // 让出 CPU 休眠 1 tick（10 ms）：期间 TID 0 `idle` 执行原子 `sti; hlt` 节能；
-            // PS/2 IRQ1 到来时立即唤醒，同时每 100 Hz 周期唤醒执行 `ps2::poll()` 兜底兼容 VMware。
-            sched::sleep_for_input(1);
+            if pit::is_calibrated() {
+                // 在 SCHED 锁（关中断）内原子复核 PS/2 队列为空后再发布 waiter 并休眠 1 tick，
+                // 彻底消除“检查队列 -> 休眠”与 PS/2 IRQ1 之间的丢失唤醒竞态；
+                // 休眠期间 TID 0 `idle` 执行原子 `sti; hlt` 节能，同时保留 100 Hz `ps2::poll()` VMware 兜底。
+                sched::sleep_for_input_if(1, ps2::has_pending_event);
+            } else {
+                // 生产降级：PIT IRQ0 不可用时不阻塞等待永不到来的 tick，保持协作让出与轮询响应
+                sched::yield_now();
+                core::hint::spin_loop();
+            }
         }
     }
 }

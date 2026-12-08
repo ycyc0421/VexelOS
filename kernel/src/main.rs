@@ -131,7 +131,7 @@ pub extern "C" fn _start() -> ! {
             truncated: info.memory_map.truncated,
         };
         sched::start_multitasking("smoke-init", move || {
-            selftest::run_all_m2_selftests();
+            selftest::run_all_m2_selftests(true);
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });
@@ -146,7 +146,7 @@ pub extern "C" fn _start() -> ! {
         let kvirt = info.kernel_virt_base;
 
         sched::start_multitasking("shell", move || {
-            selftest::run_all_m2_selftests();
+            selftest::run_all_m2_selftests(false);
             console::refresh_status_bar();
             serial_println!("[VexelOS] M2 ready; launching interactive kernel shell.");
             shell::run(bl_name, bl_ver, fw_name, kphys, kvirt);
