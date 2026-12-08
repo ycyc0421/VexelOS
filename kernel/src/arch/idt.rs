@@ -401,11 +401,21 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 return;
             }
             match irq {
-                0 => pit::on_tick(),
-                1 => drivers::ps2::on_irq1(),
-                _ => {}
+                0 => {
+                    pit::on_tick();
+                    // 严格在可能触发抢占式上下文切换之前发送 8259A EOI，防止切入新任务后 IRQ0 永久屏蔽
+                    pic::send_eoi(0);
+                    crate::sched::on_timer_tick();
+                }
+                1 => {
+                    drivers::ps2::on_irq1();
+                    pic::send_eoi(1);
+                    crate::sched::on_input_irq();
+                }
+                _ => {
+                    pic::send_eoi(irq);
+                }
             }
-            pic::send_eoi(irq);
         }
         // 其余未注册向量
         _ => {

@@ -17,6 +17,7 @@ use crate::arch::{cpu, pit};
 use crate::fb::{Color, FramebufferCanvas};
 use crate::font::{self, FONT_HEIGHT, FONT_WIDTH};
 use crate::mm::{buddy, slub};
+use crate::sched;
 use crate::serial;
 use crate::sync::IrqSpinLock;
 
@@ -79,6 +80,8 @@ pub struct StatusTelemetry {
     pub free_mib: usize,
     pub total_mib: usize,
     pub slub_active_objs: usize,
+    pub sched_policy: &'static str,
+    pub task_count: usize,
     pub nx_on: bool,
     pub pcid_on: bool,
     pub smep_on: bool,
@@ -325,7 +328,7 @@ impl GfxConsole {
         let text_y = 8;
         let mut x = 12;
 
-        self.draw_str_at(x, text_y, "VexelOS v0.2.0-m1", STATUS_ACCENT, STATUS_BG);
+        self.draw_str_at(x, text_y, "VexelOS v0.3.0-m2", STATUS_ACCENT, STATUS_BG);
         x += 18 * CELL_W;
 
         let mut buf = StackLine::new();
@@ -333,8 +336,8 @@ impl GfxConsole {
         let tenths = (t.ticks % 100) / 10;
         let _ = write!(
             buf,
-            "| TICKS: {} ({}.{}s) | BUDDY: {}/{} MiB free | SLUB: {} objs ",
-            t.ticks, secs, tenths, t.free_mib, t.total_mib, t.slub_active_objs
+            "| {}({}T) | TICKS:{} ({}.{}s) | BUDDY:{}/{}M | SLUB:{} ",
+            t.sched_policy, t.task_count, t.ticks, secs, tenths, t.free_mib, t.total_mib, t.slub_active_objs
         );
         self.draw_str_at(x, text_y, buf.as_str(), DEFAULT_FG, STATUS_BG);
         x += buf.len * CELL_W;
@@ -643,6 +646,12 @@ pub fn refresh_status_bar() {
         free_mib: (b.free_frames * 4) / 1024,
         total_mib: (b.total_frames * 4) / 1024,
         slub_active_objs: s.total_active_objects,
+        sched_policy: if sched::is_active() {
+            sched::current_policy().short_name()
+        } else {
+            "BOOT"
+        },
+        task_count: sched::active_task_count(),
         nx_on: cpu_state.nxe_enabled,
         pcid_on: cpu_state.pcide_enabled,
         smep_on: cpu_state.smep_enabled,

@@ -39,7 +39,7 @@ DEFAULT_ISO_DEPS := \
 .PHONY: help docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke screenshot clean
 
 help:
-	@echo "VexelOS M1 Makefile targets:"
+	@echo "VexelOS M2 Makefile targets:"
 	@echo "  make docker-image  Build reproducible Docker builder & QEMU/OVMF image"
 	@echo "  make build         Alias for 'make iso' (build production hybrid ISO)"
 	@echo "  make iso           Build hybrid UEFI + BIOS ISO (build/vexel-os.iso)"
@@ -49,7 +49,7 @@ help:
 	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
 	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
 	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests"
-	@echo "  make screenshot    Capture UEFI GOP console preview to docs/assets/m1-console-preview.png"
+	@echo "  make screenshot    Capture UEFI GOP console preview to docs/assets/m2-sched-preview.png"
 	@echo "  make clean         Remove build/ and target/ artifacts"
 
 docker-image:
@@ -101,7 +101,7 @@ else
 endif
 
 screenshot: $(DEFAULT_ISO)
-	$(DOCKER_RUN) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets/m1-console-preview.png
+	$(DOCKER_RUN) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets/m2-sched-preview.png
 
 clean:
 	rm -rf build target

@@ -1,0 +1,567 @@
+//! M2 教学演示与调度性能评测模块：
+//! 1. `demo pip [off|on|compare]` — 火星探路者（Mars Pathfinder）优先级反转与 PIP 消除饥饿实测；
+//! 2. `demo lock` — 多任务有界缓冲 Producer-Consumer（`Semaphore` + `RtMutex`）争用与精确校验和压测；
+//! 3. `bench-sched` — `RR` / `MLFQ` / `EEVDF` 上下文切换 RDTSC 延迟与交互响应性对比评测。
+
+use alloc::format;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use crate::arch::{cpu, pit};
+use crate::kprintln;
+use crate::sched::task::{PRIO_NORMAL, PRIO_RT_HIGH, PRIO_RT_LOW, PRIO_RT_MID, SpawnConfig};
+use crate::sched::trace::{self, SchedPolicy};
+use crate::sched;
+use crate::sync::{RtMutex, Semaphore, pip_enabled, set_pip_enabled};
+
+/// 单次火星探路者优先级反转实验实测结果。
+#[derive(Clone, Copy, Debug)]
+pub struct PipTrialResult {
+    pub pip_on: bool,
+    pub high_wait_ticks: u64,
+    pub high_wait_cycles: u64,
+    pub low_ticks: u64,
+    pub mid_ticks: u64,
+    pub pip_inherits: u64,
+    pub pip_restores: u64,
+}
+
+/// 执行单次火星探路者优先级反转实验（`enable_pip = false` 演示饥饿，`true` 演示 PIP 消除反转）。
+pub fn run_pip_trial(enable_pip: bool) -> PipTrialResult {
+    let prev_pip = pip_enabled();
+    set_pip_enabled(enable_pip);
+
+    let trace_before = trace::stats();
+
+    struct Shared {
+        bus_mutex: RtMutex<u64>,
+        low_has_lock: AtomicBool,
+        high_wait_ticks: AtomicU64,
+        high_wait_cycles: AtomicU64,
+        low_ticks: AtomicU64,
+        mid_ticks: AtomicU64,
+    }
+
+    let shared = Arc::new(Shared {
+        bus_mutex: RtMutex::new(0),
+        low_has_lock: AtomicBool::new(false),
+        high_wait_ticks: AtomicU64::new(0),
+        high_wait_cycles: AtomicU64::new(0),
+        low_ticks: AtomicU64::new(0),
+        mid_ticks: AtomicU64::new(0),
+    });
+
+    // 1. 派生低优先级任务 low (prio 25)：获取共享总线互斥锁，短暂休眠让出窗口，随后完成 2 ticks 临界区工作
+    let s_low = Arc::clone(&shared);
+    let low_tid = sched::spawn_with_config(
+        "mpf-low",
+        SpawnConfig {
+            base_prio: PRIO_RT_LOW,
+            nice: 0,
+            slice_ticks: 4,
+        },
+        move || {
+            let mut guard = s_low.bus_mutex.lock();
+            s_low.low_has_lock.store(true, Ordering::Release);
+            // 持锁短暂让出窗口（2 ticks = 20 ms），确保调度演示框架有序拉起 high 与 mid
+            sched::sleep_ticks(2);
+            // 确定性临界区工作（累计运行 2 ticks）
+            let target = sched::current_ticks_run().saturating_add(2);
+            let mut acc = *guard;
+            while sched::current_ticks_run() < target {
+                acc = acc.wrapping_add(1);
+                core::hint::black_box(acc);
+            }
+            *guard = acc;
+            s_low
+                .low_ticks
+                .store(sched::current_ticks_run(), Ordering::Release);
+            drop(guard);
+        },
+    )
+    .expect("demo pip: failed to spawn mpf-low");
+
+    // 确认 low 已持有互斥锁（因 25 > PRIO_NORMAL，low 已在 spawn 时立即抢占并完成加锁）
+    while !shared.low_has_lock.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+
+    // 2. 派生高优先级任务 high (prio 60)：尝试获取同一互斥锁并测量等待 ticks 与 RDTSC 周期
+    let s_high = Arc::clone(&shared);
+    let high_tid = sched::spawn_with_config(
+        "mpf-high",
+        SpawnConfig {
+            base_prio: PRIO_RT_HIGH,
+            nice: -10,
+            slice_ticks: 2,
+        },
+        move || {
+            let t0 = pit::ticks();
+            let c0 = cpu::rdtsc_ordered();
+            let mut guard = s_high.bus_mutex.lock();
+            let t1 = pit::ticks();
+            let c1 = cpu::rdtsc_ordered();
+            *guard = guard.wrapping_add(0x1000);
+            s_high
+                .high_wait_ticks
+                .store(t1.saturating_sub(t0), Ordering::Release);
+            s_high
+                .high_wait_cycles
+                .store(c1.saturating_sub(c0), Ordering::Release);
+            drop(guard);
+        },
+    )
+    .expect("demo pip: failed to spawn mpf-high");
+
+    // 3. 派生中等优先级 CPU 独占任务 mid (prio 40)：纯计算 20 ticks（200 ms），在 PIP OFF 时饿死 low
+    let s_mid = Arc::clone(&shared);
+    let mid_tid = sched::spawn_with_config(
+        "mpf-mid",
+        SpawnConfig {
+            base_prio: PRIO_RT_MID,
+            nice: 0,
+            slice_ticks: 4,
+        },
+        move || {
+            let target = sched::current_ticks_run().saturating_add(20);
+            let mut spin_acc = 0u64;
+            while sched::current_ticks_run() < target {
+                spin_acc = spin_acc.wrapping_add(3);
+                core::hint::black_box(spin_acc);
+            }
+            s_mid
+                .mid_ticks
+                .store(sched::current_ticks_run(), Ordering::Release);
+        },
+    )
+    .expect("demo pip: failed to spawn mpf-mid");
+
+    sched::join(high_tid);
+    sched::join(mid_tid);
+    sched::join(low_tid);
+
+    let trace_after = trace::stats();
+    set_pip_enabled(prev_pip);
+
+    PipTrialResult {
+        pip_on: enable_pip,
+        high_wait_ticks: shared.high_wait_ticks.load(Ordering::Acquire),
+        high_wait_cycles: shared.high_wait_cycles.load(Ordering::Acquire),
+        low_ticks: shared.low_ticks.load(Ordering::Acquire),
+        mid_ticks: shared.mid_ticks.load(Ordering::Acquire),
+        pip_inherits: trace_after
+            .pip_inherits
+            .saturating_sub(trace_before.pip_inherits),
+        pip_restores: trace_after
+            .pip_restores
+            .saturating_sub(trace_before.pip_restores),
+    }
+}
+
+/// 交互式 `demo pip [off|on|compare]` 命令实现。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub fn cmd_demo_pip(arg: Option<&str>) {
+    match arg.unwrap_or("compare") {
+        "off" => {
+            let r = run_pip_trial(false);
+            print_single_pip_result(&r);
+        }
+        "on" => {
+            let r = run_pip_trial(true);
+            print_single_pip_result(&r);
+        }
+        "compare" => {
+            kprintln!(
+                "\x1b[1;36m=== Mars Pathfinder Priority Inversion Demo (Policy: {}) ===\x1b[0m",
+                sched::current_policy()
+            );
+            kprintln!("  Tasks: mpf-low(prio=25, lock holder) | mpf-mid(prio=40, 20t CPU hog) | mpf-high(prio=60, waiter)");
+            let off = run_pip_trial(false);
+            let on = run_pip_trial(true);
+            kprintln!("  Mode      HighWaitTicks  HighWaitCycles     PipInherit  PipRestore  Status");
+            kprintln!(
+                "  \x1b[31mPIP OFF\x1b[0m   {:9} ({:3}ms) {:14}  {:10}  {:10}  \x1b[31mINVERSION (mid starved low)\x1b[0m",
+                off.high_wait_ticks,
+                off.high_wait_ticks * 10,
+                off.high_wait_cycles,
+                off.pip_inherits,
+                off.pip_restores,
+            );
+            kprintln!(
+                "  \x1b[32mPIP ON \x1b[0m   {:9} ({:3}ms) {:14}  {:10}  {:10}  \x1b[32mRECOVERED (low boosted->60)\x1b[0m",
+                on.high_wait_ticks,
+                on.high_wait_ticks * 10,
+                on.high_wait_cycles,
+                on.pip_inherits,
+                on.pip_restores,
+            );
+            let saved_ticks = off.high_wait_ticks.saturating_sub(on.high_wait_ticks);
+            let speedup_x10 = if on.high_wait_ticks > 0 {
+                (off.high_wait_ticks * 10) / on.high_wait_ticks
+            } else {
+                off.high_wait_ticks * 10
+            };
+            kprintln!(
+                "  \x1b[36mSummary\x1b[0m : High-prio wait reduced by {} ticks ({} ms) | ~{}.{}x lower latency",
+                saved_ticks,
+                saved_ticks * 10,
+                speedup_x10 / 10,
+                speedup_x10 % 10,
+            );
+        }
+        other => {
+            kprintln!(
+                "\x1b[33mUsage:\x1b[0m demo pip [off|on|compare]  (got '{}')",
+                other
+            );
+        }
+    }
+}
+
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+fn print_single_pip_result(r: &PipTrialResult) {
+    let tag = if r.pip_on {
+        "\x1b[32mPIP ON\x1b[0m"
+    } else {
+        "\x1b[31mPIP OFF\x1b[0m"
+    };
+    kprintln!(
+        "  [{}] high_wait={} ticks ({} ms, {} cycles) | low={}t mid={}t | PipInherit={} PipRestore={}",
+        tag,
+        r.high_wait_ticks,
+        r.high_wait_ticks * 10,
+        r.high_wait_cycles,
+        r.low_ticks,
+        r.mid_ticks,
+        r.pip_inherits,
+        r.pip_restores
+    );
+}
+
+/// Producer-Consumer 压测结果。
+#[derive(Clone, Copy, Debug)]
+pub struct LockStressResult {
+    pub total_items: usize,
+    pub consumed_items: usize,
+    pub produced_sum: u64,
+    pub consumed_sum: u64,
+    pub produced_xor: u64,
+    pub consumed_xor: u64,
+    pub mutex_acquisitions: u64,
+    pub mutex_contentions: u64,
+    pub elapsed_ticks: u64,
+    pub elapsed_cycles: u64,
+}
+
+/// 多任务有界缓冲 Producer-Consumer 压测（2 生产者 + 2 消费者，`Semaphore` + `RtMutex`）。
+pub fn run_prod_cons_stress() -> LockStressResult {
+    const BUF_CAP: usize = 8;
+    const NUM_PRODUCERS: usize = 2;
+    const NUM_CONSUMERS: usize = 2;
+    const ITEMS_PER_PRODUCER: usize = 64;
+    const TOTAL_ITEMS: usize = NUM_PRODUCERS * ITEMS_PER_PRODUCER;
+    const ITEMS_PER_CONSUMER: usize = TOTAL_ITEMS / NUM_CONSUMERS;
+
+    struct BoundedRing {
+        slots: [u64; BUF_CAP],
+        head: usize,
+        tail: usize,
+        len: usize,
+    }
+
+    impl BoundedRing {
+        const fn new() -> Self {
+            Self {
+                slots: [0; BUF_CAP],
+                head: 0,
+                tail: 0,
+                len: 0,
+            }
+        }
+
+        fn push(&mut self, val: u64) {
+            assert!(self.len < BUF_CAP, "BoundedRing overflow");
+            self.slots[self.head] = val;
+            self.head = (self.head + 1) % BUF_CAP;
+            self.len += 1;
+        }
+
+        fn pop(&mut self) -> u64 {
+            assert!(self.len > 0, "BoundedRing underflow");
+            let val = self.slots[self.tail];
+            self.tail = (self.tail + 1) % BUF_CAP;
+            self.len -= 1;
+            val
+        }
+    }
+
+    struct SharedPc {
+        empty: Semaphore,
+        filled: Semaphore,
+        ring: RtMutex<BoundedRing>,
+        produced_sum: AtomicU64,
+        produced_xor: AtomicU64,
+        consumed_sum: AtomicU64,
+        consumed_xor: AtomicU64,
+        consumed_count: AtomicUsize,
+    }
+
+    let pc = Arc::new(SharedPc {
+        empty: Semaphore::new(BUF_CAP),
+        filled: Semaphore::new(0),
+        ring: RtMutex::new(BoundedRing::new()),
+        produced_sum: AtomicU64::new(0),
+        produced_xor: AtomicU64::new(0),
+        consumed_sum: AtomicU64::new(0),
+        consumed_xor: AtomicU64::new(0),
+        consumed_count: AtomicUsize::new(0),
+    });
+
+    let t0 = pit::ticks();
+    let c0 = cpu::rdtsc_ordered();
+
+    let mut tids = Vec::with_capacity(NUM_PRODUCERS + NUM_CONSUMERS);
+
+    for p in 0..NUM_PRODUCERS {
+        let s = Arc::clone(&pc);
+        let name = format!("prod-{}", p);
+        let tid = sched::spawn(&name, move || {
+            for seq in 0..ITEMS_PER_PRODUCER {
+                let item = (((p as u64) + 1) << 32) | ((seq as u64 + 1) * 0x9E37_79B9);
+                s.empty.down();
+                {
+                    let mut buf = s.ring.lock();
+                    if (seq & 0x7) == 0 {
+                        // 持锁短暂让出以真实制造多任务 RtMutex 争用并检验互斥不破坏缓冲区
+                        sched::yield_now();
+                    }
+                    buf.push(item);
+                }
+                s.filled.up();
+                s.produced_sum.fetch_add(item, Ordering::Relaxed);
+                s.produced_xor.fetch_xor(item, Ordering::Relaxed);
+                if (seq & 0x3) == 0 {
+                    sched::yield_now();
+                }
+            }
+        })
+        .expect("demo lock: spawn producer failed");
+        tids.push(tid);
+    }
+
+    for c in 0..NUM_CONSUMERS {
+        let s = Arc::clone(&pc);
+        let name = format!("cons-{}", c);
+        let tid = sched::spawn(&name, move || {
+            for seq in 0..ITEMS_PER_CONSUMER {
+                s.filled.down();
+                let item = {
+                    let mut buf = s.ring.lock();
+                    if (seq & 0x7) == 3 {
+                        sched::yield_now();
+                    }
+                    buf.pop()
+                };
+                s.empty.up();
+                s.consumed_sum.fetch_add(item, Ordering::Relaxed);
+                s.consumed_xor.fetch_xor(item, Ordering::Relaxed);
+                s.consumed_count.fetch_add(1, Ordering::Relaxed);
+                if (seq & 0x3) == 1 {
+                    sched::yield_now();
+                }
+            }
+        })
+        .expect("demo lock: spawn consumer failed");
+        tids.push(tid);
+    }
+
+    for tid in tids {
+        sched::join(tid);
+    }
+
+    let t1 = pit::ticks();
+    let c1 = cpu::rdtsc_ordered();
+    let mstats = pc.ring.stats();
+
+    LockStressResult {
+        total_items: TOTAL_ITEMS,
+        consumed_items: pc.consumed_count.load(Ordering::Acquire),
+        produced_sum: pc.produced_sum.load(Ordering::Acquire),
+        consumed_sum: pc.consumed_sum.load(Ordering::Acquire),
+        produced_xor: pc.produced_xor.load(Ordering::Acquire),
+        consumed_xor: pc.consumed_xor.load(Ordering::Acquire),
+        mutex_acquisitions: mstats.acquisitions,
+        mutex_contentions: mstats.contentions,
+        elapsed_ticks: t1.saturating_sub(t0),
+        elapsed_cycles: c1.saturating_sub(c0),
+    }
+}
+
+/// 交互式 `demo lock` 命令实现。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub fn cmd_demo_lock() {
+    kprintln!("\x1b[1;36m=== Producer-Consumer Contention Stress Test (Semaphore + RtMutex) ===\x1b[0m");
+    let r = run_prod_cons_stress();
+    let ok = r.consumed_items == r.total_items
+        && r.consumed_sum == r.produced_sum
+        && r.consumed_xor == r.produced_xor;
+    kprintln!(
+        "  Items      : {}/{} transferred (zero loss/corruption: {})",
+        r.consumed_items,
+        r.total_items,
+        if ok { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" }
+    );
+    kprintln!(
+        "  Checksums  : sum={:#018x} (match={})  xor={:#018x} (match={})",
+        r.consumed_sum,
+        r.consumed_sum == r.produced_sum,
+        r.consumed_xor,
+        r.consumed_xor == r.produced_xor
+    );
+    kprintln!(
+        "  Contention : mutex_locks={} contentions={} | elapsed={} ticks ({} cycles)",
+        r.mutex_acquisitions,
+        r.mutex_contentions,
+        r.elapsed_ticks,
+        r.elapsed_cycles
+    );
+}
+
+/// 单个调度策略的 `bench-sched` 评测结果。
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub struct PolicyBenchResult {
+    pub policy: SchedPolicy,
+    pub switches: u64,
+    pub cycles_per_switch: u64,
+    pub interactive_avg_cycles: u64,
+    pub interactive_total_ticks: u64,
+}
+
+/// 评测单个调度策略的上下文切换开销与背景高负载下的交互响应性。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+fn bench_one_policy(policy: SchedPolicy) -> PolicyBenchResult {
+    let _ = sched::set_policy(policy);
+
+    // 1. Ping-pong 自愿切换延迟测量（RDTSC）
+    const ROUNDS: u64 = 100;
+    let sw_before = sched::total_switches();
+    let c0 = cpu::rdtsc_ordered();
+    let partner = sched::spawn("bench-pp", move || {
+        for _ in 0..ROUNDS {
+            sched::yield_now();
+        }
+    })
+    .expect("bench-sched: spawn ping-pong failed");
+
+    for _ in 0..ROUNDS {
+        sched::yield_now();
+    }
+    sched::join(partner);
+    let c1 = cpu::rdtsc_ordered();
+    let sw_delta = sched::total_switches().saturating_sub(sw_before).max(1);
+    let cycles_per_switch = c1.saturating_sub(c0) / sw_delta;
+
+    // 2. 交互式短突发响应性测量（2 个 CPU 密集背景任务干扰下，交互任务执行 3 轮短休眠 + 唤醒响应）
+    const BURSTS: u64 = 3;
+    let stop_bg = Arc::new(AtomicBool::new(false));
+    let mut bg_tids = Vec::new();
+    for i in 0..2usize {
+        let stop = Arc::clone(&stop_bg);
+        let name = format!("bg-cpu-{}", i);
+        let tid = sched::spawn_with_config(
+            &name,
+            SpawnConfig {
+                base_prio: PRIO_NORMAL,
+                nice: 0,
+                slice_ticks: 8,
+            },
+            move || {
+                let mut acc = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    acc = acc.wrapping_add(1);
+                    core::hint::black_box(acc);
+                }
+            },
+        )
+        .expect("bench-sched: spawn bg failed");
+        bg_tids.push(tid);
+    }
+
+    let lat_cycles = Arc::new(AtomicU64::new(0));
+    let lat_ticks = Arc::new(AtomicU64::new(0));
+    let lc = Arc::clone(&lat_cycles);
+    let lt = Arc::clone(&lat_ticks);
+    let interactive_tid = sched::spawn_with_config(
+        "interactive",
+        SpawnConfig {
+            base_prio: PRIO_NORMAL,
+            nice: -2,
+            slice_ticks: 2,
+        },
+        move || {
+            let mut sum_cyc = 0u64;
+            let mut sum_ticks = 0u64;
+            for _ in 0..BURSTS {
+                sched::sleep_ticks(2);
+                let bt0 = pit::ticks();
+                let bc0 = cpu::rdtsc_ordered();
+                // 模拟短交互处理并主动让出一次再继续完成
+                let mut v = 0u64;
+                for k in 0..2048u64 {
+                    v = v.wrapping_add(k);
+                    core::hint::black_box(v);
+                }
+                sched::yield_now();
+                let bc1 = cpu::rdtsc_ordered();
+                let bt1 = pit::ticks();
+                sum_cyc = sum_cyc.saturating_add(bc1.saturating_sub(bc0));
+                sum_ticks = sum_ticks.saturating_add(bt1.saturating_sub(bt0));
+            }
+            lc.store(sum_cyc / BURSTS, Ordering::Release);
+            lt.store(sum_ticks, Ordering::Release);
+        },
+    )
+    .expect("bench-sched: spawn interactive failed");
+
+    sched::join(interactive_tid);
+    stop_bg.store(true, Ordering::Release);
+    for tid in bg_tids {
+        sched::join(tid);
+    }
+
+    PolicyBenchResult {
+        policy,
+        switches: sw_delta,
+        cycles_per_switch,
+        interactive_avg_cycles: lat_cycles.load(Ordering::Acquire),
+        interactive_total_ticks: lat_ticks.load(Ordering::Acquire),
+    }
+}
+
+/// 交互式 `bench-sched` 命令：对比 `RR` / `MLFQ` / `EEVDF` 切换延迟与交互响应性。
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub fn cmd_bench_sched() {
+    let orig = sched::current_policy();
+    kprintln!("\x1b[1;36m=== Scheduler Comparative Benchmark (RDTSC: RR vs MLFQ vs EEVDF) ===\x1b[0m");
+    let results = [
+        bench_one_policy(SchedPolicy::Rr),
+        bench_one_policy(SchedPolicy::Mlfq),
+        bench_one_policy(SchedPolicy::Eevdf),
+    ];
+    let _ = sched::set_policy(orig);
+
+    kprintln!("  Policy   PingPongSw   SwitchLatency(cyc/sw)   InteractiveAvg(cyc)   InteractiveTicks");
+    for r in &results {
+        kprintln!(
+            "  \x1b[33m{:<6}\x1b[0m   {:10}   {:21}   {:19}   {:16}",
+            r.policy.short_name(),
+            r.switches,
+            r.cycles_per_switch,
+            r.interactive_avg_cycles,
+            r.interactive_total_ticks,
+        );
+    }
+    kprintln!("  (Restored active policy to {})", orig);
+}

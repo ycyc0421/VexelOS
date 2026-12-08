@@ -25,6 +25,7 @@ mod drivers;
 mod fb;
 mod font;
 mod mm;
+mod sched;
 mod selftest;
 mod serial;
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
@@ -46,7 +47,7 @@ pub extern "C" fn _start() -> ! {
     arch::cli();
 
     serial::init();
-    serial_println!("[VexelOS] Booting VexelOS v0.2.0-m1 (26OS_HDK / T2026102699913644)");
+    serial_println!("[VexelOS] Booting VexelOS v0.3.0-m2 (26OS_HDK / T2026102699913644)");
 
     let mut info = boot::init();
     log_boot_info(&info);
@@ -117,21 +118,39 @@ pub extern "C" fn _start() -> ! {
     selftest::run_all_boot_selftests(cfg!(feature = "qemu-test"));
     console::refresh_status_bar();
 
+    // 6. 启动 M2 抢占式多任务调度器（TID 0 `idle` + TID 1 `shell` / `smoke-init`，均运行于 20 KiB 受保护栈）
     #[cfg(feature = "qemu-test")]
     {
-        run_qemu_smoke_assertions(&info);
+        let meta = SmokeBootMeta {
+            hhdm_offset: info.hhdm_offset,
+            kernel_virt_base: info.kernel_virt_base,
+            usable_bytes: info.usable_bytes(),
+            usable_region_count: info.usable_region_count(),
+            stored_regions: info.memory_regions().len(),
+            total_entries: info.memory_map.total_entries,
+            truncated: info.memory_map.truncated,
+        };
+        sched::start_multitasking("smoke-init", move || {
+            selftest::run_all_m2_selftests();
+            console::refresh_status_bar();
+            run_qemu_smoke_assertions(&meta);
+        });
     }
 
     #[cfg(not(feature = "qemu-test"))]
     {
-        serial_println!("[VexelOS] M1 ready; launching interactive kernel shell.");
-        shell::run(
-            info.bootloader_name,
-            info.bootloader_version,
-            info.firmware_name,
-            info.kernel_phys_base,
-            info.kernel_virt_base,
-        );
+        let bl_name = info.bootloader_name;
+        let bl_ver = info.bootloader_version;
+        let fw_name = info.firmware_name;
+        let kphys = info.kernel_phys_base;
+        let kvirt = info.kernel_virt_base;
+
+        sched::start_multitasking("shell", move || {
+            selftest::run_all_m2_selftests();
+            console::refresh_status_bar();
+            serial_println!("[VexelOS] M2 ready; launching interactive kernel shell.");
+            shell::run(bl_name, bl_ver, fw_name, kphys, kvirt);
+        });
     }
 }
 
@@ -174,7 +193,7 @@ fn print_m1_banner(
     let free_mib = (mm_summary.buddy.free_frames * 4) / 1024;
 
     kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
-    kprintln!("\x1b[1;37m  VexelOS v0.2.0-m1\x1b[0m  \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
+    kprintln!("\x1b[1;37m  VexelOS v0.3.0-m2\x1b[0m  \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
     kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
     kprintln!(
         "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",
@@ -200,30 +219,43 @@ fn print_m1_banner(
     kprintln!();
 }
 
+/// 仅在 `qemu-test` 下使用的可 `Send` 启动元数据快照。
+#[cfg(feature = "qemu-test")]
+#[derive(Clone, Copy)]
+struct SmokeBootMeta {
+    hhdm_offset: u64,
+    kernel_virt_base: u64,
+    usable_bytes: u64,
+    usable_region_count: usize,
+    stored_regions: usize,
+    total_entries: usize,
+    truncated: bool,
+}
+
 /// 仅在 `qemu-test` feature 下启用：最终断言并向 `0xf4` 写入 QEMU `isa-debug-exit` 成功码。
 #[cfg(feature = "qemu-test")]
-fn run_qemu_smoke_assertions(info: &BootInfo<'_>) -> ! {
-    assert!(info.hhdm_offset != 0, "HHDM offset must be non-zero");
+fn run_qemu_smoke_assertions(meta: &SmokeBootMeta) -> ! {
+    assert!(meta.hhdm_offset != 0, "HHDM offset must be non-zero");
     assert_eq!(
-        info.kernel_virt_base, EXPECTED_KERNEL_VIRT_BASE,
+        meta.kernel_virt_base, EXPECTED_KERNEL_VIRT_BASE,
         "Kernel virtual base does not match Higher-Half linker address"
     );
     assert!(
-        info.usable_bytes() > 0 && info.usable_region_count() > 0,
+        meta.usable_bytes > 0 && meta.usable_region_count > 0,
         "Usable physical memory must be non-empty"
     );
     assert!(
-        !info.memory_map.truncated,
+        !meta.truncated,
         "Physical memory map was unexpectedly truncated"
     );
     assert_eq!(
-        info.memory_regions().len(),
-        info.memory_map.total_entries,
+        meta.stored_regions, meta.total_entries,
         "Stored memory map length must match total Limine entries when untruncated"
     );
 
     let b = mm::buddy::stats();
     let s = mm::slub::snapshot();
+    let st = sched::status();
     serial_println!(
         "[SMOKE] PASS: M1 assertions verified (ticks={}, buddy_free={}MiB, slub_objs={}, demand_pf={}, bp={}, ps2={}, db_gfx={})",
         arch::pit::ticks(),
@@ -233,6 +265,15 @@ fn run_qemu_smoke_assertions(info: &BootInfo<'_>) -> ! {
         arch::idt::breakpoint_count(),
         drivers::ps2::is_ready(),
         console::is_double_buffered(),
+    );
+    serial_println!(
+        "[SMOKE] PASS: M2 assertions verified (policy={}, tasks={}, switches={}, trace_events={}, pip_inherits={}, pip_restores={})",
+        st.policy,
+        st.total_tasks,
+        st.total_switches,
+        st.trace.total_events,
+        st.trace.pip_inherits,
+        st.trace.pip_restores,
     );
     qemu_exit(0x10); // QEMU exit code = (0x10 << 1) | 1 = 33
 }

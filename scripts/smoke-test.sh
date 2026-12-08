@@ -101,7 +101,12 @@ run_case() {
         "[PASS] Demand Paging #PF:"
         "[PASS] Bench-Mem RDTSC:"
         "[PASS] Input & Console: PS/2=ready"
+        "[PASS] Scheduler Preempt (RR/MLFQ/EEVDF):"
+        "[PASS] Sync Producer-Consumer:"
+        "[PASS] Mars Pathfinder PIP:"
+        "[PASS] Guarded Task Stacks:"
         "[SMOKE] PASS: M1 assertions verified"
+        "[SMOKE] PASS: M2 assertions verified"
     )
 
     for marker in "${required_markers[@]}"; do

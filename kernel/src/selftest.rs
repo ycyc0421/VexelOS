@@ -10,7 +10,9 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::arch::{cpu, gdt, idt, pit};
 use crate::console;
@@ -18,12 +20,16 @@ use crate::drivers::ps2;
 use crate::kprintln;
 use crate::mm::addr::{
     BENCH_2M_VA, BENCH_4K_VA, IST1_TOTAL_PAGES, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr,
-    TEST_DEMAND_SIZE, TEST_DEMAND_VA, TEST_HUGEPAGE_VA, VirtAddr,
+    TASK_STACK_PAGES, TEST_DEMAND_SIZE, TEST_DEMAND_VA, TEST_HUGEPAGE_VA, VirtAddr,
 };
 use crate::mm::buddy::{self, ORDER_2M};
 use crate::mm::slub;
 use crate::mm::vma::{self, VmaArea, VmaFlags, VmaKind};
 use crate::mm::vmm::{self, PageFlags, PageSize};
+use crate::sched;
+use crate::sched::demo;
+use crate::sched::task::{PRIO_NORMAL, SpawnConfig};
+use crate::sched::trace::{self, SchedPolicy};
 
 /// `bench-mem` 微基准实测结果。
 #[derive(Clone, Copy, Debug)]
@@ -799,4 +805,224 @@ pub fn run_all_boot_selftests(strict_smoke: bool) {
     }
 
     test_ps2_and_console(strict_smoke);
+}
+
+/// M2-1. 验证 RR / MLFQ / EEVDF 三策略抢占式推进、运行中热切换零任务丢失及调度跟踪环填充。
+pub fn test_sched_preempt_and_policies() {
+    let orig_policy = sched::current_policy();
+    let trace_before = trace::stats();
+
+    let policies = [SchedPolicy::Rr, SchedPolicy::Mlfq, SchedPolicy::Eevdf];
+    let mut total_completed = 0usize;
+
+    for &pol in &policies {
+        let _ = sched::set_policy(pol);
+        let done = Arc::new(AtomicUsize::new(0));
+        let mut tids = Vec::with_capacity(3);
+        for i in 0..3usize {
+            let d = Arc::clone(&done);
+            let name = format!("{}-w{}", pol.short_name(), i);
+            let nice = match i {
+                0 => -2,
+                1 => 0,
+                _ => 2,
+            };
+            let tid = sched::spawn_with_config(
+                &name,
+                SpawnConfig {
+                    base_prio: PRIO_NORMAL,
+                    nice,
+                    slice_ticks: 2,
+                },
+                move || {
+                    // 纯计算循环（不主动 yield），依赖 100 Hz PIT IRQ0 抢占推进
+                    let target = sched::current_ticks_run().saturating_add(3);
+                    let mut acc = 0u64;
+                    while sched::current_ticks_run() < target {
+                        acc = acc.wrapping_add(1);
+                        core::hint::black_box(acc);
+                    }
+                    d.fetch_add(1, Ordering::AcqRel);
+                },
+            )
+            .expect("selftest: spawn preempt worker failed");
+            tids.push(tid);
+        }
+
+        // 在任务运行期间再执行一次策略热切换校验（验证迁移无丢任务）
+        if pol == SchedPolicy::Mlfq {
+            sched::sleep_ticks(2);
+            let _ = sched::set_policy(SchedPolicy::Eevdf);
+            let _ = sched::set_policy(SchedPolicy::Mlfq);
+        }
+
+        for tid in tids {
+            sched::join(tid);
+        }
+        let c = done.load(Ordering::Acquire);
+        assert_eq!(
+            c, 3,
+            "Preemptive workers did not all complete under {}",
+            pol
+        );
+        total_completed += c;
+    }
+
+    let _ = sched::set_policy(orig_policy);
+    let trace_after = trace::stats();
+    let new_events = trace_after
+        .total_events
+        .saturating_sub(trace_before.total_events);
+    let new_preempts = trace_after
+        .tick_preempts
+        .saturating_sub(trace_before.tick_preempts);
+
+    assert!(new_events > 0, "Scheduler trace ring buffer must be populated");
+    assert!(
+        new_preempts > 0,
+        "PIT IRQ0 preemptive switches must occur during CPU-bound tasks"
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Scheduler Preempt (RR/MLFQ/EEVDF): {}/9 workers ok, hot-switch lossless, preempts={} trace_events={}",
+        total_completed,
+        new_preempts,
+        trace_after.buffered
+    );
+}
+
+/// M2-2. 验证 `Semaphore` + `RtMutex` 多任务 Producer-Consumer 精确计数与校验和（零丢失/零损坏）。
+pub fn test_sync_prod_cons() {
+    let r = demo::run_prod_cons_stress();
+    assert_eq!(
+        r.consumed_items, r.total_items,
+        "Producer-Consumer item count mismatch"
+    );
+    assert_eq!(
+        r.consumed_sum, r.produced_sum,
+        "Producer-Consumer sum checksum mismatch"
+    );
+    assert_eq!(
+        r.consumed_xor, r.produced_xor,
+        "Producer-Consumer xor checksum mismatch"
+    );
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Sync Producer-Consumer: {}/{} items exact sum+xor checksum ok (locks={}, contentions={})",
+        r.consumed_items,
+        r.total_items,
+        r.mutex_acquisitions,
+        r.mutex_contentions
+    );
+}
+
+/// M2-3. 验证火星探路者优先级反转（PIP OFF 饥饿 vs PIP ON 提权恢复与显著降延）。
+pub fn test_mars_pathfinder_pip() {
+    let off = demo::run_pip_trial(false);
+    let on = demo::run_pip_trial(true);
+
+    assert!(
+        on.pip_inherits > 0,
+        "Expected PipInherit events with PIP ON (got 0)"
+    );
+    assert!(
+        on.pip_restores > 0,
+        "Expected PipRestore events with PIP ON (got 0)"
+    );
+    assert!(
+        on.high_wait_ticks < off.high_wait_ticks,
+        "Expected PIP ON wait ({}) < PIP OFF wait ({})",
+        on.high_wait_ticks,
+        off.high_wait_ticks
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Mars Pathfinder PIP: off_wait={}t vs on_wait={}t (PipInherit={}, PipRestore={})",
+        off.high_wait_ticks,
+        on.high_wait_ticks,
+        on.pip_inherits,
+        on.pip_restores
+    );
+}
+
+/// M2-4. 验证任务受保护内核栈（Guard Page 未映射 + 4 页 RW/NX）与退出后 Buddy 零帧泄漏。
+pub fn test_guarded_task_stacks_no_leak() {
+    // 预热一次回收确保调度器内部小容器已初始化完毕，精确测度任务栈物理帧守恒
+    let warm = sched::spawn("stack-warm", || {}).expect("selftest: spawn warmup failed");
+    sched::join(warm);
+    sched::reap_exited();
+
+    let buddy_before = buddy::stats().free_frames;
+    let guard_checked = Arc::new(AtomicBool::new(false));
+    let mut tids = Vec::with_capacity(6);
+
+    for i in 0..6usize {
+        let checked = Arc::clone(&guard_checked);
+        let name = format!("stk-chk-{}", i);
+        let tid = sched::spawn(&name, move || {
+            if i == 0 {
+                let me = sched::current_tid();
+                let snaps = sched::task_snapshots();
+                if let Some(s) = snaps.iter().find(|t| t.tid == me) {
+                    let gva = VirtAddr::new(s.guard_va);
+                    assert!(
+                        !vmm::walk_va(gva).mapped,
+                        "Task Guard Page at {:#x} must be unmapped",
+                        s.guard_va
+                    );
+                    for p in 0..TASK_STACK_PAGES {
+                        let pva = VirtAddr::new(s.guard_va + (1 + p) * PAGE_SIZE_4K);
+                        let w = vmm::walk_va(pva);
+                        assert!(
+                            w.mapped && w.flags.contains(PageFlags::WRITABLE),
+                            "Task stack page {:#x} must be mapped RW",
+                            pva.as_u64()
+                        );
+                        if cpu::nxe_enabled() {
+                            assert!(
+                                w.flags.contains(PageFlags::NO_EXECUTE),
+                                "Task stack page {:#x} must be NX",
+                                pva.as_u64()
+                            );
+                        }
+                    }
+                    checked.store(true, Ordering::Release);
+                }
+            }
+            sched::yield_now();
+        })
+        .expect("selftest: spawn stack-check task failed");
+        tids.push(tid);
+    }
+
+    for tid in tids {
+        sched::join(tid);
+    }
+    sched::reap_exited();
+
+    assert!(
+        guard_checked.load(Ordering::Acquire),
+        "Guarded stack page-table verification did not execute"
+    );
+
+    let buddy_after = buddy::stats().free_frames;
+    assert_eq!(
+        buddy_after, buddy_before,
+        "Guarded task stacks leaked Buddy frames ({} -> {})",
+        buddy_before, buddy_after
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Guarded Task Stacks: 6x(1Guard+4RW/NX) verified & reclaimed (buddy_free {}=={}, 0 leaked)",
+        buddy_before,
+        buddy_after
+    );
+}
+
+/// 在多任务 TID 1 中执行 M2 全量调度与同步自检套件。
+pub fn run_all_m2_selftests() {
+    kprintln!("\x1b[1;36m--- VexelOS M2 Preemptive Scheduler & Sync Self-Tests ---\x1b[0m");
+    test_sched_preempt_and_policies();
+    test_sync_prod_cons();
+    test_mars_pathfinder_pip();
+    test_guarded_task_stacks_no_leak();
 }

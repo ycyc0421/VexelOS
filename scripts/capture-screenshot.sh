@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
-OUT_PNG="${2:-docs/assets/m1-console-preview.png}"
+OUT_PNG="${2:-docs/assets/m2-sched-preview.png}"
 
 if [[ ! -f "${ISO_PATH}" ]]; then
     echo "ERROR: Default ISO not found: ${ISO_PATH}" >&2
@@ -63,10 +63,10 @@ qemu-system-x86_64 \
     -no-shutdown &
 QEMU_PID=$!
 
-# Wait for kernel to finish rendering the M1 console & prompt
+# Wait for kernel to finish rendering the M2 console & prompt
 READY=0
 for _ in $(seq 1 60); do
-    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M1 ready" "${SERIAL_LOG}"; then
+    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M2 ready" "${SERIAL_LOG}"; then
         READY=1
         break
     fi
@@ -74,13 +74,13 @@ for _ in $(seq 1 60); do
 done
 
 if [[ "${READY}" -ne 1 ]]; then
-    echo "ERROR: Timed out waiting for VexelOS M1 boot readiness" >&2
+    echo "ERROR: Timed out waiting for VexelOS M2 boot readiness" >&2
     cat "${SERIAL_LOG}" 2>/dev/null || true
     exit 1
 fi
 
-# Give QEMU VGA device a moment to flush framebuffer scanout
-sleep 1
+# Give QEMU VGA device a moment to flush framebuffer scanout, then drive M2 demo commands via PS/2 sendkey
+sleep 0.8
 
 python3 - "${MON_SOCK}" "${RAW_PPM}" "${OUT_PNG}" <<'PY'
 import os
@@ -91,6 +91,18 @@ from PIL import Image
 
 mon_sock, raw_ppm, out_png = sys.argv[1], sys.argv[2], sys.argv[3]
 
+KEY_MAP = {
+    ' ': 'spc',
+    '-': 'minus',
+    '\n': 'ret',
+}
+
+def send_text(sock, text):
+    for ch in text:
+        key = KEY_MAP.get(ch, ch)
+        sock.sendall(f"sendkey {key}\n".encode("ascii"))
+        time.sleep(0.05)
+
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.settimeout(10.0)
     s.connect(mon_sock)
@@ -99,6 +111,11 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.recv(4096)
     except Exception:
         pass
+    # Run Mars Pathfinder PIP comparison and live task table via live UEFI PS/2 input
+    send_text(s, "demo pip compare\n")
+    time.sleep(2.2)
+    send_text(s, "ps\n")
+    time.sleep(0.8)
     s.sendall(f"screendump {raw_ppm}\n".encode("ascii"))
     time.sleep(0.8)
     s.sendall(b"quit\n")

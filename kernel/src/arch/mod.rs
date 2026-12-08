@@ -36,6 +36,7 @@ pub fn sti() {
 
 /// 等待下一次中断 (`hlt`)。
 #[inline]
+#[allow(dead_code)]
 pub fn hlt() {
     unsafe {
         asm!("hlt", options(nomem, nostack, preserves_flags));

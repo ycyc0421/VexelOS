@@ -38,6 +38,17 @@ pub const TEST_DEMAND_SIZE: u64 = 16 * PAGE_SIZE_4K;
 pub const BENCH_4K_VA: u64 = 0xffff_f000_0200_0000;
 pub const BENCH_2M_VA: u64 = 0xffff_f000_0220_0000;
 
+/// M2 任务受保护内核栈专用高半核虚拟地址池基址（PML4[480]，与 IST1/测试窗口严格互斥）。
+pub const TASK_STACK_REGION_BASE: u64 = 0xffff_f000_1000_0000;
+/// 每个任务可用内核栈页数（4 页 = 16 KiB，RW + NX）。
+pub const TASK_STACK_PAGES: u64 = 4;
+/// 每个任务栈保护区域页数（1 Guard Page + 4 Stack Pages = 5 页 = 20 KiB）。
+pub const TASK_STACK_TOTAL_PAGES: u64 = 1 + TASK_STACK_PAGES;
+/// 每个任务栈槽位虚地址步长（8 页 = 32 KiB，含额外间隔页与 2 的幂次对齐）。
+pub const TASK_STACK_SLOT_STRIDE: u64 = 8 * PAGE_SIZE_4K;
+/// 最大并发受保护任务栈槽位数（256 槽位 = 8 MiB 虚拟窗口）。
+pub const TASK_STACK_MAX_SLOTS: usize = 256;
+
 /// 全局记录的 Limine HHDM 偏移值（由 `mm::init` 在启动早期一次性写入）。
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 

@@ -1,18 +1,22 @@
-//! VexelOS M1 交互式内核控制台（`vexel> `）。
+//! VexelOS M2 交互式内核控制台（`vexel> `，运行于受保护内核栈 TID 1）。
 //!
-//! 同时消费 PS/2 IRQ1 键盘环形缓冲区与非阻塞 COM1 串口输入，支持行编辑、历史命令、
-//! 定期刷新顶部实时状态栏与完整 M1 内核诊断/测试命令集：
-//! `help`, `sysinfo`, `buddyinfo`, `slabinfo`, `vma`, `walk <hex_va>`,
-//! `test-hugepage`, `test-demand`, `bench-mem`, `clear`。
+//! 同时消费 PS/2 IRQ1 键盘环形缓冲区与非阻塞 COM1 串口输入，保留 100 Hz `ps2::poll()`
+//! VMware 兜底轮询，支持行编辑、历史命令、顶部实时状态栏与完整 M1+M2 内核命令集：
+//! - M1: `help`, `sysinfo`, `buddyinfo`, `slabinfo`, `vma`, `walk <hex_va>`,
+//!       `test-hugepage`, `test-demand`, `bench-mem`, `clear`
+//! - M2: `ps`, `sched [status|rr|mlfq|eevdf|trace]`, `demo pip [off|on|compare]`,
+//!       `demo lock`, `bench-sched`。
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::arch::{self, cpu, gdt, idt, pit};
+use crate::arch::{cpu, gdt, idt, pit};
 use crate::console;
 use crate::drivers::ps2::{self, KeyEvent};
 use crate::mm::addr::{PAGE_SIZE_4K, VirtAddr, hhdm_offset};
 use crate::mm::{buddy, slub, vma, vmm};
+use crate::sched::{self, demo, trace};
+use crate::sched::trace::SchedPolicy;
 use crate::{kprint, kprintln, selftest, serial};
 
 /// 命令行输入最大长度。
@@ -33,7 +37,7 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
     };
 
     kprintln!();
-    kprintln!("\x1b[1;36mVexelOS M1 Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m' for commands.");
+    kprintln!("\x1b[1;36mVexelOS M2 Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m' for commands.");
     print_prompt();
     console::set_cursor_visible(true);
     console::refresh_status_bar();
@@ -71,13 +75,14 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
         }
 
         if !got_event {
-            // hlt 前再执行一次非阻塞轮询，若刚好有新键码则立即消费而不延迟一个 tick
+            // 休眠前再执行一次非阻塞轮询，若刚好有新键码则立即消费而不延迟一个 tick
             ps2::poll();
             if ps2::has_pending_event() {
                 continue;
             }
-            // 在开中断状态下进入 hlt 节能等待（100 Hz PIT 或 PS/2 IRQ1 将唤醒）
-            arch::hlt();
+            // 让出 CPU 休眠 1 tick（10 ms）：期间 TID 0 `idle` 执行原子 `sti; hlt` 节能；
+            // PS/2 IRQ1 到来时立即唤醒，同时每 100 Hz 周期唤醒执行 `ps2::poll()` 兜底兼容 VMware。
+            sched::sleep_for_input(1);
         }
     }
 }
@@ -240,6 +245,18 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>) {
             }
         },
         "clear" => console::clear(),
+        "ps" => cmd_ps(),
+        "sched" => cmd_sched(parts.next()),
+        "demo" => {
+            match parts.next() {
+                Some("pip") => demo::cmd_demo_pip(parts.next()),
+                Some("lock") => demo::cmd_demo_lock(),
+                _ => {
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo pip [off|on|compare]  |  demo lock");
+                }
+            }
+        }
+        "bench-sched" => demo::cmd_bench_sched(),
         other => {
             kprintln!(
                 "\x1b[31mUnknown command:\x1b[0m '{}' (type 'help' for available commands)",
@@ -250,23 +267,28 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>) {
 }
 
 fn cmd_help() {
-    kprintln!("\x1b[1;36mVexelOS M1 Kernel Commands:\x1b[0m");
-    kprintln!("  \x1b[33mhelp\x1b[0m             Show this command list");
-    kprintln!("  \x1b[33msysinfo\x1b[0m          CPU features, platform, PIT/TSC & interrupt telemetry");
-    kprintln!("  \x1b[33mbuddyinfo\x1b[0m        Linux /proc/buddyinfo physical page allocator stats");
-    kprintln!("  \x1b[33mslabinfo\x1b[0m         Linux /proc/slabinfo SLUB kernel heap cache stats");
-    kprintln!("  \x1b[33mvma\x1b[0m              List active kernel Virtual Memory Areas (VmaMap)");
-    kprintln!("  \x1b[33mwalk <hex_va>\x1b[0m    4-level x86_64 page table walk for virtual address");
-    kprintln!("  \x1b[33mtest-hugepage\x1b[0m    Run 2 MiB map -> split_2m_page -> protect_4k -> reclaim test");
-    kprintln!("  \x1b[33mtest-demand\x1b[0m      Run #PF Demand Paging test on anonymous VMA");
-    kprintln!("  \x1b[33mbench-mem\x1b[0m        Run RDTSC 4K vs 2M paging & SLUB latency benchmark");
-    kprintln!("  \x1b[33mclear\x1b[0m            Clear console output viewport");
+    kprintln!("\x1b[1;36mVexelOS M2 Kernel Commands:\x1b[0m");
+    kprintln!("  \x1b[33mhelp\x1b[0m                      Show this command list");
+    kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
+    kprintln!("  \x1b[33mbuddyinfo\x1b[0m                 Linux /proc/buddyinfo physical page allocator stats");
+    kprintln!("  \x1b[33mslabinfo\x1b[0m                  Linux /proc/slabinfo SLUB kernel heap cache stats");
+    kprintln!("  \x1b[33mvma\x1b[0m                       List active kernel Virtual Memory Areas (VmaMap)");
+    kprintln!("  \x1b[33mwalk <hex_va>\x1b[0m             4-level x86_64 page table walk for virtual address");
+    kprintln!("  \x1b[33mtest-hugepage\x1b[0m             Run 2 MiB map -> split_2m_page -> protect_4k -> reclaim test");
+    kprintln!("  \x1b[33mtest-demand\x1b[0m               Run #PF Demand Paging test on anonymous VMA");
+    kprintln!("  \x1b[33mbench-mem\x1b[0m                 Run RDTSC 4K vs 2M paging & SLUB latency benchmark");
+    kprintln!("  \x1b[33mps\x1b[0m                        Show live task table (TID, prio, EEVDF, ticks, switches)");
+    kprintln!("  \x1b[33msched [status|rr|mlfq|eevdf|trace]\x1b[0m  Inspect, hot-switch policy, or dump trace ring");
+    kprintln!("  \x1b[33mdemo pip [off|on|compare]\x1b[0m Mars Pathfinder Priority Inversion & PIP recovery demo");
+    kprintln!("  \x1b[33mdemo lock\x1b[0m                 Producer-Consumer Semaphore + RtMutex contention stress test");
+    kprintln!("  \x1b[33mbench-sched\x1b[0m               RDTSC switch latency & responsiveness across RR/MLFQ/EEVDF");
+    kprintln!("  \x1b[33mclear\x1b[0m                     Clear console output viewport");
 }
 
 fn cmd_sysinfo(ctx: &SysMeta<'_>) {
     let f = cpu::features();
     let s = cpu::active_state();
-    kprintln!("\x1b[1;36m=== VexelOS M1 System Info ===\x1b[0m");
+    kprintln!("\x1b[1;36m=== VexelOS M2 System Info ===\x1b[0m");
     kprintln!(
         "  Bootloader : {} {}  |  Firmware: {}",
         ctx.bootloader_name, ctx.bootloader_ver, ctx.firmware_name
@@ -426,5 +448,130 @@ fn cmd_walk(arg: &str) {
             va.is_canonical(),
             raw_va.is_multiple_of(PAGE_SIZE_4K)
         );
+    }
+}
+
+fn cmd_ps() {
+    let policy = sched::current_policy();
+    let snaps = sched::task_snapshots();
+    kprintln!(
+        "\x1b[1;36m=== Live Task Table (Active Policy: {}, Tasks: {}) ===\x1b[0m",
+        policy,
+        snaps.len()
+    );
+    kprintln!("  TID  NAME            STATE      PRIO(B/E)  POLICY  VRUNTIME     VDEADLINE    TICKS   SWITCHES");
+    for t in &snaps {
+        let pol_label = if t.tid == sched::IDLE_TID {
+            "IDLE"
+        } else if t.effective_prio > sched::task::PRIO_NORMAL {
+            "RT/PIP"
+        } else {
+            policy.short_name()
+        };
+        kprintln!(
+            "  {:3}  {:<14}  {:<9}  {:2}/{:<2} (Q{})  {:<6}  {:11}  {:11}  {:5}   {:8}",
+            t.tid,
+            t.name(),
+            t.state.short_label(),
+            t.base_prio,
+            t.effective_prio,
+            t.mlfq_level,
+            pol_label,
+            t.vruntime,
+            t.vdeadline,
+            t.ticks_run,
+            t.switches,
+        );
+    }
+}
+
+fn cmd_sched(arg: Option<&str>) {
+    match arg.unwrap_or("status") {
+        "status" => {
+            let st = sched::status();
+            kprintln!("\x1b[1;36m=== VexelOS M2 Scheduler Status ===\x1b[0m");
+            kprintln!(
+                "  Active Policy : \x1b[33m{}\x1b[0m  |  Current TID: {}  |  Total Tasks: {}",
+                st.policy,
+                st.current_tid,
+                st.total_tasks
+            );
+            kprintln!(
+                "  Run Queues    : normal_ready={}  rt_ready={}  sleeping={}  total_switches={}",
+                st.runnable_normal,
+                st.runnable_rt,
+                st.sleeping,
+                st.total_switches
+            );
+            kprintln!(
+                "  EEVDF / PIP   : avg_vruntime={}  |  RT-Mutex PIP={} (inherits={}, restores={})",
+                st.avg_vruntime,
+                if st.pip_enabled { "ON" } else { "OFF" },
+                st.trace.pip_inherits,
+                st.trace.pip_restores
+            );
+            kprintln!(
+                "  Trace Ring    : {}/{} buffered ({} total, preempts={}, mlfq_boosts={})",
+                st.trace.buffered,
+                st.trace.capacity,
+                st.trace.total_events,
+                st.trace.tick_preempts,
+                st.trace.mlfq_boosts
+            );
+        }
+        "rr" => {
+            let moved = sched::set_policy(SchedPolicy::Rr);
+            console::refresh_status_bar();
+            kprintln!(
+                "\x1b[32m[SCHED]\x1b[0m Hot-switched active policy to \x1b[33mRR\x1b[0m (migrated {} ready tasks)",
+                moved
+            );
+        }
+        "mlfq" => {
+            let moved = sched::set_policy(SchedPolicy::Mlfq);
+            console::refresh_status_bar();
+            kprintln!(
+                "\x1b[32m[SCHED]\x1b[0m Hot-switched active policy to \x1b[33mMLFQ\x1b[0m (4 queues Q0..Q3, migrated {} ready tasks)",
+                moved
+            );
+        }
+        "eevdf" => {
+            let moved = sched::set_policy(SchedPolicy::Eevdf);
+            console::refresh_status_bar();
+            kprintln!(
+                "\x1b[32m[SCHED]\x1b[0m Hot-switched active policy to \x1b[33mEEVDF\x1b[0m (Linux 6.6+ virtual deadline, migrated {} ready tasks)",
+                moved
+            );
+        }
+        "trace" => {
+            let events = trace::snapshot_recent(20);
+            let st = trace::stats();
+            kprintln!(
+                "\x1b[1;36m=== Scheduler Trace Ring (showing latest {} of {}/{} buffered, {} total) ===\x1b[0m",
+                events.len(),
+                st.buffered,
+                st.capacity,
+                st.total_events
+            );
+            kprintln!("  IDX   TICK     TSC                 FROM -> TO   POLICY   REASON");
+            for (idx, ev) in events.iter().enumerate() {
+                kprintln!(
+                    "  {:3}   {:6}   {:18}  {:4} -> {:<4}  {:<6}   {}",
+                    idx,
+                    ev.tick,
+                    ev.tsc,
+                    ev.from_tid,
+                    ev.to_tid,
+                    ev.policy.short_name(),
+                    ev.reason
+                );
+            }
+        }
+        other => {
+            kprintln!(
+                "\x1b[33mUsage:\x1b[0m sched [status|rr|mlfq|eevdf|trace]  (got '{}')",
+                other
+            );
+        }
     }
 }

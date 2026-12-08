@@ -1,0 +1,426 @@
+//! 任务控制块（TCB）、CPU 上下文帧与受保护内核栈（Guard Page + 16 KiB RW+NX）管理。
+//!
+//! 关键安全设计：
+//! - 每个任务独占 5 页（20 KiB）高半核虚拟槽位：底端 1 页原生未映射 Guard Page + 4 页
+//!   Buddy 分配的 `RW + NX` 可用内核栈（16 KiB），并同步登记至 [`crate::mm::vma`]；
+//! - 任务退出后栈绝不在自身栈上释放，而是由调度器 `finish_task_switch` 在切离后转移至
+//!   延迟回收队列，于开中断且不持有调度器锁时经 [`GuardedStack::free`] 解除映射并归还 Buddy 帧；
+//! - [`CpuContext`] 严格按 `#[repr(C)]` 排布 callee-saved 寄存器（`rbx, rbp, r12..r15, rsp, rip`），
+//!   供 [`crate::sched::switch::switch_context`] 裸汇编直接读写。
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+use core::mem::offset_of;
+
+use crate::mm::addr::{
+    PAGE_SIZE_4K, TASK_STACK_MAX_SLOTS, TASK_STACK_PAGES, TASK_STACK_REGION_BASE,
+    TASK_STACK_SLOT_STRIDE, TASK_STACK_TOTAL_PAGES, VirtAddr,
+};
+use crate::mm::buddy;
+use crate::mm::vma::{self, VmaArea, VmaFlags, VmaKind};
+use crate::mm::vmm::{self, PageFlags, VmmError};
+use crate::sync::IrqSpinLock;
+
+/// 任务唯一标识符（TID 0 = `idle`，TID 1 = `shell` / `init`）。
+pub type Tid = u32;
+
+/// 空闲任务优先级（最低）。
+pub const PRIO_IDLE: u8 = 0;
+/// 常规交互与后台任务基准优先级（由当前活跃策略 RR/MLFQ/EEVDF 调度）。
+pub const PRIO_NORMAL: u8 = 10;
+/// 实时/PIP 优先级带下界：高于 `PRIO_NORMAL` 的任务立即按严格有效优先级抢占常规任务。
+pub const PRIO_RT_LOW: u8 = 25;
+pub const PRIO_RT_MID: u8 = 40;
+pub const PRIO_RT_HIGH: u8 = 60;
+
+/// 任务默认时间片（ticks，100 Hz 下 4 ticks = 40 ms）。
+pub const DEFAULT_SLICE_TICKS: u64 = 4;
+
+/// 任务名称最大字节长度（栈内定长缓冲，零额外堆分配）。
+const TASK_NAME_CAP: usize = 24;
+
+/// 阻塞原因分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitReason {
+    Semaphore,
+    RtMutex(u64),
+    TaskJoin(Tid),
+}
+
+impl fmt::Display for WaitReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Semaphore => f.write_str("Sem"),
+            Self::RtMutex(id) => write!(f, "RtMtx#{}", id),
+            Self::TaskJoin(tid) => write!(f, "Join#{}", tid),
+        }
+    }
+}
+
+/// 任务生命周期状态机。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskState {
+    Ready,
+    Running,
+    Blocked(WaitReason),
+    Sleeping { wake_tick: u64 },
+    Exited,
+}
+
+impl TaskState {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Running => "Running",
+            Self::Blocked(_) => "Blocked",
+            Self::Sleeping { .. } => "Sleeping",
+            Self::Exited => "Exited",
+        }
+    }
+}
+
+/// x86_64 System V AMD64 ABI callee-saved 上下文保存结构。
+///
+/// 布局偏移与 `switch.rs` 中的 `naked_asm!` 严格一一对应，并通过编译期断言锁定。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuContext {
+    pub rbx: u64, // 0x00
+    pub rbp: u64, // 0x08
+    pub r12: u64, // 0x10
+    pub r13: u64, // 0x18
+    pub r14: u64, // 0x20
+    pub r15: u64, // 0x28
+    pub rsp: u64, // 0x30
+    pub rip: u64, // 0x38
+}
+
+const _: () = {
+    assert!(offset_of!(CpuContext, rbx) == 0x00);
+    assert!(offset_of!(CpuContext, rbp) == 0x08);
+    assert!(offset_of!(CpuContext, r12) == 0x10);
+    assert!(offset_of!(CpuContext, r13) == 0x18);
+    assert!(offset_of!(CpuContext, r14) == 0x20);
+    assert!(offset_of!(CpuContext, r15) == 0x28);
+    assert!(offset_of!(CpuContext, rsp) == 0x30);
+    assert!(offset_of!(CpuContext, rip) == 0x38);
+};
+
+/// 256 槽位受保护任务栈虚地址位图管理器。
+struct StackSlotAllocator {
+    bitmap: [u64; TASK_STACK_MAX_SLOTS / 64],
+}
+
+impl StackSlotAllocator {
+    const fn new() -> Self {
+        Self {
+            bitmap: [0; TASK_STACK_MAX_SLOTS / 64],
+        }
+    }
+
+    fn alloc_slot(&mut self) -> Option<usize> {
+        for (word_idx, word) in self.bitmap.iter_mut().enumerate() {
+            if *word != u64::MAX {
+                let bit = (!*word).trailing_zeros() as usize;
+                *word |= 1u64 << bit;
+                return Some(word_idx * 64 + bit);
+            }
+        }
+        None
+    }
+
+    fn free_slot(&mut self, slot: usize) {
+        if slot < TASK_STACK_MAX_SLOTS {
+            let word_idx = slot / 64;
+            let bit = slot % 64;
+            self.bitmap[word_idx] &= !(1u64 << bit);
+        }
+    }
+}
+
+static STACK_SLOTS: IrqSpinLock<StackSlotAllocator> = IrqSpinLock::new(StackSlotAllocator::new());
+
+/// 受保护的 20 KiB 任务内核栈（1 未映射 Guard Page + 4 映射 RW+NX 栈页 = 16 KiB 可用栈）。
+#[derive(Clone, Copy, Debug)]
+pub struct GuardedStack {
+    pub slot_idx: usize,
+    pub guard_va: VirtAddr,
+    pub stack_base_va: VirtAddr,
+    pub stack_top_va: VirtAddr,
+}
+
+impl GuardedStack {
+    /// 分配高半核虚地址槽位、Buddy 物理页帧、VMM `RW+NX` 映射与 VMA 登记。
+    pub fn alloc() -> Result<Self, VmmError> {
+        let slot_idx = STACK_SLOTS
+            .lock()
+            .alloc_slot()
+            .ok_or(VmmError::NoVirtualSpace)?;
+
+        let guard_addr =
+            TASK_STACK_REGION_BASE + (slot_idx as u64) * TASK_STACK_SLOT_STRIDE;
+        let guard_va = VirtAddr::new(guard_addr);
+        let stack_base_va = VirtAddr::new(guard_addr + PAGE_SIZE_4K);
+        let stack_top_va = VirtAddr::new(guard_addr + TASK_STACK_TOTAL_PAGES * PAGE_SIZE_4K);
+
+        let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+        let mut mapped_pages = 0u64;
+
+        for i in 0..TASK_STACK_PAGES {
+            let page_va = VirtAddr::new(stack_base_va.as_u64() + i * PAGE_SIZE_4K);
+            let Some(frame_pa) = buddy::alloc_frame_zeroed() else {
+                rollback_stack_pages(stack_base_va, mapped_pages);
+                STACK_SLOTS.lock().free_slot(slot_idx);
+                return Err(VmmError::OutOfMemory);
+            };
+            if let Err(err) = vmm::map_4k(page_va, frame_pa, flags) {
+                buddy::free_frame(frame_pa);
+                rollback_stack_pages(stack_base_va, mapped_pages);
+                STACK_SLOTS.lock().free_slot(slot_idx);
+                return Err(err);
+            }
+            mapped_pages += 1;
+        }
+
+        // 核验 Guard Page 严格未映射
+        if vmm::walk_va(guard_va).mapped {
+            rollback_stack_pages(stack_base_va, mapped_pages);
+            STACK_SLOTS.lock().free_slot(slot_idx);
+            return Err(VmmError::AlreadyMapped);
+        }
+
+        // 登记 Guard Page 与可用内核栈 VMA（失败时干净回滚）
+        if vma::insert(VmaArea {
+            start: guard_va.as_u64(),
+            end: stack_base_va.as_u64(),
+            kind: VmaKind::Guard,
+            flags: VmaFlags::EMPTY,
+            name: "task.guard",
+        })
+        .is_err()
+        {
+            rollback_stack_pages(stack_base_va, mapped_pages);
+            STACK_SLOTS.lock().free_slot(slot_idx);
+            return Err(VmmError::AlreadyMapped);
+        }
+
+        if vma::insert(VmaArea {
+            start: stack_base_va.as_u64(),
+            end: stack_top_va.as_u64(),
+            kind: VmaKind::KernelStack,
+            flags: VmaFlags::READ | VmaFlags::WRITE,
+            name: "task.stack",
+        })
+        .is_err()
+        {
+            let _ = vma::remove(guard_va.as_u64());
+            rollback_stack_pages(stack_base_va, mapped_pages);
+            STACK_SLOTS.lock().free_slot(slot_idx);
+            return Err(VmmError::AlreadyMapped);
+        }
+
+        Ok(Self {
+            slot_idx,
+            guard_va,
+            stack_base_va,
+            stack_top_va,
+        })
+    }
+
+    /// 解除全部 4 个栈页映射（含空 PT 自动回收）、归还 Buddy 物理帧、移除 VMA 并释放虚地址槽位。
+    ///
+    /// # Safety
+    /// 严禁在当前 CPU 仍使用本栈执行时调用；必须仅在切离该任务后于安全上下文调用。
+    pub unsafe fn free(self) {
+        let _ = vma::remove(self.stack_base_va.as_u64());
+        let _ = vma::remove(self.guard_va.as_u64());
+
+        for i in 0..TASK_STACK_PAGES {
+            let page_va = VirtAddr::new(self.stack_base_va.as_u64() + i * PAGE_SIZE_4K);
+            if let Ok(frame_pa) = vmm::unmap_4k(page_va) {
+                buddy::free_frame(frame_pa);
+            }
+        }
+
+        STACK_SLOTS.lock().free_slot(self.slot_idx);
+    }
+}
+
+fn rollback_stack_pages(stack_base_va: VirtAddr, count: u64) {
+    for j in 0..count {
+        let undo_va = VirtAddr::new(stack_base_va.as_u64() + j * PAGE_SIZE_4K);
+        if let Ok(pa) = vmm::unmap_4k(undo_va) {
+            buddy::free_frame(pa);
+        }
+    }
+}
+
+/// 任务启动配置参数。
+#[derive(Clone, Copy, Debug)]
+pub struct SpawnConfig {
+    pub base_prio: u8,
+    pub nice: i8,
+    pub slice_ticks: u64,
+}
+
+impl Default for SpawnConfig {
+    fn default() -> Self {
+        Self {
+            base_prio: PRIO_NORMAL,
+            nice: 0,
+            slice_ticks: DEFAULT_SLICE_TICKS,
+        }
+    }
+}
+
+/// 内核任务控制块（TCB）。
+pub struct Task {
+    pub tid: Tid,
+    name_buf: [u8; TASK_NAME_CAP],
+    name_len: usize,
+    pub state: TaskState,
+    pub base_prio: u8,
+    pub effective_prio: u8,
+    // EEVDF 字段（全整数定点运算）
+    #[allow(dead_code)]
+    pub nice: i8,
+    pub weight: u64,
+    pub slice_ticks: u64,
+    pub vruntime: u64,
+    pub eligible_time: u64,
+    pub vdeadline: u64,
+    // MLFQ / RR 字段
+    pub mlfq_level: u8,
+    pub quantum_remaining: u64,
+    // 统计计数器
+    pub ticks_run: u64,
+    pub switches: u64,
+    // RT-Mutex PIP 追踪
+    pub owned_mutexes: Vec<u64>,
+    pub waiting_on: Option<u64>,
+    // 硬件上下文、受保护栈与一次性入口闭包
+    pub ctx: CpuContext,
+    pub stack: Option<GuardedStack>,
+    pub entry: Option<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+impl Task {
+    /// 构造带受保护内核栈与初始上下文的新任务。
+    pub fn new(
+        tid: Tid,
+        name: &str,
+        cfg: SpawnConfig,
+        weight: u64,
+        init_vruntime: u64,
+        init_vdeadline: u64,
+        init_quantum: u64,
+        stack: GuardedStack,
+        trampoline_addr: u64,
+        entry: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Self {
+        let mut name_buf = [0u8; TASK_NAME_CAP];
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(TASK_NAME_CAP);
+        name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+
+        // System V AMD64 ABI：进入 `extern "C" fn` 入口时要求 `rsp % 16 == 8`
+        // stack_top_va 按 4096 字节对齐，向下预留 8 字节哨兵返回地址 (0) 恰好满足 rsp % 16 == 8。
+        let initial_rsp = stack.stack_top_va.as_u64() - 8;
+        unsafe {
+            (initial_rsp as *mut u64).write(0);
+        }
+
+        let ctx = CpuContext {
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rsp: initial_rsp,
+            rip: trampoline_addr,
+        };
+
+        Self {
+            tid,
+            name_buf,
+            name_len: copy_len,
+            state: TaskState::Ready,
+            base_prio: cfg.base_prio,
+            effective_prio: cfg.base_prio,
+            nice: cfg.nice,
+            weight,
+            slice_ticks: cfg.slice_ticks.max(1),
+            vruntime: init_vruntime,
+            eligible_time: init_vruntime,
+            vdeadline: init_vdeadline,
+            mlfq_level: 0,
+            quantum_remaining: init_quantum.max(1),
+            ticks_run: 0,
+            switches: 0,
+            owned_mutexes: Vec::new(),
+            waiting_on: None,
+            ctx,
+            stack: Some(stack),
+            entry: Some(entry),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name_buf[..self.name_len]).unwrap_or("?")
+    }
+
+    /// 判断本任务当前是否处于 RT/PIP 优先调度带。
+    #[inline]
+    pub fn is_rt_band(&self) -> bool {
+        self.effective_prio > PRIO_NORMAL
+    }
+}
+
+/// 面向 `ps` 命令与 M4 HUD 的只读任务快照。
+#[derive(Clone, Copy, Debug)]
+pub struct TaskSnapshot {
+    pub tid: Tid,
+    name_buf: [u8; TASK_NAME_CAP],
+    name_len: usize,
+    pub state: TaskState,
+    pub base_prio: u8,
+    pub effective_prio: u8,
+    pub mlfq_level: u8,
+    #[allow(dead_code)]
+    pub weight: u64,
+    pub vruntime: u64,
+    pub vdeadline: u64,
+    pub ticks_run: u64,
+    pub switches: u64,
+    pub guard_va: u64,
+}
+
+impl TaskSnapshot {
+    pub fn from_task(t: &Task) -> Self {
+        Self {
+            tid: t.tid,
+            name_buf: t.name_buf,
+            name_len: t.name_len,
+            state: t.state,
+            base_prio: t.base_prio,
+            effective_prio: t.effective_prio,
+            mlfq_level: t.mlfq_level,
+            weight: t.weight,
+            vruntime: t.vruntime,
+            vdeadline: t.vdeadline,
+            ticks_run: t.ticks_run,
+            switches: t.switches,
+            guard_va: t.stack.map_or(0, |s| s.guard_va.as_u64()),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name_buf[..self.name_len]).unwrap_or("?")
+    }
+}
