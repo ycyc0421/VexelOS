@@ -125,3 +125,46 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
   - `make iso` / `make verify-iso`：零警告产出 `build/vexel-os.iso`（`4,446,208` 字节，SHA-256 `a2c5d328695c5bf8cb0ee762cf6068a11c4e215e4b7e11cfb8820451efbebb8c`），BIOS+UEFI El Torito 齐全，`/notices/THIRD_PARTY.md` 含 `limine` 与 `bitflags` 完整 MIT 原文，生产 ELF 零 `qemu_exit` / `[SMOKE]` / `0xf4` 端口退出路径。
   - `make test-smoke`（BIOS + UEFI）：零警告编译，双模式均以退出码 `33` 通过 18/18 标记（含 `align>size + align>4K (8K/16K)` 与 `PS/2=ready(cfg=0x61/0x65)`），冒烟后生产 ISO SHA-256 保持完全一致。
   - `-serial none`（BIOS + UEFI）：双模式均以退出码 `33` 通过；UEFI 生产 ISO 经 QEMU `sendkey` 实测 PS/2 键入 `help`/`sysinfo` 正常响应（`PS/2_irqs=27`）。
+
+---
+
+## M2：抢占式多任务调度（Linux EEVDF / MLFQ / RR）与 RT-Mutex 优先级继承（PIP）
+
+- **日期**：2026-12-08
+- **目标**：在不引入任何新增外部 Cargo Crate（继续零新增依赖，仅 `core` + `alloc` + 既有 `limine`）并完整保留 M0/M1 全部安全、构建隔离与 VMware PS/2 不变量的前提下，构建工业级抢占式内核多任务调度器（Linux 6.6+ EEVDF / Unix MLFQ / Round-Robin 运行时无损热切换）、受保护任务内核栈与延迟安全回收、定长零堆分配调度跟踪环、阻塞式 `Semaphore` 与支持传递性优先级继承协议（PIP）的 `RtMutex<T>`，以及火星探路者教学演示与对比评测命令集。
+
+### 关键架构设计与实现
+
+1. **TCB、受保护内核栈与 `finish_task_switch` 裸汇编切换（`kernel/src/sched/task.rs`、`switch.rs`、`mod.rs`、`arch/idt.rs`）**：
+   - **TCB（`Task`）**：包含 `tid`、`name`、`state`（`Ready | Running | Blocked(WaitReason) | Sleeping { wake_tick } | Exited`）、`base_prio` / `effective_prio`、EEVDF 字段（`nice`、`weight`、`slice_ticks`、`vruntime`、`eligible_time`、`vdeadline`）、MLFQ 字段（`mlfq_level: 0..4`、`quantum_remaining`）、运行统计（`ticks_run`、`switches`）、PI 追踪（`owned_mutexes`、`waiting_on`）以及 `#[repr(C)]` 偏移经编译期断言锁定的 `CpuContext`（`rbx, rbp, r12..r15, rsp, rip`）。
+   - **受保护每任务内核栈（`GuardedStack`）**：位于独立高半核虚拟池 `TASK_STACK_REGION_BASE = 0xffff_f000_1000_0000`（32 KiB 槽位步长、256 位图槽位），每个任务分配 1 页原生未映射 Guard Page + 4 页 Buddy `RW+NX` 栈页（16 KiB 可用栈）并同步登记 `"task.guard"` / `"task.stack"` VMA；任务退出时先将控制权经 `finish_task_switch` 在切入任务侧移入 `reap_queue`，再于开中断无锁安全上下文中完成解除映射、空 PT 自动回收、归还 Buddy 帧与移除 VMA，杜绝在自身栈上释放栈页。
+   - **严格中断与锁守恒纪律**：`switch_context` / `enter_first_task` 采用 `#[unsafe(naked)]` + `naked_asm!`；切出任务在自身栈帧保存进入 `SCHED.lock_raw()` 前的 `OUTERMOST_IRQ_ENABLED` 状态并交接 `SCHED` 锁，切入任务（或新任务入口 `task_entry_trampoline`）执行 `finish_task_switch_locked`、恢复自身中断开关并对称 `SCHED.unlock_raw()`，确保 `IRQ_DISABLE_DEPTH` 跨自愿切换与 IRQ0 抢占切换精确守恒。
+   - **PIT IRQ0 EOI 顺序与系统任务**：`arch/idt.rs` 在 IRQ0 中严格先 `pit::on_tick()` + `pic::send_eoi(0)`，随后再进入 `sched::on_timer_tick()`；系统启动后创建受保护栈的 TID 0 `idle`（采用原子 `sti; hlt` 防止唤醒丢失）与 TID 1 `shell`（保留 PS/2 IRQ1 立即唤醒 + 100 Hz `ps2::poll()` VMware 兜底）。
+2. **三种可运行时热切换调度策略与零堆分配跟踪环（`eevdf.rs`、`mlfq.rs`、`rr.rs`、`trace.rs`）**：
+   - **Linux 6.6+ EEVDF**：全 `u64`/`u128` 整数定点数学（`VTIME_SCALE = 1024`，零 FP/SSE 指令），内置完整 40 项 Linux `SCHED_PRIO_TO_WEIGHT` 表（`nice 0 => 1024`）、加权平均虚拟时钟 $V = \text{avg\_vruntime}$、资格判定 $ve_i \le V$、在具备资格任务中选择最早虚拟截止时间 $vd_i = ve_i + \text{slice} \cdot 1024 / w_i$（舍入边界安全回退最小 $ve_i$），并实现 Linux `yield_task_fair` 主动让出放弃当前虚拟切片语义（`eevdf::on_yield`）。
+   - **Unix MLFQ**：4 级队列 `Q0..Q3`（时间片 `2/4/8/16` ticks），时间片耗尽逐级降权、自愿阻塞保留级数，每 `100` ticks 执行全局 Priority Boost 并记录 `SchedReason::Boost`。
+   - **Round-Robin (RR)**：FIFO 就绪队列配固定 `4` ticks 时间片。
+   - **无损热切换与跟踪环**：`sched::set_policy(Eevdf | Mlfq | Rr)` 原子导出并无损迁移全部就绪任务；`trace.rs` 提供 1024 条定长零堆分配 `SchedEvent` 环形缓冲区（覆盖 `TickPreempt | Yield | Block | Wake | Boost | PipInherit | PipRestore`），面向 `sched trace` 与 M4 HUD 甘特图。
+3. **同步原语与 RT-Mutex 优先级继承（`kernel/src/sync/`）**：
+   - 将原 `sync.rs` 重构为 `kernel/src/sync/{mod.rs, spinlock.rs, semaphore.rs, rt_mutex.rs}`，完整保留 `IrqSpinLock` `!Send + !Sync` 与嵌套关中断纪律。
+   - **`Semaphore`**：基于 `sched::block_current_if` 与直接令牌移交语义的阻塞计数信号量，彻底消除丢失唤醒竞态。
+   - **`RtMutex<T>`（PIP）**：提供运行时开关 `pip_enabled`（默认 `true`），在调度器内统一维护 `MutexId` 所有权图、优先级排序等待队列与最大 16 跳传递性继承链，支持 `PipInherit` 实时提权重排与解锁时跨剩余持锁精确重算 `effective_prio` + `PipRestore` + 最高优先级等待者立即抢占；独立 RT/PIP 调度带（`effective_prio > PRIO_NORMAL`）确保优先级反转与 PIP 恢复在全部三种常规策略下均 100% 确定。
+4. **教学演示、交互命令与状态栏升级（`sched/demo.rs`、`shell.rs`、`console.rs`）**：
+   - 新增 `ps`、`sched [status|rr|mlfq|eevdf|trace]`、`demo pip [off|on|compare]`、`demo lock`、`bench-sched` 全部 M2 命令，保留全部 10 条 M1 命令；顶部状态栏升级显示 `VexelOS v0.3.0-m2`、当前活跃调度策略与任务数。
+
+### 关键排障与优化记录
+
+- **任务栈零泄漏检验中发现 1 帧 SLUB 初次扩容噪声**：首次运行 `test_guarded_task_stacks_no_leak` 时 24 个任务栈帧全部回收，但 `buddy_free` 出现 1 帧差异（`63579 -> 63578`），定位为 `sched.eevdf.ready` `Vec` 在 6 任务并发入队时由 `cap=4` 首次扩容至 `cap=8`，触发 `kmalloc-32` 分配首个常驻 Slab 页。通过在 `start_multitasking()` 中对 `rt_queue`/`eevdf`/`mlfq`/`rr`/`sleepers`/`reap_queue` 统一预分配容量（`reserve(32)`），既彻底消除了调度热路径堆扩容抖动，又实现任务栈回收后 Buddy 空闲帧精确守恒（BIOS `63575==63575`、UEFI `51765==51765`）。
+- **EEVDF 主动让出 (`yield_now`) 与 `bench-sched` 乒乓切换行为修正**：初版 EEVDF 仅在 PIT 滴答推进 `vruntime`，导致同级任务在单 tick 内反复调用 `yield_now()` 时因 `vdeadline` 未变且按小 TID 打破平局而仅记录 2 次切换。对照 Linux 6.6 `yield_task_fair` 实现 `eevdf::on_yield`（主动让出放弃当前虚拟切片并刷新下一轮 `vdeadline`）后，`bench-sched` 在 `RR` / `MLFQ` / `EEVDF` 三策略下均精确完成 `202` 次乒乓切换（切换开销 `1,624 ~ 5,122 cyc/sw`），同时在 CPU 背景满载下清晰展现出 `EEVDF`（`16.6M cyc / 2 ticks`）与 `MLFQ`（`23.8K cyc / 0 ticks`）相比 `RR`（`199.6M cyc / 24 ticks`）的显著交互响应优势。
+
+### M2 实测验证摘要
+
+- [x] **零警告构建、ISO 合规与 ELF 隔离**：`make verify-iso` 零警告产出生产镜像 `build/vexel-os.iso`（`4,589,568` 字节，SHA-256 `04031b08ebecc2f5a3c6db81ac155cd6748f8f78a6d979aa2cd45a3f00ab29e8`），El Torito 同时含 BIOS 与 UEFI 引导项，ISO `/notices/` 完整包含 `LICENSE`、`LICENSE-DOCS.md`、`THIRD_PARTY.md`；生产 ELF 经 `strings` 与 `objdump -d` 核验零 `qemu_exit` / `[SMOKE]` / `0xf4` 与零 `xmm` SSE/FP 指令；`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+- [x] **BIOS + UEFI 双模式全量冒烟通过（23/23 标记，退出码 33）**：保留全部 18 项 M1 标记（含 `PS/2=ready(cfg=0x61/0x65)`），并全部通过 M2 新增断言：
+  - `[PASS] Scheduler Preempt (RR/MLFQ/EEVDF): 9/9 workers ok, hot-switch lossless, preempts=7 trace_events=37`
+  - `[PASS] Sync Producer-Consumer: 128/128 items exact sum+xor checksum ok (locks=256, contentions=112)`
+  - `[PASS] Mars Pathfinder PIP: off_wait=22t vs on_wait=4t (PipInherit=1, PipRestore=1)`
+  - `[PASS] Guarded Task Stacks: 6x(1Guard+4RW/NX) verified & reclaimed (buddy_free 63575==63575 / 51765==51765, 0 leaked)`
+  - `[SMOKE] PASS: M2 assertions verified (policy=EEVDF, tasks=2, switches=307, trace_events=506, pip_inherits=1, pip_restores=1)`
+- [x] **无串口 `-serial none` 与实时 UEFI `sendkey` 全命令核验**：BIOS 与 UEFI 在 `-serial none` 下均以退出码 `33` 通过；生产 ISO 在 UEFI 下经 QEMU `sendkey` 实时键入 `ps`、`sched status/rr/mlfq/eevdf/trace`、`demo pip compare`、`demo lock`、`bench-sched`、`sysinfo` 全部正常响应（`PS/2_irqs=215` / `40`）。
+- [x] **双缓冲 GOP 控制台视觉核验**：[`docs/assets/m2-sched-preview.png`](./assets/m2-sched-preview.png)（`1280x800`）已实机截图并人工目检，顶部实时遥测栏、M1+M2 全量自检、`demo pip compare` 彩色对比表（`PIP OFF 22t` vs `PIP ON 4t` / `~5.5x` 降延）及 `ps` 实时任务表清晰无花屏。

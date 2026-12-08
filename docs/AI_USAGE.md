@@ -104,4 +104,24 @@
 - **人工审查与实测验证**：
   - `prod` 与 `smoke` 均 `--locked` 零警告编译（零新增外部 crate），`build/vexel-os.iso`（`4,446,208` 字节，SHA-256 `a2c5d328695c5bf8cb0ee762cf6068a11c4e215e4b7e11cfb8820451efbebb8c`）通过 `make verify-iso`、`/notices/THIRD_PARTY.md` 完整性核验与生产 ELF 隔离核验。
   - `make test-smoke`（BIOS + UEFI）全部 18/18 标记（含 `align>size + align>4K` 与 `PS/2=ready(cfg=0x61/0x65)`）退出码 `33`；`-serial none`（BIOS + UEFI）退出码 `33`；UEFI 生产 ISO 经 QEMU `sendkey` 实测 PS/2 键入 `help`/`sysinfo` 正常响应（`PS/2_irqs=27`）；冒烟测试后生产 ISO SHA-256 保持完全一致。
-- **对应 Commit**：见本次 `fix(m1)` 加固提交记录。
+- **对应 Commit**：`4e52bdd`（`fix(m1)` 加固收口提交）。
+
+---
+
+### [M2-01] 抢占式多任务调度（EEVDF / MLFQ / RR 热切换）、受保护任务栈与 RT-Mutex 优先级继承（PIP）
+
+- **阶段 / 里程碑**：`M2`（抢占式多任务调度、同步原语与火星探路者优先级继承演示）
+- **日期**：`2026-12-08`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景**：
+  1. 将原 `kernel/src/sync.rs` 重构为 `kernel/src/sync/{mod.rs, spinlock.rs, semaphore.rs, rt_mutex.rs}`，在完整保留 `IrqSpinLock` 嵌套关中断纪律与 `!Send + !Sync` 守卫的基础上，新增调度器 `lock_raw`/`unlock_raw` 跨栈交接原语、阻塞计数信号量 `Semaphore` 与支持运行时 `pip_enabled` 开关和有界传递性继承链的 `RtMutex<T>`。
+  2. 实现 `kernel/src/sched/` 完整多任务调度子系统：`task.rs`（TCB、`CpuContext` 编译期偏移校验、20 KiB 受保护内核栈 `GuardedStack` 分配与延迟安全回收）、`switch.rs`（`naked_asm!` `switch_context` 与 `enter_first_task`）、`eevdf.rs`（全整数定点 Linux 6.6+ EEVDF、`SCHED_PRIO_TO_WEIGHT`、`avg_vruntime`、资格判定、`vdeadline` 与 `on_yield`）、`mlfq.rs`（4 级队列 `Q0..Q3`、`2/4/8/16` ticks 时间片与 100-tick Priority Boost）、`rr.rs`（固定 4-tick FIFO 轮转）、`trace.rs`（1024 项零堆分配调度跟踪环）、`mod.rs`（Linux `finish_task_switch` 锁交接、RT/PIP 优先调度带、无损策略热切换、TID 0 `idle` 与 TID 1 `shell` 引导）与 `demo.rs`（火星探路者 `demo pip`、Producer-Consumer `demo lock` 与 `bench-sched`）。
+  3. 更新 `arch/idt.rs`（PIT IRQ0 先发 EOI 再抢占、IRQ1 唤醒输入等待任务）、`mm/addr.rs`（任务受保护栈高半核虚地址池）、`console.rs`（M2 顶部状态栏）、`selftest.rs`（4 项 M2 全量自检断言）、`shell.rs`（新增 `ps`/`sched`/`demo pip`/`demo lock`/`bench-sched` 并使用 `sleep_for_input` 保留 100 Hz `ps2::poll()` 兜底）、`main.rs`、`boot/limine*.conf`、`Makefile`、`scripts/smoke-test.sh`、`scripts/capture-screenshot.sh` 与 `docs/DEVLOG.md`。
+- **第三方来源与依赖核验**：
+  - 本里程碑零新增外部 Cargo crate（继续沿用 `Cargo.lock` + `--locked` 锁定的 `limine = "0.5.0"` 与 Rust 内置 `core`/`alloc`），无需修改 `Cargo.lock` 或 `docs/THIRD_PARTY.md`。
+- **人工审查与实测验证**：
+  - 诊断并修复了任务栈零泄漏检测中 `sched.eevdf.ready` 首次扩容导致的 1 帧常驻 Slab 噪声（在 `start_multitasking` 预分配全部调度队列容量），以及 EEVDF 同级任务 `yield_now()` 乒乓切换行为（引入 Linux 6.6 `eevdf::on_yield` 放弃剩余虚拟切片语义）。
+  - 在隔离 worktree（`ycyc/m2-scheduler`）的 Docker (`vexelos-builder:latest`) 环境中完成全量验证：`prod` 与 `smoke` 均 `--locked` 零警告编译，`make verify-iso` 产出 `4,589,568` 字节生产 ISO（SHA-256 `04031b08ebecc2f5a3c6db81ac155cd6748f8f78a6d979aa2cd45a3f00ab29e8`），El Torito BIOS+UEFI 与 `/notices/` 齐全，生产 ELF 零 `0xf4`/`qemu_exit`/`[SMOKE]` 且零 `xmm` SSE/FP 指令，`make test-smoke` 前后生产 ISO SHA-256 完全一致。
+  - `make test-smoke` 在 BIOS 与 UEFI 下均以退出码 `33` 通过 23/23 串口标记（含 RR/MLFQ/EEVDF 抢占热切换、`128/128` Producer-Consumer 精确校验和、火星探路者 `off_wait=22t` vs `on_wait=4t` 及 `PipInherit=1/PipRestore=1`、6x 受保护任务栈 Buddy 零泄漏 `63575==63575` / `51765==51765`）；`-serial none`（BIOS + UEFI）双模式退出码 `33`；UEFI 生产镜像经 QEMU `sendkey` 端到端实测全部新增 M2 命令正常响应。
+  - 抓取并人工目检 [`docs/assets/m2-sched-preview.png`](./assets/m2-sched-preview.png)（`1280x800`），确认双缓冲 GOP 控制台、顶部 M2 状态栏、火星探路者对比表与 `ps` 任务表显示清晰准确。
+- **对应 Commit**：见 `ycyc/m2-scheduler` 分支 M2 提交记录。
