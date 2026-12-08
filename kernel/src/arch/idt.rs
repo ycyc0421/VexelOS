@@ -12,7 +12,7 @@
 use core::arch::{asm, naked_asm};
 use core::mem::size_of;
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{cpu, gdt, pic, pit};
 use crate::{drivers, mm, serial_println};
@@ -103,6 +103,25 @@ static mut IDT: IdtTable = IdtTable([IdtEntry::missing(); 256]);
 
 static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
 static DEMAND_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// `#PF` 异常重入/递归深度守卫，防止缺页处理或诊断路径自身触发嵌套 `#PF` 导致无限递归或死锁。
+static PF_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+struct PfDepthGuard;
+
+impl PfDepthGuard {
+    #[inline]
+    fn enter() -> (usize, Self) {
+        let depth = PF_DEPTH.fetch_add(1, Ordering::AcqRel) + 1;
+        (depth, Self)
+    }
+}
+
+impl Drop for PfDepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        PF_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// 公共汇编陷阱入口：保存全部 15 个通用寄存器，按 System V AMD64 ABI 传入 `&mut TrapFrame`
 /// 调用 [`trap_dispatch`]，返回后恢复上下文并执行 `iretq`。
@@ -287,9 +306,11 @@ pub fn init() {
 }
 
 /// 触发一次软件断点 (`int3`)，用于验证 IDT 向量 3 (`#BP`) 分发与无损恢复。
+///
+/// 注意：严禁附加 `nomem` 或 `nostack`，因为硬件会在当前栈上压入中断帧且处理程序会更新全局原子计数。
 pub fn trigger_breakpoint() {
     unsafe {
-        asm!("int3", options(nomem, nostack, preserves_flags));
+        asm!("int3", options(preserves_flags));
     }
 }
 
@@ -399,10 +420,26 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
 
 /// `#PF` (Vector 14) 缺页异常处理程序：优先执行按需调页，失败则打印详尽诊断转储。
 fn handle_page_fault(frame: &TrapFrame) {
+    let (depth, _pf_guard) = PfDepthGuard::enter();
     let cr2 = cpu::read_cr2();
     let err = frame.error_code;
 
-    // 尝试查询 VMA 并自动补页（仅当 P=0、R=0 且命中合法 Anonymous+DEMAND VMA 时成功）
+    // 检测到嵌套/重入 #PF：绝不再尝试获取 VMA/VMM/Buddy 锁，避免递归与死锁
+    if depth > 1 {
+        if depth == 2 {
+            serial_println!(
+                "[IDT] FATAL RECURSIVE #PF (depth={}): cr2={:#018x} err={:#x} rip={:#018x} rsp={:#018x}",
+                depth,
+                cr2,
+                err,
+                frame.rip,
+                frame.rsp
+            );
+        }
+        fatal_exception_halt();
+    }
+
+    // 尝试查询 VMA 并自动补页（严格校验权限且全程仅使用非阻塞 try_lock）
     match mm::try_handle_demand_page_fault(cr2, err) {
         Ok(true) => {
             DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -452,40 +489,50 @@ fn dump_page_fault_diagnostics(frame: &TrapFrame, cr2: u64, reason: &str) {
         frame.rflags
     );
 
-    if let Some(area) = mm::vma::find(cr2) {
-        serial_println!(
-            "  VMA Lookup:        MATCH [{:#018x}..{:#018x}) kind={:?} flags={} name={}",
-            area.start,
-            area.end,
-            area.kind,
-            area.flags,
-            area.name
-        );
-    } else {
-        serial_println!("  VMA Lookup:        NONE (untracked virtual address)");
+    match mm::vma::try_find(cr2) {
+        Ok(Some(area)) => {
+            serial_println!(
+                "  VMA Lookup:        MATCH [{:#018x}..{:#018x}) kind={:?} flags={} name={}",
+                area.start,
+                area.end,
+                area.kind,
+                area.flags,
+                area.name
+            );
+        }
+        Ok(None) => {
+            serial_println!("  VMA Lookup:        NONE (untracked virtual address)");
+        }
+        Err(()) => {
+            serial_println!("  VMA Lookup:        SKIPPED (VMA lock held on interrupted stack)");
+        }
     }
 
-    let walk = mm::vmm::walk_va(mm::addr::VirtAddr::new(cr2));
-    serial_println!(
-        "  Page Walk:         mapped={} size={:?} phys={:?}",
-        walk.mapped,
-        walk.page_size,
-        walk.phys_addr
-    );
-    serial_println!(
-        "    PML4[{:3}]={:#018x}  PDPT[{:3}]={:?}",
-        walk.pml4_idx,
-        walk.pml4_entry,
-        walk.pdpt_idx,
-        walk.pdpt_entry
-    );
-    serial_println!(
-        "    PD  [{:3}]={:?}  PT  [{:3}]={:?}",
-        walk.pd_idx,
-        walk.pd_entry,
-        walk.pt_idx,
-        walk.pt_entry
-    );
+    if let Some(walk) = mm::vmm::try_walk_va(mm::addr::VirtAddr::new(cr2)) {
+        serial_println!(
+            "  Page Walk:         mapped={} size={:?} phys={:?} flags=[{}]",
+            walk.mapped,
+            walk.page_size,
+            walk.phys_addr,
+            walk.flags
+        );
+        serial_println!(
+            "    PML4[{:3}]={:#018x}  PDPT[{:3}]={:?}",
+            walk.pml4_idx,
+            walk.pml4_entry,
+            walk.pdpt_idx,
+            walk.pdpt_entry
+        );
+        serial_println!(
+            "    PD  [{:3}]={:?}  PT  [{:3}]={:?}",
+            walk.pd_idx,
+            walk.pd_entry,
+            walk.pt_idx,
+            walk.pt_entry
+        );
+    } else {
+        serial_println!("  Page Walk:         SKIPPED (VMM lock held on interrupted stack)");
+    }
     serial_println!("============================================================");
 }
 

@@ -13,7 +13,9 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
 
-use crate::mm::addr::{PAGE_SHIFT_4K, PAGE_SIZE_4K, PhysAddr, VirtAddr, align_up};
+use crate::mm::addr::{
+    PAGE_SHIFT_4K, PAGE_SIZE_4K, PhysAddr, VirtAddr, align_up, hhdm_offset,
+};
 use crate::mm::buddy::{
     self, MAX_ORDER, PFN_NONE, PageState, SLAB_FREELIST_NONE,
 };
@@ -277,6 +279,10 @@ impl SlubState {
     /// 为大块或高对齐请求计算所需 Buddy 阶数（确保物理页数与自然对齐均被满足）。
     #[inline]
     fn select_buddy_order(size: usize, align: usize) -> Option<usize> {
+        const MAX_BUDDY_BYTES: usize = (1usize << MAX_ORDER) * (PAGE_SIZE_4K as usize);
+        if size > MAX_BUDDY_BYTES || align > MAX_BUDDY_BYTES {
+            return None;
+        }
         let bytes = (align_up(size as u64, PAGE_SIZE_4K) as usize)
             .max(align_up(align as u64, PAGE_SIZE_4K) as usize);
         let pages = (bytes / PAGE_SIZE_4K as usize).max(1);
@@ -297,15 +303,26 @@ impl SlubState {
         }
 
         // > 2048 B 或 > 2048 B 对齐：直通 Buddy 分配器
+        // 当对齐要求超过 4 KiB 时，必须校验 HHDM 偏移本身是否满足对齐，避免返回未对齐虚拟指针
+        if layout.align() > PAGE_SIZE_4K as usize
+            && !(hhdm_offset() as usize).is_multiple_of(layout.align())
+        {
+            return ptr::null_mut();
+        }
         let Some(order) = Self::select_buddy_order(layout.size(), layout.align()) else {
             return ptr::null_mut();
         };
         let Some(phys) = buddy::alloc_order(order) else {
             return ptr::null_mut();
         };
+        let ptr = phys.as_mut_ptr::<u8>();
+        if !(ptr as usize).is_multiple_of(layout.align()) {
+            buddy::free_order(phys, order);
+            return ptr::null_mut();
+        }
         self.large_alloc_count += 1;
         self.large_active_pages += 1usize << order;
-        phys.as_mut_ptr::<u8>()
+        ptr
     }
 
     fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {

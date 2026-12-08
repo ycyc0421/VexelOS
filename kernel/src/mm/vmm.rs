@@ -1,26 +1,30 @@
 //! x86_64 4 级页表虚拟内存管理器（VMM）：支持 4 KiB / 2 MiB 混合分页、在线 2 MiB 大页分裂与 PCID。
 //!
 //! 严格遵循 Intel SDM Vol. 3A 第 4 章 4-Level Paging 规范：
-//! - 支持 [`map_4k`]、[`unmap_4k`]、[`protect_4k`]、[`map_2m`]、[`unmap_2m`]；
+//! - 支持 [`map_4k`]、[`try_map_4k_from_pf`]、[`unmap_4k`]、[`protect_4k`]、[`map_2m`]、[`unmap_2m`]；
+//! - 中间页表分配失败时严格回滚并释放本次新建的空祖先页表；解除映射回收空 PT/PD/PDPT 时严格保证
+//!   **先完成 TLB 失效再将页表帧归还 Buddy**；
 //! - 支持在线大页分裂 [`split_2m_page`]：从 Buddy 分配 4 KiB PT，完整保留原 2 MiB PDE 的物理基址、
 //!   访问权限、`NX` 与 `PAT` 属性并填充全部 512 个 4 KiB PTE，原子替换 PDE 后执行 TLB 刷新；
-//! - 提供 4 级/3 级/2 级完整页表跟踪 [`walk_va`] -> [`PageWalkResult`]，服务于 `walk` 命令、
-//!   `#PF` 诊断与 M4 实时 HUD；
-//! - 提供 PCID 感知的 [`switch_cr3`]（启用 `CR4.PCIDE` 时设置 `CR3[11:0] = pcid` 与 `CR3[63] = noflush`，
-//!   不支持 PCID 时优雅降级为传统 CR3 切换）；
-//! - 负责在启动期分配并映射带底端未映射 Guard Page 的 20 KiB `IST1` (`#DF`) 保护栈并更新 TSS。
+//! - 提供只读 4 级/3 级/2 级完整页表跟踪 [`walk_va`] 与非阻塞诊断接口 [`try_walk_va`]，
+//!   按叶页粒度（4K / 2M / 1G）精确屏蔽物理地址位，仅返回架构级标志位；
+//! - 提供代际感知的 PCID [`switch_cr3`]：追踪每个 PCID 绑定的 PML4 与全局 TLB 代际号，
+//!   在 PCID 复用或失效后强制 `NOFLUSH=0` 刷新，并严格限制 `GLOBAL` 位仅用于高半核共享内核映射；
+//! - 在经核验完全未映射的专用高半核虚拟地址槽位为 `IST1` (`#DF`) 建立带 Guard Page 的 20 KiB 保护栈。
 
 use core::arch::asm;
 use core::fmt;
 use core::ops::{BitAnd, BitOr, BitOrAssign};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::{cpu, gdt};
 use crate::mm::addr::{
-    IST1_GUARD_REGION_VA, IST1_STACK_PAGES, IST1_TOTAL_PAGES, PAGE_SIZE_1G, PAGE_SIZE_2M,
-    PAGE_SIZE_4K, PhysAddr, VirtAddr,
+    IST1_GUARD_REGION_VA, IST1_SEARCH_WINDOW_SIZE, IST1_STACK_PAGES, IST1_TOTAL_PAGES,
+    PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtAddr,
 };
-use crate::mm::buddy::{self, PageState};
-use crate::sync::IrqSpinLock;
+use crate::mm::buddy;
+use crate::mm::vma;
+use crate::sync::{IrqSpinLock, irq_disable_pop, irq_disable_push};
 
 /// 标准 4 KiB 页表项物理地址掩码（bits `[51:12]`）。
 const PHYS_ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
@@ -28,9 +32,39 @@ const PHYS_ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
 const PHYS_ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
 /// 1 GiB 巨页 PDPTE 物理地址掩码（bits `[51:30]`）。
 const PHYS_ADDR_MASK_1G: u64 = 0x000F_FFFF_C000_0000;
-/// 2 MiB PDE 的 PAT 位（bit 12），分裂为 4 KiB PTE 时需映射至 PTE bit 7。
+/// 2 MiB/1 GiB 大页的 PAT 位（bit 12），分裂为 4 KiB PTE 时需映射至 PTE bit 7。
 const PDE_2M_PAT: u64 = 1 << 12;
 const PTE_4K_PAT: u64 = 1 << 7;
+
+/// 4 KiB 叶 PTE 的纯架构标志掩码（排除物理地址 `[51:12]` 及忽略/PK 位，保留 `[8:0]` 与 `NX[63]`）。
+const LEAF_FLAGS_MASK_4K: u64 = 0x8000_0000_0000_01FF;
+/// 2 MiB 叶 PDE 的纯架构标志掩码（排除物理地址 `[51:21]` 及保留/忽略位，保留 `[8:0]`、`PAT[12]` 与 `NX[63]`）。
+const LEAF_FLAGS_MASK_2M: u64 = 0x8000_0000_0000_11FF;
+/// 1 GiB 叶 PDPTE 的纯架构标志掩码（排除物理地址 `[51:30]` 及保留/忽略位，保留 `[8:0]`、`PAT[12]` 与 `NX[63]`）。
+const LEAF_FLAGS_MASK_1G: u64 = 0x8000_0000_0000_11FF;
+
+/// 4 KiB PTE 中与内存类型/缓存属性相关的位（`PWT | PCD | PAT(bit 7)`），`protect_4k` 必须完整保留。
+const MEMTYPE_MASK_4K: u64 =
+    PageFlags::WRITE_THROUGH.bits() | PageFlags::NO_CACHE.bits() | PTE_4K_PAT;
+/// `protect_4k` 允许修改的 4 KiB 权限/属性位掩码。
+const PROTECT_MUTABLE_MASK_4K: u64 = PageFlags::PRESENT.bits()
+    | PageFlags::WRITABLE.bits()
+    | PageFlags::USER.bits()
+    | PageFlags::GLOBAL.bits()
+    | PageFlags::NO_EXECUTE.bits();
+
+/// 12-bit PCID 槽位总数（`0..=4095`）。
+const PCID_COUNT: usize = 4096;
+
+/// 每个 PCID 当前绑定的 PML4 物理基址（0 表示未绑定）。
+static PCID_OWNER_PML4: [AtomicU64; PCID_COUNT] = [const { AtomicU64::new(0) }; PCID_COUNT];
+/// 每个 PCID 最近一次完成非-NOFLUSH 刷新时的全局代际号（0 表示已失效，需强制刷新）。
+static PCID_GEN: [AtomicU64; PCID_COUNT] = [const { AtomicU64::new(0) }; PCID_COUNT];
+/// 全局单调递增的 TLB 失效代际号（永不为 0）。
+static GLOBAL_TLB_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// 记录实际选定并验证的 `IST1` Guard Page 虚拟地址。
+static ACTIVE_IST1_GUARD_VA: AtomicU64 = AtomicU64::new(0);
 
 /// x86_64 页表项权限与属性位集合。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -127,6 +161,7 @@ impl fmt::Display for PageFlags {
         emit(Self::DIRTY, "D")?;
         emit(Self::HUGE_PAGE, "PS")?;
         emit(Self::GLOBAL, "G")?;
+        emit(Self::from_bits_truncate(PDE_2M_PAT), "PAT")?;
         emit(Self::NO_EXECUTE, "NX")?;
         if first {
             f.write_str("NONE")?;
@@ -163,6 +198,10 @@ pub enum VmmError {
     HugePageConflict,
     NotHugePage,
     OutOfMemory,
+    InvalidFlags,
+    PermissionDenied,
+    LockContended,
+    NoVirtualSpace,
 }
 
 /// 完整 4 级页表跟踪结果（供 `walk` 命令、`#PF` 诊断与 M4 HUD 使用）。
@@ -198,6 +237,12 @@ pub fn active_pml4_phys() -> PhysAddr {
     PhysAddr::new(cpu::read_cr3() & PHYS_ADDR_MASK_4K)
 }
 
+/// 返回启动期选定并核验的 `IST1` Guard Page 虚拟地址。
+#[inline]
+pub fn ist1_guard_va() -> VirtAddr {
+    VirtAddr::new(ACTIVE_IST1_GUARD_VA.load(Ordering::Acquire))
+}
+
 /// 失效指定虚拟地址对应的本地 TLB 条目 (`invlpg`)。
 #[inline]
 pub fn invlpg(va: VirtAddr) {
@@ -210,7 +255,25 @@ pub fn invlpg(va: VirtAddr) {
     }
 }
 
-/// 刷新当前上下文非全局 TLB（在 PCID 模式下以 `NOFLUSH=0` 重载当前 CR3）。
+/// 推进全局 TLB 代际号，确保其他 PCID 在下次切换时强制执行 `NOFLUSH=0` 刷新。
+#[inline]
+pub fn invalidate_all_pcids() {
+    let prev = GLOBAL_TLB_GEN.fetch_add(1, Ordering::AcqRel);
+    if prev == u64::MAX {
+        // 避免回绕到 0（0 保留为“无效/未绑定”哨兵）
+        GLOBAL_TLB_GEN.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).ok();
+    }
+}
+
+/// 显式使指定 PCID 的缓存代际失效（供 M2/M3 上下文销毁或地址空间回收调用）。
+#[inline]
+#[allow(dead_code)]
+pub fn invalidate_pcid(pcid: u16) {
+    let idx = (pcid & 0x0FFF) as usize;
+    PCID_GEN[idx].store(0, Ordering::Release);
+}
+
+/// 刷新当前上下文非全局 TLB（在 PCID 模式下以 `NOFLUSH=0` 重载当前 CR3 并同步该 PCID 代际）。
 #[inline]
 pub fn flush_tlb_current() {
     let cr3 = cpu::read_cr3();
@@ -223,28 +286,46 @@ pub fn flush_tlb_current() {
     switch_cr3(pml4, pcid, false);
 }
 
-/// PCID 感知的 CR3 地址空间切换。
+/// 代际感知的 PCID `CR3` 地址空间切换。
 ///
 /// 当 `CR4.PCIDE` 激活时：
-/// - `CR3[11:0]` 写入 12-bit `pcid`；
-/// - `CR3[63]` 写入 `noflush`（置 1 时跳过刷新该 PCID 的既有 TLB 条目）；
-/// 否则优雅回退为传统 64-bit PML4 物理基址写入。
+/// - 仅当 `noflush == true` 且该 `pcid` 仍绑定同一 `pml4_phys` 且代际号与全局一致时，才置位 `CR3[63] = 1`；
+/// - 若 `pcid` 首次使用、被复用于不同 `pml4_phys` 或已发生全局/局部 TLB 失效，则强制 `NOFLUSH=0` 刷新，
+///   杜绝跨 M2/M3 上下文残留陈旧翻译。
+/// 当不支持 PCID 时，优雅回退为传统 64-bit PML4 物理基址写入。
 #[inline]
 pub fn switch_cr3(pml4_phys: PhysAddr, pcid: u16, noflush: bool) {
-    debug_assert!(pml4_phys.is_aligned(PAGE_SIZE_4K));
+    assert!(
+        pml4_phys.is_aligned(PAGE_SIZE_4K),
+        "switch_cr3: unaligned PML4 physical address"
+    );
     let base = pml4_phys.as_u64() & PHYS_ADDR_MASK_4K;
-    let cr3_val = if cpu::pcide_enabled() {
-        let mut v = base | ((pcid & 0x0FFF) as u64);
-        if noflush {
-            v |= 1u64 << 63;
+
+    irq_disable_push();
+    if cpu::pcide_enabled() {
+        let idx = (pcid & 0x0FFF) as usize;
+        let cur_gen = GLOBAL_TLB_GEN.load(Ordering::Acquire);
+        let prev_owner = PCID_OWNER_PML4[idx].load(Ordering::Acquire);
+        let prev_gen = PCID_GEN[idx].load(Ordering::Acquire);
+
+        let can_noflush = noflush && prev_owner == base && prev_gen == cur_gen && prev_gen != 0;
+        let mut cr3_val = base | (idx as u64);
+        if can_noflush {
+            cr3_val |= 1u64 << 63;
         }
-        v
+        unsafe {
+            cpu::write_cr3(cr3_val);
+        }
+        if !can_noflush {
+            PCID_OWNER_PML4[idx].store(base, Ordering::Release);
+            PCID_GEN[idx].store(cur_gen, Ordering::Release);
+        }
     } else {
-        base
-    };
-    unsafe {
-        cpu::write_cr3(cr3_val);
+        unsafe {
+            cpu::write_cr3(base);
+        }
     }
+    irq_disable_pop();
 }
 
 #[inline]
@@ -252,29 +333,162 @@ unsafe fn table_at(phys: PhysAddr) -> &'static mut PageTable {
     unsafe { &mut *phys.as_mut_ptr::<PageTable>() }
 }
 
-/// 获取或按需从 Buddy 分配下一级页表。
+#[inline]
+unsafe fn table_ref(phys: PhysAddr) -> &'static PageTable {
+    unsafe { &*(phys.as_mut_ptr::<PageTable>() as *const PageTable) }
+}
+
+#[inline]
+fn is_table_empty(table: &PageTable) -> bool {
+    !table
+        .entries
+        .iter()
+        .any(|&e| (e & PageFlags::PRESENT.bits()) != 0)
+}
+
+/// 严格限制 `GLOBAL` 位仅用于高半核共享内核映射，严禁在用户或低半空间映射上启用。
+#[inline]
+fn validate_global_flag(va: VirtAddr, flags: PageFlags) -> Result<(), VmmError> {
+    if flags.contains(PageFlags::GLOBAL)
+        && (flags.contains(PageFlags::USER) || !va.is_higher_half())
+    {
+        return Err(VmmError::InvalidFlags);
+    }
+    Ok(())
+}
+
+/// 分配一个清零 4 KiB 页表帧（支持普通阻塞与 `#PF` 非阻塞两种模式）。
+#[inline]
+fn alloc_table_frame(nonblocking: bool) -> Result<PhysAddr, VmmError> {
+    if nonblocking {
+        match buddy::try_alloc_frame_zeroed() {
+            Ok(Some(pa)) => Ok(pa),
+            Ok(None) => Err(VmmError::OutOfMemory),
+            Err(()) => Err(VmmError::LockContended),
+        }
+    } else {
+        buddy::alloc_frame_zeroed().ok_or(VmmError::OutOfMemory)
+    }
+}
+
+/// 归还一个页表帧（支持普通阻塞与 `#PF` 非阻塞两种模式）。
+#[inline]
+fn free_table_frame(phys: PhysAddr, nonblocking: bool) {
+    if nonblocking {
+        let _ = buddy::try_free_frame(phys);
+    } else {
+        buddy::free_frame(phys);
+    }
+}
+
+/// 获取或按需从 Buddy 分配下一级页表，同时返回旧表项值及是否本次新建了页表帧（用于错误回滚）。
 unsafe fn get_or_alloc_next_table(
     entry: &mut u64,
     propagate_user: bool,
-) -> Result<&'static mut PageTable, VmmError> {
-    if (*entry & PageFlags::PRESENT.bits()) != 0 {
-        if (*entry & PageFlags::HUGE_PAGE.bits()) != 0 {
+    nonblocking: bool,
+) -> Result<(&'static mut PageTable, u64, Option<PhysAddr>), VmmError> {
+    let old_entry = *entry;
+    if (old_entry & PageFlags::PRESENT.bits()) != 0 {
+        if (old_entry & PageFlags::HUGE_PAGE.bits()) != 0 {
             return Err(VmmError::HugePageConflict);
         }
-        if propagate_user && (*entry & PageFlags::USER.bits()) == 0 {
+        if propagate_user && (old_entry & PageFlags::USER.bits()) == 0 {
             *entry |= PageFlags::USER.bits();
         }
         let next_phys = PhysAddr::new(*entry & PHYS_ADDR_MASK_4K);
-        return Ok(unsafe { table_at(next_phys) });
+        return Ok((unsafe { table_at(next_phys) }, old_entry, None));
     }
 
-    let new_phys = buddy::alloc_frame_zeroed().ok_or(VmmError::OutOfMemory)?;
+    let new_phys = alloc_table_frame(nonblocking)?;
     let mut parent_flags = PageFlags::PRESENT | PageFlags::WRITABLE;
     if propagate_user {
         parent_flags |= PageFlags::USER;
     }
     *entry = (new_phys.as_u64() & PHYS_ADDR_MASK_4K) | parent_flags.bits();
-    Ok(unsafe { table_at(new_phys) })
+    Ok((unsafe { table_at(new_phys) }, old_entry, Some(new_phys)))
+}
+
+/// 4 KiB 映射核心实现（支持 OOM/冲突时的空祖先页表回滚，且在归还任何回滚帧前先刷 TLB）。
+fn map_4k_locked(
+    va: VirtAddr,
+    pa: PhysAddr,
+    flags: PageFlags,
+    nonblocking: bool,
+) -> Result<(), VmmError> {
+    let user = flags.contains(PageFlags::USER);
+    let pml4_idx = va.pml4_index();
+    let pdpt_idx = va.pdpt_index();
+    let pd_idx = va.pd_index();
+    let pt_idx = va.pt_index();
+
+    unsafe {
+        let pml4 = table_at(active_pml4_phys());
+        let (pdpt, old_pml4e, created_pdpt) =
+            get_or_alloc_next_table(&mut pml4.entries[pml4_idx], user, nonblocking)?;
+
+        let (pd, old_pdpte, created_pd) =
+            match get_or_alloc_next_table(&mut pdpt.entries[pdpt_idx], user, nonblocking) {
+                Ok(v) => v,
+                Err(e) => {
+                    pml4.entries[pml4_idx] = old_pml4e;
+                    if let Some(pdpt_pa) = created_pdpt {
+                        invalidate_all_pcids();
+                        flush_tlb_current();
+                        free_table_frame(pdpt_pa, nonblocking);
+                    }
+                    return Err(e);
+                }
+            };
+
+        let (pt, old_pde, created_pt) =
+            match get_or_alloc_next_table(&mut pd.entries[pd_idx], user, nonblocking) {
+                Ok(v) => v,
+                Err(e) => {
+                    pdpt.entries[pdpt_idx] = old_pdpte;
+                    pml4.entries[pml4_idx] = old_pml4e;
+                    if created_pd.is_some() || created_pdpt.is_some() {
+                        invalidate_all_pcids();
+                        flush_tlb_current();
+                    }
+                    if let Some(pd_pa) = created_pd {
+                        free_table_frame(pd_pa, nonblocking);
+                    }
+                    if let Some(pdpt_pa) = created_pdpt {
+                        free_table_frame(pdpt_pa, nonblocking);
+                    }
+                    return Err(e);
+                }
+            };
+
+        let pte = &mut pt.entries[pt_idx];
+        if (*pte & PageFlags::PRESENT.bits()) != 0 {
+            // 理论上已存在映射时不会新建祖先，但仍完整恢复可能修改的标志并回滚
+            pd.entries[pd_idx] = old_pde;
+            pdpt.entries[pdpt_idx] = old_pdpte;
+            pml4.entries[pml4_idx] = old_pml4e;
+            if created_pt.is_some() || created_pd.is_some() || created_pdpt.is_some() {
+                invalidate_all_pcids();
+                flush_tlb_current();
+            }
+            if let Some(pt_pa) = created_pt {
+                free_table_frame(pt_pa, nonblocking);
+            }
+            if let Some(pd_pa) = created_pd {
+                free_table_frame(pd_pa, nonblocking);
+            }
+            if let Some(pdpt_pa) = created_pdpt {
+                free_table_frame(pdpt_pa, nonblocking);
+            }
+            return Err(VmmError::AlreadyMapped);
+        }
+
+        let hw_flags =
+            ((flags | PageFlags::PRESENT).sanitize_for_hw() & LEAF_FLAGS_MASK_4K) & !PTE_4K_PAT;
+        *pte = (pa.as_u64() & PHYS_ADDR_MASK_4K) | hw_flags;
+    }
+
+    invlpg(va);
+    Ok(())
 }
 
 /// 建立单个 4 KiB 页映射：`va -> pa`。
@@ -285,30 +499,30 @@ pub fn map_4k(va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> Result<(), VmmErr
     if !va.is_aligned(PAGE_SIZE_4K) || !pa.is_aligned(PAGE_SIZE_4K) {
         return Err(VmmError::UnalignedAddress);
     }
+    validate_global_flag(va, flags)?;
 
     let _guard = VMM_LOCK.lock();
-    let user = flags.contains(PageFlags::USER);
-
-    unsafe {
-        let pml4 = table_at(active_pml4_phys());
-        let pdpt = get_or_alloc_next_table(&mut pml4.entries[va.pml4_index()], user)?;
-        let pd = get_or_alloc_next_table(&mut pdpt.entries[va.pdpt_index()], user)?;
-        let pt = get_or_alloc_next_table(&mut pd.entries[va.pd_index()], user)?;
-
-        let pte = &mut pt.entries[va.pt_index()];
-        if (*pte & PageFlags::PRESENT.bits()) != 0 {
-            return Err(VmmError::AlreadyMapped);
-        }
-
-        let hw_flags = (flags | PageFlags::PRESENT).sanitize_for_hw() & !PageFlags::HUGE_PAGE.bits();
-        *pte = (pa.as_u64() & PHYS_ADDR_MASK_4K) | hw_flags;
-    }
-
-    invlpg(va);
-    Ok(())
+    map_4k_locked(va, pa, flags, false)
 }
 
-/// 解除单个 4 KiB 页映射并返回原映射物理地址。
+/// 供 `#PF` 按需调页专用：全程非阻塞（`VMM_LOCK.try_lock()` + `buddy::try_alloc_frame_zeroed()`）
+/// 建立 4 KiB 页映射，绝不在已持有锁的中断前上下文上自旋死锁。
+pub fn try_map_4k_from_pf(va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> Result<(), VmmError> {
+    if !va.is_canonical() {
+        return Err(VmmError::NonCanonicalAddress);
+    }
+    if !va.is_aligned(PAGE_SIZE_4K) || !pa.is_aligned(PAGE_SIZE_4K) {
+        return Err(VmmError::UnalignedAddress);
+    }
+    validate_global_flag(va, flags)?;
+
+    let Some(_guard) = VMM_LOCK.try_lock() else {
+        return Err(VmmError::LockContended);
+    };
+    map_4k_locked(va, pa, flags, true)
+}
+
+/// 解除单个 4 KiB 页映射，完成 TLB 失效后自动递归回收已清空的 Buddy 自有空页表（PT -> PD -> PDPT）。
 pub fn unmap_4k(va: VirtAddr) -> Result<PhysAddr, VmmError> {
     if !va.is_canonical() {
         return Err(VmmError::NonCanonicalAddress);
@@ -318,43 +532,95 @@ pub fn unmap_4k(va: VirtAddr) -> Result<PhysAddr, VmmError> {
     }
 
     let _guard = VMM_LOCK.lock();
-    let phys = unsafe {
+    let pml4_idx = va.pml4_index();
+    let pdpt_idx = va.pdpt_index();
+    let pd_idx = va.pd_index();
+    let pt_idx = va.pt_index();
+
+    let (old_phys, reclaim_pt, reclaim_pd, reclaim_pdpt) = unsafe {
         let pml4 = table_at(active_pml4_phys());
-        let pml4e = pml4.entries[va.pml4_index()];
+        let pml4e = pml4.entries[pml4_idx];
         if (pml4e & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
         }
-        let pdpt = table_at(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
-        let pdpte = pdpt.entries[va.pdpt_index()];
+        let pdpt_phys = PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K);
+        let pdpt = table_at(pdpt_phys);
+        let pdpte = pdpt.entries[pdpt_idx];
         if (pdpte & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
         }
         if (pdpte & PageFlags::HUGE_PAGE.bits()) != 0 {
             return Err(VmmError::HugePageConflict);
         }
-        let pd = table_at(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
-        let pde = pd.entries[va.pd_index()];
+        let pd_phys = PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K);
+        let pd = table_at(pd_phys);
+        let pde = pd.entries[pd_idx];
         if (pde & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
         }
         if (pde & PageFlags::HUGE_PAGE.bits()) != 0 {
             return Err(VmmError::HugePageConflict);
         }
-        let pt = table_at(PhysAddr::new(pde & PHYS_ADDR_MASK_4K));
-        let pte = &mut pt.entries[va.pt_index()];
+        let pt_phys = PhysAddr::new(pde & PHYS_ADDR_MASK_4K);
+        let pt = table_at(pt_phys);
+        let pte = &mut pt.entries[pt_idx];
         if (*pte & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
         }
         let old_phys = PhysAddr::new(*pte & PHYS_ADDR_MASK_4K);
         *pte = 0;
-        old_phys
+
+        // 立即失效叶页 TLB（含 GLOBAL 条目）并推进其他 PCID 代际
+        invlpg(va);
+        invalidate_all_pcids();
+
+        // 自底向上摘除完全清空且归属 Buddy 的空页表（此时尚未释放帧，等待 TLB 刷新）
+        let mut r_pt: Option<PhysAddr> = None;
+        let mut r_pd: Option<PhysAddr> = None;
+        let mut r_pdpt: Option<PhysAddr> = None;
+
+        if is_table_empty(pt) && buddy::is_reclaimable_page_table_frame(pt_phys) {
+            pd.entries[pd_idx] = 0;
+            r_pt = Some(pt_phys);
+
+            if is_table_empty(pd) && buddy::is_reclaimable_page_table_frame(pd_phys) {
+                pdpt.entries[pdpt_idx] = 0;
+                r_pd = Some(pd_phys);
+
+                if is_table_empty(pdpt) && buddy::is_reclaimable_page_table_frame(pdpt_phys) {
+                    pml4.entries[pml4_idx] = 0;
+                    r_pdpt = Some(pdpt_phys);
+                }
+            }
+        }
+
+        (old_phys, r_pt, r_pd, r_pdpt)
     };
 
-    invlpg(va);
-    Ok(phys)
+    // 严格在归还任何已摘除的 PT/PD/PDPT 物理帧给 Buddy 之前刷新 TLB 及页表结构缓存
+    if reclaim_pt.is_some() || reclaim_pd.is_some() || reclaim_pdpt.is_some() {
+        invalidate_all_pcids();
+        flush_tlb_current();
+        if let Some(pt_pa) = reclaim_pt {
+            buddy::free_frame(pt_pa);
+        }
+        if let Some(pd_pa) = reclaim_pd {
+            buddy::free_frame(pd_pa);
+        }
+        if let Some(pdpt_pa) = reclaim_pdpt {
+            buddy::free_frame(pdpt_pa);
+        }
+    }
+
+    Ok(old_phys)
 }
 
 /// 修改单个已映射 4 KiB 页的访问权限并刷新 TLB。
+///
+/// 严格：
+/// - 校验祖先表项（PML4E/PDPTE/PDE）的有效权限（`W`/`U`/`NX`），防止发布无法生效或越权的叶项；
+/// - 完整保留原 PTE 中的内存类型/PAT 位（`PWT`、`PCD`、`PAT`）而不将其清零；
+/// - 禁止在用户或低半空间映射上设置 `GLOBAL`。
 pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
     if !va.is_canonical() {
         return Err(VmmError::NonCanonicalAddress);
@@ -362,6 +628,7 @@ pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
     if !va.is_aligned(PAGE_SIZE_4K) {
         return Err(VmmError::UnalignedAddress);
     }
+    validate_global_flag(va, new_flags)?;
 
     let _guard = VMM_LOCK.lock();
     unsafe {
@@ -391,17 +658,35 @@ pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
         if (*pte & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
         }
+
+        // 在发布新 PTE 前核验祖先表项的有效权限约束
+        let ancestors_writable = (pml4e & pdpte & pde & PageFlags::WRITABLE.bits()) != 0;
+        let ancestors_user = (pml4e & pdpte & pde & PageFlags::USER.bits()) != 0;
+        let ancestors_nx = ((pml4e | pdpte | pde) & PageFlags::NO_EXECUTE.bits()) != 0;
+
+        if new_flags.contains(PageFlags::WRITABLE) && !ancestors_writable {
+            return Err(VmmError::PermissionDenied);
+        }
+        if new_flags.contains(PageFlags::USER) && !ancestors_user {
+            return Err(VmmError::PermissionDenied);
+        }
+        if !new_flags.contains(PageFlags::NO_EXECUTE) && cpu::nxe_enabled() && ancestors_nx {
+            return Err(VmmError::PermissionDenied);
+        }
+
         let pa = *pte & PHYS_ADDR_MASK_4K;
-        let hw_flags =
-            (new_flags | PageFlags::PRESENT).sanitize_for_hw() & !PageFlags::HUGE_PAGE.bits();
-        *pte = pa | hw_flags;
+        let existing_memtype = *pte & MEMTYPE_MASK_4K;
+        let updated_perms =
+            (new_flags | PageFlags::PRESENT).sanitize_for_hw() & PROTECT_MUTABLE_MASK_4K;
+        *pte = pa | existing_memtype | updated_perms;
     }
 
     invlpg(va);
+    invalidate_all_pcids();
     Ok(())
 }
 
-/// 建立单个 2 MiB 大页映射（`PDE.PS = 1`）。
+/// 建立单个 2 MiB 大页映射（`PDE.PS = 1`），OOM/冲突时回滚本次新建的空祖先页表。
 pub fn map_2m(va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> Result<(), VmmError> {
     if !va.is_canonical() {
         return Err(VmmError::NonCanonicalAddress);
@@ -409,21 +694,52 @@ pub fn map_2m(va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> Result<(), VmmErr
     if !va.is_aligned(PAGE_SIZE_2M) || !pa.is_aligned(PAGE_SIZE_2M) {
         return Err(VmmError::UnalignedAddress);
     }
+    validate_global_flag(va, flags)?;
 
     let _guard = VMM_LOCK.lock();
     let user = flags.contains(PageFlags::USER);
+    let pml4_idx = va.pml4_index();
+    let pdpt_idx = va.pdpt_index();
+    let pd_idx = va.pd_index();
 
     unsafe {
         let pml4 = table_at(active_pml4_phys());
-        let pdpt = get_or_alloc_next_table(&mut pml4.entries[va.pml4_index()], user)?;
-        let pd = get_or_alloc_next_table(&mut pdpt.entries[va.pdpt_index()], user)?;
+        let (pdpt, old_pml4e, created_pdpt) =
+            get_or_alloc_next_table(&mut pml4.entries[pml4_idx], user, false)?;
 
-        let pde = &mut pd.entries[va.pd_index()];
+        let (pd, old_pdpte, created_pd) =
+            match get_or_alloc_next_table(&mut pdpt.entries[pdpt_idx], user, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    pml4.entries[pml4_idx] = old_pml4e;
+                    if let Some(pdpt_pa) = created_pdpt {
+                        invalidate_all_pcids();
+                        flush_tlb_current();
+                        buddy::free_frame(pdpt_pa);
+                    }
+                    return Err(e);
+                }
+            };
+
+        let pde = &mut pd.entries[pd_idx];
         if (*pde & PageFlags::PRESENT.bits()) != 0 {
+            pdpt.entries[pdpt_idx] = old_pdpte;
+            pml4.entries[pml4_idx] = old_pml4e;
+            if created_pd.is_some() || created_pdpt.is_some() {
+                invalidate_all_pcids();
+                flush_tlb_current();
+            }
+            if let Some(pd_pa) = created_pd {
+                buddy::free_frame(pd_pa);
+            }
+            if let Some(pdpt_pa) = created_pdpt {
+                buddy::free_frame(pdpt_pa);
+            }
             return Err(VmmError::AlreadyMapped);
         }
 
-        let hw_flags = (flags | PageFlags::PRESENT | PageFlags::HUGE_PAGE).sanitize_for_hw();
+        let hw_flags =
+            (flags | PageFlags::PRESENT | PageFlags::HUGE_PAGE).sanitize_for_hw() & LEAF_FLAGS_MASK_2M;
         *pde = (pa.as_u64() & PHYS_ADDR_MASK_2M) | hw_flags;
     }
 
@@ -431,7 +747,7 @@ pub fn map_2m(va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> Result<(), VmmErr
     Ok(())
 }
 
-/// 解除单个未分裂的 2 MiB 大页映射并返回原 2 MiB 物理基址。
+/// 解除单个未分裂的 2 MiB 大页映射并返回原 2 MiB 物理基址，TLB 失效后回收已清空的 Buddy 空祖先页表。
 pub fn unmap_2m(va: VirtAddr) -> Result<PhysAddr, VmmError> {
     if !va.is_canonical() {
         return Err(VmmError::NonCanonicalAddress);
@@ -441,22 +757,28 @@ pub fn unmap_2m(va: VirtAddr) -> Result<PhysAddr, VmmError> {
     }
 
     let _guard = VMM_LOCK.lock();
-    let phys = unsafe {
+    let pml4_idx = va.pml4_index();
+    let pdpt_idx = va.pdpt_index();
+    let pd_idx = va.pd_index();
+
+    let (old_phys, reclaim_pd, reclaim_pdpt) = unsafe {
         let pml4 = table_at(active_pml4_phys());
-        let pml4e = pml4.entries[va.pml4_index()];
+        let pml4e = pml4.entries[pml4_idx];
         if (pml4e & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
         }
-        let pdpt = table_at(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
-        let pdpte = pdpt.entries[va.pdpt_index()];
+        let pdpt_phys = PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K);
+        let pdpt = table_at(pdpt_phys);
+        let pdpte = pdpt.entries[pdpt_idx];
         if (pdpte & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
         }
         if (pdpte & PageFlags::HUGE_PAGE.bits()) != 0 {
             return Err(VmmError::HugePageConflict);
         }
-        let pd = table_at(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
-        let pde = &mut pd.entries[va.pd_index()];
+        let pd_phys = PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K);
+        let pd = table_at(pd_phys);
+        let pde = &mut pd.entries[pd_idx];
         if (*pde & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
         }
@@ -465,12 +787,35 @@ pub fn unmap_2m(va: VirtAddr) -> Result<PhysAddr, VmmError> {
         }
         let old_phys = PhysAddr::new(*pde & PHYS_ADDR_MASK_2M);
         *pde = 0;
-        old_phys
+
+        let mut r_pd: Option<PhysAddr> = None;
+        let mut r_pdpt: Option<PhysAddr> = None;
+        if is_table_empty(pd) && buddy::is_reclaimable_page_table_frame(pd_phys) {
+            pdpt.entries[pdpt_idx] = 0;
+            r_pd = Some(pd_phys);
+
+            if is_table_empty(pdpt) && buddy::is_reclaimable_page_table_frame(pdpt_phys) {
+                pml4.entries[pml4_idx] = 0;
+                r_pdpt = Some(pdpt_phys);
+            }
+        }
+
+        (old_phys, r_pd, r_pdpt)
     };
 
+    // 先完成 TLB 失效与全局 PCID 代际推进，再归还空页表帧给 Buddy
     invlpg(va);
+    invalidate_all_pcids();
     flush_tlb_current();
-    Ok(phys)
+
+    if let Some(pd_pa) = reclaim_pd {
+        buddy::free_frame(pd_pa);
+    }
+    if let Some(pdpt_pa) = reclaim_pdpt {
+        buddy::free_frame(pdpt_pa);
+    }
+
+    Ok(old_phys)
 }
 
 /// 在线将包含 `va` 的 2 MiB 大页无损分裂为 512 个连续 4 KiB 页表项。
@@ -479,9 +824,9 @@ pub fn unmap_2m(va: VirtAddr) -> Result<PhysAddr, VmmError> {
 /// 1. 定位对应 PDE 并校验 `PRESENT | HUGE_PAGE`；
 /// 2. 从 Buddy 分配一个新的 4 KiB 页表页 (`pt_phys`)；
 /// 3. 完整保留原 2 MiB 页的物理地址、权限标志、`NX` 位以及 `PAT` 位（PDE bit 12 -> PTE bit 7），
-///    填充全部 512 个 4 KiB PTE；
+///    填充全部 512 个 4 KiB PTE（非高半核或用户页剥离 `GLOBAL`）；
 /// 4. 用指向新 PT 的目录项替换原 PDE；
-/// 5. 执行 `invlpg` + 本地 TLB 刷新确保不残留旧 2 MiB TLB 缓存条目。
+/// 5. 执行 `invlpg` + 全局 PCID 失效 + 本地 TLB 刷新确保不残留旧 2 MiB TLB 缓存条目。
 pub fn split_2m_page(va: VirtAddr) -> Result<PhysAddr, VmmError> {
     if !va.is_canonical() {
         return Err(VmmError::NonCanonicalAddress);
@@ -527,6 +872,9 @@ pub fn split_2m_page(va: VirtAddr) -> Result<PhysAddr, VmmError> {
             | PageFlags::NO_EXECUTE)
             .sanitize_for_hw();
         let mut pte_flags = old_pde & preserve_mask;
+        if (old_pde & PageFlags::USER.bits()) != 0 || !base_va.is_higher_half() {
+            pte_flags &= !PageFlags::GLOBAL.bits();
+        }
         if (old_pde & PDE_2M_PAT) != 0 {
             pte_flags |= PTE_4K_PAT;
         }
@@ -546,55 +894,85 @@ pub fn split_2m_page(va: VirtAddr) -> Result<PhysAddr, VmmError> {
         new_pt_phys
     };
 
-    // 同时执行 invlpg（清除可能带 GLOBAL 的 2M TLB 项）与本地 CR3 TLB 刷新
+    // 同时执行 invlpg（清除可能带 GLOBAL 的 2M TLB 项）、全局 PCID 失效与本地 CR3 TLB 刷新
     invlpg(base_va);
+    invalidate_all_pcids();
     flush_tlb_current();
     Ok(pt_phys)
 }
 
-/// 若包含 `va` 的最底层 4 KiB PT 页表已全部清空且属于 Buddy 分配页，则安全回收至 Buddy 并清零 PDE。
+/// 若包含 `va` 的最底层 4 KiB PT（及连带清空的 PD/PDPT）已全部清空且属于 Buddy 分配页，
+/// 则严格在 **先清父项 + 完成 TLB 刷新** 之后安全回收至 Buddy。
+#[allow(dead_code)]
 pub fn reclaim_empty_pt(va: VirtAddr) -> bool {
     if !va.is_canonical() {
         return false;
     }
     let _guard = VMM_LOCK.lock();
-    let reclaimed = unsafe {
+    let pml4_idx = va.pml4_index();
+    let pdpt_idx = va.pdpt_index();
+    let pd_idx = va.pd_index();
+
+    let (reclaim_pt, reclaim_pd, reclaim_pdpt) = unsafe {
         let pml4 = table_at(active_pml4_phys());
-        let pml4e = pml4.entries[va.pml4_index()];
+        let pml4e = pml4.entries[pml4_idx];
         if (pml4e & PageFlags::PRESENT.bits()) == 0 {
             return false;
         }
-        let pdpt = table_at(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
-        let pdpte = pdpt.entries[va.pdpt_index()];
+        let pdpt_phys = PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K);
+        let pdpt = table_at(pdpt_phys);
+        let pdpte = pdpt.entries[pdpt_idx];
         if (pdpte & PageFlags::PRESENT.bits()) == 0 || (pdpte & PageFlags::HUGE_PAGE.bits()) != 0 {
             return false;
         }
-        let pd = table_at(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
-        let pde = &mut pd.entries[va.pd_index()];
-        if (*pde & PageFlags::PRESENT.bits()) == 0 || (*pde & PageFlags::HUGE_PAGE.bits()) != 0 {
+        let pd_phys = PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K);
+        let pd = table_at(pd_phys);
+        let pde = pd.entries[pd_idx];
+        if (pde & PageFlags::PRESENT.bits()) == 0 || (pde & PageFlags::HUGE_PAGE.bits()) != 0 {
             return false;
         }
-        let pt_phys = PhysAddr::new(*pde & PHYS_ADDR_MASK_4K);
-        let pt = table_at(pt_phys);
-        if pt.entries.iter().any(|&e| (e & PageFlags::PRESENT.bits()) != 0) {
+        let pt_phys = PhysAddr::new(pde & PHYS_ADDR_MASK_4K);
+        let pt = table_ref(pt_phys);
+        if !is_table_empty(pt) || !buddy::is_reclaimable_page_table_frame(pt_phys) {
             return false;
         }
-        // 仅回收由 Buddy 分配的页表帧，绝不误释放 Limine 启动保留页表
-        if buddy::inspect_page(pt_phys.pfn()) != Some((PageState::Allocated, 0, buddy::SLAB_CACHE_NONE)) {
-            return false;
+
+        pd.entries[pd_idx] = 0;
+        let r_pt = Some(pt_phys);
+        let mut r_pd = None;
+        let mut r_pdpt = None;
+
+        if is_table_empty(pd) && buddy::is_reclaimable_page_table_frame(pd_phys) {
+            pdpt.entries[pdpt_idx] = 0;
+            r_pd = Some(pd_phys);
+
+            if is_table_empty(pdpt) && buddy::is_reclaimable_page_table_frame(pdpt_phys) {
+                pml4.entries[pml4_idx] = 0;
+                r_pdpt = Some(pdpt_phys);
+            }
         }
-        *pde = 0;
-        buddy::free_frame(pt_phys);
-        true
+
+        (r_pt, r_pd, r_pdpt)
     };
-    if reclaimed {
-        flush_tlb_current();
+
+    // 先失效 TLB 与页表结构缓存，再归还页表帧给 Buddy
+    invalidate_all_pcids();
+    flush_tlb_current();
+
+    if let Some(pt_pa) = reclaim_pt {
+        buddy::free_frame(pt_pa);
     }
-    reclaimed
+    if let Some(pd_pa) = reclaim_pd {
+        buddy::free_frame(pd_pa);
+    }
+    if let Some(pdpt_pa) = reclaim_pdpt {
+        buddy::free_frame(pdpt_pa);
+    }
+    true
 }
 
-/// 执行完整 4 级页表遍历（在 `#PF` 异常路径也可通过 `try_lock` 安全无死锁调用）。
-pub fn walk_va(va: VirtAddr) -> PageWalkResult {
+/// 只读 4 级页表遍历内部实现（调用方必须已持有 `VMM_LOCK`，全程仅构造不可变 `&PageTable`）。
+fn walk_va_locked(va: VirtAddr) -> PageWalkResult {
     let pml4_idx = va.pml4_index();
     let pdpt_idx = va.pdpt_index();
     let pd_idx = va.pd_index();
@@ -620,16 +998,15 @@ pub fn walk_va(va: VirtAddr) -> PageWalkResult {
         return res;
     }
 
-    let _guard = VMM_LOCK.try_lock();
     unsafe {
-        let pml4 = table_at(active_pml4_phys());
+        let pml4 = table_ref(active_pml4_phys());
         let pml4e = pml4.entries[pml4_idx];
         res.pml4_entry = pml4e;
         if (pml4e & PageFlags::PRESENT.bits()) == 0 {
             return res;
         }
 
-        let pdpt = table_at(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
+        let pdpt = table_ref(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
         let pdpte = pdpt.entries[pdpt_idx];
         res.pdpt_entry = Some(pdpte);
         if (pdpte & PageFlags::PRESENT.bits()) == 0 {
@@ -641,11 +1018,11 @@ pub fn walk_va(va: VirtAddr) -> PageWalkResult {
             res.mapped = true;
             res.page_size = Some(PageSize::Size1G);
             res.phys_addr = Some(PhysAddr::new(base + va.page_offset_1g()));
-            res.flags = PageFlags::from_bits_truncate(pdpte);
+            res.flags = PageFlags::from_bits_truncate(pdpte & LEAF_FLAGS_MASK_1G);
             return res;
         }
 
-        let pd = table_at(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
+        let pd = table_ref(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
         let pde = pd.entries[pd_idx];
         res.pd_entry = Some(pde);
         if (pde & PageFlags::PRESENT.bits()) == 0 {
@@ -656,11 +1033,11 @@ pub fn walk_va(va: VirtAddr) -> PageWalkResult {
             res.mapped = true;
             res.page_size = Some(PageSize::Size2M);
             res.phys_addr = Some(PhysAddr::new(base + va.page_offset_2m()));
-            res.flags = PageFlags::from_bits_truncate(pde);
+            res.flags = PageFlags::from_bits_truncate(pde & LEAF_FLAGS_MASK_2M);
             return res;
         }
 
-        let pt = table_at(PhysAddr::new(pde & PHYS_ADDR_MASK_4K));
+        let pt = table_ref(PhysAddr::new(pde & PHYS_ADDR_MASK_4K));
         let pte = pt.entries[pt_idx];
         res.pt_entry = Some(pte);
         if (pte & PageFlags::PRESENT.bits()) == 0 {
@@ -671,51 +1048,142 @@ pub fn walk_va(va: VirtAddr) -> PageWalkResult {
         res.mapped = true;
         res.page_size = Some(PageSize::Size4K);
         res.phys_addr = Some(PhysAddr::new(base + va.page_offset_4k()));
-        res.flags = PageFlags::from_bits_truncate(pte);
+        res.flags = PageFlags::from_bits_truncate(pte & LEAF_FLAGS_MASK_4K);
     }
 
     res
 }
 
-/// 分配 5 页（20 KiB）区域为 `#DF` (`IST1`) 建立带底端未映射 Guard Page 的保护栈，并更新 `TSS.ist[0]`。
+/// 执行完整只读 4 级页表遍历（常规上下文获取 `VMM_LOCK`）。
+pub fn walk_va(va: VirtAddr) -> PageWalkResult {
+    let _guard = VMM_LOCK.lock();
+    walk_va_locked(va)
+}
+
+/// 非阻塞诊断专用只读 4 级页表遍历（`#PF` 路径调用）。
+///
+/// 若 `VMM_LOCK` 正被中断前上下文持有则立即返回 `None`，绝不无锁访问页表或构造可变引用。
+pub fn try_walk_va(va: VirtAddr) -> Option<PageWalkResult> {
+    let _guard = VMM_LOCK.try_lock()?;
+    Some(walk_va_locked(va))
+}
+
+/// 检查自 `candidate_base` 起的 `IST1_TOTAL_PAGES` 个连续 4 KiB 页是否全部未映射且无任何 VMA 冲突。
+fn is_ist1_slot_completely_unused(candidate_base: u64) -> bool {
+    let region_bytes = IST1_TOTAL_PAGES * PAGE_SIZE_4K;
+    let Some(region_end) = candidate_base.checked_add(region_bytes) else {
+        return false;
+    };
+    let start_va = VirtAddr::new(candidate_base);
+    let end_va = VirtAddr::new(region_end.saturating_sub(1));
+    if !start_va.is_higher_half() || !end_va.is_higher_half() {
+        return false;
+    }
+
+    for i in 0..IST1_TOTAL_PAGES {
+        let page_addr = candidate_base + i * PAGE_SIZE_4K;
+        if walk_va(VirtAddr::new(page_addr)).mapped {
+            return false;
+        }
+        if !matches!(vma::try_find(page_addr), Ok(None)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 在专用高半核保留窗口内挑选一个经核验完全未映射的 5 页（20 KiB）槽位，绝不解除未知既有映射。
+fn find_unused_ist1_slot() -> Option<VirtAddr> {
+    let region_bytes = IST1_TOTAL_PAGES * PAGE_SIZE_4K;
+
+    // 1. 优先搜索专用内核 vmalloc 窗口 [IST1_GUARD_REGION_VA .. +2 MiB)
+    let mut candidate = IST1_GUARD_REGION_VA;
+    let search_end = IST1_GUARD_REGION_VA.saturating_add(IST1_SEARCH_WINDOW_SIZE);
+    while candidate.saturating_add(region_bytes) <= search_end {
+        if is_ist1_slot_completely_unused(candidate) {
+            return Some(VirtAddr::new(candidate));
+        }
+        candidate = candidate.saturating_add(PAGE_SIZE_4K);
+    }
+
+    // 2. 回退：扫描其余未占用高半核 PML4 槽位（481..508，避开 HHDM 与内核 ELF 511）
+    for pml4_idx in 481u64..508u64 {
+        let base = 0xffff_0000_0000_0000u64 | (pml4_idx << 39);
+        if is_ist1_slot_completely_unused(base) {
+            return Some(VirtAddr::new(base));
+        }
+    }
+
+    None
+}
+
+/// 在经核验完全未映射的专用高半核槽位分配 5 页（20 KiB）区域，
+/// 为 `#DF` (`IST1`) 建立带底端未映射 Guard Page 的保护栈并更新 `TSS.ist[0]`。
 ///
 /// 布局：
-/// - `[IST1_GUARD_REGION_VA .. +4 KiB)`：显式保留未映射（Guard Page，溢出必触发确定性 `#PF`）
-/// - `[+4 KiB .. +20 KiB)`：4 页从 Buddy 新分配的 `RW + NX` 栈空间
+/// - `[guard_va .. +4 KiB)`：保持原生未映射（Guard Page，溢出必触发确定性 `#PF`）
+/// - `[guard_va + 4 KiB .. +20 KiB)`：4 页从 Buddy 新分配的 `RW + NX` 栈空间
 ///
-/// 返回 `(guard_page_va, stack_top_va)`。
-pub fn setup_ist1_guard_stack() -> (VirtAddr, VirtAddr) {
-    let guard_va = VirtAddr::new(IST1_GUARD_REGION_VA);
-    let stack_base_va = VirtAddr::new(IST1_GUARD_REGION_VA + PAGE_SIZE_4K);
-    let stack_top_va = VirtAddr::new(IST1_GUARD_REGION_VA + IST1_TOTAL_PAGES * PAGE_SIZE_4K);
-
-    // 确认 Guard Page 当前确实未映射（若存在旧映射则先解除）
-    if walk_va(guard_va).mapped {
-        let _ = unmap_4k(guard_va);
-    }
+/// 任一步骤失败时完整回滚已映射页并返回 `Err(VmmError)`，绝不静默忽略错误。
+pub fn setup_ist1_guard_stack() -> Result<(VirtAddr, VirtAddr), VmmError> {
+    let guard_va = find_unused_ist1_slot().ok_or(VmmError::NoVirtualSpace)?;
+    let stack_base_va = VirtAddr::new(guard_va.as_u64() + PAGE_SIZE_4K);
+    let stack_top_va = VirtAddr::new(guard_va.as_u64() + IST1_TOTAL_PAGES * PAGE_SIZE_4K);
 
     let stack_flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    let mut mapped_pages = 0u64;
+
     for i in 0..IST1_STACK_PAGES {
         let page_va = VirtAddr::new(stack_base_va.as_u64() + i * PAGE_SIZE_4K);
-        let frame_pa = buddy::alloc_frame_zeroed()
-            .expect("Out of physical memory allocating IST1 guard-protected stack");
-        map_4k(page_va, frame_pa, stack_flags)
-            .expect("Failed to map IST1 stack page");
+        let Some(frame_pa) = buddy::alloc_frame_zeroed() else {
+            for j in 0..mapped_pages {
+                let undo_va = VirtAddr::new(stack_base_va.as_u64() + j * PAGE_SIZE_4K);
+                if let Ok(pa) = unmap_4k(undo_va) {
+                    buddy::free_frame(pa);
+                }
+            }
+            return Err(VmmError::OutOfMemory);
+        };
+        if let Err(err) = map_4k(page_va, frame_pa, stack_flags) {
+            buddy::free_frame(frame_pa);
+            for j in 0..mapped_pages {
+                let undo_va = VirtAddr::new(stack_base_va.as_u64() + j * PAGE_SIZE_4K);
+                if let Ok(pa) = unmap_4k(undo_va) {
+                    buddy::free_frame(pa);
+                }
+            }
+            return Err(err);
+        }
+        mapped_pages += 1;
     }
 
-    // 严格核验 Guard Page 未映射、栈首页已映射
-    assert!(
-        !walk_va(guard_va).mapped,
-        "IST1 Guard Page must remain unmapped"
-    );
-    assert!(
-        walk_va(stack_base_va).mapped,
-        "IST1 stack bottom page must be mapped"
-    );
+    // 严格核验 Guard Page 仍未映射、全部 4 页栈均已映射
+    if walk_va(guard_va).mapped {
+        for j in 0..mapped_pages {
+            let undo_va = VirtAddr::new(stack_base_va.as_u64() + j * PAGE_SIZE_4K);
+            if let Ok(pa) = unmap_4k(undo_va) {
+                buddy::free_frame(pa);
+            }
+        }
+        return Err(VmmError::AlreadyMapped);
+    }
+    for i in 0..IST1_STACK_PAGES {
+        let page_va = VirtAddr::new(stack_base_va.as_u64() + i * PAGE_SIZE_4K);
+        if !walk_va(page_va).mapped {
+            for j in 0..mapped_pages {
+                let undo_va = VirtAddr::new(stack_base_va.as_u64() + j * PAGE_SIZE_4K);
+                if let Ok(pa) = unmap_4k(undo_va) {
+                    buddy::free_frame(pa);
+                }
+            }
+            return Err(VmmError::NotMapped);
+        }
+    }
 
+    ACTIVE_IST1_GUARD_VA.store(guard_va.as_u64(), Ordering::Release);
     unsafe {
         gdt::set_ist1_stack_top(stack_top_va.as_u64());
     }
 
-    (guard_va, stack_top_va)
+    Ok((guard_va, stack_top_va))
 }

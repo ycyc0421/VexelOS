@@ -100,15 +100,17 @@ pub extern "C" fn _start() -> ! {
     // 打印结构化 M1 启动横幅与子系统摘要
     print_m1_banner(&info, &mm_summary, &cpu_state);
 
-    // 4. 外部中断控制器、100 Hz PIT 时钟、PS/2 键盘驱动初始化并开启中断
+    // 4. 外部中断控制器、100 Hz PIT 时钟、PS/2 键盘驱动初始化（含 PIC 解屏蔽后最终排空防边沿锁死）并开启中断
     arch::pic::init();
     arch::pit::init();
     let ps2_ok = drivers::ps2::init();
+    drivers::ps2::drain_after_pic_unmask();
     arch::sti();
 
     serial_println!(
-        "[VexelOS] Interrupts enabled (PIC 0x20..0x2F, PIT 100Hz, PS/2 ready={})",
-        ps2_ok
+        "[VexelOS] Interrupts enabled (PIC 0x20..0x2F, PIT 100Hz, PS/2 ready={}, cfg={:?})",
+        ps2_ok,
+        drivers::ps2::controller_config()
     );
 
     // 5. 执行 M1 全栈自检与性能基线校验
@@ -223,12 +225,13 @@ fn run_qemu_smoke_assertions(info: &BootInfo<'_>) -> ! {
     let b = mm::buddy::stats();
     let s = mm::slub::snapshot();
     serial_println!(
-        "[SMOKE] PASS: M1 assertions verified (ticks={}, buddy_free={}MiB, slub_objs={}, demand_pf={}, bp={}, db_gfx={})",
+        "[SMOKE] PASS: M1 assertions verified (ticks={}, buddy_free={}MiB, slub_objs={}, demand_pf={}, bp={}, ps2={}, db_gfx={})",
         arch::pit::ticks(),
         (b.free_frames * 4) / 1024,
         s.total_active_objects,
         arch::idt::demand_fault_count(),
         arch::idt::breakpoint_count(),
+        drivers::ps2::is_ready(),
         console::is_double_buffered(),
     );
     qemu_exit(0x10); // QEMU exit code = (0x10 << 1) | 1 = 33

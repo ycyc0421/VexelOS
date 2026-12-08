@@ -24,6 +24,10 @@ pub const ORDER_2M: usize = 9;
 
 /// 侵入式双向链表的空 PFN 哨兵值。
 pub const PFN_NONE: u32 = u32::MAX;
+/// 可由 `u32` 侵入式链无损表示的最大 PFN 槽位数（有效 PFN 严格小于 `PFN_NONE`）。
+const MAX_MANAGED_PFN_SLOTS: u64 = PFN_NONE as u64;
+/// 可由平坦 `PageMeta` 数组管理的物理地址上限（`(u32::MAX) * 4 KiB` ≈ 16 TiB - 4 KiB）。
+const MAX_MANAGED_PHYS_END: u64 = MAX_MANAGED_PFN_SLOTS << PAGE_SHIFT_4K;
 /// SLUB 空闲对象偏移哨兵值（表示该 slab 页内已无空闲对象）。
 pub const SLAB_FREELIST_NONE: u16 = u16::MAX;
 /// 非 SLUB 页的缓存索引哨兵值。
@@ -167,14 +171,24 @@ impl BuddyAllocator {
 
     #[inline]
     fn meta(&self, pfn: usize) -> &PageMeta {
-        debug_assert!(pfn < self.total_pfn_slots);
+        assert!(
+            pfn < self.total_pfn_slots,
+            "Buddy meta PFN {} out of range (slots={})",
+            pfn,
+            self.total_pfn_slots
+        );
         let ptr = self.meta_ptr.expect("Buddy allocator not initialized").as_ptr();
         unsafe { &*ptr.add(pfn) }
     }
 
     #[inline]
     fn meta_mut(&mut self, pfn: usize) -> &mut PageMeta {
-        debug_assert!(pfn < self.total_pfn_slots);
+        assert!(
+            pfn < self.total_pfn_slots,
+            "Buddy meta_mut PFN {} out of range (slots={})",
+            pfn,
+            self.total_pfn_slots
+        );
         let ptr = self.meta_ptr.expect("Buddy allocator not initialized").as_ptr();
         unsafe { &mut *ptr.add(pfn) }
     }
@@ -243,71 +257,174 @@ impl BuddyAllocator {
         self.free_counts[order] -= 1;
     }
 
-    /// 根据 Limine 完整内存映射表初始化 `PageMeta` 数组与各阶空闲链表。
-    fn init(&mut self, regions: &[MemoryRegion]) {
-        assert!(!self.initialized, "Buddy allocator already initialized");
+    /// 在所有可用物理内存区间中选择可无损表示（`PFN < u32::MAX`）且净可用内存最大的平坦元数据布局，
+    /// 自动规避极端物理空洞（导致 `PageMeta` 表过大或无法连续安放）与超大 PFN 截断风险。
+    fn select_managed_layout(regions: &[MemoryRegion]) -> (u64, usize, u64, usize, u64) {
+        let mut raw_max_usable_end: u64 = 0;
+        let mut candidates = [0u64; 256];
+        let mut candidate_count = 0usize;
 
-        // 1. 计算所有可用物理内存的最高结束地址
-        let mut max_usable_end: u64 = 0;
         for region in regions {
             if region.kind != MemoryRegionKind::Usable {
                 continue;
             }
             let start = align_up(region.base, PAGE_SIZE_4K).max(PAGE_SIZE_4K);
-            let end = align_down(region.base.saturating_add(region.length), PAGE_SIZE_4K);
-            if end > start && end > max_usable_end {
-                max_usable_end = end;
+            let raw_end = align_down(region.base.saturating_add(region.length), PAGE_SIZE_4K);
+            if raw_end > start && raw_end > raw_max_usable_end {
+                raw_max_usable_end = raw_end;
+            }
+            let end = raw_end.min(MAX_MANAGED_PHYS_END);
+            if end <= start {
+                continue;
+            }
+            if !candidates[..candidate_count].contains(&end) && candidate_count < candidates.len() {
+                candidates[candidate_count] = end;
+                candidate_count += 1;
             }
         }
-        assert!(max_usable_end > PAGE_SIZE_4K, "No usable physical RAM found");
 
-        let total_pfn_slots = (max_usable_end >> PAGE_SHIFT_4K) as usize;
-        let meta_bytes = align_up(
-            (total_pfn_slots as u64)
-                .checked_mul(size_of::<PageMeta>() as u64)
-                .expect("PageMeta size overflow"),
-            PAGE_SIZE_4K,
+        assert!(
+            candidate_count > 0,
+            "No usable physical RAM found within representable PFN range"
         );
-        let meta_pages = (meta_bytes >> PAGE_SHIFT_4K) as usize;
 
-        // 2. 在可用物理内存中为 PageMeta 数组选址（优先 >= 1 MiB，否则任意 >= 4 KiB 区域）
-        let mut chosen_meta_phys: Option<u64> = None;
-        for &min_base in &[0x10_0000u64, PAGE_SIZE_4K] {
+        // 按上限从高到低排序（最多 256 项，零堆分配）
+        for i in 1..candidate_count {
+            let key = candidates[i];
+            let mut j = i;
+            while j > 0 && candidates[j - 1] < key {
+                candidates[j] = candidates[j - 1];
+                j -= 1;
+            }
+            candidates[j] = key;
+        }
+
+        let mut best: Option<(u64, usize, u64, usize, u64)> = None;
+
+        for &cap_end in &candidates[..candidate_count] {
+            let slots_u64 = cap_end >> PAGE_SHIFT_4K;
+            if slots_u64 == 0 || slots_u64 > MAX_MANAGED_PFN_SLOTS {
+                continue;
+            }
+            let Some(raw_meta_bytes) = slots_u64.checked_mul(size_of::<PageMeta>() as u64) else {
+                continue;
+            };
+            let meta_bytes = align_up(raw_meta_bytes, PAGE_SIZE_4K);
+            if meta_bytes < raw_meta_bytes {
+                continue;
+            }
+
+            // 计算 [PAGE_SIZE_4K, cap_end) 内的可用内存总量
+            let mut usable_below_cap: u64 = 0;
             for region in regions {
                 if region.kind != MemoryRegionKind::Usable {
                     continue;
                 }
-                let start = align_up(region.base, PAGE_SIZE_4K).max(min_base);
-                let end = align_down(region.base.saturating_add(region.length), PAGE_SIZE_4K);
-                if end > start && (end - start) >= meta_bytes {
-                    chosen_meta_phys = Some(start);
+                let start = align_up(region.base, PAGE_SIZE_4K).max(PAGE_SIZE_4K);
+                let end = align_down(region.base.saturating_add(region.length), PAGE_SIZE_4K)
+                    .min(cap_end);
+                if end > start {
+                    usable_below_cap = usable_below_cap.saturating_add(end - start);
+                }
+            }
+
+            if usable_below_cap <= meta_bytes {
+                continue;
+            }
+
+            // 在 [min_base, cap_end) 内为 PageMeta 数组选址（优先 >= 1 MiB，否则 >= 4 KiB）
+            let mut chosen_meta_phys: Option<u64> = None;
+            for &min_base in &[0x10_0000u64, PAGE_SIZE_4K] {
+                for region in regions {
+                    if region.kind != MemoryRegionKind::Usable {
+                        continue;
+                    }
+                    let start = align_up(region.base, PAGE_SIZE_4K).max(min_base);
+                    let end = align_down(region.base.saturating_add(region.length), PAGE_SIZE_4K)
+                        .min(cap_end);
+                    if end > start && (end - start) >= meta_bytes {
+                        chosen_meta_phys = Some(start);
+                        break;
+                    }
+                }
+                if chosen_meta_phys.is_some() {
                     break;
                 }
             }
-            if chosen_meta_phys.is_some() {
-                break;
+
+            let Some(meta_phys) = chosen_meta_phys else {
+                continue;
+            };
+
+            let net_usable = usable_below_cap - meta_bytes;
+            let meta_pages = (meta_bytes >> PAGE_SHIFT_4K) as usize;
+            let slots = slots_u64 as usize;
+
+            let is_better = match best {
+                None => true,
+                Some((_, _, _, _, best_net)) => net_usable > best_net,
+            };
+            if is_better {
+                best = Some((cap_end, slots, meta_phys, meta_pages, net_usable));
             }
         }
 
-        let meta_phys = chosen_meta_phys.expect("Insufficient contiguous RAM for PageMeta array");
+        let (managed_end, total_pfn_slots, meta_phys, meta_pages, _) =
+            best.expect("Insufficient contiguous RAM for PageMeta array");
+        (
+            managed_end,
+            total_pfn_slots,
+            meta_phys,
+            meta_pages,
+            raw_max_usable_end,
+        )
+    }
+
+    /// 根据 Limine 完整内存映射表初始化 `PageMeta` 数组与各阶空闲链表。
+    fn init(&mut self, regions: &[MemoryRegion]) {
+        assert!(!self.initialized, "Buddy allocator already initialized");
+
+        // 1. 选择安全可表示且规避极端物理空洞的元数据布局
+        let (managed_end, total_pfn_slots, meta_phys, meta_pages, raw_max_usable_end) =
+            Self::select_managed_layout(regions);
         let meta_pfn = (meta_phys >> PAGE_SHIFT_4K) as usize;
+        assert!(
+            meta_pfn.checked_add(meta_pages).is_some_and(|e| e <= total_pfn_slots),
+            "PageMeta backing frames exceed total_pfn_slots"
+        );
+        if managed_end < raw_max_usable_end {
+            crate::serial_println!(
+                "[Buddy] Capped flat PageMeta coverage at {:#018x} (raw max usable {:#018x}) to bound metadata and u32 PFN range",
+                managed_end,
+                raw_max_usable_end
+            );
+        }
+
         let meta_virt = PhysAddr::new(meta_phys).as_mut_ptr::<PageMeta>();
+        assert!(!meta_virt.is_null(), "PageMeta HHDM pointer is null");
+
+        // 2. 在构造任何 `&PageMeta` / `&mut PageMeta` 引用之前，逐项经由 `ptr::write` 初始化全部槽位，
+        //    彻底消除未初始化内存上枚举字段 (`PageState`) 导致的 Rust UB。
+        for pfn in 0..total_pfn_slots {
+            // SAFETY: `meta_virt` 指向长度至少为 `total_pfn_slots * size_of::<PageMeta>()` 字节的
+            // HHDM 映射可写常规物理内存，`ptr::write` 不读取旧值。
+            unsafe {
+                core::ptr::write(meta_virt.add(pfn), PageMeta::reserved());
+            }
+        }
+
         self.meta_ptr = NonNull::new(meta_virt);
         self.total_pfn_slots = total_pfn_slots;
         self.metadata_frames = meta_pages;
 
-        // 3. 全部帧初始化为 Reserved
-        for pfn in 0..total_pfn_slots {
-            *self.meta_mut(pfn) = PageMeta::reserved();
-        }
-
-        // 4. 标记所有 Usable 帧（排除 PFN 0）
+        // 3. 标记所有位于 `[PAGE_SIZE_4K, managed_end)` 内的 Usable 帧（排除 PFN 0 与超界帧）
         for region in regions {
             if region.kind != MemoryRegionKind::Usable {
                 continue;
             }
             let start = align_up(region.base, PAGE_SIZE_4K).max(PAGE_SIZE_4K);
-            let end = align_down(region.base.saturating_add(region.length), PAGE_SIZE_4K);
+            let end = align_down(region.base.saturating_add(region.length), PAGE_SIZE_4K)
+                .min(managed_end);
             if end <= start {
                 continue;
             }
@@ -320,12 +437,12 @@ impl BuddyAllocator {
             }
         }
 
-        // 5. 排除 PageMeta 数组本身所占用的物理帧
+        // 4. 排除 PageMeta 数组本身所占用的物理帧
         for pfn in meta_pfn..(meta_pfn + meta_pages) {
             *self.meta_mut(pfn) = PageMeta::reserved();
         }
 
-        // 6. 将全部连续 PG_USABLE 区间按最大对齐 2 的幂次拆解入链
+        // 5. 将全部连续 PG_USABLE 区间按最大对齐 2 的幂次拆解入链
         let mut pfn = 0;
         while pfn < total_pfn_slots {
             if (self.meta(pfn).flags & PG_USABLE) == 0 {
@@ -397,7 +514,7 @@ impl BuddyAllocator {
     }
 
     /// 归还由 Buddy 分配的 `order` 阶物理块并执行精确伙伴合并（`pfn ^ (1 << order)`）。
-    fn free_order(&mut self, phys: PhysAddr, order: usize, allow_slab: bool) {
+    fn free_order(&mut self, phys: PhysAddr, order: usize, expect_slab: bool) {
         assert!(self.initialized, "Buddy allocator not initialized");
         assert!(order <= MAX_ORDER, "Invalid buddy order");
         let block_pages = 1usize << order;
@@ -407,25 +524,49 @@ impl BuddyAllocator {
         );
 
         let pfn = phys.pfn();
-        assert!(pfn < self.total_pfn_slots, "PFN out of range");
+        assert!(
+            pfn < self.total_pfn_slots
+                && pfn
+                    .checked_add(block_pages)
+                    .is_some_and(|end| end <= self.total_pfn_slots),
+            "Buddy free refused: PFN {} (order={}) out of managed range",
+            pfn,
+            order
+        );
 
-        let state = self.meta(pfn).state;
-        let recorded_order = self.meta(pfn).order as usize;
-        if allow_slab {
-            assert!(
-                state == PageState::Allocated || state == PageState::Slab,
-                "Buddy free on non-allocated/non-slab frame"
+        let meta = *self.meta(pfn);
+        assert!(
+            (meta.flags & PG_USABLE) != 0,
+            "Buddy free refused: unmanaged/reserved frame pfn={}",
+            pfn
+        );
+        if expect_slab {
+            assert_eq!(
+                order, 0,
+                "Buddy slab free requires order 0 (got {})",
+                order
+            );
+            assert_eq!(
+                meta.state,
+                PageState::Slab,
+                "Buddy slab free on frame that is not PageState::Slab"
             );
         } else {
             assert_eq!(
-                state,
+                meta.state,
                 PageState::Allocated,
                 "Buddy free on frame that is not PageState::Allocated"
             );
         }
-        assert_eq!(recorded_order, order, "Buddy free order mismatch");
+        assert_eq!(meta.order as usize, order, "Buddy free order mismatch");
+        assert!(
+            meta.refcount <= 1,
+            "Buddy free refused: frame pfn={} still has active refcount={}",
+            pfn,
+            meta.refcount
+        );
 
-        if state == PageState::Slab {
+        if meta.state == PageState::Slab {
             self.slab_frames = self.slab_frames.saturating_sub(1);
         }
 
@@ -553,6 +694,28 @@ pub fn alloc_frame_zeroed() -> Option<PhysAddr> {
     Some(phys)
 }
 
+/// 非阻塞尝试分配单个清零 4 KiB 物理页帧（供 `#PF` 异常路径使用，避免在锁已被外层持有时死锁）。
+///
+/// 返回：
+/// - `Ok(Some(phys))`：分配并清零成功；
+/// - `Ok(None)`：物理内存耗尽；
+/// - `Err(())`：Buddy 锁正在被中断前上下文持有。
+pub fn try_alloc_frame_zeroed() -> Result<Option<PhysAddr>, ()> {
+    let Some(mut guard) = BUDDY.try_lock() else {
+        return Err(());
+    };
+    let phys = guard.alloc_order(0);
+    drop(guard);
+    if let Some(pa) = phys {
+        unsafe {
+            core::ptr::write_bytes(pa.as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+        }
+        Ok(Some(pa))
+    } else {
+        Ok(None)
+    }
+}
+
 /// 归还 `order` 阶物理块并尝试向上合并伙伴块。
 #[inline]
 pub fn free_order(phys: PhysAddr, order: usize) {
@@ -563,6 +726,39 @@ pub fn free_order(phys: PhysAddr, order: usize) {
 #[inline]
 pub fn free_frame(phys: PhysAddr) {
     free_order(phys, 0);
+}
+
+/// 非阻塞尝试归还单个 4 KiB 物理页帧（供 `#PF` 错误回滚路径使用）。
+#[inline]
+pub fn try_free_frame(phys: PhysAddr) -> bool {
+    if let Some(mut guard) = BUDDY.try_lock() {
+        guard.free_order(phys, 0, false);
+        true
+    } else {
+        false
+    }
+}
+
+/// 供 VMM 回收空页表前校验：确认 `phys` 为 Buddy 分配的单页普通帧且无多重引用。
+#[inline]
+pub(crate) fn is_reclaimable_page_table_frame(phys: PhysAddr) -> bool {
+    if !phys.is_aligned(PAGE_SIZE_4K) {
+        return false;
+    }
+    let guard = BUDDY.lock();
+    if !guard.initialized {
+        return false;
+    }
+    let pfn = phys.pfn();
+    if pfn >= guard.total_pfn_slots {
+        return false;
+    }
+    let m = guard.meta(pfn);
+    (m.flags & PG_USABLE) != 0
+        && m.state == PageState::Allocated
+        && m.order == 0
+        && m.slab_cache == SLAB_CACHE_NONE
+        && m.refcount <= 1
 }
 
 /// 供 SLUB 专用：分配一个 4 KiB 页并将其 `PageMeta` 标记为 `PageState::Slab`。
@@ -606,38 +802,103 @@ pub(crate) fn inspect_page(pfn: usize) -> Option<(PageState, u8, u8)> {
     Some((m.state, m.order, m.slab_cache))
 }
 
-/// 读取页引用计数（为 M3 CoW 预留）。
+/// 读取页引用计数（为 M3 CoW 预留；运行时校验对齐、范围、归属与生命周期状态）。
 #[inline]
 #[allow(dead_code)]
 pub fn page_refcount(phys: PhysAddr) -> u32 {
+    if !phys.is_aligned(PAGE_SIZE_4K) {
+        return 0;
+    }
     let guard = BUDDY.lock();
+    if !guard.initialized {
+        return 0;
+    }
     let pfn = phys.pfn();
-    if pfn < guard.total_pfn_slots {
-        guard.meta(pfn).refcount
+    if pfn >= guard.total_pfn_slots {
+        return 0;
+    }
+    let m = guard.meta(pfn);
+    if (m.flags & PG_USABLE) != 0 && matches!(m.state, PageState::Allocated | PageState::Slab) {
+        m.refcount
     } else {
         0
     }
 }
 
-/// 递增页引用计数并返回新值（为 M3 CoW 预留）。
+/// 递增页引用计数并返回新值（为 M3 CoW 预留；严格运行时校验对齐、边界、归属与状态）。
 #[inline]
 #[allow(dead_code)]
 pub fn inc_page_refcount(phys: PhysAddr) -> u32 {
+    assert!(
+        phys.is_aligned(PAGE_SIZE_4K),
+        "inc_page_refcount: unaligned physical address"
+    );
     let mut guard = BUDDY.lock();
+    assert!(guard.initialized, "Buddy allocator not initialized");
     let pfn = phys.pfn();
+    assert!(
+        pfn < guard.total_pfn_slots,
+        "inc_page_refcount: PFN {} out of managed range",
+        pfn
+    );
     let m = guard.meta_mut(pfn);
-    m.refcount = m.refcount.saturating_add(1);
+    assert!(
+        (m.flags & PG_USABLE) != 0,
+        "inc_page_refcount: unmanaged/reserved frame pfn={}",
+        pfn
+    );
+    assert_eq!(
+        m.state,
+        PageState::Allocated,
+        "inc_page_refcount: frame pfn={} is not PageState::Allocated",
+        pfn
+    );
+    assert!(
+        m.refcount >= 1,
+        "inc_page_refcount: frame pfn={} has invalid zero refcount",
+        pfn
+    );
+    m.refcount = m
+        .refcount
+        .checked_add(1)
+        .expect("inc_page_refcount: refcount overflow");
     m.refcount
 }
 
-/// 递减页引用计数并返回新值（为 M3 CoW 预留）。
+/// 递减页引用计数并返回新值（为 M3 CoW 预留；严格运行时校验对齐、边界、归属与下溢）。
 #[inline]
 #[allow(dead_code)]
 pub fn dec_page_refcount(phys: PhysAddr) -> u32 {
+    assert!(
+        phys.is_aligned(PAGE_SIZE_4K),
+        "dec_page_refcount: unaligned physical address"
+    );
     let mut guard = BUDDY.lock();
+    assert!(guard.initialized, "Buddy allocator not initialized");
     let pfn = phys.pfn();
+    assert!(
+        pfn < guard.total_pfn_slots,
+        "dec_page_refcount: PFN {} out of managed range",
+        pfn
+    );
     let m = guard.meta_mut(pfn);
-    m.refcount = m.refcount.saturating_sub(1);
+    assert!(
+        (m.flags & PG_USABLE) != 0,
+        "dec_page_refcount: unmanaged/reserved frame pfn={}",
+        pfn
+    );
+    assert_eq!(
+        m.state,
+        PageState::Allocated,
+        "dec_page_refcount: frame pfn={} is not PageState::Allocated",
+        pfn
+    );
+    assert!(
+        m.refcount >= 1,
+        "dec_page_refcount: refcount underflow on frame pfn={}",
+        pfn
+    );
+    m.refcount -= 1;
     m.refcount
 }
 

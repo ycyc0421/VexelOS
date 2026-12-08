@@ -20,8 +20,10 @@ pub const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
 
 /// 内核动态虚拟地址空间基址（PML4 索引 480，远离 HHDM 索引 256 与内核 ELF 索引 511）。
 pub const KERNEL_VMALLOC_BASE: u64 = 0xffff_f000_0000_0000;
-/// `#DF` IST1 异常栈 5 页区域基址：首页为未映射 Guard Page，后 4 页为 16 KiB RW+NX 栈。
+/// `#DF` IST1 异常栈候选搜索窗口基址（首优先槽位；若被占用则向后搜寻完全未映射的高半核槽位）。
 pub const IST1_GUARD_REGION_VA: u64 = KERNEL_VMALLOC_BASE;
+/// IST1 候选槽位搜索窗口长度（2 MiB，与 `TEST_HUGEPAGE_VA` 严格互斥不重叠）。
+pub const IST1_SEARCH_WINDOW_SIZE: u64 = PAGE_SIZE_2M;
 /// IST1 栈页数（4 页 = 16 KiB）。
 pub const IST1_STACK_PAGES: u64 = 4;
 /// IST1 保护区域总页数（1 Guard Page + 4 Stack Pages = 5 页 = 20 KiB）。
@@ -156,6 +158,12 @@ impl VirtAddr {
         top == 0 || top == 0x1FFFF
     }
 
+    /// 校验是否为合法的 x86_64 高半核规范地址（`0xffff_8000_0000_0000..=0xffff_ffff_ffff_ffff`）。
+    #[inline]
+    pub const fn is_higher_half(self) -> bool {
+        (self.0 >> 47) == 0x1FFFF
+    }
+
     #[inline]
     pub const fn is_aligned(self, align: u64) -> bool {
         (self.0 & (align - 1)) == 0
@@ -212,7 +220,7 @@ impl VirtAddr {
     #[inline]
     pub fn hhdm_to_phys(self) -> PhysAddr {
         let offset = hhdm_offset();
-        debug_assert!(self.0 >= offset, "VirtAddr is below HHDM offset");
+        assert!(self.0 >= offset, "VirtAddr {:#018x} is below HHDM offset {:#018x}", self.0, offset);
         PhysAddr::new(self.0 - offset)
     }
 }

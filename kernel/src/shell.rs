@@ -46,13 +46,16 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
     loop {
         let mut got_event = false;
 
-        // 1. 优先消费 PS/2 IRQ1 键盘事件
+        // 1. 主动非阻塞轮询 i8042（兼容 VMware UEFI/PIC 丢边沿场景并自动丢弃辅口鼠标字节）
+        ps2::poll();
+
+        // 2. 消费 PS/2 键盘事件（来自 IRQ1 或 100 Hz 轮询兜底）
         while let Some(ev) = ps2::pop_event() {
             got_event = true;
             handle_key_event(ev, &mut line, &mut history, &mut hist_pos, &ctx);
         }
 
-        // 2. 非阻塞轮询 COM1 串口输入作为便捷回退
+        // 3. 非阻塞轮询 COM1 串口输入作为便捷回退
         while let Some(byte) = serial::try_read_byte() {
             got_event = true;
             if let Some(ev) = serial_byte_to_key(byte) {
@@ -60,7 +63,7 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
             }
         }
 
-        // 3. 定期刷新顶部实时遥测状态栏
+        // 4. 定期刷新顶部实时遥测状态栏
         let now = pit::ticks();
         if now.saturating_sub(last_status_tick) >= STATUS_REFRESH_TICKS {
             last_status_tick = now;
@@ -68,7 +71,12 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
         }
 
         if !got_event {
-            // 在开中断状态下进入 hlt 节能等待（PIT 100Hz 或 PS/2 IRQ1 将唤醒）
+            // hlt 前再执行一次非阻塞轮询，若刚好有新键码则立即消费而不延迟一个 tick
+            ps2::poll();
+            if ps2::has_pending_event() {
+                continue;
+            }
+            // 在开中断状态下进入 hlt 节能等待（100 Hz PIT 或 PS/2 IRQ1 将唤醒）
             arch::hlt();
         }
     }
@@ -207,26 +215,30 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>) {
         }
         "test-hugepage" => selftest::test_hugepage_split(),
         "test-demand" => selftest::test_demand_paging(),
-        "bench-mem" => {
-            let b = selftest::run_bench_mem();
-            kprintln!("\x1b[1;36m=== Memory Microbenchmark (RDTSC) ===\x1b[0m");
-            kprintln!(
-                "  4 KiB paging ({} touches): {:8} cycles total ({} cyc/touch)",
-                b.touches, b.cycles_4k_total, b.cycles_4k_per_op
-            );
-            kprintln!(
-                "  2 MiB huge   ({} touches): {:8} cycles total ({} cyc/touch)",
-                b.touches, b.cycles_2m_total, b.cycles_2m_per_op
-            );
-            kprintln!(
-                "  SLUB 64B     ({} iters)  : {} cyc/alloc+free",
-                b.slub_iters, b.slub_64b_cycles_per_op
-            );
-            kprintln!(
-                "  SLUB 512B    ({} iters)  : {} cyc/alloc+free",
-                b.slub_iters, b.slub_512b_cycles_per_op
-            );
-        }
+        "bench-mem" => match selftest::try_run_bench_mem() {
+            Ok(b) => {
+                kprintln!("\x1b[1;36m=== Memory Microbenchmark (RDTSC) ===\x1b[0m");
+                kprintln!(
+                    "  4 KiB paging ({} touches): {:8} cycles total ({} cyc/touch)",
+                    b.touches, b.cycles_4k_total, b.cycles_4k_per_op
+                );
+                kprintln!(
+                    "  2 MiB huge   ({} touches): {:8} cycles total ({} cyc/touch)",
+                    b.touches, b.cycles_2m_total, b.cycles_2m_per_op
+                );
+                kprintln!(
+                    "  SLUB 64B     ({} iters)  : {} cyc/alloc+free",
+                    b.slub_iters, b.slub_64b_cycles_per_op
+                );
+                kprintln!(
+                    "  SLUB 512B    ({} iters)  : {} cyc/alloc+free",
+                    b.slub_iters, b.slub_512b_cycles_per_op
+                );
+            }
+            Err(reason) => {
+                kprintln!("\x1b[33m[WARN]\x1b[0m bench-mem skipped: {}", reason);
+            }
+        },
         "clear" => console::clear(),
         other => {
             kprintln!(

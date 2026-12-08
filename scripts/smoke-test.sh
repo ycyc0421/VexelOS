@@ -96,11 +96,11 @@ run_case() {
         "[PASS] CPU Features"
         "[PASS] PIT 100Hz + TSC:"
         "[PASS] Buddy Allocator:"
-        "[PASS] SLUB + alloc:"
+        "[PASS] SLUB + alloc: 16B..8192B + align>size + align>4K"
         "[PASS] HugePage 2M->4K Split:"
         "[PASS] Demand Paging #PF:"
         "[PASS] Bench-Mem RDTSC:"
-        "[PASS] Input & Console:"
+        "[PASS] Input & Console: PS/2=ready"
         "[SMOKE] PASS: M1 assertions verified"
     )
 

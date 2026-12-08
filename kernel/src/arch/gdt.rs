@@ -75,9 +75,14 @@ impl TaskStateSegment {
     }
 }
 
+/// GDT 精确条目数（7 个 `u64`：Null + 4 个段描述符 + 16 字节 TSS 占 2 槽，共 56 字节，无填充空槽）。
+const GDT_ENTRY_COUNT: usize = 7;
+/// GDT 有效字节长度（`7 * 8 = 56` 字节，GDTR limit = `55`）。
+const GDT_BYTE_LEN: usize = GDT_ENTRY_COUNT * size_of::<u64>();
+
 /// 7 槽位 GDT 表（0..4 为标准 8 字节段描述符，5..6 共同构成 16 字节 TSS 描述符）。
 #[repr(C, align(16))]
-struct GdtTable([u64; 7]);
+struct GdtTable([u64; GDT_ENTRY_COUNT]);
 
 /// `lgdt` 指令使用的 10 字节 GDTR 描述符指针。
 #[repr(C, packed)]
@@ -136,8 +141,8 @@ pub fn init() {
         GDT.0[6] = tss_high;
 
         let gdtr = DescriptorTablePointer {
-            limit: (size_of::<GdtTable>() - 1) as u16,
-            base: addr_of!(GDT) as u64,
+            limit: (GDT_BYTE_LEN - 1) as u16,
+            base: addr_of!(GDT.0) as u64,
         };
 
         // 1. 加载新 GDTR
@@ -187,22 +192,22 @@ pub unsafe fn set_ist1_stack_top(new_top: u64) {
         new_top.is_multiple_of(16),
         "IST1 stack top must be 16-byte aligned"
     );
-    let irq_was_enabled = crate::arch::save_and_disable_irq();
+    crate::sync::irq_disable_push();
     unsafe {
         TSS.ist[0] = new_top;
     }
     ACTIVE_IST1_TOP.store(new_top, Ordering::Release);
-    crate::arch::restore_irq(irq_was_enabled);
+    crate::sync::irq_disable_pop();
 }
 
 /// 更新内核特权级栈指针 `TSS.rsp[0]`（为 M2/M3 Ring 3 陷阱切换预留）。
 #[allow(dead_code)]
 pub unsafe fn set_kernel_rsp0(rsp0: u64) {
-    let irq_was_enabled = crate::arch::save_and_disable_irq();
+    crate::sync::irq_disable_push();
     unsafe {
         TSS.rsp[0] = rsp0;
     }
-    crate::arch::restore_irq(irq_was_enabled);
+    crate::sync::irq_disable_pop();
 }
 
 /// 返回当前生效的 `TSS.ist[0]` 栈顶虚拟地址。

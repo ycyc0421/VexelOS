@@ -226,9 +226,23 @@ pub fn insert(area: VmaArea) -> Result<(), VmaError> {
     KERNEL_VMAS.lock().insert(area)
 }
 
-/// 在全局内核 VMA 表中查找包含 `va` 的区间（异常路径使用 `try_lock` 避免死锁）。
+/// 在全局内核 VMA 表中非阻塞查找包含 `va` 的区间（供 `#PF` 异常路径区分“未找到”与“锁争用”）。
+///
+/// 返回：
+/// - `Ok(Some(area))`：命中 VMA；
+/// - `Ok(None)`：未命中任何 VMA；
+/// - `Err(())`：`KERNEL_VMAS` 锁正被中断前上下文持有，避免自旋死锁。
+pub fn try_find(va: u64) -> Result<Option<VmaArea>, ()> {
+    let Some(guard) = KERNEL_VMAS.try_lock() else {
+        return Err(());
+    };
+    Ok(guard.find(va))
+}
+
+/// 在全局内核 VMA 表中查找包含 `va` 的区间（异常路径请使用 [`try_find`]）。
+#[allow(dead_code)]
 pub fn find(va: u64) -> Option<VmaArea> {
-    KERNEL_VMAS.try_lock()?.find(va)
+    try_find(va).ok().flatten()
 }
 
 /// 在全局内核 VMA 表中按页边界分裂区间。

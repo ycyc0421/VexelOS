@@ -7,9 +7,10 @@
 //!   `Backspace`、`Enter`、方向键（Up/Down/Left/Right）、`F1..F4` 与完整可打印 ASCII；
 //! - 键码事件写入 [`IrqSpinLock`] 保护的定长环形缓冲区，中断上下文无堆分配。
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crate::arch::{inb, outb};
+use crate::serial_println;
 use crate::sync::IrqSpinLock;
 
 const PS2_DATA_PORT: u16 = 0x60;
@@ -17,9 +18,23 @@ const PS2_STATUS_CMD_PORT: u16 = 0x64;
 
 const STATUS_OUTPUT_FULL: u8 = 1 << 0;
 const STATUS_INPUT_FULL: u8 = 1 << 1;
+/// i8042 状态寄存器 bit 5：输出缓冲中的字节来自辅口（PS/2 鼠标），必须丢弃以防阻塞键盘。
+const STATUS_AUX_DATA: u8 = 1 << 5;
+
+const CMD_READ_CONFIG: u8 = 0x20;
+const CMD_WRITE_CONFIG: u8 = 0x60;
+const CMD_DISABLE_PORT2: u8 = 0xA7;
+const CMD_DISABLE_PORT1: u8 = 0xAD;
+const CMD_ENABLE_PORT1: u8 = 0xAE;
+
+const KBD_CMD_ENABLE_SCANNING: u8 = 0xF4;
+const KBD_ACK: u8 = 0xFA;
 
 const FLUSH_LIMIT: usize = 256;
-const WAIT_LIMIT: usize = 10_000;
+/// 宽裕的有界 I/O 等待上限（配合 `inb(0x80)` 端口延迟，兼容 VMware 实机控制器响应时序）。
+const WAIT_LIMIT: usize = 100_000;
+/// 单次 IRQ1 或轮询排空的最大字节预算，防止异常总线导致死循环。
+const DRAIN_BUDGET: usize = 32;
 const RING_CAPACITY: usize = 128;
 
 /// 解码后的键盘逻辑事件。
@@ -227,84 +242,253 @@ fn decode_set1_ascii(code: u8, shift: bool, caps: bool) -> Option<char> {
 }
 
 static PS2: IrqSpinLock<Ps2State> = IrqSpinLock::new(Ps2State::new());
+/// 检测到非浮空（`status != 0xFF`）i8042 控制器。
+static PS2_PRESENT: AtomicBool = AtomicBool::new(false);
+/// 控制器已完成配置且就绪。
 static PS2_READY: AtomicBool = AtomicBool::new(false);
+/// 最近一次回读的 i8042 配置字节与有效性标志。
+static PS2_CONFIG_BYTE: AtomicU8 = AtomicU8::new(0);
+static PS2_CONFIG_VALID: AtomicBool = AtomicBool::new(false);
 static PS2_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// 有界等待 i8042 输入缓冲空闲。
-unsafe fn wait_input_clear() -> bool {
+const CONFIG_ENABLE_PORT1_IRQ: u8 = 1 << 0;
+const CONFIG_ENABLE_PORT2_IRQ: u8 = 1 << 1;
+const CONFIG_DISABLE_PORT1_CLOCK: u8 = 1 << 4;
+const CONFIG_DISABLE_PORT2_CLOCK: u8 = 1 << 5;
+const CONFIG_ENABLE_TRANSLATION: u8 = 1 << 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IoWaitErr {
+    FloatingBus,
+    Timeout,
+}
+
+/// 通过读取 POST 端口 `0x80` 产生约 1 us 的经典 x86 I/O 总线延迟。
+#[inline]
+unsafe fn port80_delay() {
+    let _ = unsafe { inb(0x80) };
+}
+
+/// 有界等待 i8042 输入缓冲空闲（带 `inb(0x80)` 延迟，区分 `0xFF` 浮空总线与超时）。
+unsafe fn wait_input_clear() -> Result<(), IoWaitErr> {
     for _ in 0..WAIT_LIMIT {
         let status = unsafe { inb(PS2_STATUS_CMD_PORT) };
         if status == 0xFF {
-            return false;
+            return Err(IoWaitErr::FloatingBus);
         }
         if (status & STATUS_INPUT_FULL) == 0 {
-            return true;
+            return Ok(());
         }
+        unsafe { port80_delay() };
         core::hint::spin_loop();
     }
-    false
+    Err(IoWaitErr::Timeout)
 }
 
-/// 有界等待 i8042 输出缓冲就绪。
-unsafe fn wait_output_full() -> bool {
+/// 有界等待 i8042 输出缓冲就绪（带 `inb(0x80)` 延迟，区分 `0xFF` 浮空总线与超时）。
+unsafe fn wait_output_full() -> Result<u8, IoWaitErr> {
     for _ in 0..WAIT_LIMIT {
         let status = unsafe { inb(PS2_STATUS_CMD_PORT) };
         if status == 0xFF {
-            return false;
+            return Err(IoWaitErr::FloatingBus);
         }
         if (status & STATUS_OUTPUT_FULL) != 0 {
-            return true;
+            return Ok(status);
         }
+        unsafe { port80_delay() };
         core::hint::spin_loop();
     }
-    false
+    Err(IoWaitErr::Timeout)
 }
 
-/// 初始化 i8042 PS/2 键盘控制器：有界清空输出缓冲并确保端口 1 中断开启。
-///
-/// 返回 `true` 表示检测到有效 i8042 控制器并完成初始化；无控制器时优雅降级返回 `false`。
-pub fn init() -> bool {
-    PS2_READY.store(false, Ordering::Release);
-
-    unsafe {
-        let status = inb(PS2_STATUS_CMD_PORT);
-        if status == 0xFF {
-            return false;
+/// 有界清空 i8042 输出缓冲（包括任何残留的键盘或辅口鼠标字节）。
+unsafe fn drain_output_buffer() -> Result<(), IoWaitErr> {
+    for _ in 0..FLUSH_LIMIT {
+        let st = unsafe { inb(PS2_STATUS_CMD_PORT) };
+        if st == 0xFF {
+            return Err(IoWaitErr::FloatingBus);
         }
-
-        // 有界清空残留输出字节（最多 256 次，防止固件残留或异常总线卡死）
-        for _ in 0..FLUSH_LIMIT {
-            let st = inb(PS2_STATUS_CMD_PORT);
-            if st == 0xFF || (st & STATUS_OUTPUT_FULL) == 0 {
-                break;
-            }
-            let _ = inb(PS2_DATA_PORT);
+        if (st & STATUS_OUTPUT_FULL) == 0 {
+            return Ok(());
         }
+        let _ = unsafe { inb(PS2_DATA_PORT) };
+        unsafe { port80_delay() };
+    }
+    Err(IoWaitErr::Timeout)
+}
 
-        // 读取并温和更新控制器配置字节：开启 Port 1 IRQ1 (bit 0) 与 Scancode Translation (bit 6)，
-        // 清除 Port 1 时钟禁用位 (bit 4)
-        if wait_input_clear() {
-            outb(PS2_STATUS_CMD_PORT, 0x20);
-            if wait_output_full() {
-                let mut config = inb(PS2_DATA_PORT);
-                config |= 0x01; // Enable IRQ1
-                config &= !0x10; // Enable Port 1 clock
-                if wait_input_clear() {
-                    outb(PS2_STATUS_CMD_PORT, 0x60);
-                    if wait_input_clear() {
-                        outb(PS2_DATA_PORT, config);
-                    }
+/// 有界向端口 1 键盘发送 `0xF4` (Enable Scanning) 并尽量吸收 `0xFA` ACK（辅口字节直接丢弃）。
+unsafe fn enable_keyboard_scanning() {
+    if unsafe { wait_input_clear() }.is_err() {
+        serial_println!("[PS/2] Note: skipped 0xF4 enable-scanning (input buffer busy)");
+        return;
+    }
+    unsafe { outb(PS2_DATA_PORT, KBD_CMD_ENABLE_SCANNING) };
+
+    // 有界等待并排空 ACK (0xFA)，若遇到 VMware 固件怪癖未回 ACK 则非致命继续
+    for _ in 0..8 {
+        match unsafe { wait_output_full() } {
+            Ok(st) => {
+                let byte = unsafe { inb(PS2_DATA_PORT) };
+                if (st & STATUS_AUX_DATA) != 0 {
+                    // 丢弃辅口鼠标残留字节
+                    continue;
+                }
+                if byte == KBD_ACK {
+                    return;
                 }
             }
+            Err(_) => {
+                serial_println!(
+                    "[PS/2] Note: no 0xFA ACK for 0xF4 enable-scanning (non-fatal VMware quirk)"
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// 初始化 i8042 PS/2 键盘控制器：
+/// 1. 仅当 `0x64` 状态寄存器读回 `0xFF`（浮空总线）时判定控制器缺失；
+/// 2. 显式禁用 Port 1 (`0xAD`) 与 Port 2 辅口鼠标 (`0xA7`) 并排空缓冲，防止 VMware 点击窗口注入鼠标包阻塞键盘；
+/// 3. 读取并更新控制器配置字节：置位 bit 0 (IRQ1)、清零 bit 1 (禁 IRQ12)、清零 bit 4 (开 Port 1 时钟)、
+///    置位 bit 5 (禁 Port 2 辅口时钟)、置位 bit 6 (开启 Scancode Set 2 -> Set 1 转换) 并回读核验；
+/// 4. 重新启用 Port 1 (`0xAE`)、发送键盘扫描使能 `0xF4` 并吸收 `0xFA` ACK；
+/// 5. 最终排空输出缓冲以防止 8259A 边沿触发锁死。
+pub fn init() -> bool {
+    PS2_READY.store(false, Ordering::Release);
+    PS2_PRESENT.store(false, Ordering::Release);
+    PS2_CONFIG_VALID.store(false, Ordering::Release);
+
+    unsafe {
+        let initial_status = inb(PS2_STATUS_CMD_PORT);
+        if initial_status == 0xFF {
+            return fail_ps2_init("controller absent (status=0xFF)", true);
+        }
+        PS2_PRESENT.store(true, Ordering::Release);
+
+        // 1. 显式禁用 Port 1 (0xAD) 与 Port 2 辅口鼠标 (0xA7)，防止初始化期间鼠标包干扰
+        if let Err(IoWaitErr::FloatingBus) = wait_input_clear() {
+            return fail_ps2_init("floating bus before 0xAD", true);
+        }
+        outb(PS2_STATUS_CMD_PORT, CMD_DISABLE_PORT1);
+
+        if let Err(IoWaitErr::FloatingBus) = wait_input_clear() {
+            return fail_ps2_init("floating bus before 0xA7", true);
+        }
+        outb(PS2_STATUS_CMD_PORT, CMD_DISABLE_PORT2);
+
+        // 2. 有界清空残留输出字节（含可能已积压的鼠标字节）
+        if let Err(IoWaitErr::FloatingBus) = drain_output_buffer() {
+            return fail_ps2_init("floating bus during initial flush", true);
         }
 
-        // 二次有界清空，确保进入中断驱动前输出缓冲干净
-        for _ in 0..FLUSH_LIMIT {
-            let st = inb(PS2_STATUS_CMD_PORT);
-            if st == 0xFF || (st & STATUS_OUTPUT_FULL) == 0 {
-                break;
+        // 3. 读取控制器配置字节 (0x20)
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init(
+                if err == IoWaitErr::FloatingBus {
+                    "floating bus before cmd 0x20"
+                } else {
+                    "timeout before cmd 0x20"
+                },
+                err == IoWaitErr::FloatingBus,
+            );
+        }
+        outb(PS2_STATUS_CMD_PORT, CMD_READ_CONFIG);
+
+        let mut config = match wait_output_full() {
+            Ok(_) => inb(PS2_DATA_PORT),
+            Err(err) => {
+                return fail_ps2_init(
+                    if err == IoWaitErr::FloatingBus {
+                        "floating bus reading config byte"
+                    } else {
+                        "timeout reading config byte"
+                    },
+                    err == IoWaitErr::FloatingBus,
+                );
             }
-            let _ = inb(PS2_DATA_PORT);
+        };
+
+        // 4. 配置：开 IRQ1 (bit 0)、禁 IRQ12 (bit 1)、开 Port 1 时钟 (bit 4=0)、
+        //    禁 Port 2 辅口时钟 (bit 5=1)、开 Set 2->Set 1 转换 (bit 6=1)
+        config |= CONFIG_ENABLE_PORT1_IRQ | CONFIG_DISABLE_PORT2_CLOCK | CONFIG_ENABLE_TRANSLATION;
+        config &= !(CONFIG_ENABLE_PORT2_IRQ | CONFIG_DISABLE_PORT1_CLOCK);
+
+        // 5. 写回控制器配置字节 (0x60)
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init(
+                if err == IoWaitErr::FloatingBus {
+                    "floating bus before cmd 0x60"
+                } else {
+                    "timeout before cmd 0x60"
+                },
+                err == IoWaitErr::FloatingBus,
+            );
+        }
+        outb(PS2_STATUS_CMD_PORT, CMD_WRITE_CONFIG);
+
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init(
+                if err == IoWaitErr::FloatingBus {
+                    "floating bus before writing config byte"
+                } else {
+                    "timeout before writing config byte"
+                },
+                err == IoWaitErr::FloatingBus,
+            );
+        }
+        outb(PS2_DATA_PORT, config);
+
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init(
+                if err == IoWaitErr::FloatingBus {
+                    "floating bus committing config byte"
+                } else {
+                    "timeout committing config byte"
+                },
+                err == IoWaitErr::FloatingBus,
+            );
+        }
+
+        // 6. 回读核验配置字节（确认 bit 0 与 bit 6 置位、bit 1 清零）
+        outb(PS2_STATUS_CMD_PORT, CMD_READ_CONFIG);
+        match wait_output_full() {
+            Ok(_) => {
+                let readback = inb(PS2_DATA_PORT);
+                PS2_CONFIG_BYTE.store(readback, Ordering::Release);
+                PS2_CONFIG_VALID.store(true, Ordering::Release);
+                let ok_bits = (readback & CONFIG_ENABLE_PORT1_IRQ) != 0
+                    && (readback & CONFIG_ENABLE_TRANSLATION) != 0
+                    && (readback & CONFIG_ENABLE_PORT2_IRQ) == 0;
+                if !ok_bits {
+                    serial_println!(
+                        "[PS/2] WARNING: i8042 config readback mismatch (wrote={:#04x}, read={:#04x})",
+                        config,
+                        readback
+                    );
+                }
+            }
+            Err(IoWaitErr::FloatingBus) => {
+                return fail_ps2_init("floating bus on config readback", true);
+            }
+            Err(IoWaitErr::Timeout) => {
+                serial_println!("[PS/2] Note: config readback timed out (non-fatal quirk)");
+            }
+        }
+
+        // 7. 重新启用 Port 1 (0xAE)
+        if let Err(IoWaitErr::FloatingBus) = wait_input_clear() {
+            return fail_ps2_init("floating bus before 0xAE", true);
+        }
+        outb(PS2_STATUS_CMD_PORT, CMD_ENABLE_PORT1);
+
+        // 8. 发送 0xF4 使能键盘扫描并有界吸收 0xFA ACK
+        enable_keyboard_scanning();
+
+        // 9. 排空输出缓冲，确保干净进入中断驱动模式
+        if let Err(IoWaitErr::FloatingBus) = drain_output_buffer() {
+            return fail_ps2_init("floating bus during post-init flush", true);
         }
     }
 
@@ -312,10 +496,43 @@ pub fn init() -> bool {
     true
 }
 
-/// 返回 PS/2 键盘驱动是否已完成探测并就绪。
+fn fail_ps2_init(reason: &str, absent: bool) -> bool {
+    PS2_READY.store(false, Ordering::Release);
+    if absent {
+        PS2_PRESENT.store(false, Ordering::Release);
+    }
+    serial_println!(
+        "[PS/2] WARNING: i8042 keyboard unavailable ({}); falling back to COM1 input",
+        reason
+    );
+    false
+}
+
+/// 在 PIC 解除 IRQ1 屏蔽之后执行最终有界排空，防止 `0x60` 残留字节导致 8259A 边沿触发 IRQ1 锁死。
+pub fn drain_after_pic_unmask() {
+    if !PS2_PRESENT.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = PS2.lock();
+    unsafe {
+        let _ = drain_output_buffer();
+    }
+}
+
+/// 返回 PS/2 键盘驱动是否已完成探测与配置并就绪。
 #[inline]
 pub fn is_ready() -> bool {
     PS2_READY.load(Ordering::Acquire)
+}
+
+/// 返回初始化阶段回读确认的 i8042 控制器配置字节（若可用）。
+#[inline]
+pub fn controller_config() -> Option<u8> {
+    if PS2_CONFIG_VALID.load(Ordering::Acquire) {
+        Some(PS2_CONFIG_BYTE.load(Ordering::Acquire))
+    } else {
+        None
+    }
 }
 
 /// 返回累计处理的 IRQ1 键盘中断次数。
@@ -325,13 +542,52 @@ pub fn irq_count() -> u64 {
     PS2_IRQ_COUNT.load(Ordering::Relaxed)
 }
 
-/// IRQ1 中断服务回调：读取扫描码并解码入环形缓冲。
+/// 在已持有 `PS2` 锁时有界排空 `0x60`：优先读状态口 `0x64`，丢弃辅口鼠标字节 (`status & 0x20 != 0`)，
+/// 解码键盘扫描码并压入事件环形缓冲区。
+fn drain_and_decode_locked(state: &mut Ps2State) {
+    for _ in 0..DRAIN_BUDGET {
+        let status = unsafe { inb(PS2_STATUS_CMD_PORT) };
+        if status == 0xFF || (status & STATUS_OUTPUT_FULL) == 0 {
+            break;
+        }
+        let byte = unsafe { inb(PS2_DATA_PORT) };
+        if (status & STATUS_AUX_DATA) != 0 {
+            // 丢弃辅口（PS/2 鼠标）数据包，绝不阻塞键盘流
+            continue;
+        }
+        state.handle_scancode(byte);
+    }
+}
+
+/// IRQ1 中断服务回调：有界排空输出缓冲、丢弃辅口鼠标字节并将键盘扫描码解码入环形缓冲。
 pub fn on_irq1() {
-    let scancode = unsafe { inb(PS2_DATA_PORT) };
+    if !PS2_PRESENT.load(Ordering::Acquire) {
+        return;
+    }
     PS2_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     if let Some(mut state) = PS2.try_lock() {
-        state.handle_scancode(scancode);
+        drain_and_decode_locked(&mut state);
     }
+}
+
+/// 非阻塞主动轮询兜底接口（由 `shell.rs` 在 100 Hz PIT 唤醒及 `hlt` 前调用）：
+/// 执行与 IRQ1 完全一致的受 `IrqSpinLock` 保护的排空与解码逻辑（自动丢弃辅口鼠标字节），
+/// 确保在 VMware UEFI/PIC 丢边沿场景下依然可流畅输入。
+#[inline]
+pub fn poll() {
+    if !PS2_PRESENT.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(mut state) = PS2.try_lock() {
+        drain_and_decode_locked(&mut state);
+    }
+}
+
+/// 查询环形缓冲区内是否存在尚未消费的键盘事件。
+#[inline]
+#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+pub fn has_pending_event() -> bool {
+    PS2.lock().count > 0
 }
 
 /// 非阻塞从键盘事件环形缓冲弹出一个 [`KeyEvent`]。

@@ -75,4 +75,33 @@
   - 排查并修复了 `gdt::init()` 中 `retfq` 内联汇编 `lateout(reg)` 寄存器别名导致的 `#GP`（改为 `out(reg)` 与 `const` 选择子），使 `prod` 与 `smoke` 均达到 release 零警告编译。
   - 在 Docker (`vexelos-builder:latest`) 中完整通过 `make verify-iso`（BIOS+UEFI El Torito、`/notices/` 完整、生产 ELF 无 `0xf4`/`qemu_exit`/`[SMOKE]`）、`make test-smoke`（BIOS + UEFI 双模式退出码 `33`，18/18 串口自检标记通过）、`-serial none` 无串口 BIOS+UEFI 双模式退出码 `33`、KVM `-cpu host` 实测、交互式 `vexel> ` 全部命令端到端实测，且冒烟测试前后 `build/vexel-os.iso` SHA-256（`355817ef3e8b6b27e9a8959ec41c28f613c198ac26cab00b66dda6d314ea7bf7`）完全一致。
   - 抓取并人工目检 [`docs/assets/m1-console-preview.png`](./assets/m1-console-preview.png)（`1280x800`），确认双缓冲 GOP 控制台、顶部状态栏、9 项 `[PASS]` 自检输出与 `vexel> ` 提示符渲染清晰无异常。
-- **对应 Commit**：见本次 M1 提交记录（`git log` 对应 `feat(m1)` 与 `docs(m1)` 提交）。
+- **对应 Commit**：`2e234e2`（`feat(m1)`）、`7484918`（`docs(m1)`）。
+
+---
+
+### [M1-02] Astra M1 跨模型只读审查加固与 VMware 实机 PS/2 输入修复
+
+- **阶段 / 里程碑**：`M1`（M1 安全/合规收口与 VMware 实机键盘兼容性加固）
+- **日期**：`2026-12-08`
+- **工具与模型**：
+  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（M1 只读代码/内存安全/中断安全/合规审查）
+  - 加固实现、VMware 实机反馈修复与验证：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **采纳并落地的 3 项 P0 级关键安全修复**：
+     - `kernel/src/mm/buddy.rs`：在构造任何 `&PageMeta` / `&mut PageMeta` 引用前，改用 `core::ptr::write` 逐项初始化全部 `PageMeta` 槽位，彻底消除未初始化内存上枚举类型 `PageState` 引发的 Rust UB。
+     - `kernel/src/arch/idt.rs`：移除 `trigger_breakpoint()` 中 `int3` 内联汇编的非法 `nomem`/`nostack` 约束（硬件压入中断帧且处理程序修改全局原子计数）。
+     - `kernel/src/arch/pit.rs`、`selftest.rs`：为 PIT/TSC 标定与滴答等待增加 `RDTSC` 周期与迭代双重有界预算，杜绝 IRQ0 缺失或错路由导致永久挂死；生产模式记录告警并回退默认标定，`qemu-test` 模式维持严格断言。
+  2. **采纳并落地的 P1/P2 内存安全、中断安全与合规加固**：
+     - `kernel/src/mm/buddy.rs`：增加 `PFN < u32::MAX` 边界防截断与极端物理空洞净可用内存最大化选址，强制运行时校验 `refcount` 公共 API 的对齐/范围/归属/状态，显式拒绝释放 `refcount > 1` 或非托管帧。
+     - `kernel/src/sync.rs`：`IrqSpinLockGuard<'a, T>` 引入 `PhantomData<*mut ()>` 显式 `!Send + !Sync`，通过 `IRQ_DISABLE_DEPTH` 与 `OUTERMOST_IRQ_ENABLED` 追踪关中断嵌套深度，防止嵌套或非 LIFO 释放提前开中断。
+     - `kernel/src/arch/idt.rs`、`mm/mod.rs`、`mm/vma.rs`、`mm/vmm.rs`：增加 `#PF` 递归深度守卫 `PF_DEPTH`，`#PF` 路径全程非阻塞 `try_lock()` 且 `try_walk_va` 仅在持锁时构造只读 `&PageTable`；严格校验 `#PF` VMA 权限与 SMEP；VMM 按叶粒度（4K/2M/1G）屏蔽 `walk_va` 标志中的物理地址位，`protect_4k` 保留 `PWT/PCD/PAT` 并核验祖先权限，映射失败回滚新建空祖先页表，`unmap_4k`/`unmap_2m`/`reclaim_empty_pt` 严格先刷 TLB 再归还页表帧至 Buddy，PCID 切换引入代际追踪并在复用/失效时强制 `NOFLUSH=0`，`GLOBAL` 严禁用于用户/低半空间；`IST1` Guard 栈在经核验完全未映射的专用高半核槽位分配且不忽略任何错误。
+     - `kernel/src/arch/gdt.rs`、`mm/slub.rs`、`selftest.rs`：GDTR limit 严格按精确 7 个 `u64`（56 字节，limit `55`）定界；SLUB `align > 4096` 路径校验 HHDM 虚拟地址对齐并补充 `align > size`、`align > 4096` 冒烟覆盖；生产启动对碎片化内存非致命降级，确保必达 `vexel> `。
+     - `docs/THIRD_PARTY.md`：补全 `limine 0.5.0` 与 `bitflags 2.13.2` 完整上游版权声明与 MIT 许可证全文，自动打包入 ISO `/notices/THIRD_PARTY.md`。
+  3. **采纳并落地的 VMware 实机 PS/2 (`i8042`) 键盘输入修复（`drivers/ps2.rs`、`main.rs`、`shell.rs`、`selftest.rs`）**：
+     - 仅在 `0x64 == 0xFF` 浮空总线时判定缺失，采用 `100,000` 次有界等待 + `inb(0x80)` 延迟；显式禁用 Port 1 (`0xAD`) 与 Port 2 辅口鼠标 (`0xA7`)、更新并回读核验配置字节（置位 bit 0/5/6、清零 bit 1/4）、启用 Port 1 (`0xAE`) 与键盘扫描 (`0xF4`)、在 PIC 解屏蔽 IRQ1 后执行最终排空防止边沿锁死；IRQ1 与新增的 100 Hz `ps2::poll()` 兜底共享有界排空逻辑并丢弃 `status & 0x20` 辅口鼠标字节；冒烟测试诚实校验并报告 PS/2 就绪与配置回读（BIOS `0x61` / UEFI `0x65`）。
+  4. **经评估延后的建议**：
+     - 多核 SMP 每 CPU GS-base 锁深度与跨核 IPI TLB Shootdown 延后至 M2/M5 多核阶段；全量离线 Cargo `vendor/` 与 `apt` 逐包版本冻结继续按计划于 M5 终版封板实施。
+- **人工审查与实测验证**：
+  - `prod` 与 `smoke` 均 `--locked` 零警告编译（零新增外部 crate），`build/vexel-os.iso`（`4,446,208` 字节，SHA-256 `a2c5d328695c5bf8cb0ee762cf6068a11c4e215e4b7e11cfb8820451efbebb8c`）通过 `make verify-iso`、`/notices/THIRD_PARTY.md` 完整性核验与生产 ELF 隔离核验。
+  - `make test-smoke`（BIOS + UEFI）全部 18/18 标记（含 `align>size + align>4K` 与 `PS/2=ready(cfg=0x61/0x65)`）退出码 `33`；`-serial none`（BIOS + UEFI）退出码 `33`；UEFI 生产 ISO 经 QEMU `sendkey` 实测 PS/2 键入 `help`/`sysinfo` 正常响应（`PS/2_irqs=27`）；冒烟测试后生产 ISO SHA-256 保持完全一致。
+- **对应 Commit**：见本次 `fix(m1)` 加固提交记录。

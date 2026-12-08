@@ -88,6 +88,7 @@ static CPU_INFO: IrqSpinLock<(CpuFeatures, CpuActiveState)> =
     }));
 
 static NXE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SMEP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PCIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 读取 64-bit 模型特定寄存器 (MSR)。
@@ -321,6 +322,7 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
     }
 
     NXE_ACTIVE.store(state.nxe_enabled, Ordering::Release);
+    SMEP_ACTIVE.store(state.smep_enabled, Ordering::Release);
     PCIDE_ACTIVE.store(state.pcide_enabled, Ordering::Release);
 
     *CPU_INFO.lock() = (features, state);
@@ -343,6 +345,12 @@ pub fn active_state() -> CpuActiveState {
 #[inline]
 pub fn nxe_enabled() -> bool {
     NXE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 无锁快速查询 `CR4.SMEP` 是否已启用（供 `#PF` 权限校验热路径使用）。
+#[inline]
+pub fn smep_enabled() -> bool {
+    SMEP_ACTIVE.load(Ordering::Acquire)
 }
 
 /// 无锁快速查询 `CR4.PCIDE` 是否已启用（供 `switch_cr3` 热路径使用）。
