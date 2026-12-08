@@ -24,5 +24,11 @@
 
 ### 交付与验证摘要
 
-- [x] 完成 MIT / CC-BY-SA 4.0 许可声明、`AI_USAGE.md`、`THIRD_PARTY.md`、`.gitmessage` 及本地 `commit.template` 配置。
-- [ ] 待完成 `Dockerfile`、`Makefile` 与 `kernel/` 构建及 BIOS/UEFI 双模式冒烟测试与截图核验（完成后更新实测数据）。
+- [x] 完成 MIT / CC-BY-SA 4.0 许可声明、`AI_USAGE.md`、`THIRD_PARTY.md`、`.gitmessage` 及本地 `commit.template` 配置（`4389c10`）。
+- [x] 完成可复现 `Dockerfile`（`vexelos-builder:latest`）、Limine v9.x 配置、`Makefile` 与自动化脚本（`a46a850`）。
+- [x] 完成最小 `no_std` x86_64 内核（`serial.rs`、`boot.rs`、`font.rs`、`fb.rs`、`main.rs`、`linker.ld`），release 构建零警告（`0319e69`）。
+- [x] `make iso` 与 `make verify-iso` 通过：`build/vexel-os.iso` 大小 `4,161,536` 字节（约 4.0 MiB），El Torito 引导表同时包含 BIOS（`/boot/limine/limine-bios-cd.bin`）与 UEFI（`/boot/limine/limine-uefi-cd.bin`）引导项，宿主机产物属主为当前用户（非 `root`）。
+- [x] `make test-smoke` 双模式通过：
+  - **BIOS (`X86BIOS`)**：Limine `9.6.7`，`BaseRevision 3`，HHDM `0xffff800000000000`，Kernel `virt=0xffffffff80000000`，Usable RAM `254 MiB`（2/14 regions），Framebuffer `1280x800 @ 32bpp`，`[SMOKE] PASS`，退出码 `33`。
+  - **UEFI (`UEFI64` / OVMF)**：Limine `9.6.7`，`BaseRevision 3`，HHDM `0xffff800000000000`，Kernel `virt=0xffffffff80000000`，Usable RAM `208 MiB`（8/32 regions），Framebuffer `1280x800 @ 32bpp`，`[SMOKE] PASS`，退出码 `33`。
+- [x] 默认镜像 UEFI GOP 启动画面截图已抓取并核验清晰无花屏：[`docs/assets/m0-boot-preview.png`](./assets/m0-boot-preview.png)。

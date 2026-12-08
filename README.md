@@ -86,6 +86,10 @@ make run-uefi
 4. （可选）如需查看 COM1 串口启动日志，可添加一个 **Serial Port**（默认 COM1 `0x3F8`），输出到文件或命名管道。
 5. 开机后 Limine 菜单等待 3 秒（或按回车立即进入），随后屏幕将呈现 VexelOS M0 信息看板。
 
+### M0 启动画面实测预览（UEFI GOP `1280x800 @ 32bpp`）
+
+![VexelOS M0 GOP Boot Preview](./docs/assets/m0-boot-preview.png)
+
 ---
 
 ## 开源协议与合规披露

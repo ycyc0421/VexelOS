@@ -26,5 +26,6 @@
   - 8x16 ASCII 点阵字库选用 BSD-2-Clause 协议的 Spleen 8x16 v2.3.0（避开 GPL 字体以保障与 MIT 协议兼容），已登记至 [THIRD_PARTY.md](./THIRD_PARTY.md)。
 - **人工审查与实测验证**：
   - 完成全量代码与链接脚本审查，确认默认构建零 VirtIO 依赖且不触碰 QEMU 专属 `0xf4` 退出端口。
-  - 在 Docker 中执行 `make docker-image`、`make iso`、`make verify-iso`（确认 El Torito 同时含 BIOS 与 EFI 引导项）与 `make test-smoke`（BIOS 与 UEFI/OVMF 双模式串口日志及退出码全量通过），并核验 QEMU GOP 启动画面截图。
-- **对应 Commit**：见 `git log` 中 M0 阶段系列提交（将在 M0 验收完成后补全精确 Commit SHA）。
+  - 在 Docker 中执行 `make docker-image`、`make iso`（产出 `4,161,536` 字节 `build/vexel-os.iso`）、`make verify-iso`（El Torito 确认同时含 BIOS `/boot/limine/limine-bios-cd.bin` 与 UEFI `/boot/limine/limine-uefi-cd.bin` 引导项）与 `make test-smoke`（BIOS `X86BIOS` 与 UEFI `UEFI64` 双模式退出码 `33`、9/9 串口标记全量通过）。
+  - 使用 `make screenshot` 抓取默认镜像 UEFI GOP 启动画面 [`docs/assets/m0-boot-preview.png`](./assets/m0-boot-preview.png)（`1280x800`）并人工核验色彩、布局与字符渲染无花屏。
+- **对应 Commit**：`4389c10`（合规基线）、`a46a850`（Docker/Makefile 流水线）、`0319e69`（最小内核）及本验证归档提交。
