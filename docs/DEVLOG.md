@@ -203,3 +203,53 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
   - **零警告构建、ISO 合规与 ELF 隔离**：`prod` 与 `smoke` 均 `--locked` 零警告编译（零新增外部 crate）；`make verify-iso` 产出 `build/vexel-os.iso`（`4,648,960` 字节，SHA-256 `ee0be5aaa6978e7bbb903fb47e531db0010bd1a53f293df64fe2c20f9b01b518`），BIOS+UEFI El Torito 与 `/notices/`（`LICENSE`、`LICENSE-DOCS.md`、`THIRD_PARTY.md`）齐全，生产 ELF 经 `strings` 与 `objdump -d` 核验零 `qemu_exit`/`[SMOKE]`/`out %eax,(%dx)`/`xmm` 指令；`make test-smoke` 前后生产 ISO SHA-256 严格一致。
   - **BIOS + UEFI 双模式全量冒烟通过（28/28 标记，退出码 33）**：保留全部 18 项 M1 与 4 项既有 M2 标记，并全量通过 5 项新增 M2 加固断言（RT-Mutex 自锁+AB-BA 环路拒绝与 Sem/RtMutex 伪唤醒重阻塞、动态 PIP 开关 `25->60->25->60` 重建 + 嵌套锁 `NEED_RESCHED` + TID 环绕防碰撞、EEVDF 混合权重余数零漂移 + 非 RT `V` + 失格抢占 + `+/-vlag`、跨切换 `TSS.RSP0` 精确追踪、稳态 `bench-sched` + 跟踪环唤醒派发延迟）。
   - **无串口 `-serial none` 与实时 UEFI `sendkey` 复验**：BIOS 与 UEFI 在 `-serial none` 下均以退出码 `33` 通过；生产 ISO 在 UEFI 下经 QEMU `sendkey` 实时键入 `help`、`demo pip compare`、`bench-sched`、`ps`、`sysinfo` 全部正常响应（`PS/2_irqs=91`）。
+
+---
+
+## M3a 里程碑记录：存储驱动、统一 VFS、页缓存（LRU/Clock）、`/proc`、标准 `ext4` (JBD2) 与原生只读 `Btrfs` 检查器
+
+**日期**：`2026-12-08`  
+**分支**：`ycyc/m3-storage-fs`（自 `ycyc/m2-scheduler` `0ab8d92` 切出）  
+**版本**：`VexelOS v0.4.0-m3a`
+
+### 核心实现架构
+
+1. **构建镜像升级与可复现磁盘镜像流水线（`Dockerfile`、`scripts/gen-disk-images.sh`、`scripts/build-iso.sh`）**：
+   - 在 `Dockerfile` 中新增 `e2fsprogs`（`mkfs.ext4`、`e2fsck`、`debugfs`）与 `btrfs-progs`（`mkfs.btrfs v6.6.3`、`btrfs check`），重建 `vexelos-builder:latest`；全部内核代码保持**零新增外部 Cargo crate**（继续 `--locked` 沿用既有 `Cargo.lock`）。
+   - `scripts/gen-disk-images.sh` 在无特权 Docker 容器内（无需 `mount -o loop` 或 `CAP_SYS_ADMIN`）确定性构建并预检三类标准磁盘镜像，并由 `boot/limine.conf` 与 `boot/limine-smoke.conf` 经 Limine `ModuleRequest` 随 ISO 一同加载：
+     - `/boot/initrd.tar`（`10 KiB`，POSIX USTAR 归档，含 `/README.txt`、`/etc/*`、`/bin/` M3b Ring 3 占位）；
+     - `/boot/ext4.img`（`8 MiB`，`mkfs.ext4 -b 4096 -I 256 -O extent,has_journal,filetype,sparse_super,^metadata_csum,^64bit,^dir_index,^orphan_file,^flex_bg -E lazy_itable_init=0,lazy_journal_init=0 -L VEXEL_EXT4 -d ...`，构建期即通过 `e2fsck -fn`）；
+     - `/boot/btrfs.img`（`16 MiB`，`mkfs.btrfs --mixed --nodesize 4096 --sectorsize 4096 --checksum crc32c -L VEXEL_BTRFS --rootdir ...`，通过预置 16 个样本文件使 4 KiB 节点 `FS_TREE` 自然分裂至深度 2 `level 1 -> level 0`，构建期即通过 `btrfs check --readonly`）。
+2. **块设备层、VMware 友好 ATA PIO 与零配置单 ISO 回退（`arch/mod.rs`、`boot.rs`、`drivers/block.rs`、`drivers/ata.rs`）**：
+   - 新增 16-bit 端口原语 `inw`/`outw` 与 `BootInfo::modules()` Limine 启动模块解析。
+   - `ata.rs` 实现 Primary (`0x1F0`/`0x3F6`) 与 Secondary (`0x170`/`0x376`) 主从 4 槽位 ATA PIO 驱动（LBA28/LBA48 读写、`IDENTIFY` 与 `CACHE FLUSH`），强制执行浮空总线（`0xFF`）快速跳过、`nIEN=1` 屏蔽 IRQ14/15、ATAPI/SATA 签名跳过与全路径有界超时轮询，确保在 VMware 无 IDE 硬盘环境下绝不挂死。
+   - `block.rs` 启动时优先探测物理 ATA 硬盘的超级块魔数（`ext4` `0xEF53` @ `1024+56`、`btrfs` `_BHRfS_M` @ `0x10040`），无物理硬盘时无缝回退至 4 KiB 页叠加型 `RamDisk`（零拷贝读取 Limine 模块切片 + 按 4 KiB 页懒分配写叠加，绝不触发 Buddy >4 MiB 连续分配上限），并提供无损隔离的 `OverlayBlockDevice` 供 JBD2 崩溃恢复演示使用。
+3. **Linux 风格 4 KiB 页缓存（`kernel/src/fs/page_cache.rs`）**：
+   - 每个缓存槽位由 Buddy 分配器真实分配 4 KiB 物理帧（经 HHDM 访问），默认上限 128 页（512 KiB，可配置 4..=512 页），淘汰时原地复用页帧、设备注销时精确归还 Buddy 零泄漏。
+   - 支持运行时热切换 `LRU` 与 `Clock (Second-Chance)` 淘汰策略（`cache lru` / `cache clock`），完整追踪脏页、淘汰自动写回与显式 `sync` 刷盘，暴露 `hits`/`misses`/`evictions`/`dirty_pages`/`cached_pages`/`writebacks` 实时遥测与隔离对比基准 `cache bench`。
+4. **统一 VFS、USTAR InitRD 与动态 `/proc`（`vfs.rs`、`initrd.rs`、`procfs.rs`、`fs/mod.rs`）**：
+   - 实现统一 `Filesystem` trait、最长前缀挂载表（`/`、`/proc`、`/mnt/ext4`、`/mnt/btrfs`）、POSIX 路径规范化（`.`/`..`/多余 `/` 折叠）及挂载点虚拟目录合成。
+   - `initrd.rs` 零拷贝解析标准 USTAR 魔数、头部校验和、八进制长度与 `prefix+name` 路径；`procfs.rs` 实时渲染 `/proc/meminfo`、`/proc/buddyinfo`、`/proc/slabinfo`、`/proc/schedstat`、`/proc/mounts` 与 `/proc/cacheinfo`。
+5. **标准 `ext4` 读写驱动 + Extent Tree + JBD2 日志（`kernel/src/fs/ext4.rs`）**：
+   - 全路径经由页缓存读写 Superblock、BGDT、Block/Inode Bitmaps、256B Inode Table 与数据块，严格维护 `bg_free_*` / `bg_used_dirs_count` / `bg_itable_unused` / `i_blocks_lo` / `i_links_count` 与目录 `rec_len` 4096 守恒。
+   - 完整支持 `EXT4_EXTENTS_FL` (`0xF30A`) 深度 0 内联叶子与深度 >= 1 外部索引/叶子树，实现相邻 Extent 自动合并、满 4 项自动分裂升级为 depth 1 外部叶子块及截断/删除递归释放。
+   - 完整解析并写入大端 JBD2 日志（`inode 8`，魔数 `0xC03B3998`），支持 `JBD2_DESCRIPTOR_BLOCK` + 数据块（含 `JBD2_FLAG_ESCAPE`）+ `JBD2_COMMIT_BLOCK` 事务提交，挂载时自动重放已提交事务并回滚忽略未提交撕裂事务；`ext4-journal-demo` 在 `OverlayBlockDevice` 沙箱上端到端演练已提交重放 vs 未提交回滚。
+6. **原生真实 Linux `Btrfs` 只读检查器与纯标量 CRC32C（`crc32c.rs`、`btrfs.rs`）**：
+   - `crc32c.rs` 采用编译期 256 项查表实现纯标量 Castagnoli CRC32C（零 SSE4.2 / 零 XMM 指令）。
+   - `btrfs.rs` 校验 `0x10000` Superblock 魔数与 CRC32C、解析 `sys_chunk_array` 与完整 Chunk Tree 建立 `logical -> physical` 映射、遍历 Root Tree 枚举 `FS_TREE (5)` 与子卷/快照（`ROOT_ITEM`/`ROOT_REF`）、按区间剪枝遍历任意深度 FS Tree B-Tree（每节点强制校验 CRC32C 与 `bytenr`），完整读取 `INODE_ITEM`、`DIR_INDEX`/`DIR_ITEM` 与内联/常规 `EXTENT_DATA`，并支持 `btrfs info`、`btrfs subvols` 与 `btrfs inspect <path>` 深度剖析。
+
+### 关键排障与架构加固记录
+
+- **M2 受保护 16 KiB 任务栈实时捕获 4 KiB 栈缓冲区溢出**：首次运行 M3a 自检时，IST1 `#DF` 立即在 `rsp=0xfffff00010008f98`（精准落入 TID 1 栈底未映射 Guard Page）捕获栈溢出，定位为 `ext4.rs`/`vfs.rs`/`selftest.rs` 中多层调用链叠加 `[0u8; 4096]` 栈数组超过 16 KiB。将全部 4 KiB 块缓冲区与 `RamDisk`/`OverlayBlockDevice` 页存储改为堆分配 `Vec<u8>`（`vec![0u8; 4096]`）后，所有文件系统深层路径栈开销降至数百字节级，彻底根除内核栈溢出隐患。
+- **Btrfs `csum_type` 字段偏移修正**：初版将 `btrfs_super_block::csum_type` 误读为 `0xC8`，实际 Linux 规范偏移为 `0xC4`（`0xC6` 为 `root_level`，`0xC7` 为 `chunk_root_level`），经 `mkfs.btrfs` 镜像字节核验修正后，Superblock 与全部 95 个已访问 B-Tree 节点 CRC32C 一次性 100% 匹配通过。
+- **QEMU `-M q35` 遗留 ATA PIO 硬盘挂载方式**：QEMU q35 默认主板控制器为 ICH9 AHCI，冒烟脚本通过 `-device isa-ide,id=ide0` + `bus=ide0.0,unit=0`（可写 `ext4.img`）与 `unit=1`（`snapshot=on` 只读 `btrfs.img`）提供标准 `0x1F0` ATA PIO 通道，使 VexelOS 同时在真实物理 ATA 通道与零硬盘 ISO-Only（模拟零配置 VMware）双路径下均获得完整验证。
+
+### M3a 实测验证摘要
+
+- [x] **零警告构建、ISO 合规与 ELF 隔离**：`prod` 与 `smoke` 均 `--locked` 零警告编译（零新增外部 crate）；`make verify-iso` 产出 `build/vexel-os.iso`（`30,107,648` 字节，SHA-256 `d5f63bb5325af7795e7cc0b0851f838c1579bcfb693be84c930b04c0dfa4e3b6`），BIOS+UEFI El Torito、`/notices/`（`LICENSE`、`LICENSE-DOCS.md`、`THIRD_PARTY.md`）与 `/boot/{vexel-os,initrd.tar,ext4.img,btrfs.img}` 齐全；生产 ELF 经 `objdump -d` 与 `strings` 核验零 `xmm`/`ymm`/`zmm`/`crc32` 指令、零 `qemu_exit`/`[SMOKE]`/`0xf4`；`make test-smoke` 前后生产 ISO SHA-256 严格一致。
+- [x] **全量冒烟测试通过（35/35 标记，退出码 33）**：
+  - **BIOS + ATA PIO (`ata0`/`ata1`)**：全部 M1 + M2 + M3a 35/35 标记通过，退出后对 VexelOS 写入并刷盘的真实 ATA `ext4` 磁盘执行 **`e2fsck -fn` 退出码 0（零错误、零警告，`20/2048 files, 1187/2048 blocks`）**，`debugfs` 确认持久化文件与 24 KiB depth-1 Extent 树文件完整落盘。
+  - **UEFI/OVMF + ATA PIO (`ata0`/`ata1`)**：全部 35/35 标记通过，退出后 **`e2fsck -fn` 退出码 0（零错误、零警告）**，`btrfs check --readonly` 退出码 0。
+  - **UEFI ISO-Only（零外挂 ATA 硬盘，模拟 VMware 零配置单 ISO）**：无挂起快速跳过浮空 ATA 总线，无缝回退 `limine-ramdisk`，256 MiB QEMU 内存剩余 Buddy 可用内存 `177 MiB`，全部 35/35 标记退出码 33 通过。
+  - **无串口 `-serial none`（BIOS + UEFI）**：双模式均以退出码 `33` 干净通过。
+- [x] **双缓冲 GOP 控制台视觉核验**：[`docs/assets/m3a-fs-preview.png`](./assets/m3a-fs-preview.png)（`1280x800`）已抓取并人工目检，清晰展示 `VexelOS v0.4.0-m3a` 顶部状态栏、`cache bench`、`/proc/mounts`、`ls /mnt/ext4`、`ext4-journal-demo`、`btrfs inspect /docs/large-extent.txt`（Depth=2、3 个已校验 CRC32C 节点与物理 Extent 映射）及实时 `/proc/cacheinfo`。

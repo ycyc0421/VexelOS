@@ -153,4 +153,24 @@
 - **人工审查与实测验证**：
   - `prod` 与 `smoke` 均 `--locked` 零警告编译；`make verify-iso` 产出 `build/vexel-os.iso`（`4,648,960` 字节，SHA-256 `ee0be5aaa6978e7bbb903fb47e531db0010bd1a53f293df64fe2c20f9b01b518`），BIOS+UEFI El Torito 与 `/notices/` 齐全，生产 ELF 零 `0xf4`/`qemu_exit`/`[SMOKE]`/`xmm`，冒烟测试前后生产 ISO SHA-256 保持完全一致。
   - `make test-smoke`（BIOS + UEFI）以退出码 `33` 全部通过 `28/28` 串口标记（含 5 项新增 M2 加固测试）；`-serial none`（BIOS + UEFI）退出码 `33`；实时 UEFI `sendkey` 端到端实测 `help`、`demo pip compare`（`22t` vs `2t` / `~11.0x`）、`bench-sched`（稳态 `1,313~1,445 cyc/sw`，`Wake2Dispatch` `RR 149.7M` vs `MLFQ 2,058` vs `EEVDF 18,775 cyc`）、`ps`、`sysinfo`（`PS/2_irqs=91`）全部正常响应。
-- **对应 Commit**：见 `ycyc/m2-scheduler` 分支 M2 加固收口提交记录。
+- **对应 Commit**：见 `ycyc/m2-scheduler` 分支 M2 加固收口提交记录（`0ab8d92`）。
+
+---
+
+### [M3a-01] 块设备层、ATA PIO、统一 VFS、页缓存（LRU/Clock）、`/proc`、标准 `ext4` (JBD2) 与原生 `Btrfs` 检查器
+
+- **阶段 / 里程碑**：`M3a`（存储子系统、统一 VFS、页缓存、`/proc`、POSIX USTAR InitRD、标准 `ext4` 读写与 JBD2、原生只读 `Btrfs` 检查器）
+- **日期**：`2026-12-08`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景**：
+  1. 升级 `Dockerfile`（新增 `e2fsprogs` 与 `btrfs-progs`）与 `Makefile`，编写无特权确定性镜像生成脚本 `scripts/gen-disk-images.sh`（生成并预检 USTAR `initrd.tar`、带 JBD2 日志的 `ext4.img` 与多级 B-Tree `btrfs.img`），更新 `boot/limine*.conf` 与 `scripts/build-iso.sh` 实现 VMware 零配置单 ISO 模块打包。
+  2. 实现 `kernel/src/arch/mod.rs`（`inw`/`outw`）、`kernel/src/boot.rs`（Limine `ModuleRequest`）、`kernel/src/drivers/ata.rs`（带浮空总线检测与有界超时保护的 Primary/Secondary ATA PIO LBA28/LBA48 驱动）与 `kernel/src/drivers/block.rs`（`BlockDevice`、4 KiB 页叠加 `RamDisk`、`OverlayBlockDevice` 及 ATA 优先/RAMDisk 回退探测表）。
+  3. 实现完整 `kernel/src/fs/` 文件系统子系统：`crc32c.rs`（纯标量查表 Castagnoli CRC32C）、`page_cache.rs`（Buddy 页帧后备的 4 KiB 页缓存，支持运行时热切换 `LRU`/`Clock`、脏页回写与对比基准）、`vfs.rs`（统一 `Filesystem` trait、最长前缀挂载表与 POSIX 路径规范化）、`initrd.rs`（POSIX USTAR 解析器）、`procfs.rs`（6 个实时动态 `/proc` 遥测文件）、`ext4.rs`（标准 `ext4` 读写、depth 0 / depth >= 1 Extent Tree 分裂、线性目录项与 `inode 8` JBD2 日志提交/崩溃重放）、`btrfs.rs`（Superblock/B-Tree 逐节点 CRC32C 校验、Chunk Tree、Root Tree 子卷枚举、Inline/Regular `EXTENT_DATA` 与 `inspect` 轨迹剖析）及 `fs/mod.rs`。
+  4. 更新 `main.rs`、`console.rs`（`VexelOS v0.4.0-m3a` 状态栏）、`shell.rs`（新增 `ls`/`cat`/`write`/`rm`/`mkdir`/`stat`/`mount`/`sync`/`cache`/`btrfs`/`ext4-journal-demo` 11 组交互命令）、`selftest.rs`（4 大 M3a 全栈自检与 depth 0->1 Extent 分裂及 JBD2 恢复校验）、`scripts/smoke-test.sh`（BIOS/UEFI+ATA+`e2fsck -fn`+`btrfs check`+UEFI ISO-Only）、`scripts/capture-screenshot.sh` 及 `docs/{DEVLOG.md,THIRD_PARTY.md,AI_USAGE.md}`。
+- **第三方来源与依赖核验**：
+  - 本里程碑零新增外部 Cargo crate（继续 `--locked` 锁定 `Cargo.lock`），仅在 `Dockerfile` 构建/测试工具镜像中新增 `e2fsprogs` 与 `btrfs-progs` 并已在 `docs/THIRD_PARTY.md` 工具说明节登记。
+- **人工审查与实测验证**：
+  - 在 16 KiB 受保护任务栈下通过 IST1 `#DF` 实战捕获 4 KiB 栈缓冲区溢出，将全部 4 KiB 块缓冲区重构为堆分配 `Vec<u8>` 消除栈压；修正 Btrfs `csum_type` 偏移（`0xC4`）并实测通过全部 95 个 B-Tree 节点 CRC32C 校验。
+  - 全量验证通过：`prod` 与 `smoke` 均 `--locked` 零警告编译，`make verify-iso` 产出 `30,107,648` 字节生产 ISO（SHA-256 `d5f63bb5325af7795e7cc0b0851f838c1579bcfb693be84c930b04c0dfa4e3b6`），生产 ELF 零 `xmm`/`crc32` 指令且零 `0xf4`/`qemu_exit`/`[SMOKE]`，`make test-smoke` 前后生产 ISO SHA-256 严格一致；BIOS+ATA、UEFI+ATA 与 UEFI ISO-Only 三模式均以退出码 `33` 通过 35/35 标记，且 QEMU 退出后对被 VexelOS 写入的 ATA `ext4` 磁盘执行 `e2fsck -fn` 退出码 `0`、`btrfs check --readonly` 退出码 `0`，`-serial none`（BIOS + UEFI）均退出码 `33`。
+  - 抓取并目检 [`docs/assets/m3a-fs-preview.png`](./assets/m3a-fs-preview.png)（`1280x800`）。
+- **对应 Commit**：见 `ycyc/m3-storage-fs` 分支 M3a 提交记录。
