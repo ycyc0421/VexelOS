@@ -5,7 +5,7 @@
 ## 记录规范
 
 1. 每次借助 AI 完成设计、脚手架、代码、构建脚本、交叉审查或文档时，均需在本台账追加条目，并与 Git Commit 保持对应。
-2. 仓库已配置提交模板 [`.gitmessage`](../.gitmessage)，所有提交均显式标注 `AI-Assisted`、`AI-Tool` 与 `AI-Scope` 字段（模板强制使用 `<REQUIRED: ...>` 占位符防止漏填）。
+2. 仓库已配置提交模板 [`.gitmessage`](../.gitmessage)，所有提交均显式标注 `AI-Assisted`、`AI-Tool` 与 `AI-Scope` 字段（通过 `<REQUIRED: ...>` 占位符提醒，并结合逐提交人工/脚本核验防止漏填）。
 3. 所有 AI 辅助产出均须经过人工代码审查、协议与许可证合规核查，并在真实构建环境与模拟器/虚拟机测试通过后方可合入。
 
 ---
@@ -49,7 +49,7 @@
      - `Makefile`：为 `build/vexel-os.iso` 增加显式构建规则与依赖追踪，保证全新检出目录执行 `make verify-iso` / `make run` / `make run-uefi` / `make screenshot` 均可自动产出 ISO。
      - `Dockerfile`：将 Limine 锁定到精确验证标签与 Commit（`v9.6.7-binary` / `ee5d29cd0a8034612dcd1df3f00052480db785c5`）。
   3. **采纳并落地的合规与文档完善**：
-     - `docs/THIRD_PARTY.md` 补齐 Limine 与 Spleen 8x16 完整 BSD-2-Clause 原文及免责声明，并补充 `Cargo.lock` 依赖摘要；`kernel/src/font.rs` 增加 BSD-2-Clause 归属头；`docs/LICENSE-DOCS.md` 与 `README.md` 明确 MIT 代码与 CC-BY-SA 4.0 文档边界；`.gitmessage` 改为 `<REQUIRED: ...>` 强制占位符；`docs/DEVLOG.md` 记录 `x86_64-unknown-none` target spec 检查结果（`disable-redzone`、SIMD/soft-float）。
+     - `docs/THIRD_PARTY.md` 补齐 Limine 与 Spleen 8x16 完整 BSD-2-Clause 原文及免责声明，并补充 `Cargo.lock` 依赖摘要；`kernel/src/font.rs` 增加 BSD-2-Clause 归属头；`docs/LICENSE-DOCS.md` 与 `README.md` 明确 MIT 代码与 CC-BY-SA 4.0 文档边界；`.gitmessage` 改为 `<REQUIRED: ...>` 占位符提醒（辅以逐提交人工/脚本核验）；`docs/DEVLOG.md` 记录 `x86_64-unknown-none` target spec 检查结果（`disable-redzone`、SIMD/soft-float）。
   4. **经评估延后至 M5（终版冻结打包）的建议**：
      - 离线 Cargo Crate `vendor/` 目录打包与 Ubuntu `apt` 全量包版本精确锁定延后至 M5 赛事终版归档阶段实施，避免在 M0-M4 频繁迭代期引入过大仓库体积与基础镜像维护负担。
 - **人工审查与实测验证**：
@@ -61,12 +61,12 @@
 
 ### [M1-01] 中断体系、100 Hz 时钟、Linux Buddy/SLUB、4K/2M 混合分页 + PCID 与双缓冲控制台
 
-- **阶段 / 里程碑**：`M1`（中断、时钟、工业级内存管理全栈、PS/2 输入与交互式控制台）
+- **阶段 / 里程碑**：`M1`（中断、时钟、Linux 风格内存管理全栈、PS/2 输入与交互式控制台）
 - **日期**：`2026-12-08`
 - **工具与模型**：Antigravity Agent（Gemini 大语言模型）
 - **使用场景**：
   1. 编写中断安全同步原语 `kernel/src/sync.rs`（`IrqSpinLock`）与 `kernel/src/arch/` 全套底层模块（`cpu.rs` CPUID 与 NXE/WP/PGE/SMEP/PCIDE 激活、`gdt.rs` `SYSRET` 序 64-bit GDT 与 IST1/2/3 TSS、`idt.rs` 256 项 `naked_asm!` 统一 `TrapFrame` 入口与 `#BP`/`#PF` 分发、`pic.rs` 双 8259A 重映射与伪中断处理、`pit.rs` 100 Hz 时钟与 TSC 标定）。
-  2. 编写 `kernel/src/mm/` 零外部依赖工业级内存管理栈：`addr.rs`、`buddy.rs`（Linux Buddy Order `0..=10` 与 `PageMeta`）、`slub.rs`（Linux SLUB `#[global_allocator]` `kmalloc-16..2048` + 大块直通 Buddy）、`vmm.rs`（4 级页表、`map_2m`、`split_2m_page`、`walk_va`、PCID 感知 `switch_cr3` 与 IST1 Guard Page 保护栈）、`vma.rs`（`BTreeMap` 区间管理器与 `#PF` 按需调页）。
+  2. 编写 `kernel/src/mm/` 零外部依赖 Linux 风格内存管理栈：`addr.rs`、`buddy.rs`（Linux Buddy Order `0..=10` 与 `PageMeta`）、`slub.rs`（Linux SLUB `#[global_allocator]` `kmalloc-16..2048` + 大块直通 Buddy）、`vmm.rs`（4 级页表、`map_2m`、`split_2m_page`、`walk_va`、PCID 感知 `switch_cr3` 与 IST1 Guard Page 保护栈）、`vma.rs`（`BTreeMap` 区间管理器与 `#PF` 按需调页）。
   3. 编写 `kernel/src/drivers/ps2.rs`（有界初始化 i8042 Scancode Set 1 键盘驱动）、`kernel/src/console.rs`（RAM 双缓冲 GOP 图形控制台、ANSI SGR 彩色、顶部实时状态栏与纯串口优雅降级）、`kernel/src/selftest.rs` 与 `kernel/src/shell.rs`（10 条 M1 交互式内核命令）。
   4. 更新 `kernel/linker.ld`（导出内核段边界符号供 VMA 登记）、`Makefile`、`boot/limine*.conf`、`scripts/smoke-test.sh`、`scripts/capture-screenshot.sh` 与 `docs/DEVLOG.md`。
 - **第三方来源与依赖核验**：
@@ -338,7 +338,7 @@
 - **日期**：`2026-12-09`
 - **工具与模型**：Antigravity Agent（Gemini 大语言模型）
 - **使用场景与采纳决策**：
-  1. **事实核验先行**：逐一读取冻结基线 `eda2213` 的核心源码（`shell.rs`、`hud.rs`、`main.rs`、`mm/*`、`sched/*`、`sync/*`、`fs/*`、`user/*`、`arch/*`、`scripts/*`）、`docs/BENCHMARKS.md`、`docs/DEVLOG.md`、`docs/THIRD_PARTY.md`、`docs/LICENSE-DOCS.md` 及 4 张 M4 HUD 实机截图，确保全部符号、命令、快捷键、配额常量与基准数值 100% 源自实机与源码。
+  1. **事实核验先行**：逐一读取冻结基线 `eda2213` 的核心源码（`shell.rs`、`hud.rs`、`main.rs`、`mm/*`、`sched/*`、`sync/*`、`fs/*`、`user/*`、`arch/*`、`scripts/*`）、`docs/BENCHMARKS.md`、`docs/DEVLOG.md`、`docs/THIRD_PARTY.md`、`docs/LICENSE-DOCS.md` 及 4 张 QEMU + OVMF/KVM M4 HUD 虚拟机实测截图，确保全部符号、命令、快捷键、配额常量与基准数值均源自源码与实测输出。
   2. **文档与离线 PDF 流水线编写**：撰写 10 章参赛设计文档 `docs/DESIGN.md`（含 4 张离线内联矢量 SVG 与 4 张 M4 HUD 截图）、6 单元本科教学实验指导书 `docs/TEACHING_MANUAL.md`、VMware 实机验收与希冀 GitLab 提交核查手册 `docs/VMWARE_CHECKLIST.md`，升级根目录 `README.md`，并编写离线 PDF 构建脚本 `scripts/build-docs-pdf.sh` 生成 `docs/VexelOS-系统设计文档.pdf`（注：单次产出 SHA-256 仅作参考，不承诺跨环境字节级确定性全等）。
   3. **多轮 PDF 视觉检视与版式精修**：经 `pdftoppm -png` 逐页渲染目检，发现并修复 CommonMark HTML 块内空行导致 SVG 截断、Pandoc 重复标题、窄列数字折行、深色表头内联代码底色、暗色代码块命令低对比度及两处 SVG 边框贴边问题，最终确认 16 页 PDF 中文/代码/矢量图/表格/截图全部渲染精准。
 - **第三方来源与依赖核验**：
@@ -408,4 +408,33 @@
   - 零新增外部 Cargo Crate（`Cargo.lock` 保持不变，生产与冒烟构建全部 `--locked` 零警告）；保留 `ext4 RW + Btrfs RO` 既定存储设计。
 - **人工审查与实测验证**：
   - `make verify-iso` 通过（生产 ISO `30,433,280` 字节，`sha256=327d2117015e48ad5a523a09c8b751d5abcdd5ec5e5bbfdb6ce34ffff8b7d85c`，生产内核 `xmm=0 x87=0 crc32=0 out_f4=0 in_f4=0 mov_f4=0 smoke=0`，5 用户 ELF 洁净）；`make test-smoke` 5 模式全绿（66/66 标记、`e2fsck -fn=0`、`btrfs check --readonly=0`、冒烟前后生产 ISO SHA-256 一致）；`1920×1080 @ 32bpp` 实测确认 `2xBUF` 与 `F1–F4` HUD 正常切换；4 张刷新 HUD PNG 与重出 PDF 关键页均经目检确认无误。
-- **对应 Commit**：见 `ycyc/m5-vmware-fix` 分支本次专项修复提交记录。
+- **对应 Commit**：见 `ycyc/m5-vmware-fix` 分支本次专项修复提交记录（`35d529f`）。
+
+---
+
+### [M6-01] Carbon & Astra 双独立审查缺陷修复、旗舰端到端 `demo workload` 闭环与内核定位收束（`v0.7.0`）
+
+- **阶段 / 里程碑**：`M6`（12-24 封板前架构收口：高危内核/VMware 缺陷清理、端到端混合负载沙箱闭环、实验七与全文档去噱头化同步）
+- **日期**：`2026-12-09`
+- **工具与模型**：
+  - 独立交叉审查：`Carbon`、`Astra`（两份独立全栈只读审查）
+  - 缺陷修复、旗舰工作负载实现、文档重写与全链路验证：`Antigravity Agent (Gemini)`
+- **使用场景与采纳决策**：
+  1. **双审 5 大高危/兼容性缺陷落地（Commit `774026e`）**：
+     - **`[P0]` Capsicum 不可逆能力模式 `SYS_CAP_ENTER (203)`**：在 `UserProcess` 新增 `cap_mode: AtomicBool`（`fork()` 强制继承），进入能力模式后 `sys_open`/`sys_unlink` 立即返回 `ECAPMODE (-94)` 并写入 `AUDIT_RING`（`CAPMODE_OPEN`/`CAPMODE_UNLINK`），F4 HUD 实时展示 `CAP_ENTER`/`CAPMODE_DENY`。
+     - **`[P1]` `cap_demo` 独占安全临时文件与全流程演示**：新增 `SYS_UNLINK (87)`（inode-bound）与 `O_EXCL (0x80)`，将 `cap_demo.rs` 改为 `/mnt/ext4/.cap_demo_<pid>_<seq>.tmp` `O_CREAT|O_EXCL` 排他创建，完整演练 `CAP_DERIVE`、`fork()`、`SYS_CAP_ENTER`、`ECAPMODE` 拦截、跨进程 `CAP_REVOKE` 与 inode-bound 清理，冒烟复核零残留与 Buddy/SLUB 零泄漏。
+     - **`[P1]` `ext4` JBD2 `Ext4TxGuard` 与 Checkpoint 失败冻结**：为 `ext4.rs` 全部 7 处事务引入 RAII `Ext4TxGuard` 杜绝早退泄漏 `wal_pinned`；`free_block` 同步清理页缓存 `dirty`/`wal_pinned` 槽位；`commit_tx` 在 `s_start` 持久化后若 Checkpoint I/O 失败则将卷置为 `read_only = true` 防止覆写未落盘日志，并在 `qemu-test` 下以故障注入块设备端到端自检通过。
+     - **`[P1]` `EEVDF/MLFQ` 唤醒抢占判定与 `SemWake2Dispatch` 真实基准**：抽象 `should_preempt_for_wakeup(woken_tid)` 接入全部 6 条唤醒/派生路径（`on_input_irq`、`wake_for_semaphore`、`rt_mutex_unlock`、`wake_parent_for_child_exit`、`spawn_with_config`、`spawn_user_task`），并在 `sched/demo.rs` 与 `bench.rs` 新增 IRQ0 之外的跨任务 `Semaphore::up()` 唤醒派发延迟基准（`SemWake2Dispatch`）。
+     - **`[P1/P2]` VMware 硬件兼容性与细节加固**：探测 `CPUID.PAT` / `IA32_PAT` 并安全重映射 GOP 帧缓冲 4K/2M 页表项为 `WC`（启动日志实测 `FB cache: WC (PAT PA5, 4K=488 2M=1)`，`sysinfo` 可见）；PIT 失灵时输出一次性 `[WARN]` 与安全空闲回退；`serial.rs::write_str_plain` 改用阻塞 `SERIAL_LOCK.lock()`；`ps2.rs` 读取 i8042 配置字节时过滤 `STATUS_AUX_DATA (0x20)`；全仓版本号统一升级至 `VexelOS v0.7.0`。
+  2. **旗舰端到端闭环 `demo workload` 与 `/bin/sandbox_pipeline.elf`（Commit `ea2d812`）**：
+     - 新增第 6 个零依赖静态 `W^X` Ring 3 ELF `/bin/sandbox_pipeline.elf`，将 `Btrfs RO CRC32C 快照读取 -> SYS_CAP_DERIVE 降权 -> CoW fork() -> SYS_CAP_ENTER() (ECAPMODE + EACCES 审计) -> ext4 JBD2 WAL 校验写 -> SYS_CAP_REVOKE -> inode-bound 清理` 焊为单一因果链。
+     - 在 `bench.rs` 与 `shell.rs` 实现 `demo workload` 与 `bench-all` Suite 5，同场对比 `RR + PIP OFF` 与 `EEVDF + PIP ON` 并验证 `buddy_leaked=0` / `slub_leaked=0` / `scratch_clean=true` / `WORKLOAD PASS`，同时留存现场遥测供 `F1–F4` HUD 即时钻取；同步接入 `smoke-test.sh`、`run-bench.sh`、`capture-screenshot.sh` 与 `verify-iso.sh`。
+  3. **内核命题收束、文档去噱头化、实验七与产物重验（M6 文档提交）**：
+     - 以“面向资源受限单核虚拟机的可审计混合工作负载白盒教学内核”收束 `README.md` 与 `docs/DESIGN.md` 第 1 章，在全部文档中清洗过度表述、区分 QEMU 虚拟机实测截图与待执行 VMware 实机 8 项点验、精确标注 `Warm-Cache Read+Verify` 与 `.gitmessage` 模板提醒 + 人工/脚本核验口径；在 `docs/TEACHING_MANUAL.md` 增补实验七（`demo workload`）；刷新 `docs/BENCHMARKS.md`、4 张 `1280×800` HUD 截图与 `docs/VexelOS-系统设计文档.pdf`。
+- **第三方来源与依赖核验**：
+  - 零新增第三方 Crate（`Cargo.lock` 与 `35d529f` 相比无变化，`--locked` 零警告编译），严格保持 `ext4 RW + Btrfs RO` 磁盘格式不变。
+- **人工审查与实测验证**：
+  - `make all && make verify-iso` 零警告通过：生产 ISO `build/vexel-os.iso`（`30,490,624` 字节，`sha256=f2d994aaafc433829eb56b3db04fe94663cce90c9b5fb4c5e03fbbd337a9c233`），生产内核 `xmm=0 x87=0 crc32=0 out_f4=0 in_f4=0 mov_f4=0 smoke=0`，全部 6 个用户态 ELF `static=ok W^X=ok xmm=0 x87=0 crc32=0`。
+  - `make test-smoke` 5 模式全绿（3 组全串口 70/70 标记 + 2 组 `-serial none` 退出码 `33`，`e2fsck -fn == 0`，`btrfs check --readonly == 0`，零 `.cap_demo_*`/`.wl_*` 残留，冒烟前后生产 ISO SHA-256 一致）。
+  - `make bench` 刷新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)（匹配 `f2d994aa...`，`SemWake2Dispatch` `RR 13t` vs `MLFQ 0t (2,485 cyc)` vs `EEVDF 1t (4,995,090 cyc)`，`WORKLOAD PASS`，零泄漏）；`make screenshot` 刷新并目检 4 张 `1280×800` HUD 截图；`scripts/build-docs-pdf.sh` 重出离线 PDF 并通过零 Poppler 告警、零专有字体、零 `file://` URI、零死链与全仓代理前缀 `0` 命中校验。
+- **对应 Commit**：`774026e`（`feat(kernel)`）、`ea2d812`（`feat(workload)`）及 `ycyc/m6-thesis-closure` 分支 M6 文档收口提交。

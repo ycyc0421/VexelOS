@@ -33,7 +33,7 @@
   2. **COM1 缺失 UART / 浮空总线防护（`kernel/src/serial.rs`）**：初始化检测 `LSR == 0xFF`、Scratch 寄存器 (`0x3FF`) `0xA5`/`0x5A` 读写与 16550 Loopback (`MCR = 0x1E`, `0xAE` 回环)，不可用时置 `SERIAL_AVAILABLE = false` 零延迟跳过写入；发送轮询上限收敛为 `10,000` 次并在超时或 `0xFF` 浮空总线时丢弃字节。
   3. **M1 PMM/VMM 完整内存映射表保留（`kernel/src/boot.rs`）**：引入 `MAX_MEMORY_REGIONS = 256` 定长表与完整 `MemoryRegionKind` 枚举（覆盖 Limine 全部 8 种内存类型），记录 `total_entries` 与 `truncated`，暴露 `memory_regions()` / `usable_regions()` / `usable_bytes()` / `usable_region_count()` 供 M1 直接消费。
   4. **构建隔离、原子 ISO 与清洁检出体验（`scripts/build-iso.sh`、`Makefile`、`Dockerfile`）**：隔离 `target/prod` 与 `target/smoke`、启用 `cargo build --locked`、临时 ISO 原子 `mv -f`、打包 `/notices/`、`Makefile` 为 `build/vexel-os.iso` 提供显式构建规则并新增 `build`/`run` 入口、`Dockerfile` 锁定 Limine `v9.6.7-binary` (`ee5d29cd0a8034612dcd1df3f00052480db785c5`)。
-  5. **合规文档与提交护栏**：`docs/THIRD_PARTY.md` 补全 Limine 与 Spleen 完整 BSD-2-Clause 原文及 `Cargo.lock` 摘要，`kernel/src/font.rs` 补齐 BSD-2-Clause 文件头，`docs/LICENSE-DOCS.md` 与 `README.md` 明确 MIT 与 CC-BY-SA 4.0 范围，`.gitmessage` 改为 `<REQUIRED: ...>` 强制占位符。
+  5. **合规文档与提交护栏**：`docs/THIRD_PARTY.md` 补全 Limine 与 Spleen 完整 BSD-2-Clause 原文及 `Cargo.lock` 摘要，`kernel/src/font.rs` 补齐 BSD-2-Clause 文件头，`docs/LICENSE-DOCS.md` 与 `README.md` 明确 MIT 与 CC-BY-SA 4.0 范围，`.gitmessage` 改为 `<REQUIRED: ...>` 占位符提醒（配合逐提交人工/脚本核验）。
 - **经评估显式延后至 M5（终版冻结与赛前归档）**：
   - Cargo 依赖全量 `vendor/` 离线入库与 `Dockerfile` 内每个 Ubuntu `apt` 软件包精确版本号锁定（M0-M4 迭代期维持 `Cargo.lock` + `--locked` 与命名卷缓存以兼顾复现性与迭代效率，M5 终版封板时统一冻结离线归档包）。
 
@@ -68,7 +68,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 ## M1：中断体系、时钟标定、Linux Buddy/SLUB、4K/2M 混合分页 + PCID 与双缓冲交互控制台
 
 - **日期**：2026-12-08
-- **目标**：在不引入任何额外第三方依赖 crate 的前提下（仅 `core` + `alloc` + 既有 `limine`），完成 100% 工业级架构的 x86_64 中断与异常基础、100 Hz 时钟与 TSC 标定、Linux Buddy 物理页分配器、Linux SLUB 内核堆、4 级混合分页（4 KiB / 2 MiB + 在线分裂 + PCID）、Linux 风格 VMA 区间管理与按需调页 `#PF`、i8042 PS/2 键盘驱动、双缓冲 GOP 图形控制台及 `vexel> ` 交互式 Shell。
+- **目标**：在不引入任何额外第三方依赖 crate 的前提下（仅 `core` + `alloc` + 既有 `limine`），完成遵循 Linux 经典内存架构设计的 x86_64 中断与异常基础、100 Hz 时钟与 TSC 标定、Linux Buddy 物理页分配器、Linux SLUB 内核堆、4 级混合分页（4 KiB / 2 MiB + 在线分裂 + PCID）、Linux 风格 VMA 区间管理与按需调页 `#PF`、i8042 PS/2 键盘驱动、双缓冲 GOP 图形控制台及 `vexel> ` 交互式 Shell。
 
 ### 关键架构设计与实现
 
@@ -78,7 +78,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
    - `arch/cpu.rs`：通过 CPUID 完整探测 `nx/wp/pge/pcid/invpcid/smep/smap/pdpe1gb/apic/tsc/invariant_tsc`，按序启用 `EFER.NXE`、`CR0.WP`、`CR4.PGE`、`CR4.SMEP` 与 `CR4.PCIDE`（置位 `CR4.PCIDE` 前显式清零 `CR3[11:0]` 防止 `#GP`），提供 `rdtsc()` 与 `lfence` 串行化 `rdtsc_ordered()`。
    - `arch/idt.rs`：256 项 64-bit IDT，利用 `#[unsafe(naked)]` + `core::arch::naked_asm!` 统一压入 16 字节对齐的 `TrapFrame`（直接兼容 M2 抢占式上下文切换）；`#DF`/`#NMI`/`#MC` 绑定 `IST1`/`IST2`/`IST3`；`#BP` 干净计数返回；`#PF` 读取 `CR2`、解码 `P/W/U/R/I` 并查询 `VmaMap`，对合法的未映射 `Anonymous + DEMAND` 区间自动分配清零 4 KiB 帧并补页恢复，非法访问输出完整 4 级 `walk_va` 与寄存器诊断转储。
    - `arch/pic.rs` & `arch/pit.rs`：双 8259A PIC 重映射至 `0x20..0x2F`，识别并安全过滤 IRQ7/IRQ15 伪中断，仅解除 IRQ0/IRQ1 屏蔽；PIT Channel 0 固定 100 Hz（除数 `11932`），原子递增 `TICKS` 并在 `sti` 下标定 `tsc_per_tick`。
-2. **工业级内存管理全栈（`kernel/src/mm/`）**：
+2. **Linux 风格内存管理全栈（`kernel/src/mm/`）**：
    - `mm/buddy.rs`：Linux Buddy 物理页分配器（Order `0..=10`，`4 KiB..=4 MiB`），从 `BootInfo::memory_regions()` 初始化并避开 PFN 0 与自身元数据；每物理帧维护 20 字节 `PageMeta`（含 `state`、`order`、面向 M3 CoW 的 `refcount: u32`、复用侵入式双向链指针与 SLUB 元数据叠加），实现 O(1) 摘链与精确 `pfn ^ (1 << order)` 分裂/合并，暴露 `BuddyStats` 与面向 M4 HUD 的粗粒度帧图快照接口。
    - `mm/slub.rs`：直接构建于 Buddy 之上的 Linux SLUB `#[global_allocator]`（零外部堆 crate），提供 `kmalloc-16..=2048` 8 档缓存，元数据叠加于 `PageMeta`（Slab 页内零头部开销、天然 2 的幂次对齐），页内嵌入式 `u16` 偏移空闲链，空 Slab 立即归还 Buddy；`> 2048 B` 或对齐 `> 2048 B` 直通 Buddy 阶分配器；暴露 `/proc/slabinfo` 风格 `SlubSnapshot`。
    - `mm/vmm.rs`：4 级页表管理器，支持 `map_4k`/`unmap_4k`/`protect_4k`/`map_2m`/`unmap_2m`、在线 2 MiB 大页分裂 `split_2m_page`（分配 4 KiB PT，完整保留物理地址、权限、`NX` 与 `PAT` 位转换并刷新 TLB）、空 PT 安全回收 `reclaim_empty_pt`（仅回收 Buddy 分配帧，绝不触碰 Limine 引导页表）、4 级/3 级/2 级 `walk_va` 与 PCID 感知 `switch_cr3(pml4_phys, pcid, noflush)`。
@@ -97,7 +97,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 - [x] **生产 ISO 与隔离合规**：`make verify-iso` 零警告产出 `build/vexel-os.iso`（`4,345,856` 字节，SHA-256 `355817ef3e8b6b27e9a8959ec41c28f613c198ac26cab00b66dda6d314ea7bf7`），El Torito 同时包含 BIOS 与 UEFI 引导项，ISO `/notices/` 包含完整许可文件，生产 ELF 无任何 `qemu_exit` / `[SMOKE]` / `0xf4` 路径；执行 `make test-smoke` 后生产 ISO SHA-256 保持完全一致。
 - [x] **BIOS + UEFI 双模式冒烟全量通过**：`make test-smoke` 零警告编译，BIOS (`X86BIOS`) 与 UEFI (`UEFI64`) 均以退出码 `33` 通过全部 18/18 串口标记（含 GDT/TSS/IST1 Guard 未映射核验、`#BP` 自检、CPU 特性、PIT 100 Hz >= 5 ticks + TSC 标定、Buddy Order 0 + Order 9 精确分裂合并、SLUB + `alloc` 容器、2 MiB 大页在线分裂 + `protect_4k` + 数据无损 + 全量回收、`#PF` 按需调页、`bench-mem` RDTSC、PS/2 + 双缓冲 GOP 控制台）。
 - [x] **无串口 `-serial none` 与 KVM/交互式命令核验**：BIOS 与 UEFI 在 `-serial none` 下均以退出码 `33` 通过；KVM `-cpu host` 下 `SMEP=true`/`invpcid=true`/`1G=true` 全部通过且 `bench-mem` 实测 2 MiB 大页较 4 KiB 分页显著降低访存周期（`47` vs `80 cyc/pg`）；交互式 `vexel> ` 全部命令均经串口自动化端到端实测通过。
-- [x] **GOP 控制台视觉核验**：[`docs/assets/m1-console-preview.png`](./assets/m1-console-preview.png)（`1280x800`）已实机截图并人工核验顶部实时状态栏、彩色自检输出与 `vexel> ` 提示符清晰无花屏。
+- [x] **GOP 控制台视觉核验**：[`docs/assets/m1-console-preview.png`](./assets/m1-console-preview.png)（`1280x800`）已于 QEMU + OVMF 虚拟机截图并人工核验顶部实时状态栏、彩色自检输出与 `vexel> ` 提示符清晰无花屏。
 
 ---
 
@@ -131,7 +131,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 ## M2：抢占式多任务调度（Linux EEVDF / MLFQ / RR）与 RT-Mutex 优先级继承（PIP）
 
 - **日期**：2026-12-08
-- **目标**：在不引入任何新增外部 Cargo Crate（继续零新增依赖，仅 `core` + `alloc` + 既有 `limine`）并完整保留 M0/M1 全部安全、构建隔离与 VMware PS/2 不变量的前提下，构建工业级抢占式内核多任务调度器（Linux 6.6+ EEVDF / Unix MLFQ / Round-Robin 运行时无损热切换）、受保护任务内核栈与延迟安全回收、定长零堆分配调度跟踪环、阻塞式 `Semaphore` 与支持传递性优先级继承协议（PIP）的 `RtMutex<T>`，以及火星探路者教学演示与对比评测命令集。
+- **目标**：在不引入任何新增外部 Cargo Crate（继续零新增依赖，仅 `core` + `alloc` + 既有 `limine`）并完整保留 M0/M1 全部安全、构建隔离与 VMware PS/2 不变量的前提下，构建抢占式内核多任务调度器（Linux 6.6+ EEVDF / Unix MLFQ / Round-Robin 运行时无损热切换）、受保护任务内核栈与延迟安全回收、定长零堆分配调度跟踪环、阻塞式 `Semaphore` 与支持传递性优先级继承协议（PIP）的 `RtMutex<T>`，以及火星探路者教学演示与对比评测命令集。
 
 ### 关键架构设计与实现
 
@@ -167,7 +167,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
   - `[PASS] Guarded Task Stacks: 6x(1Guard+4RW/NX) verified & reclaimed (buddy_free 63575==63575 / 51765==51765, 0 leaked)`
   - `[SMOKE] PASS: M2 assertions verified (policy=EEVDF, tasks=2, switches=307, trace_events=506, pip_inherits=1, pip_restores=1)`
 - [x] **无串口 `-serial none` 与实时 UEFI `sendkey` 全命令核验**：BIOS 与 UEFI 在 `-serial none` 下均以退出码 `33` 通过；生产 ISO 在 UEFI 下经 QEMU `sendkey` 实时键入 `ps`、`sched status/rr/mlfq/eevdf/trace`、`demo pip compare`、`demo lock`、`bench-sched`、`sysinfo` 全部正常响应（`PS/2_irqs=215` / `40`）。
-- [x] **双缓冲 GOP 控制台视觉核验**：[`docs/assets/m2-sched-preview.png`](./assets/m2-sched-preview.png)（`1280x800`）已实机截图并人工目检，顶部实时遥测栏、M1+M2 全量自检、`demo pip compare` 彩色对比表（`PIP OFF 22t` vs `PIP ON 4t` / `~5.5x` 降延）及 `ps` 实时任务表清晰无花屏。
+- [x] **双缓冲 GOP 控制台视觉核验**：[`docs/assets/m2-sched-preview.png`](./assets/m2-sched-preview.png)（`1280x800`）已于 QEMU + OVMF 虚拟机截图并人工目检，顶部实时遥测栏、M1+M2 全量自检、`demo pip compare` 彩色对比表（`PIP OFF 22t` vs `PIP ON 4t` / `~5.5x` 降延）及 `ps` 实时任务表清晰无花屏。
 
 ---
 
@@ -477,7 +477,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 - **零警告构建与 `make verify-iso`**：`vexel-user`、`vexel-kernel` prod/smoke 均 `--locked` **0 warnings** 编译（零新增外部 crate）；`make verify-iso` 全通（自检 `clean[incl. fs nop/gs mov]=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3`），prod ISO `build/vexel-os.iso` (`30,423,040` bytes, SHA-256 `1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4`) 与 smoke ISO `build/vexel-os-smoke.iso` (`30,484,480` bytes, SHA-256 `0aa44a7273cdd3f3fbf3d0878e3c2c8dbb608e62f2951d194b9f4c8d42825668`) 均洁净通过。
 - **`make test-smoke`**：5 模式全通过（3 组全串口 65/65 标记 + 2 组 `-serial none` 退出码 `33`，含 `verify_narrow_task_row_bounds` 极值校验与前置哨兵 `nlink`/`fs_type` 全字段校验，`e2fsck -fn=0`，base-fixture RO `btrfs check --readonly=0`，`test-smoke` 前后 prod ISO SHA-256 严格不变）。
 - **`make bench` -> [`docs/BENCHMARKS.md`](./BENCHMARKS.md)**：自动匹配最新 prod ISO SHA-256 `1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4`，15/15 结构化标记与 fail-closed 门控全通（`2495 MHz`；4K vs 2M `20,362` vs `17,850` **1.14x**；Buddy O0/O9 `59/61`、SLUB 64B/512B `123/122`；RR/MLFQ/EEVDF `353/269/302 cyc/sw`，PIP `22t -> 2t` **11.0x**；隔离 Page Cache LRU `60.0%` vs Clock `45.0%`；ext4 Write `26 KiB/s`、Cached Read `1,142,534 KiB/s`、Unlink `261,574 us`、`e2fsck -fn=0`；Ring 3 `SYS_GETPID` `106 cyc/call`、4-page CoW `#PF` `1,693 cyc/page`、`buddy_leaked=0, pc_delta=0, slub_leaked=0`）。
-- **`make screenshot` & `640×480`/PIP 退出实测**：重新生成并目检 4 张 `1280×800` PNG；额外抓取 `640×480` F3 实机截图确认定宽 72 列任务表与最右侧 `SWITCHES` 无截断，并实测 PIP 试验中途先后注入 `a`/`b`/`q`/`x` 触发退出后无任何历史键或残留键回流至 Shell（紧接 `sysinfo` 正常执行）。
+- **`make screenshot` & `640×480`/PIP 退出实测**：重新生成并目检 4 张 `1280×800` PNG；额外抓取 `640×480` QEMU F3 截图确认定宽 72 列任务表与最右侧 `SWITCHES` 无截断，并实测 PIP 试验中途先后注入 `a`/`b`/`q`/`x` 触发退出后无任何历史键或残留键回流至 Shell（紧接 `sysinfo` 正常执行）。
 
 ---
 
@@ -491,7 +491,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 
 1. **《VexelOS 系统设计文档》（[`docs/DESIGN.md`](./DESIGN.md) 与 [`docs/VexelOS-系统设计文档.pdf`](./VexelOS-系统设计文档.pdf)）**：
    - 严格基于 `eda2213` 实际源码（59 个 Rust 源文件、34,702 行）与 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) 撰写完整 10 章参赛设计文档（CC-BY-SA 4.0）：涵盖四层总体架构、Boot & HAL、Buddy/SLUB/VMM/VMA、EEVDF/MLFQ/RR 与传递性 PIP、ATA/VFS/PageCache/`ext4`(JBD2)/`Btrfs`、Ring 3 `SYSCALL`/CoW `fork()`/Capsicum、4 面板 GOP HUD、全栈验证与三轮 Astra 审计工程收敛边界、Docker/VMware 复现教学应用，以及赛事章程第八条 AI 合规与开源协议专章。
-   - 全部架构图采用离线内联矢量 SVG 与等宽 ASCII 图（零外网/JS 依赖 Mermaid），完整嵌入 4 张最新 `1280×800` M4 HUD 实机截图。
+   - 全部架构图采用离线内联矢量 SVG 与等宽 ASCII 图（零外网/JS 依赖 Mermaid），完整嵌入 4 张最新 `1280×800` QEMU + OVMF/KVM M4 HUD 虚拟机实测截图。
 2. **离线 PDF 构建脚本与逐页视觉核验（`scripts/build-docs-pdf.sh`）**：
    - 使用 `pandoc --from=gfm+raw_html` + 内嵌打印 CSS + headless `chromium --print-to-pdf` 离线生成 16 页排版文档 `docs/VexelOS-系统设计文档.pdf`（首版 `2,756,946` 字节；注：Chromium/Skia PDF 含渲染器/时间元数据，不承诺跨环境字节级确定性全等）。
    - 使用 `pdftoppm -png` 渲染全部关键页面逐页人工/视觉核验，在复检中定位并彻底修复了 4 处版式细节（消除 Pandoc 重复标题、去除 HTML 块内空行保证 4 张 SVG 100% 矢量渲染完整、优化深色表头与代码块高亮对比度及数字列防折行、微调第 5/8 页 SVG 文本边距），最终全 16 页中文清晰、图例完整、表格不溢出版心。
@@ -500,7 +500,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 4. **《VMware 实机验收与希冀 GitLab 交付手册》（[`docs/VMWARE_CHECKLIST.md`](./VMWARE_CHECKLIST.md)）**：
    - 整理 VMware Workstation / Intel x86_64 宿主 Fusion 标准配置参数、8 项实机逐条验收表、3~5 分钟演示录屏动线，以及希冀 GitLab 正式提交核查清单（仓库名 `内核实现-VexelOS`、保留原始 URL slug、纯 HTTPS 推送前零凭据自检命令）。
 5. **根目录主页焕新（[`README.md`](../README.md)）与全仓合规核验**：
-   - 将原 M0 `README.md` 全面升级为正式参赛展示主页（架构特性矩阵、4 张 M4 HUD 实机截图、最新基准摘要、一键 Docker/QEMU/VMware 指令与完整文档导航）。
+   - 将原 M0 `README.md` 全面升级为正式参赛展示主页（架构特性矩阵、4 张 QEMU + OVMF/KVM M4 HUD 虚拟机实测截图、最新基准摘要、一键 Docker/QEMU/VMware 指令与完整文档导航）。
    - 全仓校验全部 Markdown 相对链接与图片路径 100% 存在、零未闭合链接、零敏感凭据，且 `git diff --name-only main` 确认冻结内核与原有构建测试脚本零改动。
 
 ---
@@ -583,3 +583,47 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
    - `make iso && make iso-smoke` 全部 `--locked` **0 warnings**；`make verify-iso` 全通（生产 ISO `30,433,280` 字节，`sha256=327d2117015e48ad5a523a09c8b751d5abcdd5ec5e5bbfdb6ce34ffff8b7d85c`，生产内核 `xmm=0 x87=0 crc32=0 out_f4=0 in_f4=0 mov_f4=0 smoke=0`，5 用户 ELF 洁净）；`make test-smoke` 5 模式全绿且冒烟前后生产 ISO SHA-256 严格一致。
    - 额外完成 **`1920×1080 @ 32bpp`（7.91 MiB > 4 MiB）** QEMU UEFI 实测：确认启动进入 `| 2xBUF`、`MEM:9/439M`、`ls /` 与 `ls /mnt/ext4` 流畅响应，并完整切换 `F1–F4` HUD（F1 显示 `MEM 17/439M` 与 `~5Hz | 2xBUF (IF=1)`）后 `Esc` 无损返回 Shell。
    - 重跑 `make bench` 刷新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)、重跑 `make screenshot` 刷新并目检全部 4 张 `1280×800` HUD PNG，并重出 [`docs/VexelOS-系统设计文档.pdf`](./VexelOS-系统设计文档.pdf) 通过全部 fail-closed 门禁。
+
+---
+
+## M6：内核定位收束、Carbon/Astra 双审高危缺陷修复与旗舰端到端闭环（`VexelOS v0.7.0`）
+
+- **日期**：`2026-12-09`
+- **分支**：`ycyc/m6-thesis-closure`（基于 `ycyc/m5-vmware-fix` @ `35d529f`；严格保持零新增第三方 Crate、`Cargo.lock` 不变、`ext4 RW + Btrfs RO` 磁盘格式不变）
+
+### 第一部分：Carbon & Astra 双独立审查高危内核与 VMware 遗留缺陷修复（Commit `774026e`）
+
+1. **`[P0]` Capsicum 不可逆能力模式 `SYS_CAP_ENTER (203)`（`user/mod.rs`、`user/cap.rs`、`user/syscall.rs`、`user/src/lib.rs`、`hud.rs`）**：
+   - 在 `UserProcess` 增加 `cap_mode: AtomicBool`（默认 `false`，`sys_fork` 强制继承父进程当前 `cap_mode`），新增系统调用 `SYS_CAP_ENTER = 203` 单向原子进入不可逆能力模式。
+   - 处于能力模式时，`sys_open` 与 `sys_unlink` 立即拒绝并返回 `ECAPMODE (-94)`，同时写入 `AUDIT_RING`（`AuditEventKind::CapModeDenied` / 操作标记 `CAPMODE_OPEN`、`CAPMODE_UNLINK`），`F4` HUD 与 `audit` 命令即时可见；已有合法 Capability FD 的 `read`/`write`/`fstat`/`close`/`cap_derive`/`cap_revoke`/`fork`/`waitpid`/`getpid`/`exit` 均正常放行。
+2. **`[P1]` 修复 `cap_demo.elf` 固定路径 `O_TRUNC` 隐患（`user/src/bin/cap_demo.rs`、`user/syscall.rs`、`selftest.rs`、`scripts/smoke-test.sh`）**：
+   - 新增 `SYS_UNLINK = 87`（支持 `expected_ino` 原子 inode-bound 删除）与 `O_EXCL = 0x80`；将 `cap_demo.rs` 改为 `/mnt/ext4/.cap_demo_<pid>_<seq>.tmp` + `O_CREAT | O_EXCL | O_RDWR` 排他创建，完整演练 `EEXIST` 防覆写、`CAP_DERIVE` 降权、`fork()` 后子进程 `SYS_CAP_ENTER()` 拦截 `open("/etc/hostname") == ECAPMODE` 与孙进程继承、父进程跨进程 `CAP_REVOKE` 级联吊销及 inode-bound 清理。
+   - 在 `selftest.rs` 与 `smoke-test.sh` 中移除对 `/mnt/ext4/cap_test.txt` 残留文件的硬编码校验，改为验证零 `.cap_demo_*` 残留、Buddy/SLUB/CapTree 零泄漏与 `e2fsck -fn == 0`。
+3. **`[P1]` 修复 `ext4` JBD2 事务早退泄漏 `wal_pinned` 与 Checkpoint 失败安全性（`fs/ext4.rs`、`fs/page_cache.rs`）**：
+   - 在 `ext4.rs` 引入 RAII `Ext4TxGuard` 覆盖全部 7 处写/建/删/截断事务：任何 `begin_tx()` 之后的 `?` 错误早退自动调用 `abort_tx()` 完整解钉 `wal_pinned` 并清理 `tx_meta_blocks`。
+   - `free_block` 释放块时同步调用 `page_cache::discard_block` 清除页缓存中的 `dirty`/`wal_pinned` 状态并从 `tx_meta_blocks` 剔除，防止回滚或释放块被后续写回污染盘面。
+   - `commit_tx` 在日志提交块与 `s_start` 持久化落盘后，若 Checkpoint `writeback_blocks_and_flush` 或后置 `s_start` 归零失败，强制将卷冻结为 `self.read_only = true`，阻止后续事务复用相同 sequence 覆写尚未完成 Checkpoint 的已提交日志；新增 `verify_tx_guard_and_checkpoint_safety` 故障注入自检（`abort_unpin=0, free_block_clean=ok, ckp_fail_ro=true`）。
+4. **`[P1]` 修复 `EEVDF/MLFQ` 唤醒抢占缺失与新增跨任务 `SemWake2Dispatch` 基准（`sched/mod.rs`、`sched/demo.rs`、`bench.rs`）**：
+   - 抽象统一的策略感知抢占判定 `should_preempt_for_wakeup(woken_tid)`（RT/PIP 高优抢占、`MLFQ` 更高级别队列抢占、`EEVDF` 具备资格且 `vdeadline` 更早抢占），接入 `on_input_irq`、`wake_for_semaphore`、`rt_mutex_unlock`、`wake_parent_for_child_exit`、`spawn_with_config` 与 `spawn_user_task`。
+   - 新增真实跨任务 **`Semaphore` 同步唤醒派发延迟（`SemWake2Dispatch`）**：在后台 CPU 竞争任务运行期间于 `IRQ0` 之外经 `Semaphore::up()` 触发交互任务唤醒，定量对比 `RR`（`64,865,220 cyc / 13t`）vs `MLFQ`（`2,485 cyc / 0t`）vs `EEVDF`（`4,995,090 cyc / 1t`）。
+5. **`[P1/P2]` VMware 硬件兼容性与细节加固（`arch/cpu.rs`、`mm/vmm.rs`、`mm/mod.rs`、`shell.rs`、`serial.rs`、`drivers/ps2.rs`、`scripts/gen-disk-images.sh`）**：
+   - 启动时探测 `CPUID.01H:EDX.PAT[16]` 并读取 `IA32_PAT`，复用已有 `WC (0x01)` 槽位或安全配置 `PA4 = WC`（不改动 `PA0..PA3`），将 Limine GOP 帧缓冲对应 4K（`PTE.PAT bit 7`）与 2M（`PDE.PAT bit 12`，边界按需分裂）页表项重设为 `WC` 并 `invlpg`；启动日志与 `sysinfo` 实测报告 **`FB cache: WC (PAT PA5, 4K=488 2M=1)`**。
+   - PIT 未标定时打印一次性 `[WARN] PIT IRQ0 inactive`，空闲循环安全允许 `hlt` / 协作轮询避免死烤 CPU；`serial.rs::write_str_plain` 改用阻塞 `SERIAL_LOCK.lock()`（紧急路径独立走 `write_diag_raw`）；`ps2.rs` 读取 i8042 配置字节时跳过 `STATUS_AUX_DATA (0x20)` 避免吞入在途鼠标字节；统一全仓版本号与 `/etc/motd`、InitRD `/README.txt` 至 **`VexelOS v0.7.0`**。
+
+### 第二部分：旗舰端到端闭环 `demo workload` 与 `/bin/sandbox_pipeline.elf`（Commit `ea2d812`）
+
+- 新增第 6 个零依赖静态 `W^X` Ring 3 ELF **`user/src/bin/sandbox_pipeline.rs`**（打包至 `/bin/sandbox_pipeline.elf`，纳入 `verify-iso.sh` 全量静态与反汇编扫描）：
+  - 父进程读取 `/mnt/btrfs/docs/welcome.txt`（84B，CRC32C 校验 B-Tree + PageCache），在 `/mnt/ext4` 上以 `O_CREAT | O_EXCL | O_RDWR` 创建唯一 scratch 文件 `/mnt/ext4/.wl_<pid>.tmp`；
+  - 经 `SYS_CAP_DERIVE` 分别为输入/输出句柄降权，调用 `fork()` 派生 CoW 子进程；
+  - 子进程调用 `SYS_CAP_ENTER()` 进入不可逆能力模式，现场验证 `open("/etc/hostname") == ECAPMODE` 与写只读输入 FD `== EACCES`（双双记入 F4 `AUDIT_RING`），随后计算 FNV-1a 64-bit 摘要并写入降权输出 FD 后正常退出；
+  - 父进程 `waitpid()` 后经 `SYS_CAP_REVOKE` 级联吊销（`revokes=+2`），回读逐字节校验 128B 摘要记录，最后执行 inode-bound `SYS_UNLINK` 彻底清理。
+- 内核实现 Shell 命令 **`demo workload`** 与 `bench-all` Suite 5（`[BENCH][WORKLOAD]`）：同场叠加低优持锁干扰 + 交互唤醒对照组（`RR + PIP OFF` vs `EEVDF + PIP ON`），运行 `/bin/sandbox_pipeline.elf` 并单屏汇总调度/隔离/存储/零泄漏指标（实测 `buddy_leaked=0 slub_leaked=0 slub_large_leaked=0 scratch_clean=true`，输出 `WORKLOAD PASS`），运行后可直接按 `F1–F4` 钻取实时遥测。
+- 关键排障：在 `selftest.rs` 与 `bench.rs` 中分别定位出 `entries: Vec<DirEntry>` 与 `stop_bg: Arc<AtomicBool>` 仍在栈作用域内导致 `slub::snapshot()` 计入活跃对象的问题，显式提前 `drop` 后均达成精确 `slub_leaked=0`。
+
+### 第三部分：内核命题收束、文档去噱头化、实验七与全链路重验
+
+- **统一命题与去噱头化**：以“面向资源受限（256–512 MiB）单核虚拟机的可审计混合工作负载白盒教学内核”重写 `README.md` 与 `docs/DESIGN.md` 第 1 章，在全部文档中清洗过度表述、明确区分 QEMU + OVMF/KVM 虚拟机实测截图与待执行 VMware 实机 8 项点验、精确标注 `Warm-Cache VFS/ext4 Read+Verify` 含义与 `.gitmessage` 模板提醒 + 人工/脚本核验口径，并在 `docs/TEACHING_MANUAL.md` 增补**实验七（`demo workload` 跨子系统端到端综合实验）**。
+- **全链路实测验证摘要**：
+  - `make all && make verify-iso`（`--locked` **0 warnings**，60 个 Rust 文件 / 37,166 行）：生产 ISO `build/vexel-os.iso`（`30,490,624` 字节，`sha256=f2d994aaafc433829eb56b3db04fe94663cce90c9b5fb4c5e03fbbd337a9c233`），生产内核 `xmm=0 x87=0 crc32=0 out_f4=0 in_f4=0 mov_f4=0 smoke=0`，6/6 用户 ELF `static=ok W^X=ok xmm=0 x87=0 crc32=0`。
+  - `make test-smoke` 5 模式全通：BIOS+ATA、UEFI+ATA、UEFI ISO-Only 均通过 **70/70** 串口标记（含 `FB cache: WC (PAT PA5, 4K=488 2M=1)`、`ext4 TxGuard & Checkpoint Safety`、`ECAPMODE`、`WORKLOAD PASS`、零 `.cap_demo_*`/`.wl_*` 残留、`e2fsck -fn == 0`、`btrfs check --readonly == 0`），BIOS/UEFI `-serial none` 均退出码 `33`，冒烟前后生产 ISO SHA-256 完全一致。
+  - `make bench` 刷新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)（严格匹配 `f2d994aa...`），`make screenshot` 刷新并目检 4 张 `1280×800` QEMU + OVMF/KVM HUD 截图，重出 [`docs/VexelOS-系统设计文档.pdf`](./VexelOS-系统设计文档.pdf) 通过全量 fail-closed 门禁，全仓本地代理/网关前缀检索 **0 命中**。

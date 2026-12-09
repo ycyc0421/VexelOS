@@ -1,7 +1,7 @@
 # VexelOS 操作系统原理教学实验指导书
 
 > **适用对象**：本科《操作系统原理》《系统级编程》《计算机系统能力综合实验》课程实验与课堂现场演示  
-> **配套系统版本**：VexelOS `v0.6.0-m4`（`build/vexel-os.iso`，UEFI + Legacy BIOS 双模；已完成 QEMU 全模式自动化验证，围绕 VMware Workstation / x86_64 宿主 Fusion 规范设计）  
+> **配套系统版本**：VexelOS `v0.7.0`（内核基线 `ea2d812`，`build/vexel-os.iso`，UEFI + Legacy BIOS 双模；已完成 QEMU 5 模式自动化验证，VMware Workstation / Intel x86_64 宿主 Fusion 待按清单实机点验）  
 > **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)  
 > **前置参考文档**：[VexelOS 系统设计文档](./DESIGN.md) · [VMware 实机验收手册](./VMWARE_CHECKLIST.md) · [量化微基准报告](./BENCHMARKS.md)
 
@@ -9,7 +9,7 @@
 
 ## 实验环境快速准备
 
-本指导书全部 6 个实验均基于统一的 **VexelOS 生产镜像 `build/vexel-os.iso`** 完成，无需修改内核源码或安装特殊宿主机驱动：
+本指导书全部 7 个实验均基于统一的 **VexelOS 生产镜像 `build/vexel-os.iso`** 完成，无需修改内核源码或安装特殊宿主机驱动：
 
 1. **Docker 构建与 QEMU 一键启动（Linux / macOS / WSL2）**：
    ```bash
@@ -163,7 +163,7 @@
    - 按 **`Esc`** 返回 Shell。
 
 ### 3.4 预期观察现象
-- `demo lock` 完成 128 项有界缓冲生产者-消费者同步且总和与异或校验和 100% 匹配；
+- `demo lock` 完成 128 项有界缓冲生产者-消费者同步且总和与异或校验和完全匹配；
 - `bench-sched` 呈现极显著的唤醒派发延迟分化（参考 KVM 实测）：
   - **RR**：`3` 次唤醒样本合计 `wake_ticks = 18 ticks`（单次均值 **`6 ticks`**，平均约 `149.7M cycles`）；
   - **MLFQ**：`3` 次唤醒样本合计 `wake_ticks = 0 ticks`（单次均值约 `600 ~ 2,100 cycles`）；
@@ -228,7 +228,7 @@
 ## 实验五：标准 `ext4` 日志文件系统与原生只读 `Btrfs` 磁盘结构及宿主机互操作
 
 ### 5.1 实验目的
-1. 掌握统一 VFS 挂载树（`/` InitRD、`/proc`、`/mnt/ext4`、`/mnt/btrfs`）与真实工业标准磁盘格式的文件读写流程。
+1. 掌握统一 VFS 挂载树（`/` InitRD、`/proc`、`/mnt/ext4`、`/mnt/btrfs`）与遵循 Linux 磁盘格式受控子集的文件读写互操作流程。
 2. 深入理解 `ext4` 的 **Extent Tree** 与 **JBD2 预写日志（WAL）** 崩溃恢复机制（已提交事务重放 vs 撕裂未提交事务回滚）。
 3. 掌握现代 CoW 文件系统 **Btrfs** 的 Superblock 校验、Chunk 逻辑-物理地址映射、Root Tree 子卷枚举（`ROOT_REF` + `RDONLY`）与多级 B-Tree CRC32C 逐节点验证。
 4. 验证 VexelOS 写入的真实 `ext4` 磁盘镜像可被宿主机标准 `e2fsck -fn` 零错误校验。
@@ -292,13 +292,13 @@
 3. 掌握 FreeBSD Capsicum 能力安全模型：权限单调衰减（`CAP_DERIVE`）、级联吊销（`CAP_REVOKE`）与不可绕过的安全审计日志，并验证非法 Ring 3 访存故障隔离。
 
 ### 6.2 前置原理
-- **特权隔离与 `SYSCALL`**：用户进程位于低半规范地址空间（`0x0040_0000` 起），仅能通过 `SYSCALL` 发起 15 个内核受控系统调用；任何直接读取高半核地址（如 `0xffff_8000_0000_0000`）或执行被 `CR0.TS/EM` 封禁的浮点/SIMD 指令的行为，均由内核捕获并仅终止违规进程（`-11 SIGSEGV` / `-4 SIGILL`）。
+- **特权隔离与 `SYSCALL`**：用户进程位于低半规范地址空间（`0x0040_0000` 起），仅能通过 `SYSCALL` 发起 17 个内核受控系统调用；任何直接读取高半核地址（如 `0xffff_8000_0000_0000`）或执行被 `CR0.TS/EM` 封禁的浮点/SIMD 指令的行为，均由内核捕获并仅终止违规进程（`-11 SIGSEGV` / `-4 SIGILL`）。
 - **Copy-on-Write `fork()`**：`SYS_FORK` 不立即拷贝全部用户物理页，而是将父子可写页降级为只读并递增 `PageMeta.refcount`；待子进程写入时触发 `#PF (P=1, W=1)`，内核按需分配新 4 KiB 帧拷贝并重映射，确保父子内存严格隔离。
-- **Capsicum 能力描述符**：文件描述符携带细粒度权限掩码 `RWXSDV`（`READ|WRITE|EXEC|STAT|DERIVE|REVOKE`）；派生新 FD 时权限只能单调衰减（`parent & mask`），对父 FD 执行 `CAP_REVOKE` 会沿全局派生树迭代级联吊销全部派生后代。
+- **Capsicum 能力描述符与不可逆能力模式**：文件描述符携带细粒度权限掩码 `RWXSDV`（`READ|WRITE|EXEC|STAT|DERIVE|REVOKE`）；派生新 FD 时权限只能单调衰减（`parent & mask`），对父 FD 执行 `CAP_REVOKE` 会沿全局派生树迭代级联吊销同进程及跨 `fork()` 后代；调用不可逆 **`SYS_CAP_ENTER (203)`** 后，进程（及其后续 `fork()` 子进程）永久关闭全局路径环境权限，任何 `sys_open`/`sys_unlink` 均被立即拒绝并返回 `ECAPMODE (-94)` 且写入 `F4` 安全审计环。
 
 ### 6.3 操作步骤与精确指令
 
-1. **查看 InitRD 内全部 5 个 Ring 3 静态 ELF64 程序并运行 `hello.elf`**：
+1. **查看 InitRD 内全部 6 个 Ring 3 静态 ELF64 程序并运行 `hello.elf`**：
    ```text
    ls /bin
    cat /bin/README.txt
@@ -308,10 +308,10 @@
    ```text
    demo cow
    ```
-3. **实测 FreeBSD Capsicum 权限单调衰减与级联吊销**：
+3. **实测 FreeBSD Capsicum 独占 `O_EXCL` 创建、权限衰减、`cap_enter()` 能力模式与跨进程级联吊销**：
    ```text
    demo cap
-   cat /mnt/ext4/cap_test.txt
+   ls /mnt/ext4
    ```
 4. **实测 Ring 3 非法内核地址访存故障隔离（验证内核不崩溃）**：
    ```text
@@ -321,7 +321,7 @@
    ```text
    audit
    ```
-   随后按 **`F4`** 进入 `F4:FS/Audit` 面板，在底部 `Capsicum Capability FD & Ring 3 Fault Security Audit Ring (64-Entry)` 区域核对彩色结构化审计事件；再按 **`F2`** 确认顶栏 `CoW #PF` 计数已递增；最后按 **`Esc`** 返回 Shell。
+   随后按 **`F4`** 进入 `F4:FS/Audit` 面板，在底部 `Capsicum Capability FD & Ring 3 Fault Security Audit Ring (64-Entry)` 区域核对 `CAP_DERIVE`、`CAP_ENTER`、`CAPMODE_DENY (CAPMODE_OPEN)`、`CAP_DENIED`、`CAP_REVOKE`、`CAP_REVOKED` 与 `USER_FAULT` 彩色结构化事件；再按 **`F2`** 确认顶栏 `CoW #PF` 计数已递增；最后按 **`Esc`** 返回 Shell。
 6. **（可选）单独运行 Ring 3 `RDTSC` 系统调用与 CoW 微基准程序**：
    ```text
    exec /bin/bench_syscall.elf
@@ -330,14 +330,69 @@
 ### 6.4 预期观察现象
 - `exec /bin/hello.elf` 打印自身 Ring 3 PID、读取 `/README.txt` 与 `/proc/meminfo` 并以状态 `0` 正常退出；
 - `demo cow` 输出子进程 CoW 写入值 `0x4348494c445f4f4b`（`"CHILD_OK"`）而父进程保留原值 `0x564558454c5f434f`（`"VEXEL_CO"`），底部报告 `demand_pf=+2 cow_pf=+3` 且以状态 `0` 退出；
-- `demo cap` 演示父 FD 写入 `18B`（`VEXEL-CAPSICUM-OK`）成功 -> `CAP_DERIVE(READ|STAT)` 派生只读子 FD -> 子 FD 写被拒绝 (`EACCES=-13`) -> 父 FD 执行 `CAP_REVOKE` -> 子 FD 随后 `read` 与 `stat` 均被级联拒绝 (`EREVOKED=-128`)，以状态 `0` 退出；
+- `demo cap` 使用唯一 `O_CREAT | O_EXCL` scratch 文件，完整验证 `CAP_DERIVE(READ|STAT)` 写拒绝 (`EACCES=-13`)、子进程 `SYS_CAP_ENTER()` 后 `open("/etc/hostname") == ECAPMODE (-94)` 及孙进程 `fork()` 继承、父进程跨进程 `CAP_REVOKE` 使子进程观测到 `EREVOKED=-128`，并在退出前通过 inode-bound `SYS_UNLINK` 彻底清理临时文件（`ls /mnt/ext4` 确认无 `.cap_demo_*` 残留）；
 - `demo fault` 精确在 `rip=0x400020` 触发非法访存，内核将其安全终止为 `-11 (SIGSEGV)` 且立即返回健康的 `vexel>` 提示符；
-- `audit` 完整列出 64 条安全审计环内的保留记录（含 `CAP_DERIVE`、`CAP_DENIED`、`CAP_REVOKE`、`CAP_REVOKED`、`USER_FAULT`）；`F4` 面板底部按当前视口空间动态展示最近**最多 `20` 条**（`1280×800`）或**最多 `6` 条**（`640×480`）审计记录（上限而非定数）；宽屏（`1280×800`）下审计卡片顶栏右侧同步显示完整全量统计汇总行，而在 `640px` 窄视口下摘要区切换为紧凑/精简展示（不再显示宽屏右侧完整全量汇总行以防与标题重叠）；
-- `exec /bin/bench_syscall.elf` 实测 `1000` 次 `SYS_GETPID` 平均约 `103 ~ 110 cyc/call`（KVM 下），4 页 CoW `#PF` 约 `1,650 ~ 2,700 cyc/page`。
+- `audit` 完整列出 64 条安全审计环内的保留记录；`F4` 面板底部按当前视口空间动态展示最近**最多 `20` 条**（`1280×800`）或**最多 `6` 条**（`640×480`）审计记录；
+- `exec /bin/bench_syscall.elf` 实测 `1000` 次 `SYS_GETPID` 平均约 `103 ~ 110 cyc/call`（KVM 下），4 页 CoW `#PF` 约 `1,250 ~ 1,800 cyc/page`。
 
 ### 6.5 思考题
-1. 在 `demo cap` 中，为什么 `CAP_DERIVE` 要求只能做按位与衰减（`parent.rights & mask`）？如果一个进程通过 `fork()` 将派生 FD 传递给了子进程，父进程随后调用 `CAP_REVOKE` 是否会连带吊销子进程的句柄？这在最小权限沙箱中有什么工程意义？
+1. 在 `demo cap` 中，为什么仅凭 `CAP_DERIVE` 降权仍不足以构成完整的最小权限沙箱，必须配合不可逆的 `SYS_CAP_ENTER` 关闭 `SYS_OPEN` / `SYS_UNLINK` 全局路径环境权限？
 2. 当 `fault_demo.elf` 在 Ring 3 试图读取 `0xffff_8000_0000_0000` 时，x86_64 硬件压入的 `#PF` 错误码中 `P`、`W`、`U` 位分别是什么值？内核为何必须先校验返回帧（`sanitize_user_frame`）再执行 `swapgs` 与 `sysretq`？
+
+---
+
+## 实验七：跨子系统端到端能力沙箱与混合负载综合实验（`demo workload`）
+
+### 7.1 实验目的
+1. 打破单模块孤立验证的局限，在 256–512 MiB 单核虚拟机约束下，完整串联 **不可变快照读取（`Btrfs RO` CRC32C）→ 能力沙箱受限计算（`Capsicum SYS_CAP_ENTER` + CoW `fork()`）→ 混合负载调度与防反转（`EEVDF` 同步唤醒抢占 + `PIP`）→ 崩溃一致持久化与核验（`ext4 JBD2 WAL` + inode-bound 清理）→ 全栈零泄漏核算与 `F1–F4` 实时钻取** 的因果闭环。
+2. 通过对比 **`RR + PIP OFF`** 与 **`EEVDF + PIP ON`** 两组实测指标及 Capsicum 反例拦截记录，理解资源受限多任务环境下响应性、隔离性与存储一致性之间的权衡。
+
+### 7.2 前置原理
+- **数据流与安全边界**：`/bin/sandbox_pipeline.elf` 的父进程打开 `/mnt/btrfs/snap_ro/manifest.txt`（经 Btrfs 标量 Castagnoli CRC32C 逐节点校验 + Page Cache 缓存）并以 `O_CREAT | O_EXCL` 在 `/mnt/ext4` 创建唯一 scratch 输出文件，通过 `SYS_CAP_DERIVE` 将输入衰减为 `READ|STAT`、输出衰减为 `WRITE|STAT` 后 `fork()` CoW 子进程；子进程写入 2 页匿名内存触发 CoW 分离后立刻调用不可逆 `SYS_CAP_ENTER()`，随后故意尝试越权 `open("/etc/hostname")`（触发 `ECAPMODE=-94` 与 `CAPMODE_OPEN` 审计）及越权写只读输入句柄（触发 `EACCES=-13`），再合法计算输入内容的 FNV-1a 64-bit 摘要写入 ext4 输出句柄；父进程 `waitpid` 后执行 `SYS_CAP_REVOKE` 级联吊销、逐字节回读核验并通过 inode-bound `SYS_UNLINK` 彻底清理临时文件。
+- **混合负载调度对照**：`demo workload` 同场叠加后台 CPU 竞争与低优先级持锁干扰，分别测量基线组（`RR + PIP OFF`）与优化组（`EEVDF + PIP ON`）的跨任务同步信号量唤醒派发延迟（`SemWake2Dispatch`，严格在 `IRQ0` 之外由 `Semaphore::up()` 触发）与有界 20-tick 优先级反转阻塞时长，并在后台 CPU 竞争线程 `wl-bg-cpu` 并发运行时执行 `/bin/sandbox_pipeline.elf`。
+
+### 7.3 操作步骤与精确指令
+
+1. **查看初始内存与页缓存状态，并一键执行旗舰端到端闭环**：
+   ```text
+   sysinfo
+   demo workload
+   ```
+2. **立即切换 `F1`–`F4` HUD 钻取本次闭环留下的真实遥测证据**：
+   - 按 **`F1`** 核验 Buddy 空闲块与 SLUB 活跃对象在闭环结束后精确归还（零泄漏）；
+   - 按 **`F2`** 核验顶栏 `CoW #PF` 计数增长；
+   - 按 **`F3`** 观察统一单调 TSC 甘特图上的任务切换轨迹与 `PipInherit` / `PipRestore` 竖线；
+   - 按 **`F4`** 在底部安全审计环中定位刚刚产生的 **`CAP_DERIVE`** → **`CAP_ENTER`** → **`CAPMODE_DENY (CAPMODE_OPEN)`** → **`CAP_DENIED`** → **`CAP_REVOKE`** → **`CAP_REVOKED`** 完整审计链，同时观察顶部 `Page Cache` 命中/回写与 `Btrfs` `snap_ro [ro]` 子卷状态；
+   - 按 **`Esc`** 返回 `vexel>`。
+3. **对照反例验证（调度策略与 PIP 开关独立对照）**：
+   ```text
+   bench-sched
+   demo pip off
+   demo pip on
+   ls /mnt/ext4
+   ```
+4. **（可选）执行全量微基准与宿主机磁盘一致性核验**：
+   ```text
+   bench-all
+   ```
+   或在宿主机执行 `make test-smoke` / `make bench`，检查结束后的 `e2fsck -fn == 0`、`btrfs check --readonly == 0` 与零 `.wl_*` / `.cap_demo_*` 临时文件残留。
+
+### 7.4 预期输出对照基线（QEMU + UEFI/OVMF + KVM 参考实测）
+- **调度与锁反转对照**：
+  - `RR + PIP OFF` 基线：`SemWake2Dispatch` 约 **`64.87M cyc (13 ticks)`**，`PIP_Wait` **`22 ticks (~548.9M cyc)`**；
+  - `EEVDF + PIP ON` 优化组：`SemWake2Dispatch` 降至 **`~4.99M cyc (1 tick)`**（降低约 **13×**；在 `bench-sched` 中 `MLFQ` 更可达 **`~2,485 cyc / 0 ticks`**），`PIP_Wait` 降至 **`2 ticks (~49.9M cyc)`**（降低 **11.0×**）；
+- **隔离与安全审计闭环**：
+  - `/bin/sandbox_pipeline.elf` 正常退出（`exit=0`），记录 `cow_pf=+4`、`cap_enter=+1`、`ECAPMODE=+1`、`EACCES=+1`、`revokes=+2`；
+- **存储、缓存与零泄漏收口**：
+  - Btrfs RO `84B` 校验读取 -> ext4 JBD2 WAL 逐字节一致回读 -> inode-bound 清理（`scratch_clean=true`，`ls /mnt/ext4` 无 `.wl_*` 残留）；
+  - `buddy_leaked=0 frames`、`slub_leaked=0 objs`、`slub_large_leaked=0 pages`；
+  - 末行明确输出 **`WORKLOAD PASS`**。
+
+### 7.5 验收标准与思考题
+- **自检验收标准**：① `demo workload` 输出 `WORKLOAD PASS` 且全部零泄漏字段严格为 `0`；② `F4` HUD 审计环可见 `CAPMODE_OPEN` 与 `CAP_DENIED`；③ 退出后 `/mnt/ext4` 无临时文件残留且宿主机 `e2fsck -fn` 退出码为 `0`。
+- **思考题**：
+  1. 在 `demo workload` 中，若移除子进程对 `SYS_CAP_ENTER()` 的调用，子进程仅持有降权后的只读输入句柄时仍可通过何种系统调用绕过最小权限边界？为什么必须将 `cap_mode` 设为单向不可逆且在 `fork()` 中强制继承？
+  2. 对比 `bench-sched` 中的 `Irq0Wake`（在 `IRQ0` 内部唤醒）与 `SemWake2Dispatch`（在任务态由 `Semaphore::up()` 同步唤醒）两组指标，解释为何若仅依赖 `IRQ0` 内部测试会掩盖同步唤醒路径缺失抢占判定的调度缺陷？
 
 ---
 
