@@ -492,11 +492,28 @@ impl MemTierFile {
     }
 
     fn ensure_pages(&mut self, needed: usize) -> Result<(), CheckoutError> {
+        let old_len = self.pages.len();
+        let rollback = |pages: &mut Vec<PhysAddr>, account: &Option<Arc<SandboxMemAccount>>| {
+            let mut freed = 0usize;
+            while pages.len() > old_len {
+                if let Some(pa) = pages.pop() {
+                    buddy::free_frame(pa);
+                    freed += 1;
+                }
+            }
+            if freed > 0 {
+                MEM_TIER_USED_PAGES.fetch_sub(freed, Ordering::AcqRel);
+                if let Some(acc) = account {
+                    acc.release_wt(freed as u32);
+                }
+            }
+        };
         while self.pages.len() < needed {
             // 1. 先检查全局 Memory Tier 预算上限
             let prev = MEM_TIER_USED_PAGES.fetch_add(1, Ordering::AcqRel);
             if prev >= MEM_TIER_MAX_PAGES {
                 MEM_TIER_USED_PAGES.fetch_sub(1, Ordering::AcqRel);
+                rollback(&mut self.pages, &self.account);
                 return Err(CheckoutError::QuotaExceeded);
             }
             // 2. 检查所属沙箱统一硬内存配额（与虚存按需/CoW 页共享同一笔账！）
@@ -514,6 +531,7 @@ impl MemTierFile {
                     CapRights::WRITE,
                     "wt_mem_tier quota exceeded",
                 );
+                rollback(&mut self.pages, &self.account);
                 return Err(CheckoutError::QuotaExceeded);
             }
             // 3. 分配已清零且带 PG_ZERO_ON_FREE 标记的真实 4 KiB Buddy 帧
@@ -522,6 +540,7 @@ impl MemTierFile {
                     acc.release_wt(1);
                 }
                 MEM_TIER_USED_PAGES.fetch_sub(1, Ordering::AcqRel);
+                rollback(&mut self.pages, &self.account);
                 return Err(CheckoutError::QuotaExceeded);
             };
             self.pages.push(pa);
@@ -737,6 +756,44 @@ struct BaseCapture {
     sources: BTreeMap<String, CapturedSourceEntry>,
 }
 
+/// 绑定到指定 `SandboxMemAccount` 的共享 `frozen_layers` 配额记账守卫。
+/// 随 `Checkout` 转移至 `TrashItem`，并在析构或 `bind_account` 重绑时确定性归还 `release_wt`，
+/// 保证任何跨 `fork()` 共享的不可变层页帧都被计入硬配额且销毁后严丝合缝归零（无泄漏、无下溢、无双释）。
+struct SharedFrozenCharge {
+    account: Option<Arc<SandboxMemAccount>>,
+    pages: u32,
+}
+
+impl SharedFrozenCharge {
+    const fn empty() -> Self {
+        Self {
+            account: None,
+            pages: 0,
+        }
+    }
+
+    fn release_and_clear(&mut self) {
+        if self.pages > 0
+            && let Some(ref acc) = self.account
+        {
+            acc.release_wt(self.pages);
+        }
+        self.pages = 0;
+        self.account = None;
+    }
+
+    fn replace_without_release(&mut self, account: Option<Arc<SandboxMemAccount>>, pages: u32) {
+        self.account = account;
+        self.pages = pages;
+    }
+}
+
+impl Drop for SharedFrozenCharge {
+    fn drop(&mut self) {
+        self.release_and_clear();
+    }
+}
+
 /// 单个活跃 Checkout 实例。
 struct Checkout {
     name: String,
@@ -751,6 +808,7 @@ struct Checkout {
     frozen_layers: Vec<Arc<FrozenLayer>>,
     upper: UpperLayer,
     owner_account: Option<Arc<SandboxMemAccount>>,
+    shared_frozen_charge: SharedFrozenCharge,
     cache_fence_masks: u64,
     secret_denials: u64,
 }
@@ -1664,6 +1722,8 @@ struct TrashItem {
     frozen_layers: Vec<Arc<FrozenLayer>>,
     #[allow(dead_code)]
     base: Arc<BaseCapture>,
+    #[allow(dead_code)]
+    shared_frozen_charge: SharedFrozenCharge,
 }
 
 impl TrashItem {
@@ -2015,6 +2075,7 @@ pub fn create_checkout_owned(
         frozen_layers: Vec::new(),
         upper: UpperLayer::new(),
         owner_account,
+        shared_frozen_charge: SharedFrozenCharge::empty(),
         cache_fence_masks: 0,
         secret_denials: 0,
     };
@@ -2033,14 +2094,14 @@ pub fn owner_pid(wt_id: u64) -> Result<u32, CheckoutError> {
     Ok(wt.owner_pid)
 }
 
-/// 将指定 Checkout 绑定到调用方沙箱的统一内存配额账本，并原子迁移 `upper.entries` 中所有既有 `MemTierFile` 配额记账。
-/// 若新账本配额不足以承接既有页数，直接拒绝绑定并返回 `CheckoutError::QuotaExceeded`。
+/// 将指定 Checkout 绑定到调用方沙箱的统一内存配额账本，并原子迁移 `upper.entries` 与全部 `frozen_layers` 中
+/// 既有 `MemTierFile` 配额记账。若新账本配额不足以承接既有页数，直接拒绝绑定并返回 `CheckoutError::QuotaExceeded`。
 pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), CheckoutError> {
     let mut reg = REGISTRY.lock();
     let wt = reg.get_by_id_mut(wt_id)?;
 
-    // 统计 upper.entries 中尚未记在 `account` 名下的全部既有物理页数
-    let mut pages_to_charge: usize = 0;
+    // 1. 统计 upper.entries 中尚未记在 `account` 名下的全部既有物理页数
+    let mut upper_pages: usize = 0;
     for entry in wt.upper.entries.values() {
         if let LayerEntry::File(mf) = entry {
             let already_same = mf
@@ -2048,26 +2109,71 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
                 .as_ref()
                 .is_some_and(|old| Arc::ptr_eq(old, &account));
             if !already_same {
-                pages_to_charge = pages_to_charge.saturating_add(mf.page_count());
+                upper_pages = upper_pages.saturating_add(mf.page_count());
             }
         }
     }
 
-    if pages_to_charge > 0 && account.try_charge_wt(pages_to_charge as u32).is_err() {
-        let pid = sched::current_tid_lockfree();
-        cap::record_cap_event(
-            pid,
-            AuditEventKind::MemQuotaDenied,
-            -1,
-            wt_id,
-            CapRights::EMPTY,
-            CapRights::WRITE,
-            "wt_bind_account quota exceeded",
-        );
-        return Err(CheckoutError::QuotaExceeded);
+    // 2. 统计 frozen_layers 中尚未记在 `account` 名下的既有物理页数，并锁定本轮各层是否独占
+    //    （持有 REGISTRY.lock() 期间独占层强引用数不可能增长，保证阶段 1 与阶段 2 严格一致）
+    let mut layer_exclusive: Vec<bool> = Vec::with_capacity(wt.frozen_layers.len());
+    let mut excl_frozen_pages: usize = 0;
+    let mut shared_frozen_pages: usize = 0;
+    for layer in wt.frozen_layers.iter_mut() {
+        let is_excl = Arc::get_mut(layer).is_some();
+        layer_exclusive.push(is_excl);
+        let mut layer_unbilled: usize = 0;
+        for entry in layer.entries.values() {
+            if let LayerEntry::File(mf) = entry {
+                let already_same = mf
+                    .account
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, &account));
+                if !already_same {
+                    layer_unbilled = layer_unbilled.saturating_add(mf.page_count());
+                }
+            }
+        }
+        if is_excl {
+            excl_frozen_pages = excl_frozen_pages.saturating_add(layer_unbilled);
+        } else {
+            shared_frozen_pages = shared_frozen_pages.saturating_add(layer_unbilled);
+        }
     }
 
-    // 原子扣费成功后，逐文件向旧账本 release_wt 并更新 mf.account 为新账本
+    let desired_total = upper_pages
+        .saturating_add(excl_frozen_pages)
+        .saturating_add(shared_frozen_pages);
+    let old_shared_same = wt
+        .shared_frozen_charge
+        .account
+        .as_ref()
+        .is_some_and(|old| Arc::ptr_eq(old, &account));
+    let old_shared_pages = wt.shared_frozen_charge.pages as usize;
+    let net_charge = if old_shared_same {
+        desired_total.saturating_sub(old_shared_pages)
+    } else {
+        desired_total
+    };
+
+    if net_charge > 0 {
+        let charge_u32 = u32::try_from(net_charge).unwrap_or(u32::MAX);
+        if account.try_charge_wt(charge_u32).is_err() {
+            let pid = sched::current_tid_lockfree();
+            cap::record_cap_event(
+                pid,
+                AuditEventKind::MemQuotaDenied,
+                -1,
+                wt_id,
+                CapRights::EMPTY,
+                CapRights::WRITE,
+                "wt_bind_account quota exceeded",
+            );
+            return Err(CheckoutError::QuotaExceeded);
+        }
+    }
+
+    // 3. 原子扣费成功后，逐文件迁移 upper.entries 归属
     for entry in wt.upper.entries.values_mut() {
         if let LayerEntry::File(mf) = entry {
             let already_same = mf
@@ -2083,6 +2189,52 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
                 }
                 mf.account = Some(Arc::clone(&account));
             }
+        }
+    }
+
+    // 4. 迁移独占 frozen_layers 内部 MemTierFile 归属；跨 fork() 共享层由 shared_frozen_charge 精准追踪
+    for (layer, is_excl) in wt.frozen_layers.iter_mut().zip(layer_exclusive.into_iter()) {
+        if !is_excl {
+            continue;
+        }
+        if let Some(layer_mut) = Arc::get_mut(layer) {
+            for entry in layer_mut.entries.values_mut() {
+                if let LayerEntry::File(mf) = entry {
+                    let already_same = mf
+                        .account
+                        .as_ref()
+                        .is_some_and(|old| Arc::ptr_eq(old, &account));
+                    if !already_same {
+                        let p = mf.page_count() as u32;
+                        if p > 0
+                            && let Some(ref old_acc) = mf.account
+                        {
+                            old_acc.release_wt(p);
+                        }
+                        mf.account = Some(Arc::clone(&account));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 更新共享层配额守卫（同账本重绑归还多扣差额，跨账本重绑释放旧账本记账）
+    let new_shared_u32 = u32::try_from(shared_frozen_pages).unwrap_or(u32::MAX);
+    if old_shared_same {
+        if old_shared_pages > desired_total {
+            account.release_wt((old_shared_pages - desired_total) as u32);
+        }
+        if new_shared_u32 > 0 {
+            wt.shared_frozen_charge
+                .replace_without_release(Some(Arc::clone(&account)), new_shared_u32);
+        } else {
+            wt.shared_frozen_charge.replace_without_release(None, 0);
+        }
+    } else {
+        wt.shared_frozen_charge.release_and_clear();
+        if new_shared_u32 > 0 {
+            wt.shared_frozen_charge
+                .replace_without_release(Some(Arc::clone(&account)), new_shared_u32);
         }
     }
 
@@ -2155,6 +2307,7 @@ pub fn fork_checkout_owned(
         frozen_layers,
         upper: UpperLayer::new(),
         owner_account,
+        shared_frozen_charge: SharedFrozenCharge::empty(),
         cache_fence_masks: 0,
         secret_denials: 0,
     };
@@ -2458,6 +2611,7 @@ pub fn discard_checkout(
             upper: removed.upper,
             frozen_layers: removed.frozen_layers,
             base: removed.base,
+            shared_frozen_charge: removed.shared_frozen_charge,
         }
     };
 

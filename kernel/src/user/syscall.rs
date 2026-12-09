@@ -1073,12 +1073,10 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
             0
         }
         SANDBOX_OP_BIND_WT => {
-            if arg1 == 0 {
-                return EINVAL;
-            }
             if proc.in_cap_mode() {
-                // Capsicum 公理：进入 cap_mode 后严禁新绑或重绑任何未绑定 Checkout（含 cur == 0）
-                if proc.bound_wt_id() != arg1 {
+                // Capsicum 公理：进入 cap_mode 后先于参数校验拦截一切与当前绑定不同的绑定/解绑（含 arg1 == 0 或 cur == 0）
+                let cur = proc.bound_wt_id();
+                if cur != arg1 {
                     cap::record_cap_event(
                         proc.pid(),
                         AuditEventKind::CapModeDenied,
@@ -1090,7 +1088,13 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
                     );
                     return ECAPMODE;
                 }
+                if arg1 == 0 {
+                    return EINVAL;
+                }
                 return 0;
+            }
+            if arg1 == 0 {
+                return EINVAL;
             }
             let wt_owner = match checkout::owner_pid(arg1) {
                 Ok(pid) => pid,
@@ -1116,6 +1120,12 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
         }
         _ => EINVAL,
     }
+}
+
+/// 仅限 `qemu-test`：直接验证 `SANDBOX_OP_BIND_WT` 在 `cap_mode` 下的先序审计拦截与边界返回码。
+#[cfg(feature = "qemu-test")]
+pub fn test_sandbox_bind_wt(proc: &UserProcess, wt_id: u64) -> i64 {
+    sys_sandbox_ctl(proc, SANDBOX_OP_BIND_WT, wt_id, 0)
 }
 
 /// M7 创建内核原生 AI-Native Checkout（能力模式下拒绝，返回 `wt_id`）。

@@ -381,6 +381,11 @@ pub struct AgentB3Report {
     pub eevdf_sync_p95: u64,
     pub eevdf_sync_avg: u64,
     pub eevdf_sync_ops: u64,
+    pub eevdf_pip_sync_med: u64,
+    pub eevdf_pip_sync_p95: u64,
+    pub eevdf_pip_sync_avg: u64,
+    pub eevdf_pip_sync_ops: u64,
+    pub eevdf_pip_sync_inherits: u64,
     pub eevdf_async_med: u64,
     pub eevdf_async_p95: u64,
     pub eevdf_async_avg: u64,
@@ -866,7 +871,7 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
             bg_tids.push(tid);
         }
 
-        // 3. 后台 Checkout 创建与 trash 销毁负载线程（全部 3 组统一保持 AgentRole::Worker，仅内核 wt-trash-gc 为 IdleGc）
+        // 3. 后台 Checkout 创建与 trash 销毁负载线程（全部 4 组统一保持 AgentRole::Worker，仅内核 wt-trash-gc 为 IdleGc）
         let trash_cfg = SpawnConfig::for_role(AgentRole::Worker);
         let stop_t = Arc::clone(&stop);
         let trash_tid = sched::spawn_with_config("b3-trash-load", trash_cfg, move || {
@@ -935,9 +940,14 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         Ok((med, p95, avg, ops, pip_delta))
     }
 
-    // 3 组消融对照：RR+PIP_OFF+SyncGC -> EEVDF+PIP_OFF+SyncGC -> EEVDF+PIP_ON+IDLE_GC
+    // 严格 4 组单因子消融阶梯（相邻两组每次仅改变 1 个变量）：
+    // 1. RR + PIP_OFF + SyncGC (基线)
+    // 2. EEVDF + PIP_OFF + SyncGC (+Δ1: 纯 EEVDF 同步唤醒抢占)
+    // 3. EEVDF + PIP_ON + SyncGC (+Δ2: 纯 PIP 优先级继承)
+    // 4. EEVDF + PIP_ON + IDLE_GC (+Δ3: 纯低权重异步 IDLE_GC)
     let rr_res = run_one_mode(SchedPolicy::Rr, false, true);
     let eevdf_sync_res = run_one_mode(SchedPolicy::Eevdf, false, true);
+    let eevdf_pip_sync_res = run_one_mode(SchedPolicy::Eevdf, true, true);
     let eevdf_async_res = run_one_mode(SchedPolicy::Eevdf, true, false);
 
     // 严格恢复原有调度策略与 PIP 状态
@@ -946,6 +956,13 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
 
     let (rr_sync_med, rr_sync_p95, rr_sync_avg, rr_sync_ops, _) = rr_res?;
     let (eevdf_sync_med, eevdf_sync_p95, eevdf_sync_avg, eevdf_sync_ops, _) = eevdf_sync_res?;
+    let (
+        eevdf_pip_sync_med,
+        eevdf_pip_sync_p95,
+        eevdf_pip_sync_avg,
+        eevdf_pip_sync_ops,
+        eevdf_pip_sync_inherits,
+    ) = eevdf_pip_sync_res?;
     let (eevdf_async_med, eevdf_async_p95, eevdf_async_avg, eevdf_async_ops, eevdf_pip_inherits) =
         eevdf_async_res?;
 
@@ -959,6 +976,11 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         eevdf_sync_p95,
         eevdf_sync_avg,
         eevdf_sync_ops,
+        eevdf_pip_sync_med,
+        eevdf_pip_sync_p95,
+        eevdf_pip_sync_avg,
+        eevdf_pip_sync_ops,
+        eevdf_pip_sync_inherits,
         eevdf_async_med,
         eevdf_async_p95,
         eevdf_async_avg,
@@ -1102,6 +1124,8 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
         && b2.cow_2m_splits_delta >= 1
         && b3.rr_sync_ops == b3.samples as u64
         && b3.eevdf_sync_ops == b3.samples as u64
+        && b3.eevdf_pip_sync_ops == b3.samples as u64
+        && b3.eevdf_pip_sync_inherits > 0
         && b3.eevdf_async_ops == b3.samples as u64
         && b3.eevdf_pip_inherits > 0
         && b4.direct_lookup_med > 0
@@ -1212,20 +1236,24 @@ fn print_bench_agent_report(rep: &AgentBenchReport, tsc_hz: u64) {
         );
 
         kprintln!(
-            "  [B3 TailLat] RR+PIP_OFF+SyncGC: med={}c p95={}c avg={}c | EEVDF+PIP_OFF+SyncGC: med={}c p95={}c avg={}c | EEVDF+PIP_ON+IDLE_GC: med={}c p95={}c avg={}c pip_inherits={}",
+            "  [B3 TailLat] (1)RR+PIP_OFF+SyncGC: med={}c p95={}c avg={}c | (2)EEVDF+PIP_OFF+SyncGC: med={}c p95={}c avg={}c | (3)EEVDF+PIP_ON+SyncGC: med={}c p95={}c avg={}c pip={} | (4)EEVDF+PIP_ON+IDLE_GC: med={}c p95={}c avg={}c pip={}",
             b3.rr_sync_med,
             b3.rr_sync_p95,
             b3.rr_sync_avg,
             b3.eevdf_sync_med,
             b3.eevdf_sync_p95,
             b3.eevdf_sync_avg,
+            b3.eevdf_pip_sync_med,
+            b3.eevdf_pip_sync_p95,
+            b3.eevdf_pip_sync_avg,
+            b3.eevdf_pip_sync_inherits,
             b3.eevdf_async_med,
             b3.eevdf_async_p95,
             b3.eevdf_async_avg,
             b3.eevdf_pip_inherits
         );
         kprintln!(
-            "[BENCH][AGENT_B3] samples={} rr_sync_med={} rr_sync_p95={} rr_sync_avg={} rr_sync_ops={} eevdf_sync_med={} eevdf_sync_p95={} eevdf_sync_avg={} eevdf_sync_ops={} eevdf_async_med={} eevdf_async_p95={} eevdf_async_avg={} eevdf_async_ops={} eevdf_pip_inherits={}",
+            "[BENCH][AGENT_B3] samples={} rr_sync_med={} rr_sync_p95={} rr_sync_avg={} rr_sync_ops={} eevdf_sync_med={} eevdf_sync_p95={} eevdf_sync_avg={} eevdf_sync_ops={} eevdf_pip_sync_med={} eevdf_pip_sync_p95={} eevdf_pip_sync_avg={} eevdf_pip_sync_ops={} eevdf_pip_sync_inherits={} eevdf_async_med={} eevdf_async_p95={} eevdf_async_avg={} eevdf_async_ops={} eevdf_pip_inherits={}",
             b3.samples,
             b3.rr_sync_med,
             b3.rr_sync_p95,
@@ -1235,6 +1263,11 @@ fn print_bench_agent_report(rep: &AgentBenchReport, tsc_hz: u64) {
             b3.eevdf_sync_p95,
             b3.eevdf_sync_avg,
             b3.eevdf_sync_ops,
+            b3.eevdf_pip_sync_med,
+            b3.eevdf_pip_sync_p95,
+            b3.eevdf_pip_sync_avg,
+            b3.eevdf_pip_sync_ops,
+            b3.eevdf_pip_sync_inherits,
             b3.eevdf_async_med,
             b3.eevdf_async_p95,
             b3.eevdf_async_avg,

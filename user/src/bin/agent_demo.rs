@@ -175,6 +175,10 @@ pub extern "C" fn _start() -> ! {
         if sys_sandbox_set_role(AGENT_ROLE_COORDINATOR) != EPERM {
             sys_exit(27);
         }
+        // 已进入 cap_mode 且已绑定 wt_a 时传入 0 试图解绑 -> 必须先触发 cap_mode 审计并返回 ECAPMODE
+        if sys_sandbox_bind_wt(0) != ECAPMODE {
+            sys_exit(30);
+        }
         // 在绑定 Checkout 内合法修改 Source 文件 src/app.rs
         let sfd = sys_wt_open(wt_a, b"src/app.rs\0", O_RDWR | O_TRUNC, 0);
         if sfd < 0 {

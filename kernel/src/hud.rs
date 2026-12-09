@@ -2363,6 +2363,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         Some(format_args!("CRC32C={:#010x} ({} nodes)", f.btrfs_crc, f.btrfs_nodes)),
     );
 
+    let narrow = cw < 860;
     let mut my = top + 32;
     fb.draw_str_clipped(
         right_x + 12,
@@ -2372,9 +2373,23 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         ACCENT_CYAN,
         Some(BG_CARD),
     );
-    my += 20;
-    let max_mounts = if cw >= 860 { 5 } else { 4 };
-    for m in f.mounts.iter().take(max_mounts) {
+    my += if narrow { 18 } else { 20 };
+    let mount_step = if narrow { 17 } else { 19 };
+    let mut shown_mounts: [Option<&MountInfo>; 5] = [None; 5];
+    let mut shown_len = 0usize;
+    for m in f.mounts.iter().take(5) {
+        shown_mounts[shown_len] = Some(m);
+        shown_len += 1;
+    }
+    if f.mounts.len() > 5
+        && !shown_mounts[..shown_len]
+            .iter()
+            .any(|m| m.is_some_and(|x| x.mountpoint == "/wt"))
+        && let Some(wt_m) = f.mounts.iter().find(|m| m.mountpoint == "/wt")
+    {
+        shown_mounts[4] = Some(wt_m);
+    }
+    for m in shown_mounts[..shown_len].iter().flatten() {
         if my + 16 > top.saturating_add(top_h).saturating_sub(4) {
             break;
         }
@@ -2392,13 +2407,13 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                 m.source
             ),
         );
-        my += 19;
+        my += mount_step;
     }
 
-    my += 6;
+    my += if narrow { 5 } else { 6 };
     if my + 24 < top.saturating_add(top_h) {
         fb.draw_hline(right_x + 10, my, right_w.saturating_sub(20), BORDER_CARD);
-        my += 8;
+        my += if narrow { 7 } else { 8 };
         fb.draw_fmt_clipped(
             right_x + 12,
             my,
@@ -2407,7 +2422,8 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             Some(BG_CARD),
             format_args!("Btrfs Subvolumes ({} ROOT_ITEM/ROOT_REF entries):", f.btrfs_subvols.len()),
         );
-        my += 20;
+        my += if narrow { 18 } else { 20 };
+        let sv_step = if narrow { 17 } else { 18 };
         for sv in f.btrfs_subvols.iter().take(4) {
             if my + 16 > top.saturating_add(top_h).saturating_sub(4) {
                 break;
@@ -2428,7 +2444,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                     sv.root_phys
                 ),
             );
-            my += 18;
+            my += sv_step;
         }
     }
 

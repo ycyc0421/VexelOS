@@ -665,10 +665,20 @@ fn cmd_ps() {
         for t in &snaps {
             let pol_label = if t.tid == sched::IDLE_TID {
                 "IDLE"
-            } else if t.effective_prio > sched::task::PRIO_NORMAL {
-                "RT/PIP"
+            } else if t.effective_prio >= sched::task::PRIO_RT_LOW {
+                if t.effective_prio > t.base_prio {
+                    "RT/PIP"
+                } else {
+                    "RT"
+                }
+            } else if t.effective_prio > t.base_prio {
+                "PIP"
             } else {
-                policy.short_name()
+                match t.agent_role {
+                    sched::task::AgentRole::Coordinator => "COORD",
+                    sched::task::AgentRole::Worker => "WORK",
+                    sched::task::AgentRole::IdleGc => "IDLEGC",
+                }
             };
             kprintln!(
                 "  {:3}  {:<14}  {:<9}  {:2}/{:<2} (Q{})  {:<6}  {:11}  {:11}  {:5}   {:8}",

@@ -414,6 +414,14 @@ if agent_b2.get("quota_blocked") != "true":
     failures.append(f"AGENT_B2 quota_blocked={agent_b2.get('quota_blocked')} (expected true)")
 if int(agent_b2.get("split_cow_kib", "0")) != 4 or int(agent_b2.get("full_copy_kib", "0")) != 2048:
     failures.append(f"AGENT_B2 measured CoW/full_copy KiB mismatch: {agent_b2.get('split_cow_kib')} vs {agent_b2.get('full_copy_kib')}")
+b3_samples = int(agent_b3.get("samples", "0"))
+if b3_samples <= 0:
+    failures.append(f"AGENT_B3 invalid samples={b3_samples}")
+for ops_k in ("rr_sync_ops", "eevdf_sync_ops", "eevdf_pip_sync_ops", "eevdf_async_ops"):
+    if int(agent_b3.get(ops_k, "0")) != b3_samples:
+        failures.append(f"AGENT_B3 {ops_k}={agent_b3.get(ops_k)} (expected {b3_samples})")
+if int(agent_b3.get("eevdf_pip_sync_inherits", "0")) <= 0:
+    failures.append(f"AGENT_B3 eevdf_pip_sync_inherits={agent_b3.get('eevdf_pip_sync_inherits')} (expected > 0)")
 if int(agent_b3.get("eevdf_pip_inherits", "0")) <= 0:
     failures.append(f"AGENT_B3 eevdf_pip_inherits={agent_b3.get('eevdf_pip_inherits')} (expected > 0)")
 
@@ -620,15 +628,16 @@ Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> C
 | **Single-Page Write Physical Memory Expansion** | {agent_b2['full_copy_kib']} KiB (Buddy Δ = 512p) | **{agent_b2['split_cow_kib']} KiB** (Account Δ = 1p, 512× savings) | Measured live (`cow_2m_splits=+{agent_b2['cow_2m_splits']}`) |
 | **Unified Hard Quota Fence (VM + MemTier)** | Unbounded | Hard wall enforced (`quota_blocked={agent_b2['quota_blocked']}`) | Zero sibling collateral impact |
 
-### 7.4 B3 — Multi-Agent Mixed-Workload End-to-End Lock Contention Ablation (`{agent_b3['samples']}` tool calls under 2 CPU Workers + `Worker` Trash Load)
+### 7.4 B3 — Multi-Agent Mixed-Workload Strict 4-Group Single-Factor Ablation (`{agent_b3['samples']}` tool calls under 2 CPU Workers + `Worker` Trash Load)
 
-> **Ablation Methodology**: Across all 3 modes, `b3-worker-0` (lock holder), `b3-worker-1` (CPU contender), and `b3-trash-load` all run as `AgentRole::Worker` (only the kernel `wt-trash-gc` background thread runs as `AgentRole::IdleGc`). Each sample measures full end-to-end latency from `Semaphore::up()` through `b3-coord` (`AgentRole::Coordinator`, `prio=12`, `weight=9548`) acquiring the contended `RtMutex` and executing `checkout::stat_checkout()`.
+> **Ablation Methodology**: Strict 4-group single-factor ladder where each adjacent step flips **exactly 1 variable** (`RR→EEVDF`, `PIP OFF→ON`, `SyncGC→IDLE_GC`). Across all 4 modes, `b3-worker-0` (lock holder), `b3-worker-1` (CPU contender), and `b3-trash-load` all run as `AgentRole::Worker` (only the kernel `wt-trash-gc` background thread runs as `AgentRole::IdleGc`). Each sample measures full end-to-end latency from `Semaphore::up()` through `b3-coord` (`AgentRole::Coordinator`, `prio=12`, `weight=9548`) acquiring the contended `RtMutex` and executing `checkout::stat_checkout()`.
 
 | Ablation Group (Scheduler + PIP + Trash Reclaim) | End-to-End Median (`cyc`) | P95 (`cyc`) | Mean (`cyc`) | Completed Ops | `PIP` Inherits |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **1. `RR + PIP OFF + SyncGC`** (Baseline) | {agent_b3['rr_sync_med']} | {agent_b3['rr_sync_p95']} | {agent_b3['rr_sync_avg']} | {agent_b3['rr_sync_ops']} | 0 |
-| **2. `EEVDF + PIP OFF + SyncGC`** (+EEVDF wakeup preemption) | {agent_b3['eevdf_sync_med']} | {agent_b3['eevdf_sync_p95']} | {agent_b3['eevdf_sync_avg']} | {agent_b3['eevdf_sync_ops']} | 0 |
-| **3. `EEVDF + PIP ON + IDLE_GC`** (+PIP lock boost + async GC) | **{agent_b3['eevdf_async_med']}** | **{agent_b3['eevdf_async_p95']}** | **{agent_b3['eevdf_async_avg']}** | {agent_b3['eevdf_async_ops']} | **{agent_b3['eevdf_pip_inherits']}** |
+| **2. `EEVDF + PIP OFF + SyncGC`** (+Δ1: pure EEVDF wakeup preemption) | {agent_b3['eevdf_sync_med']} | {agent_b3['eevdf_sync_p95']} | {agent_b3['eevdf_sync_avg']} | {agent_b3['eevdf_sync_ops']} | 0 |
+| **3. `EEVDF + PIP ON + SyncGC`** (+Δ2: pure PIP lock inheritance) | {agent_b3['eevdf_pip_sync_med']} | {agent_b3['eevdf_pip_sync_p95']} | {agent_b3['eevdf_pip_sync_avg']} | {agent_b3['eevdf_pip_sync_ops']} | **{agent_b3['eevdf_pip_sync_inherits']}** |
+| **4. `EEVDF + PIP ON + IDLE_GC`** (+Δ3: pure low-weight async `IDLE_GC`) | **{agent_b3['eevdf_async_med']}** | **{agent_b3['eevdf_async_p95']}** | **{agent_b3['eevdf_async_avg']}** | {agent_b3['eevdf_async_ops']} | **{agent_b3['eevdf_pip_inherits']}** |
 
 ### 7.5 B4 — Honest Security Overhead (`{agent_b4['rounds']}` rounds, Unvarnished Measured Cost)
 
