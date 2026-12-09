@@ -627,3 +627,34 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
   - `make all && make verify-iso`（`--locked` **0 warnings**，60 个 Rust 文件 / 37,166 行）：生产 ISO `build/vexel-os.iso`（`30,490,624` 字节，`sha256=f2d994aaafc433829eb56b3db04fe94663cce90c9b5fb4c5e03fbbd337a9c233`），生产内核 `xmm=0 x87=0 crc32=0 out_f4=0 in_f4=0 mov_f4=0 smoke=0`，6/6 用户 ELF `static=ok W^X=ok xmm=0 x87=0 crc32=0`。
   - `make test-smoke` 5 模式全通：BIOS+ATA、UEFI+ATA、UEFI ISO-Only 均通过 **70/70** 串口标记（含 `FB cache: WC (PAT PA5, 4K=488 2M=1)`、`ext4 TxGuard & Checkpoint Safety`、`ECAPMODE`、`WORKLOAD PASS`、零 `.cap_demo_*`/`.wl_*` 残留、`e2fsck -fn == 0`、`btrfs check --readonly == 0`），BIOS/UEFI `-serial none` 均退出码 `33`，冒烟前后生产 ISO SHA-256 完全一致。
   - `make bench` 刷新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)（严格匹配 `f2d994aa...`），`make screenshot` 刷新并目检 4 张 `1280×800` QEMU + OVMF/KVM HUD 截图，重出 [`docs/VexelOS-系统设计文档.pdf`](./VexelOS-系统设计文档.pdf) 通过全量 fail-closed 门禁，全仓本地代理/网关前缀检索 **0 命中**。
+
+
+---
+
+## M7：面向 AI Agent 并发执行的白盒内核重构（M7a 内核冻结 `43e160d` + M7b 文档体系重塑）
+
+- **日期**：`2026-12-09 ~ 2026-12-10`
+- **分支**：`ycyc/m7-ai-native`（基于 `ycyc/m6-thesis-closure` @ `3fd6b54`；保持 1 个直接外部 Crate `limine 0.5.0` 与零 XMM/x87/`crc32` 红线不变）
+
+### M7a：AI-Native 内核子系统实现与 Carbon + Astra 三轮对抗审查零 P0/P1 放行（Commits `f592f95` .. `43e160d`）
+
+1. **底座加固与 AI-Native 内存/QoS 原语（Commit `f592f95`）**：
+   - 修复 M6 审查遗留的 `ext4` WAL 失败路径：`abort_tx()` 经 `page_cache::abort_wal_blocks` 丢弃未提交脏页并重载前像（或冻结 `read_only=true`）；`commit_tx()` 在 `s_start`/flush/Checkpoint 失败时同样丢弃脏元数据并冻结只读；将 `PageCache` 索引重构为无堆开放寻址 `PageIndex`、`RamDisk::overrides` 改用 Buddy 页帧记账，并为 ATA `CMD_CACHE_FLUSH` 配置独立 15s / 30M 轮询预算。
+   - 新增统一 `SandboxMemAccount` 硬配额（跨 VM 与 `/wt MemTier`、`fork()` 共享、单调收紧、超额 `-12 ENOMEM` + `MEM_QUOTA` 审计）、`2 MiB` 共享只读模板与在线 `2M→4K` CoW 裂变、`PG_ZERO_ON_FREE` 确定性 4 KiB 擦除与 `RDTSC` 成本统计，以及三级单调 `AgentRole` QoS（`Coordinator / Worker / IdleGc`，自提权返 `EPERM` + `ROLE_DENY`）。
+2. **内核原生 `/wt` Checkout 引擎与 20 受控系统调用（Commit `4db280f`）**：
+   - 在 `kernel/src/fs/checkout.rs` 独立以 `no_std` Rust 实现挂载于 `/wt` 的 `WorktreeFs`（架构理念致谢 `stencil-hq/ovnfs` 启发，零代码复制）：四类 `PathClass`（`Source`、`Cache`、`Local { is_secret }`、`Hidden`）、单调 `Change-Time Fence`、53-bit `Slot+Gen` `file_id`、Whiteout + $O(1)$ 目录 `Redirect`、$O(1)$ `snap`/`fork`、三路哈希冲突 `wt_apply`（`ECONFLICT=-117` + `ext4` JBD2 WAL 落盘回读）、乐观 `wt_discard(if_touched)` 与异步 `wt-trash-gc`（`IDLE_GC`）；新增 `SYS_SANDBOX_CTL (204)`、`SYS_WT_CREATE (210)`、`SYS_WT_CTL (211)`（系统调用总计 20 个）。
+3. **Ring 3 旗舰闭环 `/bin/agent_demo.elf`、`bench-agent` (B1–B4) 与 F1/F4 HUD 扩展（Commits `a304e7e`、`c5accfa`）**：
+   - 新增第 7 个静态 `W^X` Ring 3 ELF `/bin/agent_demo.elf`（`demo agent` 6 步闭环输出 `AGENT DEMO PASS`）、`kernel/src/agent_bench.rs`（B1–B4 定量基准），并在 F1 接入 `Quota / Zero-on-Free / 2M->4K Splits / WT-MemTier`、F4 接入 `/wt` 挂载点与 `Checkouts / Denials` 遥测。
+4. **Carbon（`PASS`）+ Astra（三轮终审 `PASS`）双模型独立对抗审查缺陷全量闭环（Commits `034a279`、`b4369c7`、`43e160d`）**：
+   - **`[P0-1]` `cap_mode` 绑定顺序与血缘授权**：进入 `cap_mode` 后对任意 `bound_wt_id != arg1`（含 `0`）无条件拒绝 `ECAPMODE`，强验 Checkout `owner_pid` + `fork()` 血缘链，并在 `checkout::bind_account` 中原子迁移既有 Upper 与 `frozen_layers` 页帧配额（超额先拒不改状态）。
+   - **`[P0-2]` `/` 重入自锁根除**：`capture_base_sources` 拒绝 `"/"`、`"/wt"`、`"/wt/*"`、`"/wt"` 祖先及 `"/proc"`，防范全部基线回退路径重入 `/wt` 引发同线程 `REGISTRY TaskMutex` 自死锁。
+   - **`[P0-3]` `PageIndex` 满桶死循环与 `IF=0` 堆分配根除**：扩容至 1024 桶并在 `PAGE_CACHE_IO (IF=1)` 预分配，强制 `>=1` 空槽哨兵与有界后移删除循环。
+   - **`[P1-1..P1-4]` 存储、一致性与内存安全闭环**：`ext4` Step 1 数据写回失败调用 `abort_wal_blocks`；53-bit `file_id` 嵌入 14-bit 代际 + `ESTALE (-116)` + 单 `REGISTRY` 锁覆写 `*_bound` 根除 TOCTOU；新增 `opaque` 目录防复活、禁止目录自嵌套并重写嵌套 `Redirect`、`APPLY_LOCK` + before-image 回滚、祖先目录 `host_path_epoch` 传播、`enable_zero_on_free()` 回溯标记既有私有页及 `refcount==1` 就地 CoW 晋升页。
+   - **`[P1-5]` 公平带 `AgentRole` PIP/MLFQ 贯通与 B1–B3 评测严谨性升级**：确立单调优先级 `PRIO_IDLE_GC(8) < PRIO_NORMAL(10) < PRIO_COORDINATOR(12) < PRIO_RT_LOW(25)`，实现公平带 PIP 临时传播 EEVDF 权重/`vdeadline` 与 MLFQ 提升并在解锁恢复、`IdleGc` 跨 Boost 钳位 `Q3`；B1 补齐 `Source-Only` WAL 对照、`wt_apply`（31 wb）与 `gc_drain`（`5,850 cyc`）；B2 升级严格奇偶 `(r & 1)` 交替与真实 Buddy/Account 物理增量对比（`4 KiB` vs `2048 KiB`）；B3 升级为**严格四组单因子消融**（`1.20B → 50.1K/25.0M → 49.4K/61.2K (408× P95 压平, pip=16) → 50.0K/56.7K`）。
+- **冻结内核验证基线（`43e160d`）**：65 个 `.rs` 文件 / 45,408 行代码，`build/vexel-os.iso`（`30,799,872` 字节，SHA-256 `825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`），`make verify-iso`（7/7 ELF 洁净）全绿，`make test-smoke`（5 模式、78/78 标记 + `e2fsck -fn == 0` + `btrfs check == 0`）全绿，`make bench` 刷新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)。
+
+### M7b：内核 100% 冻结下的 AI-Native 文档体系、HUD 截图与离线全开源 PDF 重塑
+
+- **零内核改动约束**：严格冻结 `kernel/`、`user/`、`boot/`、`Makefile`、`Dockerfile`、`Cargo.*` 及构建/冒烟/校验脚本，全程保持 `build/vexel-os.iso` SHA-256 逐位等于 `825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`。
+- **最新 HUD 截图与离线矢量图**：微调 `scripts/capture-screenshot.sh` 增跑 `demo agent` 并以冻结 ISO 重采 4 张 `1280×800` QEMU+OVMF/KVM HUD 截图至 `docs/images/hud-f{1-memory,2-vmm,3-sched-pip,4-fs-audit}.png`（同步更新 `docs/assets/m4-hud-*.png`），新建纯开源字体离线矢量图 `docs/images/vexelos-arch.svg` 与 `docs/images/ai-native-checkout-arch.svg` 并逐张视觉核验。
+- **全套参赛文档重构与 PDF 门禁**：以「VexelOS：面向 AI Agent 并发执行的白盒教学操作系统内核」全面重塑 `README.md` 与 `docs/DESIGN.md`，增补 `docs/TEACHING_MANUAL.md` 实验八、更新 `docs/THIRD_PARTY.md`（正式致谢 `stencil-hq/ovnfs` 启发）、`docs/VMWARE_CHECKLIST.md`（`35d529f` 已实机确认、`43e160d` 待最终 8 项点验，远端项目名统一为 `VexelOS`）、`docs/DEVLOG.md` 与 `docs/AI_USAGE.md`，并经 `scripts/build-docs-pdf.sh` 重新导出 `docs/VexelOS-系统设计文档.pdf` 通过全套字体、Poppler、URI、链接、零代理前缀与视觉抽检门禁。

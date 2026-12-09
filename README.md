@@ -1,122 +1,91 @@
 # VexelOS
 
-> **面向资源受限（256–512 MiB）单核虚拟机的「可审计混合工作负载白盒教学内核」**  
-> **An Auditable Mixed-Workload Whitebox Teaching OS Kernel for Resource-Constrained Single-Core x86_64 VMs**
+> **VexelOS：面向 AI Agent 并发执行的白盒教学操作系统内核（x86_64 Rust `no_std`）**  
+> **A Whitebox Teaching OS Kernel for Concurrent AI Agent Execution (`x86_64`, Rust `no_std + alloc`, Frozen Kernel `43e160d`)**
 
-**VexelOS `v0.7.0`**（冻结内核基线 `ea2d812`）面向 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK` · 方向 1：操作系统内核实现）** 自主设计与实现：
+传统方案使用用户态 `git worktree`、`fuse-overlayfs` 或仅负责文件隔离的用户态虚拟文件系统（如 `stencil-hq/ovnfs`），无法在单一内核边界内统一解决**不可逆进程沙箱隔离、VM 与工作树内存硬配额防 OOM 连坐、以及多 Agent 并发下的低尾延迟混合调度**。**VexelOS `v0.7.0`** 面向 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK` · 方向 1：操作系统内核实现，队伍 ID：`T2026102699913644`）**，在 **65 个 Rust 源文件 / 45,408 行**零第三方算法依赖的 `no_std + alloc` 内核中，将原生 **`/wt` Checkout 文件系统引擎**、**统一 `SandboxMemAccount` 硬配额与 `2M→4K` 在线模板裂变**、**不可逆 Capsicum 能力隔离**、**三级单调 `AgentRole` QoS + 公平带 `PIP`**、**双标准存储底座（`ext4 RW JBD2 WAL` & `Btrfs RO CRC32C`）** 与 **开中断 (`IF=1`) 4 面板白盒 HUD** 融合为完整可审计的执行闭环。
 
-- **核心命题（Kernel Thesis）**：传统教学内核常采用玩具文件系统与黑盒日志，学生难以观察真实分页、调度抢占、日志恢复与能力隔离如何协同工作。VexelOS 在 **60 个 Rust 源文件 / 37,166 行**零第三方算法依赖的 `no_std + alloc` 内核中，将四大子系统沿一条统一端到端因果链（**`demo workload`**）贯穿收口：
-  > **不可变校验快照输入（`Btrfs RO` CRC32C） $\rightarrow$ 能力沙箱受限计算（`Capsicum SYS_CAP_ENTER` + CoW `fork()`） $\rightarrow$ 混合负载抢占与防反转（`EEVDF/MLFQ` 同步唤醒抢占 + `PIP`） $\rightarrow$ 崩溃一致持久化输出与校验（`ext4 JBD2 WAL` + inode-bound 清理） $\rightarrow$ 开中断 (`IF=1`) 按需双缓冲采样 `F1–F4` 遥测闭环**
-- **参赛队伍 ID / Team ID**：`T2026102699913644`
-- **架构与极简依赖**：`x86_64` Higher-Half 内核（`0xffffffff80000000`） · Rust `no_std + alloc`（Edition 2024，`nightly-2026-12-08`），强制 `cargo build --locked`，全仓仅 1 个直接外部 Crate（`limine 0.5.0` 及其传递依赖 `bitflags 2.13.2`）；生产内核与全部 **6 个**静态 `W^X` Ring 3 ELF 经自动化反汇编门禁与 `CR0.TS/EM` 硬件陷阱验证**零 XMM/AVX、零 x87、零硬件 `crc32`、零 `0xf4` 调试退出指令**
-- **双模混合引导与 VMware 兼容边界**：Limine `v9.6.7-binary` UEFI + Legacy BIOS 单一混合 ISO（`build/vexel-os.iso`，默认 `1280×800×32` 提示并支持高达 `16 MiB` 分片双缓冲 `1920×1080`/`2560×1440`），零 VirtIO 依赖，具备 GOP `PAT WC` 探测启用、标量 64-bit MMIO 批处理、COM1 浮空总线/TX 熔断、加固 `i8042` PS/2（含辅口鼠标字节过滤）、PIT 失灵诊断兜底与 ATA PIO / Limine RAMDisk 自动回退；已完成 **QEMU（UEFI/OVMF + BIOS + ATA + PS/2 + GOP + `-serial none`）5 模式全量自动化验证**，VMware Workstation / Intel x86_64 宿主 Fusion **待按 [docs/VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md) 完成 8 项实机点验**。
+![VexelOS AI-Native 并发执行闭环架构](./docs/images/ai-native-checkout-arch.svg)
 
 ---
 
-## 核心闭环与子系统对照矩阵 / Core Closure & Subsystem Matrix
+## 首屏可复现核心证据（`bench-agent` B1–B4）
 
-| 闭环阶段 / 子系统 | 遵循规范子集与核心机制（均支持运行时对照与白盒观测） | 核心模块 |
-| :--- | :--- | :--- |
-| **端到端旗舰闭环 (`demo workload`)** | `/bin/sandbox_pipeline.elf` 串接 `Btrfs RO` 快照读、2 页 CoW `fork()`、`SYS_CAP_ENTER` (`ECAPMODE`) + `CAP_DERIVE`/`CAP_REVOKE`、`RR+PIP OFF` vs `EEVDF+PIP ON` 对照、`ext4 JBD2 WAL` 逐字节回读校验、inode-bound 清理与 Buddy/SLUB 零泄漏验证，现场数据直通 `F1–F4` HUD | `bench.rs`, `user/src/bin/sandbox_pipeline.rs`, `shell.rs` |
-| **引导与 HAL** | Limine v9.6.7 UEFI+BIOS 混合 ISO、HHDM、CPUID/NXE/WP/PGE/SMEP/PCIDE（无硬件 PCID 时自动回退全刷 `CR3`）、`IA32_PAT` GOP `WC` 探测重映射、7 槽位 `SYSRET` 序 GDT + `IST1` Guard、256 项 `naked_asm` IDT、100 Hz PIT + 双 PIC、COM1 阻塞锁与 TX 熔断、`i8042` PS/2 鼠标字节过滤 | `boot.rs`, `arch/*`, `serial.rs`, `fb.rs`, `drivers/ps2.rs` |
-| **内存管理 (MM)** | Linux Buddy (Order `0..=10`, 20B `PageMeta`)、Linux SLUB `#[global_allocator]` (`kmalloc-16..2048`)、4K/2M 混合四级分页 + 在线 `split_2m_page`、12-bit PCID 自适应回退、VMA `BTreeMap` 与按需调页 `#PF` | `mm/{buddy,slub,vmm,vma,address_space}.rs` |
-| **调度与同步** | 20 KiB `GuardedStack` + `switch_context`、**EEVDF**（全整数定点 + `vlag` + 余数无漂移）/ **MLFQ** / **RR** 热切换与策略感知同步唤醒抢占（`should_preempt_for_wakeup`）、1024 条 `RDTSC` 轨迹环、`Semaphore`、传递性 `RtMutex` **PIP**（死锁检测）与有界 20-tick 优先级反转对照试验 | `sched/*`, `sync/{spinlock,semaphore,rt_mutex}.rs` |
-| **存储与文件系统** | ATA PIO LBA28/48 + 页叠加 RAMDisk 回退、统一 VFS + 动态 `/proc` + USTAR InitRD、4 KiB 页缓存（`LRU`/`Clock` 热切 + WAL 钉扎）、受控特性子集 **`ext4`** RW（Extent 0..2、RAII `Ext4TxGuard`、JBD2 WAL + Checkpoint 失败冻结只读、单锁原子 `unlink_bound`，经宿主机 `e2fsck -fn == 0` 互验）、受控只读 **`Btrfs`** 检查器（标量 CRC32C、多级 B-Tree、真实 `ROOT_REF` RW/RO 子卷，经宿主机 `btrfs check --readonly == 0` 互验） | `drivers/{ata,block}.rs`, `fs/{vfs,page_cache,ext4,btrfs,procfs,initrd,crc32c}.rs` |
-| **Ring 3 & Capsicum** | 每进程独立 PML4/PCID/配额（64 VMA / 8 MiB）、`SYSCALL`/`SYSRET` + 对称 `swapgs` + 统一 `sanitize_user_frame`、**17 个**受控系统调用（含 `SYS_CAP_ENTER=203` 不可逆能力模式与 `fork()` 继承、`SYS_UNLINK=87` inode-bound 清理、`O_EXCL`）、静态 `W^X` ELF64 加载器、CoW `fork()`、Capsicum 有界能力树（512/16）+ 64 条审计环、**6 个**真实 `no_std` 用户 ELF | `arch/syscall.rs`, `user/*`, `user/src/bin/*.rs` |
-| **白盒遥测 HUD** | 开中断 (`IF=1`) 按需分片双缓冲采样 **4 面板 GOP HUD (`F1–F4`)**、512B `_kprint` 聚合 + `with_batch` 批处理 + 标量 64-bit MMIO、统一单调 TSC 甘特图、`640×480` 窄屏 72 列封顶、退出 PS/2 清队防回流 | `console.rs`, `hud.rs`, `shell.rs` |
+> **测试环境与口径声明**：以下全部数据由 `make bench` 驱动冻结生产镜像 `build/vexel-os.iso`（`30,799,872` 字节，SHA-256 `825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`，内核基线 `43e160d`）在 **QEMU 8.2.2 + UEFI/OVMF + KVM (`-cpu host`, `AuthenticAMD 2494 MHz`, `256 MiB RAM`, `ata-pio`)** 下通过全序列化 `lfence; rdtsc; lfence` 实测采集，与 [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md) 逐字一致。B1 中 `Copy-All`/`Source-Only` 为每次事务均经 `ext4 JBD2 WAL + 硬件刷盘` 落盘的持久化对照，而 `VexelOS Checkout` 将探索期暂态编辑驻留于易失性 Buddy `MemTier`（零盘回写），仅在显式 `wt_apply` 采纳补丁时执行 `ext4 JBD2 WAL` 持久化；B4 如实公布全部内核安全原语的实测 CPU 周期成本。
+
+| 基准维度 | 对比组 / 实验设计 | 冻结 ISO (`825232af...`) 实测结果 | 关键结论与工程边界 |
+| :--- | :--- | :--- | :--- |
+| **B1 · 工作树隔离效率** (`3` 轮，4 Source 8 KiB + 8 Cache 32 KiB) | `Copy-All (WAL)` vs `Source-Only (WAL 对照)` vs **`VexelOS Checkout`** | Create：`9,366,217 us` (`797` wb) vs `3,976,241 us` (`154` wb) vs **`229 us`** (`0` wb)；Snap+Fork：`24.66B` vs **`3,550 cyc`**；Discard：`33.71B` vs **`22,600 cyc`**（`1` 额外页） | 采纳提交 `wt_apply`（1 文件 `ext4` JBD2 WAL + 回读校验）耗时 `824,264 us`（`31` wb）；后台 `IDLE_GC` 回收 `gc_drain` 仅 `5,850 cyc` |
+| **B2 · 2M 共享模板与硬配额** (`9` 轮奇偶 `(r & 1)` 交替) | `4K` 映射 / 整块 `2 MiB` 私有拷贝 vs **`2M` 共享模板 + `2M→4K` CoW 裂变** | 512 页只读指针追逐（med / p95）：`68,800 / 68,825` vs **`29,300 / 64,675 cyc`**；单页写物理增量：`2048 KiB (512p)` vs **`4 KiB (1p)`**（**512×** 物理页节省，`cow_2m_splits=+1`） | 同一 `SandboxMemAccount` 跨 VM 与 `/wt MemTier` 强制硬墙（`quota_blocked=true`），失控 Worker 被 `-12 ENOMEM` 截断，兄弟沙箱零连坐 |
+| **B3 · 四组严格单因子调度消融** (`16` 次工具调用，2 CPU Workers + `Worker` Trash 负载) | 1. `RR + PIP OFF + SyncGC` → 2. `EEVDF + PIP OFF + SyncGC` → 3. `EEVDF + PIP ON + SyncGC` → 4. **`EEVDF + PIP ON + IDLE_GC`** | Med / P95：`1.20B / 3.29B` → **`50.1K / 25.0M`** → **`49.4K / 61.2K`**（**408×** P95 压平，`pip=16`）→ **`50.0K / 56.7K cyc`**（均值 `49.9K`，`pip=16`） | 相邻每组严格只翻转 1 个变量：Δ1 纯 EEVDF 唤醒抢占压缩中位数；Δ2 公平带 PIP 压平锁反转 P95 尾延迟；Δ3 异步 `IDLE_GC` 进一步收敛尾部抖动 |
+| **B4 · 安全隔离诚实开销** (`32` 轮，无修饰实测成本) | 直读基线 / 普通释放 vs **Checkout Overlay + Fence / Secret 检查 / `Zero-on-Free`** | Overlay+PathClass+Fence 查表：**`+59,900 cyc`**（`43,025` → `102,925 cyc`）；`Secret` + Capsicum 校验：**`775 cyc`**；`Zero-on-Free` 4 KiB 擦除：**`+375 cyc/page`**（`175` → `550 cyc`） | 全套 M7 基准结束后 `buddy_leaked=0`、`slub_leaked=0`、`slub_large_leaked=0`、`e2fsck -fn == 0` |
+
+> **基础内核全栈基准（Suite 1–5 速览）**：Suite 1（16 轮 4K vs 2M 指针追逐 `41,037` vs `35,550 cyc` = **1.15×**，Buddy O0 `103` / O9 `134 cyc/op`，SLUB 64B `222` / 512B `221 cyc/op`）；Suite 2（`SemWake2Dispatch` 非 IRQ0 同步唤醒 `RR 64.87M (13t)` vs `MLFQ 4,200 (0t)` vs `EEVDF 4.99M (1t)`；20-tick 火星探路者 PIP `22t → 2t` = **11.0×**）；Suite 3（隔离 Page Cache `LRU 60.0%` vs `Clock 45.0%`；`ext4` 128 KiB WAL+刷盘写 `8 KiB/s`，**warm-cache read+verify 内存页缓存全命中（非磁盘介质吞吐）** `555,311 KiB/s`）；Suite 4（Ring 3 `SYS_GETPID` `235 cyc/call`，`fork()` `43,425 cyc`，4 页 CoW `#PF` `2,912 cyc/page`）；Suite 5（`demo workload` 输出 **`WORKLOAD PASS`**，零泄漏）。
+
+---
+
+## 30 秒评委现场体验清单
+
+在宿主机通过 `make run`（UEFI/OVMF）或 VMware（单 ISO、无 VirtIO）进入 `vexel> ` 提示符后，仅需执行以下 4 步即可现场验证全栈 AI-Native 执行闭环与白盒遥测：
+
+1. **`demo agent`** — 一键跑完 6 步 AI-Native 闭环（`/bin/agent_demo.elf`）：验证 `Change-Time Fence` 屏蔽宿主机缓存更新（`fence_masks=+1`）、`Capsicum cap_enter` + `Secret` 防外泄 + `AgentRole` 禁提权（`secret_deny=+1 capmode_deny=+3 role_deny=+2`）、三路哈希合并冲突与 `if-touched` 乐观丢弃（`conflict_deny=+2`）、`2M→4K` CoW 裂变 + 统一硬配额截断失控 Worker（`cow_2m_splits=+1 quota_deny=+1 zero_on_free=+13p`），并断言零泄漏与 **`AGENT DEMO PASS`**。
+2. **`bench-agent`** — 现场复现 B1–B4 定量评测（含 B1 三对照、`wt_apply` 与 `gc_drain`、B2 奇偶交替与 4 KiB vs 2048 KiB 物理增量、B3 四组严格单因子消融、B4 诚实安全成本）。
+3. **`demo workload`** — 跑通跨子系统经典闭环（`Btrfs RO CRC32C` 快照 → `Capsicum cap_enter` + CoW `fork()` → `EEVDF/PIP` 对照 → `ext4 JBD2 WAL` 校验写与 inode-bound 清理 → **`WORKLOAD PASS`**）。
+4. **按 `F1`–`F4` 实时钻取白盒遥测 HUD**（**`Esc`/`F5`/`q`** 返回 Shell，渲染期间保持开中断 `IF=1`）：
+   - **`F1:Memory`**：Linux Buddy Order `0..10`、SLUB `kmalloc-16..2048`，以及绿字 **AI-Native MM 状态条（`Quota` / `Zero-on-Free` / `2M->4K Splits` / `WT-MemTier`）**；
+   - **`F2:VMM/PT`**：按 `[Space]` 切换 5 个预设 VA（含 3 级 `2M HugeDemo PS=1` 与 `IST1 Guard`）、`Demand/CoW #PF` 与 VMA 表；
+   - **`F3:Sched/PIP`**：`[1/2/3]` 热切 `RR/MLFQ/EEVDF`、`[P]` 现场触发 20-tick PIP（`22t → 2t`）、统一单调 TSC 甘特图与含 `wt-trash-gc (8/8, Q3)` 的实时任务表；
+   - **`F4:FS/Audit`**：`[C]` 热切 `LRU/Clock`、5 大 VFS 挂载点（含 **`/wt checkout RW`**）、3 个 Btrfs 子卷、**`Checkouts / Denials` 实时汇总栏**及 64 条结构化安全审计环（`CAP_ENTER` / `SECRET_DENY` / `ROLE_DENY` / `MEM_QUOTA` / `WT_CONFLICT`）。
 
 ---
 
 ## 4 面板 GOP 实时遥测 HUD 截图（QEMU + OVMF/KVM 虚拟机实测）
 
-以下 4 张截图均由 `make screenshot` 驱动冻结生产镜像 `build/vexel-os.iso`（`sha256=f2d994aaafc433829eb56b3db04fe94663cce90c9b5fb4c5e03fbbd337a9c233`）在 **QEMU + UEFI/OVMF + KVM (`1280×800 @ 32bpp`)** 中执行 `test-hugepage`、`demo fault` 与 **`demo workload`** 后自动采集（VMware 实机点验截图将在完成 [VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md) 8 项验收后独立归档）：
+以下 4 张截图均由 `scripts/capture-screenshot.sh` 驱动冻结生产镜像 `build/vexel-os.iso`（`sha256=825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`）在 **QEMU + UEFI/OVMF + KVM (`1280×800 @ 32bpp`)** 中依次执行 `test-hugepage`、`demo fault`、`demo workload` 与 **`demo agent`** 后自动采集：
 
-| `F1:Memory` — Buddy Order `0..10` & SLUB `kmalloc-16..2048` | `F2:VMM/PT` — 4/3 级 `walk_va` 页表流水图 & VMA 表 |
+| `F1:Memory` — Buddy / SLUB 与 AI-Native MM 配额/清零/裂变 | `F2:VMM/PT` — 3 级 2 MiB `walk_va` 流水图与 VMA 表 |
 | :---: | :---: |
-| ![F1 Memory HUD](./docs/assets/m4-hud-mem.png) | ![F2 VMM/PT HUD](./docs/assets/m4-hud-vmm.png) |
-| **`F3:Sched/PIP` — 统一 TSC 甘特图 & 20t PIP 对照 (`11.0x`)** | **`F4:FS/Audit` — Page Cache、Btrfs 子卷 & `CAP_ENTER`/`CAPMODE_OPEN` 审计环** |
-| ![F3 Sched/PIP HUD](./docs/assets/m4-hud-sched.png) | ![F4 FS/Audit HUD](./docs/assets/m4-hud-fs-sec.png) |
+| ![F1 Memory HUD](./docs/images/hud-f1-memory.png) | ![F2 VMM/PT HUD](./docs/images/hud-f2-vmm.png) |
+| **`F3:Sched/PIP` — TSC 甘特图、20t PIP 与 `wt-trash-gc (Q3)`** | **`F4:FS/Audit` — Page Cache、`/wt` 挂载与 AI-Native 安全审计环** |
+| ![F3 Sched/PIP HUD](./docs/images/hud-f3-sched-pip.png) | ![F4 FS/Audit HUD](./docs/images/hud-f4-fs-audit.png) |
 
 ---
 
-## 定量微基准与端到端闭环实测总览 / Quantitative Benchmark Summary
+## 工程约束、依赖洁净度与跨平台验证状态
 
-数据严格对齐最新 [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md)（由 `make bench` 驱动同一生产 ISO `sha256=f2d994aaafc433829eb56b3db04fe94663cce90c9b5fb4c5e03fbbd337a9c233` 于 QEMU + UEFI/OVMF + KVM `-cpu host` `AuthenticAMD 2494 MHz` 实测，全程 `lfence; rdtsc; lfence` 硬件序列化）：
-
-| 评测套件 Suite | 关键指标 Metric | 实测结果 Measured Result | 核验状态与口径说明 |
-| :--- | :--- | :--- | :--- |
-| **Suite 1 · 内存** | 4 KiB vs 2 MiB 16 轮指针追逐（512 页冷 TLB） | 中位数 `19,075` (`37 cyc/op`, IQR `75`) vs `16,187` (`31 cyc/op`, IQR `50`) → **1.17×** | `buddy_leaked = 0`（最长单轮追逐 `~17.0 us`） |
-| **Suite 1 · 分配器** | Buddy `O0`/`O9` & SLUB `64B`/`512B` | Buddy `69` / `72 cyc/op`；SLUB `125` / `124 cyc/op` | 精确合并无泄漏 |
-| **Suite 2 · 调度** | `RR` / `MLFQ` / `EEVDF` 切换、IRQ0 唤醒与**跨任务同步 `SemWake2Dispatch`（非 IRQ0）** | 切换 `358` / `270` / `327 cyc/sw`；`SemWake2Dispatch` **`64.87M cyc (13t)`** (RR) vs **`2,485 cyc (0t)`** (MLFQ) vs **`4.995M cyc (1t)`** (EEVDF) | 实证非 IRQ0 同步信号量抢占生效 |
-| **Suite 2 · PIP** | 有界 20-Tick 优先级反转模型 `PIP OFF` vs `PIP ON` | `22 ticks (220 ms)` → `2 ticks (20 ms)`（`548.9M` → `49.9M cyc`）→ **11.0×** | `PipInherit=1 / PipRestore=1` |
-| **Suite 3 · 存储** | 隔离 Page Cache (`cap=16, 160 ops`) & `ext4` 128 KiB 顺序 I/O | **LRU `60.0%`** vs **Clock `45.0%`**（单一人为轨迹）；`ext4` WAL+刷盘写 **`24 KiB/s`**；**warm-cache read+verify（页缓存全命中，非磁盘介质吞吐）** `1,281,412 KiB/s` | `verified=true`, `cleaned=true`, `e2fsck -fn == 0`, `btrfs check == 0` |
-| **Suite 4 · Ring 3** | `/bin/bench_syscall.elf`（`SYS_GETPID` + CoW `fork`） | `SYS_GETPID` **`106 cyc/call`**（1000 次）；`fork()` `17,250 cyc`；4 页 CoW `#PF` **`1,281 cyc/page`** | `buddy_leaked=0`, `pc_delta=0`, `slub_leaked=0` |
-| **Suite 5 · 端到端闭环** | **`demo workload`**（`/bin/sandbox_pipeline.elf` + `RR+PIP OFF` vs `EEVDF+PIP ON`） | `SemWake` `64.87M (13t) -> 4.99M (1t)`；`PIP` `22t -> 2t`；`cow_pf=+4`, `cap_enter=+1`, `ECAPMODE=+1`, `EACCES=+1`, `revokes=+2`；Btrfs `84B` -> ext4 WAL 逐字节一致 | **`WORKLOAD PASS`**（`buddy_leaked=0`, `slub_leaked=0`, `scratch_clean=true`） |
+- **代码规模与极简依赖**：工作区共 **65 个 `.rs` 文件 / 45,408 行代码**（`kernel/src/` + `user/src/` 共 63 个源文件 45,392 行 + 2 个 `build.rs` 16 行），Edition 2024，`nightly-2026-12-08`，强制 `cargo build --locked`；全仓仅 **1 个直接外部 Crate（`limine 0.5.0` 及其传递依赖 `bitflags 2.13.2`）**，零第三方堆/FS/ELF/算法库。
+- **硬件级洁净门禁**：生产内核、冒烟内核及全部 **7 个**静态 `W^X` Ring 3 ELF（`hello`、`cow_demo`、`cap_demo`、`fault_demo`、`bench_syscall`、`sandbox_pipeline`、`agent_demo`）均通过自动化 AWK 反汇编门禁与 `CR0.TS/EM` 硬件陷阱核验，确认 **零 XMM/AVX、零 x87、零硬件 `crc32`、生产核零 `0xf4` 调试退出指令**。
+- **双模混合引导与 VMware 实机状态**：Limine `v9.6.7-binary` 单一 UEFI+BIOS 混合 ISO，零 VirtIO 依赖，具备 `IA32_PAT WC` 帧缓冲探测、最高 `16 MiB` 分片双缓冲（`1920×1080` / `2560×1440` 与 `640×480` 窄屏适配）、COM1 TX 8 次超时熔断、i8042 辅口鼠标包过滤与 ATA PIO / Buddy RAMDisk 回退。已完成 **QEMU 5 模式自动化冒烟（3 组全串口 78/78 标记 + 2 组 `-serial none` + `e2fsck -fn == 0` + `btrfs check --readonly == 0`）**；VMware 实机方面，**`35d529f` 修复版已由车主在 VMware 实机确认**，**`43e160d` 终版待按 [`docs/VMWARE_CHECKLIST.md`](./docs/VMWARE_CHECKLIST.md) 完成最终 8 项实机点验**。
 
 ---
 
-## 快速开始 / Quick Start
-
-### 1. 锁定 Rust / Cargo / Limine 源版本的容器化构建与验证（宿主机仅需 `docker` 与 `make`）
+## 快速构建与复现命令
 
 ```bash
-# 构建容器化工具链环境（锁定 nightly-2026-12-08、Cargo.lock 与 Limine v9.6.7 提交号）
-make docker-image
-
-# 编译 6 个 Ring 3 用户 ELF 与生产内核，打包 UEFI+BIOS 混合 ISO -> build/vexel-os.iso
-make all
-
-# 校验 El Torito BIOS+UEFI、/notices/、生产/冒烟内核及全部 6 个用户 ELF 零 SIMD/FP/0xf4 门禁
-make verify-iso
-
-# 运行 5 模式全栈自动化冒烟（BIOS+ATA / UEFI+ATA / UEFI ISO-Only: 70/70 标记 + 双 -serial none + e2fsck/btrfs）
-make test-smoke
-
-# 运行生产 ISO 全栈定量微基准与 demo workload（UEFI/OVMF + KVM）并刷新 docs/BENCHMARKS.md
-make bench
-
-# 重新导出离线排版设计文档 PDF -> docs/VexelOS-系统设计文档.pdf（需宿主机 pandoc + chromium）
-bash scripts/build-docs-pdf.sh
+make docker-image               # 首次构建锁定工具链 (nightly-2026-12-08 / Limine v9.6.7) 与 QEMU/OVMF 容器
+make all                        # 编译 7 个 Ring 3 ELF 与生产内核 -> build/vexel-os.iso
+make verify-iso                 # 校验双 El Torito、/notices/ 及全部内核与 7 个用户 ELF 指令洁净度
+make test-smoke                 # 5 模式全栈冒烟（78/78 串口标记 + 双 -serial none + e2fsck/btrfs check）
+make bench                      # 驱动生产 ISO 运行 Suite 1–6 (含 B1–B4) 并刷新 docs/BENCHMARKS.md
+make run                        # 默认 UEFI/OVMF 交互启动（或 make run-bios 使用 Legacy BIOS）
+bash scripts/build-docs-pdf.sh  # 离线生成纯开源字体设计文档 PDF -> docs/VexelOS-系统设计文档.pdf
 ```
-
-### 2. 在 QEMU 中交互运行与 60 秒主线演示
-
-```bash
-make run        # 默认 UEFI (OVMF) 模式启动（自动检测宿主机 KVM 与 OVMF）
-make run-bios   # Legacy BIOS 模式启动
-```
-
-进入 `vexel> ` 提示符后，直接输入 **`demo workload`** 即可一键运行全栈端到端闭环并输出 `WORKLOAD PASS`，随后立即按 **`F1`–`F4`** 钻取本次运行的实时内存、页表、调度/PIP 与 `CAP_ENTER`/`CAPMODE_OPEN` 安全审计证据（**`Esc`/`F5`/`q`** 返回）。
-
-### 3. 在 VMware Workstation / Intel x86_64 宿主 Fusion 中实机启动（待 8 项实机点验）
-
-> 注：Apple Silicon / ARM 宿主 VMware Fusion 不适用于直接运行 x86_64 客户机；当前单 ISO 已在 QEMU 5 模式完成自动化验证，VMware 实机兼容状态为**待验收**，请按以下步骤点验：
-
-1. 新建虚拟机 -> **稍后安装操作系统** -> **Other / Other 64-bit**，内存 **512 MB**（256~1024 MB 均可），固件选择 **UEFI（关闭 Secure Boot）** 或 **Legacy BIOS**。
-2. CD/DVD 挂载 `build/vexel-os.iso` 并勾选「启动时连接」，无需添加 VirtIO 网卡/硬盘或串口。
-3. 开机后 Limine 菜单回车进入 `vexel>` 控制台：先键入 `sysinfo` 核验 `FB Cache: WC (PAT ...)` 与 `MEM` 统计，再运行 `demo workload` 与 `F1`–`F4` HUD。完整 8 项实机点验步骤见 [docs/VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md)。
 
 ---
 
-## 文档导航 / Documentation Index
+## 文档导航与合规索引
 
 | 文档 Document | 说明 Description |
 | :--- | :--- |
-| [docs/DESIGN.md](./docs/DESIGN.md) | **《VexelOS 系统设计文档》**（完整 10 章参赛设计文档，围绕 Kernel Thesis 与 `demo workload` 闭环组织，含离线矢量图与 4 张 QEMU 实测 HUD 截图） |
-| [docs/VexelOS-系统设计文档.pdf](./docs/VexelOS-系统设计文档.pdf) | **《VexelOS 系统设计文档》正式排版 PDF 版**（由 `scripts/build-docs-pdf.sh` 使用纯开源字体离线生成并经逐页核验） |
-| [docs/TEACHING_MANUAL.md](./docs/TEACHING_MANUAL.md) | **《VexelOS 操作系统原理教学实验指导书》**（含 7 个完整实验单元，新增**实验七：跨子系统端到端能力沙箱与混合负载综合实验 `demo workload`**） |
-| [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) | **全栈定量微基准与端到端闭环自动评测报告**（生产 ISO 实测数据、口径说明与原始机器可读串口日志） |
-| [docs/VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md) | **VMware 实机验收与希冀 GitLab 交付手册**（标准虚拟机配置、待验收 8 项点验清单、录屏动线与提交自检） |
-| [docs/DEVLOG.md](./docs/DEVLOG.md) | **分阶段里程碑开发日志（M0–M6）**（架构决策、排障实录与 Carbon / Astra 独立交叉审查闭环记录） |
-| [docs/AI_USAGE.md](./docs/AI_USAGE.md) | **AI 辅助开发披露台账**（严格依据赛事章程第八条逐阶段如实披露参与工具、模型与人工验收记录） |
-| [docs/THIRD_PARTY.md](./docs/THIRD_PARTY.md) | **第三方组件台账与完整 BSD-2-Clause / MIT 条款**（Limine v9.6.7、Spleen 8×16、`Cargo.lock` 校验和） |
-
----
-
-## 开源协议与合规声明 / License & Compliance
-
-本仓库实行**源代码与文档分协议许可**，同时在生产 ISO `/notices/` 目录随镜像打包完整许可与第三方声明：
+| [docs/DESIGN.md](./docs/DESIGN.md) | **《VexelOS 系统设计文档》**（完整 10 章参赛主文档：AI-Native 核心命题、内核底座、`/wt` Checkout、统一配额/QoS、Suite 1–6 实证分析与 AI 合规专章） |
+| [docs/VexelOS-系统设计文档.pdf](./docs/VexelOS-系统设计文档.pdf) | **《VexelOS 系统设计文档》正式排版 A4 PDF 版**（离线纯开源字体嵌入、零 Poppler 告警、零 `file://` URI） |
+| [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) | **Suite 1–6 与 `bench-agent` (B1–B4) 定量评测报告**（含冻结 ISO SHA-256 `825232af...` 与原始串口数据） |
+| [docs/TEACHING_MANUAL.md](./docs/TEACHING_MANUAL.md) | **《VexelOS 操作系统原理教学实验指导书》**（完整 8 个实验单元，含**实验八：AI-Native 多 Agent 并发 Checkout、硬配额与四组单因子消融**） |
+| [docs/VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md) | **VMware 实机验收与希冀 GitLab（`VexelOS`）交付手册**（`35d529f` 已确认、`43e160d` 终版 8 项点验清单与演示动线） |
+| [docs/DEVLOG.md](./docs/DEVLOG.md) | **全周期里程碑开发日志（M0–M7）**（架构演进、排障实录与 Carbon / Astra 多轮独立交叉审查缺陷修复闭环） |
+| [docs/AI_USAGE.md](./docs/AI_USAGE.md) | **AI 辅助开发合规披露台账**（严格依据章程第八条与六字段规范记录 `Antigravity Agent (Gemini)`、`Carbon`、`Astra` 协作全过程） |
+| [docs/THIRD_PARTY.md](./docs/THIRD_PARTY.md) | **第三方组件台账与完整许可证全文**（Limine v9.6.7、Spleen 8×16、`Cargo.lock` 校验和及对 `stencil-hq/ovnfs` 的工程理念启发致谢） |
 
 - **源代码与构建工程**：[MIT License](./LICENSE)（覆盖 `kernel/`、`user/`、`boot/`、`scripts/`、`Makefile`、`Dockerfile`、`Cargo.toml` 等）
-- **文档与配图**：[CC BY-SA 4.0](./docs/LICENSE-DOCS.md)（覆盖 `docs/` 全部文档、PDF、配图及 `README.md` 正文）
-- **AI 辅助开发合规披露**：依据赛事章程第八条全过程记录于 [docs/AI_USAGE.md](./docs/AI_USAGE.md)，仓库通过 [`.gitmessage`](./.gitmessage) 提交模板提醒并经逐提交人工/脚本核验携带 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三个标准合规 Trailer。
+- **文档与配图**：[CC BY-SA 4.0](./docs/LICENSE-DOCS.md)（覆盖 `docs/` 全部 Markdown、SVG、PNG、PDF 及 `README.md` 正文）
+- **AI 辅助开发合规披露**：全过程记录于 [docs/AI_USAGE.md](./docs/AI_USAGE.md)，配合 [`.gitmessage`](./.gitmessage) 提交模板与逐提交 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三项标准 Trailer 核验。

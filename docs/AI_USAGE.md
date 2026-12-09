@@ -438,3 +438,61 @@
   - `make test-smoke` 5 模式全绿（3 组全串口 70/70 标记 + 2 组 `-serial none` 退出码 `33`，`e2fsck -fn == 0`，`btrfs check --readonly == 0`，零 `.cap_demo_*`/`.wl_*` 残留，冒烟前后生产 ISO SHA-256 一致）。
   - `make bench` 刷新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)（匹配 `f2d994aa...`，`SemWake2Dispatch` `RR 13t` vs `MLFQ 0t (2,485 cyc)` vs `EEVDF 1t (4,995,090 cyc)`，`WORKLOAD PASS`，零泄漏）；`make screenshot` 刷新并目检 4 张 `1280×800` HUD 截图；`scripts/build-docs-pdf.sh` 重出离线 PDF 并通过零 Poppler 告警、零专有字体、零 `file://` URI、零死链与全仓代理前缀 `0` 命中校验。
 - **对应 Commit**：`774026e`（`feat(kernel)`）、`ea2d812`（`feat(workload)`）及 `ycyc/m6-thesis-closure` 分支 M6 文档收口提交。
+
+
+---
+
+### [M7a-01] AI-Native 执行内核底座、`/wt` 原生 Checkout 引擎、`/bin/agent_demo.elf` 与 `bench-agent` (B1–B4)
+
+- **时间**：`2026-12-09 ~ 2026-12-10`
+- **参与工具 / 模型**：`Antigravity Agent (Gemini)`
+- **使用场景与产出范围**：
+  1. **存储/缓存底座加固与 AI-Native 内存/QoS 原语（`f592f95`）**：修复 M6 审查遗留 `ext4` WAL 失败路径（`abort_wal_blocks` + 冻结只读）、开放寻址 `PageIndex`、Buddy `RamDisk` 记账与 ATA flush 预算；实现统一 `SandboxMemAccount` 硬配额、`2M→4K` 共享只读模板 CoW 裂变、`PG_ZERO_ON_FREE` 确定性擦除与三级单调 `AgentRole` QoS。
+  2. **内核原生 `/wt` Checkout 引擎与 3 个新系统调用（`4db280f`）**：实现 `kernel/src/fs/checkout.rs`（四类 `PathClass`、`Change-Time Fence`、53-bit `file_id`、Whiteout + $O(1)$ `Redirect`、$O(1)$ `snap`/`fork`、三路合并 `wt_apply`、乐观 `wt_discard` 与 `wt-trash-gc`）及 `SYS_SANDBOX_CTL (204)`、`SYS_WT_CREATE (210)`、`SYS_WT_CTL (211)`。
+  3. **用户态闭环、量化基准与 HUD 遥测（`a304e7e`、`c5accfa`）**：实现第 7 个静态 `W^X` Ring 3 ELF `user/src/bin/agent_demo.rs`、`kernel/src/agent_bench.rs`（B1–B4）及 F1/F4 AI-Native HUD 遥测扩展。
+- **第三方来源与依赖核验**：
+  - 零新增第三方 Crate（`Cargo.lock` 与 M0–M6 一致，`--locked` 零警告）；`/wt` 引擎隔离语义在理念上受 `stencil-hq/ovnfs`（MIT）启发，全部代码为 100% 独立原创 `no_std` Rust 实现（零代码复制，已在 `docs/THIRD_PARTY.md` 正式致谢）。
+- **人工审查与实测验证**：
+  - 参赛团队主导 AI-Native 内核命题定型与配额/安全边界设计；验证 `make all`、`make verify-iso`（7/7 ELF 零 XMM/x87/`crc32`）、`make test-smoke` 与 `make bench` 全部通过。
+- **对应 Commit**：`f592f95`、`4db280f`、`a304e7e`、`c5accfa`。
+
+---
+
+### [M7a-02] Carbon + Astra 多轮独立对抗复审与 M7a 冻结放行（`43e160d`）
+
+- **时间**：`2026-12-10`
+- **参与工具 / 模型**：
+  - 独立只读对抗审查：`Carbon`（全栈独立复审并出具 `PASS`）、`Astra`（三轮连续独立对抗复审并出具终审 `PASS`）
+  - 缺陷闭环修复与回归验证：`Antigravity Agent (Gemini)`
+- **使用场景与产出范围**：
+  1. **第一/二轮高危安全与并发缺陷闭环（`034a279`、`b4369c7`）**：
+     - 封堵 `cap_mode` 下 `SANDBOX_OP_BIND_WT` 改绑绕过并增加 Checkout `owner_pid` + `fork()` 血缘授权；原子迁移既有 Upper 页配额；
+     - 拒绝 `"/"`、`"/wt*"`、`"/proc"` 基线源根除同线程 `REGISTRY` 自死锁；
+     - 扩容 `PageIndex` 至 1024 桶并在 `IF=1` 预分配，根除 `IF=0` 堆分配与满桶探测死循环；
+     - 完善 `ext4` Step 1 数据写回失败 `abort_wal_blocks`、53-bit `file_id` 14-bit 代际 + `ESTALE` + 单锁 `*_bound`、目录 `opaque` 与 `Redirect` 嵌套重写、`APPLY_LOCK` + before-image 回滚、祖先 `host_path_epoch` 传播及 `enable_zero_on_free()` 回溯标记；
+     - 贯通公平带 `AgentRole` 优先级（`8 < 10 < 12 < 25`）与 EEVDF/MLFQ 临时 PIP 继承，升级 B1（`Source-Only` 对照、`wt_apply`、`gc_drain`）、B2（严格奇偶交替与真实 Buddy/Account 增量）与 B3 消融。
+  2. **第三轮终审细节收口（`43e160d`）**：
+     - 闭环修复 `cap_mode` `bind_wt` 顺序约束、`frozen_layers` 跨账号配额迁移、将 B3 升级为**严格四组单因子消融**（`1.20B → 50.1K/25.0M → 49.4K/61.2K (408× P95 压平, pip=16) → 50.0K/56.7K`），并完成 HUD/ps 展示微调与内核/Ring 3 回归断言。
+- **第三方来源与依赖核验**：
+  - 零新增第三方依赖；全部修复严格在既有 `no_std` 代码库内完成。
+- **人工审查与实测验证**：
+  - 经人工裁决全部审查项并冻结内核基线 `43e160d`：生产 ISO `build/vexel-os.iso`（`30,799,872` 字节，SHA-256 `825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`），`make verify-iso`（7/7 ELF 洁净）、`make test-smoke`（5 模式、78/78 标记 + `e2fsck -fn == 0` + `btrfs check == 0`）与 `make bench`（Suite 1–6 全绿）全部实测通过；VMware 实机 `35d529f` 修复版已由车主确认，`43e160d` 终版纳入最终 8 项实机点验。
+- **对应 Commit**：`034a279`、`b4369c7`、`43e160d`。
+
+---
+
+### [M7b-01] 冻结内核下的 AI-Native 文档体系重塑、HUD 实测截图与全开源 PDF 交付
+
+- **时间**：`2026-12-10`
+- **参与工具 / 模型**：`Antigravity Agent (Gemini)`
+- **使用场景与产出范围**：
+  - 在 **100% 冻结内核代码与 `build/vexel-os.iso`（SHA-256 `825232af...` 不变）**的前提下：
+    1. 温和更新 `scripts/capture-screenshot.sh` 以覆盖 `demo agent` 并重新采集 4 张 `1280×800` QEMU+OVMF/KVM HUD 截图（`docs/images/hud-f{1-memory,2-vmm,3-sched-pip,4-fs-audit}.png` 及同步 `docs/assets/m4-hud-*.png`）；
+    2. 新增离线纯开源字体架构图 `docs/images/vexelos-arch.svg` 与 `docs/images/ai-native-checkout-arch.svg`；
+    3. 全面重塑 `README.md` 与 `docs/DESIGN.md`，增补 `docs/TEACHING_MANUAL.md` 实验八，更新 `docs/THIRD_PARTY.md`、`docs/VMWARE_CHECKLIST.md`、`docs/DEVLOG.md` 与本台账 `docs/AI_USAGE.md`；
+    4. 重新生成并严检离线纯开源字体 A4 PDF `docs/VexelOS-系统设计文档.pdf`。
+- **第三方来源与依赖核验**：
+  - 零源码/依赖改动；PDF 仅嵌入开源允许列表字体（`Source Han Sans SC`、`Noto Sans`、`DejaVu Sans Mono`），SVG 零外网依赖。
+- **人工审查与实测验证**：
+  - 全量验证 `build/vexel-os.iso` SHA-256 逐位不变、`git diff --stat 43e160d` 零内核/用户态源码改动、全部 4 张截图与 2 张 SVG 逐张视觉检查、PDF 通过 `pdfinfo` / `pdffonts`（0 Poppler 告警、0 专有字体、100% `emb=yes`）、`pdftotext` 零代理前缀与零 `file://`、Markdown 0 死链及 `pdftoppm` 关键页视觉核验。
+- **对应 Commit**：`ycyc/m7-ai-native` 分支 M7b 文档体系重塑提交（紧接 `43e160d`）。

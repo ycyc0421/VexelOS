@@ -1,7 +1,7 @@
 # VexelOS 操作系统原理教学实验指导书
 
 > **适用对象**：本科《操作系统原理》《系统级编程》《计算机系统能力综合实验》课程实验与课堂现场演示  
-> **配套系统版本**：VexelOS `v0.7.0`（内核基线 `ea2d812`，`build/vexel-os.iso`，UEFI + Legacy BIOS 双模；已完成 QEMU 5 模式自动化验证，VMware Workstation / Intel x86_64 宿主 Fusion 待按清单实机点验）  
+> **配套系统版本**：VexelOS `v0.7.0`（冻结内核基线 `43e160d`，`build/vexel-os.iso`，SHA-256 `825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`，UEFI + Legacy BIOS 双模；已完成 QEMU 5 模式 78/78 标记自动化验证；VMware 实机 `35d529f` 修复版已由车主确认，`43e160d` 终版待按清单完成最终 8 项实机点验）  
 > **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)  
 > **前置参考文档**：[VexelOS 系统设计文档](./DESIGN.md) · [VMware 实机验收手册](./VMWARE_CHECKLIST.md) · [量化微基准报告](./BENCHMARKS.md)
 
@@ -9,7 +9,7 @@
 
 ## 实验环境快速准备
 
-本指导书全部 7 个实验均基于统一的 **VexelOS 生产镜像 `build/vexel-os.iso`** 完成，无需修改内核源码或安装特殊宿主机驱动：
+本指导书全部 8 个实验均基于统一的 **VexelOS 生产镜像 `build/vexel-os.iso`** 完成，无需修改内核源码或安装特殊宿主机驱动：
 
 1. **Docker 构建与 QEMU 一键启动（Linux / macOS / WSL2）**：
    ```bash
@@ -393,6 +393,64 @@
 - **思考题**：
   1. 在 `demo workload` 中，若移除子进程对 `SYS_CAP_ENTER()` 的调用，子进程仅持有降权后的只读输入句柄时仍可通过何种系统调用绕过最小权限边界？为什么必须将 `cap_mode` 设为单向不可逆且在 `fork()` 中强制继承？
   2. 对比 `bench-sched` 中的 `Irq0Wake`（在 `IRQ0` 内部唤醒）与 `SemWake2Dispatch`（在任务态由 `Semaphore::up()` 同步唤醒）两组指标，解释为何若仅依赖 `IRQ0` 内部测试会掩盖同步唤醒路径缺失抢占判定的调度缺陷？
+
+---
+
+## 实验八：AI-Native 多 Agent 并发 Checkout、内存配额防连坐与四组单因子调度消融综合实验（`demo agent` & `bench-agent`）
+
+### 8.1 实验目的
+1. 理解为什么传统用户态工作树（`git worktree` / `fuse-overlayfs` / 仅隔离文件的用户态虚拟文件系统）无法统一解决进程权限隔离、跨 VM 与工作树内存硬配额防 OOM 连坐以及多 Agent 混合调度尾延迟问题。
+2. 通过执行 **`demo agent`**（`/bin/agent_demo.elf`），亲手验证 `/wt` 原生 Checkout 四类路径（`Source` / `Cache` / `Local{is_secret}` / `Hidden`）、`Change-Time Fence` 变更围栏、不可逆 `Capsicum cap_enter` 血缘绑定、三路哈希合并冲突（`ECONFLICT=-117`）、`2M→4K` 在线模板裂变、统一 `SandboxMemAccount` 硬配额与 `PG_ZERO_ON_FREE` 回溯擦除。
+3. 通过执行 **`bench-agent`**，复现 B1–B4 定量评测并剖析 **B3 四组严格单因子调度消融**（`RR→EEVDF`、`PIP OFF→ON`、`SyncGC→IDLE_GC`）的逐层因果贡献，客观审视 **B4 安全隔离诚实周期开销**。
+
+### 8.2 前置原理
+- **内核原生 `/wt` Checkout 引擎**：将探索期 `Source` 编辑保存在受配额约束的易失性 Buddy `MemTier` 中（零磁盘回写），`Cache` 零拷贝直通并受单调 `Change-Time Fence` 屏蔽创建后宿主机修改，`Secret` 路径在 `cap_mode` 下由内核强制拒绝（`EACCES` + `SECRET_DENY`），仅在显式 `wt_apply` 通过三路哈希检查时才经 `ext4` JBD2 WAL 原子落盘，丢弃分支交给后台低权重 `wt-trash-gc`（`AgentRole::IdleGc`，`PRIO=8`、`MLFQ Q3`）异步擦除回收。
+- **统一 `SandboxMemAccount` 与 `2M→4K` CoW**：同一沙箱的用户态 Demand/CoW 页与 `/wt` Upper/`frozen_layers` 页记入同一原子账本（跨 `fork()` 共享、仅可单调收紧），失控 Worker 越限即被 `-12 ENOMEM` 截断而兄弟沙箱零连坐；2 MiB 共享只读模板写缺页仅裂变复制 1 页（`4 KiB` vs 整块 `2048 KiB` = `512×` 节省）。
+- **四组严格单因子消融（B3）**：相邻实验组严格只翻转 1 个变量，固定全部并发 Worker 与垃圾生成负载的角色为 `AgentRole::Worker`，端到端计时覆盖 `Semaphore::up()` 唤醒 `Coordinator (prio=12, w=9548)` → 竞争 `RtMutex` → 完成 `checkout::stat_checkout()`。
+
+### 8.3 操作步骤与精确指令
+
+1. **检查挂载点（确认 `/wt` 已挂载）并运行 6 步 AI-Native 闭环**：
+   ```text
+   mount
+   demo agent
+   ```
+2. **立即打开 `F1`、`F3`、`F4` HUD 钻取本次闭环留下的真实遥测证据**：
+   - 按 **`F1`** 观察 Buddy 柱状图底部绿字 **`AI-Native MM: Quota(act=0 hits=1) | Zero-on-Free=...p | 2M->4K Splits=... | WT-MemTier=0p`**；
+   - 按 **`F3`** 观察底部实时任务表中的 **`wt-trash-gc`**（`PRIO 8/8`、`MLFQ Q3`）；
+   - 按 **`F4`** 观察右上 5 大挂载点中的 **`/wt checkout RW`**、中段 **`Checkouts / Denials`** 汇总栏，以及底部安全审计环里的 `CAP_ENTER`、`SECRET_DENY`、`CAPMODE_DENY (CAPMODE_BIND_WT)`、`CAP_DENIED (wt cross-sandbox denied)`、`ROLE_DENY (role self-escalation / mem_quota raise)`、`WT_CONFLICT` 与 `MEM_QUOTA`；
+   - 按 **`Esc`** 返回 `vexel>`。
+3. **运行 B1–B4 全量 AI-Native 定量微基准与四组单因子消融**：
+   ```text
+   bench-agent
+   ```
+4. **复核审计日志与零残留状态**：
+   ```text
+   audit
+   ls /mnt/ext4
+   ```
+
+### 8.4 预期参考实测输出（冻结 ISO `825232af...`，QEMU + OVMF/KVM `AuthenticAMD 2494 MHz`）
+
+- **`demo agent`（`/bin/agent_demo.elf`）**：
+  - 全部 6 项反例与隔离检查命中：`fence_masks=+1`、`secret_deny=+1`、`capmode_deny=+3`、`role_deny=+2`、`conflict_deny=+2`、`cow_2m_splits=+1`、`quota_deny=+1`、`zero_on_free=+13p`；
+  - 失控 Worker 被精确以 `-12 (ENOMEM)` 截断，兄弟 Worker 正常以 `0` 退出；
+  - 末行输出 `buddy_leaked=0 slub_leaked=0 slub_large_leaked=0 scratch_clean=true` 与 **`AGENT DEMO PASS`**。
+- **`bench-agent`（B1–B4）**：
+  - **B1（3 轮，4 Src 8 KiB + 8 Cache 32 KiB）**：`Copy-All` Create `9,366,217 us (797 wb)` / `Source-Only` Create `3,976,241 us (154 wb)` vs **`VexelOS Checkout` Create `229 us (0 wb)`**、Snap+Fork **`3,550 cyc`**、Discard **`22,600 cyc`**（1 额外页）；显式提交 `wt_apply`（1 文件 `ext4` JBD2 WAL）`824,264 us (31 wb)`；异步 `gc_drain` `5,850 cyc`；
+  - **B2（9 轮奇偶 `(r & 1)` 交替）**：512 页 RO 追逐 `68,800` (4K) vs **`29,300 cyc`** (2M)；单页写物理增量 **`4 KiB (1p)`** vs `2048 KiB (512p)`（**512×** 节省，`cow_2m_splits=+1`），硬配额拦截 `quota_blocked=true`；
+  - **B3（16 样本四组单因子消融）**：
+    1. `RR + PIP OFF + SyncGC`：Med `1.20B cyc` / P95 `3.29B cyc` (`pip=0`)；
+    2. `EEVDF + PIP OFF + SyncGC`（+Δ1）：Med **`50,125 cyc`** / P95 **`24,986,608 cyc`** (`pip=0`)；
+    3. `EEVDF + PIP ON + SyncGC`（+Δ2）：Med **`49,400 cyc`** / P95 **`61,225 cyc`**（**408×** P95 压平，`pip=16`）；
+    4. `EEVDF + PIP ON + IDLE_GC`（+Δ3）：Med **`50,000 cyc`** / P95 **`56,725 cyc`**（均值 `49,923 cyc`，`pip=16`）；
+  - **B4（32 轮诚实安全开销）**：Overlay+PathClass+Fence **`+59,900 cyc`**；`Secret`+Capsicum **`775 cyc`**；`Zero-on-Free` **`+375 cyc / 4 KiB 页`**；结尾断言 `buddy_leaked=0 slub_leaked=0 slub_large_leaked=0 status=ok`。
+
+### 8.5 自检验收项与思考题
+- **自检验收标准**：① `demo agent` 输出 `AGENT DEMO PASS` 且全部反例计数器非零；② `F1` 可见 `Quota hits >= 1` / `Zero-on-Free >= 13p` / `2M->4K Splits >= 1` 且 `WT-MemTier=0p`，`F4` 可见 `/wt` 挂载与 `SECRET_DENY` / `ROLE_DENY` / `MEM_QUOTA` / `WT_CONFLICT`；③ `bench-agent` B3 第 3、4 组实测 `pip_inherits == 16` 且全套结束 `buddy_leaked == 0`、`slub_leaked == 0`。
+- **思考题**：
+  1. 在 B1 中，为什么必须同时报告 `Copy-All`、`Source-Only`、`VexelOS Checkout (MemTier)` 以及显式 `wt_apply`（`ext4` JBD2 WAL）与 `gc_drain`？若只对比 `Copy-All Create` 与 `Checkout Create` 会遗漏哪项关键系统边界？
+  2. 在 B3 四组单因子消融中，第 2 组（`EEVDF + PIP OFF + SyncGC`）已经把中位数从 `1.20B cyc` 降到 `50.1K cyc`，为何 P95 尾延迟仍高达 `25.0M cyc`，直到第 3 组开启公平带 `PIP` 后才骤降至 `61.2K cyc`？
 
 ---
 
