@@ -2912,6 +2912,7 @@ pub fn run_all_m3b_selftests(_strict_smoke: bool) {
 
 /// M4-1. 验证 4 面板 GOP 遥测 HUD (`F1`–`F4`) 在开中断 (`IF=1`) 双缓冲模式下渲染/切换及退出零泄露。
 #[cfg(feature = "qemu-test")]
+#[inline(never)]
 pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
     use crate::hud::{HudController, HudPanel};
 
@@ -2976,6 +2977,7 @@ pub fn test_m4_hud_render_and_switch(kernel_virt_base: u64) {
 
 /// M4-2. 验证完整 M4 `bench-all` 定量微基准套件（4 大套件、防生产文件误删、隔离缓存对比、零泄露、ext4 临时文件彻底清理）。
 #[cfg(feature = "qemu-test")]
+#[inline(never)]
 pub fn test_m4_bench_all() {
     use crate::fs::vfs::{self, FileType, VfsError};
 
@@ -3145,6 +3147,13 @@ pub fn test_m4_bench_all() {
 
     let ab = rep.agent_bench.expect("M7 bench-agent suite must succeed");
     assert!(ab.all_ok, "M7 bench-agent B1-B4 fail-closed gate must pass");
+    assert!(
+        ab.b3.eevdf_pip_inherits > 0,
+        "M7 B3 EEVDF+PIP_ON+IDLE_GC must trigger real PIP inheritance (got {})",
+        ab.b3.eevdf_pip_inherits
+    );
+    assert_eq!(ab.b2.split_cow_data_kib, 4);
+    assert_eq!(ab.b2.full_copy_kib, 2048);
     assert_eq!(ab.buddy_leaked_frames, 0, "bench-agent leaked Buddy frames");
     assert_eq!(ab.slub_leaked_objs, 0, "bench-agent leaked SLUB objects");
     assert_eq!(ab.slub_leaked_large_pages, 0, "bench-agent leaked SLUB large pages");
@@ -3160,6 +3169,7 @@ pub fn test_m4_bench_all() {
 /// M5-1. 验证分片 `ScanlineBuffer`（含 >4 MiB 1920×1080 跨分片读写与滚动边界）、
 /// 嵌套 `console::with_batch` 单次 MMIO 提交、状态栏 `MEM used/total` 口径，以及 COM1 TX 熔断器状态机。
 #[cfg(feature = "qemu-test")]
+#[inline(never)]
 pub fn test_m5_vmware_console_and_serial() {
     use core::sync::atomic::AtomicU32;
     use crate::console::{
@@ -3320,11 +3330,326 @@ pub fn test_m5_vmware_console_and_serial() {
     );
 }
 
+/// M7a 双审阻断项全量回归自检：覆盖 P0-1 (`bind_account` 配额迁移)、P0-2 (`/` 与 `/wt` 拒建)、
+/// P0-3 (`PageIndex` >256 容量与移除边界)、P1-2 (53-bit `file_id` 代际 + 原子 `WorktreeFs` `ESTALE`)、
+/// P1-3 (目录 rename `diff`/`apply` + 自嵌套拒绝 + `opaque` 禁复活 + 路径规范化 + 祖先目录 Fence + 二次 apply 无误报)、
+/// P1-4 (`fork()` 有限配额共享账本 + `enable_zero_on_free()` 回溯标记已有私有页)、P1-5 (`AgentRole` 优先级梯度)。
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+pub fn test_m7a_review_regressions() {
+    use alloc::format;
+    use alloc::sync::Arc;
+    use crate::drivers::block::{BlockDevice, BlockError, SECTORS_PER_4K};
+    use crate::fs::checkout::{self, CheckoutError};
+    use crate::fs::page_cache::{self, DEFAULT_CACHE_CAPACITY};
+    use crate::fs::vfs::{self, VfsError};
+    use crate::mm::addr::{PAGE_SIZE_4K, USER_MIN_ADDR, VirtAddr};
+    use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
+    use crate::mm::buddy;
+    use crate::mm::vma::{VmaArea, VmaFlags, VmaKind};
+    use crate::mm::vmm::PageFlags;
+    use crate::sched::task::{AgentRole, PRIO_RT_LOW, SpawnConfig};
+
+    // 1. P0-2: 严禁 `/`、`/wt` 与 `/proc` 作为 Checkout 基线
+    assert_eq!(
+        checkout::create_checkout("m7r_bad_root", "/", None),
+        Err(CheckoutError::InvalidPath)
+    );
+    assert_eq!(
+        checkout::create_checkout("m7r_bad_wt", "/wt", None),
+        Err(CheckoutError::InvalidPath)
+    );
+    assert_eq!(
+        checkout::create_checkout("m7r_bad_proc", "/proc", None),
+        Err(CheckoutError::InvalidPath)
+    );
+
+    // 2. P0-3: 验证 PageIndex 支持 >256 缓存条目（消除 256 桶满载 IF=0 死循环与 Panic）
+    {
+        struct SyntheticDev {
+            sectors: u64,
+        }
+        impl BlockDevice for SyntheticDev {
+            fn name(&self) -> &str {
+                "m7r-pc300"
+            }
+            fn sector_count(&self) -> u64 {
+                self.sectors
+            }
+            fn read_only(&self) -> bool {
+                true
+            }
+            fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+                buf.fill((lba & 0xFF) as u8);
+                Ok(())
+            }
+            fn write_sectors(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlockError> {
+                Err(BlockError::ReadOnly)
+            }
+            fn flush(&self) -> Result<(), BlockError> {
+                Ok(())
+            }
+        }
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(SyntheticDev {
+            sectors: 320 * SECTORS_PER_4K,
+        });
+        let synth_dev_id: u32 = 0x7FFF_0001;
+        page_cache::set_capacity(320).expect("set_capacity(320) must succeed");
+        let mut blk_buf = alloc::vec![0u8; 4096];
+        for blk in 0..300u64 {
+            page_cache::read_block(synth_dev_id, &dev, blk, &mut blk_buf)
+                .expect("read_block across >256 PageIndex entries must succeed");
+        }
+        // 二次读取验证全部命中，再完整 discard_device 测试 PageIndex::remove 跨越 >256 项无死循环
+        for blk in 0..300u64 {
+            page_cache::read_block(synth_dev_id, &dev, blk, &mut blk_buf)
+                .expect("cached read_block >256 must succeed");
+        }
+        page_cache::discard_device(synth_dev_id);
+        page_cache::set_capacity(DEFAULT_CACHE_CAPACITY)
+            .expect("restore DEFAULT_CACHE_CAPACITY must succeed");
+    }
+
+    // 3. P0-1 / P1-2 / P1-3: 在临时 ext4 基线上验证 bind_account 配额迁移、53-bit ESTALE、目录 rename diff/apply、opaque 防复活与祖先 Fence
+    let base = "/mnt/ext4/.m7a_reg_base";
+    let clean_tree = |root: &str| {
+        let mut stack = alloc::vec![alloc::string::String::from(root)];
+        let mut dirs = alloc::vec::Vec::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = vfs::readdir(&dir) else {
+                continue;
+            };
+            dirs.push(dir.clone());
+            for e in entries {
+                let child = format!("{}/{}", dir, e.name);
+                if e.file_type == vfs::FileType::Dir {
+                    stack.push(child);
+                } else {
+                    let _ = vfs::unlink(&child);
+                }
+            }
+        }
+        for d in dirs.into_iter().rev() {
+            let _ = vfs::unlink(&d);
+        }
+    };
+    clean_tree(base);
+    vfs::mkdir(base, 0o755).expect("mkdir m7a_reg_base");
+    vfs::mkdir(&format!("{}/src", base), 0o755).expect("mkdir src");
+    vfs::mkdir(&format!("{}/cache", base), 0o755).expect("mkdir cache");
+    vfs::write_all(&format!("{}/src/a.rs", base), b"pub const V: u32 = 1;\n")
+        .expect("seed src/a.rs");
+    vfs::write_all(&format!("{}/cache/x.o", base), b"CACHE-OBJ-V1\n").expect("seed cache/x.o");
+    let _ = vfs::sync_all();
+
+    // 3a. P0-1: bind_account 原子迁移既有 MemTierFile 配额（超配额拒绑，足额精确扣费）
+    {
+        let wt_id = checkout::create_checkout("m7r_bind", base, None).expect("create m7r_bind");
+        let payload_8k = alloc::vec![0x42u8; 8192]; // 2 页
+        vfs::write_all("/wt/m7r_bind/src/a.rs", &payload_8k).expect("write 2 pages");
+        let tight_acc = Arc::new(SandboxMemAccount::new_unlimited());
+        let _ = tight_acc.tighten_quota(1);
+        assert_eq!(
+            checkout::bind_account(wt_id, Arc::clone(&tight_acc)),
+            Err(CheckoutError::QuotaExceeded),
+            "bind_account must reject when existing upper pages exceed new account quota"
+        );
+        assert_eq!(tight_acc.wt_mem_pages(), 0);
+
+        let ok_acc = Arc::new(SandboxMemAccount::new_unlimited());
+        let _ = ok_acc.tighten_quota(3);
+        checkout::bind_account(wt_id, Arc::clone(&ok_acc))
+            .expect("bind_account must migrate 2 existing pages into 3-page quota");
+        assert_eq!(ok_acc.wt_mem_pages(), 2);
+        // 再向同一文件追加写入 2 页（总计 4 页 > 3 页上限）必须命中硬配额墙
+        let payload_16k = alloc::vec![0x43u8; 16384];
+        assert!(
+            vfs::write_all("/wt/m7r_bind/src/a.rs", &payload_16k).is_err(),
+            "post-bind write exceeding migrated quota must fail"
+        );
+        checkout::discard_checkout(wt_id, None, true).expect("discard m7r_bind");
+        assert_eq!(ok_acc.wt_mem_pages(), 0);
+    }
+
+    // 3b. P1-2: 53-bit file_id 含 generation + 同名槽位复用后旧 ino 原子返回 VfsError::Stale
+    {
+        let wt1 = checkout::create_checkout("m7r_gen", base, None).expect("create gen1");
+        let m1 = vfs::stat("/wt/m7r_gen/src/a.rs").expect("stat gen1");
+        let (s1, g1, _, _) = checkout::decode_file_id(m1.ino);
+        assert!(s1 >= 1 && g1 >= 1);
+        checkout::discard_checkout(wt1, None, true).expect("discard gen1");
+
+        let wt2 = checkout::create_checkout("m7r_gen", base, None).expect("create gen2");
+        let m2 = vfs::stat("/wt/m7r_gen/src/a.rs").expect("stat gen2");
+        let (s2, g2, _, _) = checkout::decode_file_id(m2.ino);
+        assert_eq!(s1, s2);
+        assert_ne!(g1, g2, "reused slot must advance file_id generation");
+        assert_ne!(m1.ino, m2.ino);
+        assert_eq!(
+            vfs::stat_bound("/wt/m7r_gen/src/a.rs", m1.ino),
+            Err(VfsError::Stale)
+        );
+        let mut rbuf = [0u8; 32];
+        assert_eq!(
+            vfs::read_bound("/wt/m7r_gen/src/a.rs", m1.ino, 0, &mut rbuf),
+            Err(VfsError::Stale)
+        );
+        checkout::discard_checkout(wt2, None, true).expect("discard gen2");
+    }
+
+    // 3c. P1-3: 路径规范化 + 自嵌套拒绝 + 非空目录拒删 + 目录 rename diff/apply + opaque 防复活 + 二次 apply + 祖先目录 Fence
+    {
+        assert_eq!(
+            checkout::normalize_rel_path("./src//a.rs").as_deref(),
+            Ok("src/a.rs")
+        );
+        assert_eq!(
+            checkout::normalize_rel_path("src/../etc"),
+            Err(CheckoutError::InvalidPath)
+        );
+
+        let wt = checkout::create_checkout("m7r_dir", base, None).expect("create m7r_dir");
+        // 祖先目录 Fence bump 必须屏蔽下属 cache/x.o
+        assert!(vfs::stat("/wt/m7r_dir/cache/x.o").is_ok());
+        checkout::bump_fence_for_path(&format!("{}/cache", base)).expect("bump cache dir fence");
+        assert_eq!(
+            vfs::stat("/wt/m7r_dir/cache/x.o"),
+            Err(VfsError::NotFound),
+            "directory fence bump must mask descendant Cache files"
+        );
+
+        // 自嵌套目录重命名必须拒绝
+        assert_eq!(
+            checkout::rename_in_checkout(wt, "src", "src/sub", false),
+            Err(CheckoutError::InvalidPath)
+        );
+        // 非空目录 unlink 必须拒绝
+        assert_eq!(
+            checkout::unlink_in_checkout(wt, "src", false),
+            Err(CheckoutError::NotEmpty)
+        );
+        // 目录重命名 src -> src_moved
+        checkout::rename_in_checkout(wt, "src", "src_moved", false)
+            .expect("rename src -> src_moved");
+        // 在已迁走目录路径重新 mkdir("src")：opaque=true 必须阻断下层基线 src/a.rs 幽灵复活！
+        vfs::mkdir("/wt/m7r_dir/src", 0o755).expect("mkdir opaque src");
+        assert_eq!(
+            vfs::stat("/wt/m7r_dir/src/a.rs"),
+            Err(VfsError::NotFound),
+            "opaque dir must not resurrect deleted baseline files"
+        );
+        assert!(
+            vfs::readdir("/wt/m7r_dir/src")
+                .expect("readdir opaque src")
+                .is_empty()
+        );
+        // diff 必须精确包含 ('D', "src/a.rs") 与 ('A', "src_moved/a.rs")
+        let diffs = checkout::diff_checkout(wt).expect("diff renamed dir");
+        assert!(
+            diffs.iter().any(|(t, p)| *t == 'D' && p == "src/a.rs"),
+            "diff must include deleted old path src/a.rs"
+        );
+        assert!(
+            diffs.iter().any(|(t, p)| *t == 'A' && p == "src_moved/a.rs"),
+            "diff must include renamed new path src_moved/a.rs"
+        );
+        // apply 落盘 2 项变更（新增 src_moved/a.rs + 删除 src/a.rs），且二次 apply 返回 0（不误报 ECONFLICT）
+        let applied = checkout::apply_checkout(wt).expect("apply renamed dir");
+        assert_eq!(applied, 2);
+        assert!(vfs::stat(&format!("{}/src_moved/a.rs", base)).is_ok());
+        assert_eq!(
+            vfs::stat(&format!("{}/src/a.rs", base)),
+            Err(VfsError::NotFound)
+        );
+        assert_eq!(
+            checkout::apply_checkout(wt),
+            Ok(0),
+            "second apply on unchanged checkout must return Ok(0), not false ECONFLICT"
+        );
+        checkout::discard_checkout(wt, None, true).expect("discard m7r_dir");
+    }
+
+    checkout::clear_host_change_log_prefix(base);
+    clean_tree(base);
+    let _ = vfs::sync_all();
+
+    // 4. P1-4: 有限配额沙箱 fork() 共享父账本；无限配额 fork() 新建独立账本；enable_zero_on_free 回溯标记已有私有页
+    {
+        let finite_acc = Arc::new(SandboxMemAccount::new_unlimited());
+        let _ = finite_acc.tighten_quota(4);
+        let mut parent_finite =
+            AddressSpace::new_user_with_account(Arc::clone(&finite_acc), false)
+                .expect("finite AddressSpace");
+        let child_finite = parent_finite.clone_cow().expect("clone_cow finite");
+        assert!(
+            Arc::ptr_eq(&parent_finite.mem_account(), &child_finite.mem_account()),
+            "finite-quota sandbox fork() must share parent SandboxMemAccount"
+        );
+        drop(child_finite);
+        drop(parent_finite);
+
+        let mut parent_unlim = AddressSpace::new_user().expect("unlimited AddressSpace");
+        let child_unlim = parent_unlim.clone_cow().expect("clone_cow unlimited");
+        assert!(
+            !Arc::ptr_eq(&parent_unlim.mem_account(), &child_unlim.mem_account()),
+            "unlimited parent fork() should allocate independent child account"
+        );
+        drop(child_unlim);
+        drop(parent_unlim);
+
+        // 回溯标记既有私有可写 4K 页（如栈/.bss）：先映射页，再调用 enable_zero_on_free，释放时零化计数必递增
+        let zbefore = buddy::zero_on_free_stats().0;
+        {
+            let mut z_as = AddressSpace::new_user().expect("zero_on_free AddressSpace");
+            let va_u = USER_MIN_ADDR + 0x20000;
+            z_as.insert_vma(VmaArea {
+                start: va_u,
+                end: va_u + PAGE_SIZE_4K,
+                kind: VmaKind::UserStack,
+                flags: VmaFlags::USER | VmaFlags::READ | VmaFlags::WRITE,
+                name: "test.priv.stack",
+            })
+            .expect("insert writable stack VMA");
+            let frame = buddy::alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES)
+                .expect("alloc test stack frame");
+            z_as.map_user_page(
+                VirtAddr::new(va_u),
+                frame,
+                PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
+            )
+            .expect("map private stack frame");
+            z_as.enable_zero_on_free();
+        }
+        let zafter = buddy::zero_on_free_stats().0;
+        assert!(
+            zafter > zbefore,
+            "enable_zero_on_free must retroactively mark existing private writable 4K pages ({} -> {})",
+            zbefore,
+            zafter
+        );
+    }
+
+    // 5. P1-5: 校验公平带内三级 AgentRole 单调优先级梯度均低于 PRIO_RT_LOW
+    {
+        let p_gc = SpawnConfig::for_role(AgentRole::IdleGc).base_prio;
+        let p_wk = SpawnConfig::for_role(AgentRole::Worker).base_prio;
+        let p_co = SpawnConfig::for_role(AgentRole::Coordinator).base_prio;
+        assert!(p_gc < p_wk && p_wk < p_co && p_co < PRIO_RT_LOW);
+    }
+
+    checkout::gc_drain();
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M7a Review Hardening Regressions: bind_account-quota + root/wt-guard + PageIndex(>256) + 53b-ESTALE + dir-rename/opaque/fence + fork-shared-quota + retroactive-zero-on-free + AgentRole-PIP ok"
+    );
+}
+
 /// 仅限 `qemu-test`：在多任务 TID 1 中执行 M4 遥测 HUD 与全栈定量微基准自检套件。
 #[cfg(feature = "qemu-test")]
 pub fn run_all_m4_selftests(kernel_virt_base: u64) {
     kprintln!("\x1b[1;36m--- VexelOS M4 Telemetry HUD & Quantitative Microbenchmark Self-Tests ---\x1b[0m");
     test_m4_hud_render_and_switch(kernel_virt_base);
     test_m4_bench_all();
+    test_m7a_review_regressions();
     test_m5_vmware_console_and_serial();
 }

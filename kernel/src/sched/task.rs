@@ -29,9 +29,13 @@ pub type Tid = u32;
 
 /// 空闲任务优先级（最低）。
 pub const PRIO_IDLE: u8 = 0;
-/// 常规交互与后台任务基准优先级（由当前活跃策略 RR/MLFQ/EEVDF 调度）。
+/// 公平带内后台异步回收角色优先级（`AgentRole::IdleGc`，不进入 RT 带但参与 PIP 继承梯度）。
+pub const PRIO_IDLE_GC: u8 = 8;
+/// 常规交互与后台 Worker 任务基准优先级（由当前活跃策略 RR/MLFQ/EEVDF 调度）。
 pub const PRIO_NORMAL: u8 = 10;
-/// 实时/PIP 优先级带下界：高于 `PRIO_NORMAL` 的任务立即按严格有效优先级抢占常规任务。
+/// 公平带内交互协调器角色优先级（`AgentRole::Coordinator`，低于 `PRIO_RT_LOW` 但高于 Worker/IdleGc 以真实触发 PIP）。
+pub const PRIO_COORDINATOR: u8 = 12;
+/// 实时/PIP 优先级带下界：`effective_prio >= PRIO_RT_LOW` 的任务立即按严格有效优先级抢占常规任务。
 pub const PRIO_RT_LOW: u8 = 25;
 pub const PRIO_RT_MID: u8 = 40;
 pub const PRIO_RT_HIGH: u8 = 60;
@@ -363,6 +367,14 @@ impl AgentRole {
         }
     }
 
+    pub const fn base_prio(self) -> u8 {
+        match self {
+            Self::Coordinator => PRIO_COORDINATOR,
+            Self::Worker => PRIO_NORMAL,
+            Self::IdleGc => PRIO_IDLE_GC,
+        }
+    }
+
     pub const fn slice_ticks(self) -> u64 {
         match self {
             Self::Coordinator => 2,
@@ -402,7 +414,7 @@ pub struct SpawnConfig {
 impl SpawnConfig {
     pub const fn for_role(role: AgentRole) -> Self {
         Self {
-            base_prio: PRIO_NORMAL,
+            base_prio: role.base_prio(),
             nice: role.nice(),
             slice_ticks: role.slice_ticks(),
         }
@@ -431,6 +443,7 @@ pub struct Task {
     // EEVDF 字段（全整数定点运算，含跨滴答余数进位与休眠/唤醒有界符号 lag）
     #[allow(dead_code)]
     pub nice: i8,
+    pub base_weight: u64,
     pub weight: u64,
     pub slice_ticks: u64,
     pub vruntime: u64,
@@ -504,6 +517,8 @@ impl Task {
             rip: trampoline_addr,
         };
 
+        let role = AgentRole::from_nice(cfg.nice);
+        let init_mlfq_level = if role == AgentRole::IdleGc { 3 } else { 0 };
         Self {
             tid,
             name_buf,
@@ -511,8 +526,9 @@ impl Task {
             state: TaskState::Ready,
             base_prio: cfg.base_prio,
             effective_prio: cfg.base_prio,
-            agent_role: AgentRole::from_nice(cfg.nice),
+            agent_role: role,
             nice: cfg.nice,
+            base_weight: weight,
             weight,
             slice_ticks: cfg.slice_ticks.clamp(1, MAX_SLICE_TICKS),
             vruntime: init_vruntime,
@@ -520,7 +536,7 @@ impl Task {
             vdeadline: init_vdeadline,
             vtime_rem: 0,
             vlag: 0,
-            mlfq_level: 0,
+            mlfq_level: init_mlfq_level,
             quantum_remaining: init_quantum.max(1),
             ticks_run: 0,
             switches: 0,
@@ -579,6 +595,8 @@ impl Task {
             rip: trampoline_addr,
         };
 
+        let role = AgentRole::from_nice(cfg.nice);
+        let init_mlfq_level = if role == AgentRole::IdleGc { 3 } else { 0 };
         Self {
             tid,
             name_buf,
@@ -586,8 +604,9 @@ impl Task {
             state: TaskState::Ready,
             base_prio: cfg.base_prio,
             effective_prio: cfg.base_prio,
-            agent_role: AgentRole::from_nice(cfg.nice),
+            agent_role: role,
             nice: cfg.nice,
+            base_weight: weight,
             weight,
             slice_ticks: cfg.slice_ticks.clamp(1, MAX_SLICE_TICKS),
             vruntime: init_vruntime,
@@ -595,7 +614,7 @@ impl Task {
             vdeadline: init_vdeadline,
             vtime_rem: 0,
             vlag: 0,
-            mlfq_level: 0,
+            mlfq_level: init_mlfq_level,
             quantum_remaining: init_quantum.max(1),
             ticks_run: 0,
             switches: 0,
@@ -618,10 +637,10 @@ impl Task {
         core::str::from_utf8(&self.name_buf[..self.name_len]).unwrap_or("?")
     }
 
-    /// 判断本任务当前是否处于 RT/PIP 优先调度带。
+    /// 判断本任务当前是否处于 RT 优先调度带（公平带 `PRIO_IDLE_GC=8 / PRIO_NORMAL=10 / PRIO_COORDINATOR=12` 均走公平队列）。
     #[inline]
     pub fn is_rt_band(&self) -> bool {
-        self.effective_prio > PRIO_NORMAL
+        self.effective_prio >= PRIO_RT_LOW
     }
 }
 

@@ -10,7 +10,7 @@
 use alloc::collections::VecDeque;
 
 use crate::mm::vmm::VmmError;
-use crate::sched::task::{TaskTable, Tid};
+use crate::sched::task::{AgentRole, TaskTable, Tid};
 
 /// MLFQ 队列级数（Q0..=Q3）。
 pub const MLFQ_LEVELS: usize = 4;
@@ -151,19 +151,39 @@ impl MlfqRunQueue {
         self.ticks_since_boost = 0;
 
         for level in 1..MLFQ_LEVELS {
-            while let Some(tid) = self.queues[level].pop_front() {
-                if let Some(t) = tasks.get_mut(&tid) {
-                    t.mlfq_level = 0;
-                    t.quantum_remaining = MLFQ_QUANTA[0];
+            let n = self.queues[level].len();
+            for _ in 0..n {
+                let Some(tid) = self.queues[level].pop_front() else {
+                    break;
+                };
+                let clamp_q3 = tasks.get(&tid).is_some_and(|t| {
+                    t.agent_role == AgentRole::IdleGc && t.effective_prio <= t.base_prio
+                });
+                if clamp_q3 {
+                    if let Some(t) = tasks.get_mut(&tid) {
+                        t.mlfq_level = 3;
+                        t.quantum_remaining = MLFQ_QUANTA[3];
+                    }
+                    self.queues[3].push_back(tid);
+                } else {
+                    if let Some(t) = tasks.get_mut(&tid) {
+                        t.mlfq_level = 0;
+                        t.quantum_remaining = MLFQ_QUANTA[0];
+                    }
+                    self.queues[0].push_back(tid);
                 }
-                self.queues[0].push_back(tid);
             }
         }
         if let Some(cur) = running_normal
             && let Some(t) = tasks.get_mut(&cur)
         {
-            t.mlfq_level = 0;
-            t.quantum_remaining = MLFQ_QUANTA[0];
+            if t.agent_role == AgentRole::IdleGc && t.effective_prio <= t.base_prio {
+                t.mlfq_level = 3;
+                t.quantum_remaining = MLFQ_QUANTA[3];
+            } else {
+                t.mlfq_level = 0;
+                t.quantum_remaining = MLFQ_QUANTA[0];
+            }
         }
         true
     }

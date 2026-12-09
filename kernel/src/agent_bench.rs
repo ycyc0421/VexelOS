@@ -20,7 +20,7 @@ use crate::mm::buddy::{self, KERNEL_BUDDY_HEADROOM_FRAMES};
 use crate::mm::slub;
 use crate::mm::vmm::{self, PageFlags};
 use crate::sched;
-use crate::sched::task::{AgentRole, PRIO_NORMAL, SpawnConfig};
+use crate::sched::task::{AgentRole, SpawnConfig};
 use crate::sched::trace::SchedPolicy;
 use crate::sync::{RtMutex, Semaphore};
 use crate::user;
@@ -131,8 +131,11 @@ pub fn run_demo_agent() -> Result<AgentDemoReport, &'static str> {
     ensure_agent_infra_warmed();
 
     let base = "/mnt/ext4/.agent_demo_base";
+    checkout::discard_by_name_prefix("agent-");
+    checkout::gc_drain();
     remove_ext4_tree(base);
     let _ = vfs::sync_all();
+    checkout::clear_host_change_log_prefix(base);
 
     // 1. 严格在构造临时基线之前采集对称零泄漏与遥测基线（与结尾 remove_ext4_tree 完全对称）
     sched::reap_exited();
@@ -148,50 +151,54 @@ pub fn run_demo_agent() -> Result<AgentDemoReport, &'static str> {
     let splits_before = vmm::cow_2m_split_count();
     let (zfree_before, _) = buddy::zero_on_free_stats();
 
-    // 2. 在真实 ext4 上建立四类路径基线工作区
-    vfs::mkdir(base, 0o755).map_err(|_| "failed to mkdir /mnt/ext4/.agent_demo_base")?;
-    vfs::mkdir(&format!("{}/src", base), 0o755).map_err(|_| "failed to mkdir src")?;
-    vfs::mkdir(&format!("{}/cache", base), 0o755).map_err(|_| "failed to mkdir cache")?;
-    vfs::mkdir(&format!("{}/.venv", base), 0o755).map_err(|_| "failed to mkdir .venv")?;
+    // 2-3. 在真实 ext4 上建立四类路径基线工作区并运行 Ring 3 `/bin/agent_demo.elf`（任意错误早退均经统一清理收尾）
+    let mut wall_cycles = 0u64;
+    let run_res: Result<(u32, i32), &'static str> = (|| {
+        vfs::mkdir(base, 0o755).map_err(|_| "failed to mkdir /mnt/ext4/.agent_demo_base")?;
+        vfs::mkdir(&format!("{}/src", base), 0o755).map_err(|_| "failed to mkdir src")?;
+        vfs::mkdir(&format!("{}/cache", base), 0o755).map_err(|_| "failed to mkdir cache")?;
+        vfs::mkdir(&format!("{}/.venv", base), 0o755).map_err(|_| "failed to mkdir .venv")?;
 
-    vfs::write_all(
-        &format!("{}/src/app.rs", base),
-        b"fn main() { /* baseline v1 */ }\n",
-    )
-    .map_err(|_| "failed to seed src/app.rs")?;
-    vfs::write_all(
-        &format!("{}/src/lib.rs", base),
-        b"pub fn version() -> u32 { 1 }\n",
-    )
-    .map_err(|_| "failed to seed src/lib.rs")?;
-    vfs::write_all(
-        &format!("{}/cache/app.o", base),
-        b"OBJ-CACHE-V1-PRE-FENCE\n",
-    )
-    .map_err(|_| "failed to seed cache/app.o")?;
-    vfs::write_all(
-        &format!("{}/.env", base),
-        b"API_KEY=SUPER_SECRET_TOKEN_12345\n",
-    )
-    .map_err(|_| "failed to seed .env")?;
-    vfs::write_all(
-        &format!("{}/.venv/pyvenv.cfg", base),
-        b"home = /usr/bin\n",
-    )
-    .map_err(|_| "failed to seed .venv/pyvenv.cfg")?;
-    vfs::write_all(
-        &format!("{}/notes.log", base),
-        b"local-scratch-log\n",
-    )
-    .map_err(|_| "failed to seed notes.log")?;
-    let _ = vfs::sync_all();
+        vfs::write_all(
+            &format!("{}/src/app.rs", base),
+            b"fn main() { /* baseline v1 */ }\n",
+        )
+        .map_err(|_| "failed to seed src/app.rs")?;
+        vfs::write_all(
+            &format!("{}/src/lib.rs", base),
+            b"pub fn version() -> u32 { 1 }\n",
+        )
+        .map_err(|_| "failed to seed src/lib.rs")?;
+        vfs::write_all(
+            &format!("{}/cache/app.o", base),
+            b"OBJ-CACHE-V1-PRE-FENCE\n",
+        )
+        .map_err(|_| "failed to seed cache/app.o")?;
+        vfs::write_all(
+            &format!("{}/.env", base),
+            b"API_KEY=SUPER_SECRET_TOKEN_12345\n",
+        )
+        .map_err(|_| "failed to seed .env")?;
+        vfs::write_all(
+            &format!("{}/.venv/pyvenv.cfg", base),
+            b"home = /usr/bin\n",
+        )
+        .map_err(|_| "failed to seed .venv/pyvenv.cfg")?;
+        vfs::write_all(
+            &format!("{}/notes.log", base),
+            b"local-scratch-log\n",
+        )
+        .map_err(|_| "failed to seed notes.log")?;
+        let _ = vfs::sync_all();
 
-    // 3. 运行 Ring 3 `/bin/agent_demo.elf`
-    let t0 = cpu::rdtsc_start();
-    let elf_res = user::run_elf_and_wait("/bin/agent_demo.elf");
-    let wall_cycles = cpu::rdtsc_end().saturating_sub(t0);
+        let t0 = cpu::rdtsc_start();
+        let elf_res = user::run_elf_and_wait("/bin/agent_demo.elf");
+        wall_cycles = cpu::rdtsc_end().saturating_sub(t0);
+        elf_res
+    })();
 
-    // 4. 确定性释放共享 2M 模板、排空异步 trash 队列、回收已退出任务与临时基线目录
+    // 4. 无论成功或早退，统一清理残留 "agent-*" Checkout 槽位、共享 2M 模板、异步 trash 队列与临时基线目录
+    checkout::discard_by_name_prefix("agent-");
     address_space::release_shared_template_2m();
     checkout::gc_drain();
     sched::reap_exited();
@@ -199,6 +206,7 @@ pub fn run_demo_agent() -> Result<AgentDemoReport, &'static str> {
 
     remove_ext4_tree(base);
     let _ = vfs::sync_all();
+    checkout::clear_host_change_log_prefix(base);
     let scratch_clean = vfs::stat(base).is_err();
 
     let buddy_after = buddy::stats();
@@ -210,7 +218,7 @@ pub fn run_demo_agent() -> Result<AgentDemoReport, &'static str> {
     let splits_after = vmm::cow_2m_split_count();
     let (zfree_after, _) = buddy::zero_on_free_stats();
 
-    let (_, exit_code) = elf_res?;
+    let (_, exit_code) = run_res?;
 
     let raw_buddy_delta = (buddy_before.free_frames as isize) - (buddy_after.free_frames as isize);
     let pc_pages_delta = (pc_after.cached_pages as isize) - (pc_before.cached_pages as isize);
@@ -336,10 +344,15 @@ pub struct AgentB1Report {
     pub copy_snapfork_med: u64,
     pub copy_discard_med: u64,
     pub copy_disk_writes: u64,
+    pub src_copy_create_med: u64,
+    pub src_copy_disk_writes: u64,
     pub wt_create_med: u64,
     pub wt_edit_med: u64,
     pub wt_snapfork_med: u64,
     pub wt_discard_med: u64,
+    pub wt_apply_med: u64,
+    pub wt_apply_disk_writes: u64,
+    pub wt_gc_drain_med: u64,
     pub wt_mem_pages: usize,
     pub wt_disk_writes: u64,
 }
@@ -364,10 +377,15 @@ pub struct AgentB3Report {
     pub rr_sync_p95: u64,
     pub rr_sync_avg: u64,
     pub rr_sync_ops: u64,
+    pub eevdf_sync_med: u64,
+    pub eevdf_sync_p95: u64,
+    pub eevdf_sync_avg: u64,
+    pub eevdf_sync_ops: u64,
     pub eevdf_async_med: u64,
     pub eevdf_async_p95: u64,
     pub eevdf_async_avg: u64,
     pub eevdf_async_ops: u64,
+    pub eevdf_pip_inherits: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -396,21 +414,24 @@ pub struct AgentBenchReport {
     pub all_ok: bool,
 }
 
-/// B1: 传统全量拷贝工作区 (Copy-All) vs VexelOS 内核原生 Checkout (Fence + Memory Tier + O(1) snap/fork + 异步 trash)。
+/// B1: 传统全量拷贝 (Copy-All, 12 文件/40 KiB) vs 仅拷贝源码对照 (Source-Only, 4 文件/8 KiB)
+///     vs VexelOS 内核原生 Checkout (瞬态试错 0 落盘 + 单文件 `wt_apply` JBD2 WAL 落盘 + `gc_drain` 后台回收)。
 #[inline(never)]
 fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
-    const ROUNDS: usize = 5;
+    const ROUNDS: usize = 3;
     const SRC_FILES: usize = 4;
     const CACHE_FILES: usize = 8;
 
     let base = "/mnt/ext4/.b1_base";
     let copy_dir = "/mnt/ext4/.b1_copy";
     let fork_dir = "/mnt/ext4/.b1_fork";
+    let src_copy_dir = "/mnt/ext4/.b1_srccopy";
     remove_ext4_tree(base);
     remove_ext4_tree(copy_dir);
     remove_ext4_tree(fork_dir);
+    remove_ext4_tree(src_copy_dir);
 
-    // 构造真实基线：4 个 2 KiB Source 文件 + 8 个 4 KiB Cache 构建产物
+    // 构造真实基线：4 个 2 KiB Source 文件 (8 KiB) + 8 个 4 KiB Cache 构建产物 (32 KiB)
     vfs::mkdir(base, 0o755).map_err(|_| "B1 mkdir base")?;
     vfs::mkdir(&format!("{}/src", base), 0o755).map_err(|_| "B1 mkdir src")?;
     vfs::mkdir(&format!("{}/cache", base), 0o755).map_err(|_| "B1 mkdir cache")?;
@@ -433,17 +454,23 @@ fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
     let mut copy_discard = [0u64; ROUNDS];
     let mut copy_disk_writes = 0u64;
 
+    let mut src_copy_create = [0u64; ROUNDS];
+    let mut src_copy_disk_writes = 0u64;
+
     let mut wt_create = [0u64; ROUNDS];
     let mut wt_edit = [0u64; ROUNDS];
     let mut wt_snapfork = [0u64; ROUNDS];
     let mut wt_discard = [0u64; ROUNDS];
+    let mut wt_apply = [0u64; ROUNDS];
+    let mut wt_apply_disk_writes = 0u64;
+    let mut wt_gc_drain = [0u64; ROUNDS];
     let mut wt_mem_pages = 0usize;
     let mut wt_disk_writes = 0u64;
 
     let patch_bytes = b"// B1 single-file source edit inside isolated workspace\n";
 
     for r in 0..ROUNDS {
-        // --- Baseline: 传统全量拷贝工作区 ---
+        // --- Baseline A: 传统全量拷贝工作区 (4 Source + 8 Cache = 40 KiB, ext4 JBD2 WAL) ---
         let wb0 = page_cache::stats().writebacks;
         let t0 = cpu::rdtsc_start();
         vfs::mkdir(copy_dir, 0o755).map_err(|_| "B1 copy mkdir")?;
@@ -496,7 +523,27 @@ fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
         remove_ext4_tree(copy_dir);
         copy_discard[r] = cpu::rdtsc_end().saturating_sub(t3);
 
-        // --- VexelOS 内核原生 Checkout (Fence + Memory Tier + O(1) snap/fork + 异步 trash) ---
+        // --- Baseline B: 仅拷贝 Source 中间对照 (4 Source = 8 KiB，跳过 Cache，真实 ext4 JBD2 WAL) ---
+        let _ = vfs::sync_all();
+        let swb0 = page_cache::stats().writebacks;
+        let ts0 = cpu::rdtsc_start();
+        vfs::mkdir(src_copy_dir, 0o755).map_err(|_| "B1 src_copy mkdir")?;
+        vfs::mkdir(&format!("{}/src", src_copy_dir), 0o755).map_err(|_| "B1 src_copy mkdir src")?;
+        for i in 0..SRC_FILES {
+            let data = vfs::read_to_vec(&format!("{}/src/mod_{}.rs", base, i))
+                .map_err(|_| "B1 src_copy read")?;
+            vfs::write_all(&format!("{}/src/mod_{}.rs", src_copy_dir, i), &data)
+                .map_err(|_| "B1 src_copy write")?;
+        }
+        src_copy_create[r] = cpu::rdtsc_end().saturating_sub(ts0);
+        let _ = vfs::sync_all();
+        let swb1 = page_cache::stats().writebacks;
+        if r == 0 {
+            src_copy_disk_writes = swb1.saturating_sub(swb0);
+        }
+        remove_ext4_tree(src_copy_dir);
+
+        // --- VexelOS 内核原生 Checkout (瞬态试错零落盘 + O(1) snap/fork + 异步 trash + gc_drain 实测) ---
         let _ = vfs::sync_all();
         let w_wb0 = page_cache::stats().writebacks;
 
@@ -529,13 +576,32 @@ fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
             wt_disk_writes = w_wb1.saturating_sub(w_wb0);
         }
 
+        // 单独测量单文件 wt_apply（真实经 ext4 JBD2 WAL 落盘 1 变更文件并校验指纹）
+        let ap_wb0 = page_cache::stats().writebacks;
+        let ta0 = cpu::rdtsc_start();
+        let applied = checkout::apply_checkout(wt_id).map_err(|_| "B1 wt apply")?;
+        wt_apply[r] = cpu::rdtsc_end().saturating_sub(ta0);
+        if applied != 1 {
+            return Err("B1 wt_apply expected 1 file");
+        }
+        let ap_wb1 = page_cache::stats().writebacks;
+        if r == 0 {
+            wt_apply_disk_writes = ap_wb1.saturating_sub(ap_wb0);
+        }
+        // 恢复主树基线文件供下一轮对照
+        vfs::write_all(&format!("{}/src/mod_0.rs", base), &src_blob)
+            .map_err(|_| "B1 restore mod_0")?;
+        let _ = vfs::sync_all();
+
         let t7 = cpu::rdtsc_start();
         checkout::discard_checkout(fk_id, None, false).map_err(|_| "B1 wt discard fork")?;
         checkout::discard_checkout(wt_id, None, false).map_err(|_| "B1 wt discard")?;
         wt_discard[r] = cpu::rdtsc_end().saturating_sub(t7);
 
-        // 在计时窗外排空垃圾队列以维持稳定页池
+        // 显式测量后台 gc_drain 回收耗时，透明披露异步释放成本
+        let t8 = cpu::rdtsc_start();
         checkout::gc_drain();
+        wt_gc_drain[r] = cpu::rdtsc_end().saturating_sub(t8);
     }
 
     remove_ext4_tree(base);
@@ -548,16 +614,21 @@ fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
         copy_snapfork_med: stats_med_p95_avg(&mut copy_snapfork).0,
         copy_discard_med: stats_med_p95_avg(&mut copy_discard).0,
         copy_disk_writes,
+        src_copy_create_med: stats_med_p95_avg(&mut src_copy_create).0,
+        src_copy_disk_writes,
         wt_create_med: stats_med_p95_avg(&mut wt_create).0,
         wt_edit_med: stats_med_p95_avg(&mut wt_edit).0,
         wt_snapfork_med: stats_med_p95_avg(&mut wt_snapfork).0,
         wt_discard_med: stats_med_p95_avg(&mut wt_discard).0,
+        wt_apply_med: stats_med_p95_avg(&mut wt_apply).0,
+        wt_apply_disk_writes,
+        wt_gc_drain_med: stats_med_p95_avg(&mut wt_gc_drain).0,
         wt_mem_pages,
         wt_disk_writes,
     })
 }
 
-/// B2: 2M 共享只读模板（4K RO 扫描 vs 2M 大页 RO 扫描）+ 2M->4K 在线裂变 4 KiB 膨胀验证 + 配额防爆验证。
+/// B2: 2M 共享只读模板（真正奇偶交替 4K RO vs 2M RO 指针追逐）+ 实测物理页增量对比（2M->4K 裂变 vs 真实 2M 私有拷贝）+ 配额防爆验证。
 #[inline(never)]
 fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
     const ROUNDS: usize = 9;
@@ -578,9 +649,7 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
     let mut cyc_4k = [0u64; ROUNDS];
     let mut cyc_2m = [0u64; ROUNDS];
 
-    // 交替执行 4K 与 2M 映射扫描（抵消热身偏差）
-    for r in 0..ROUNDS {
-        // 1. 映射为 512×4K 只读 PTE 并扫完 512 页指针追逐
+    let measure_4k = || -> Result<u64, &'static str> {
         for i in 0..PAGES {
             let va = VirtAddr::new(AGENT_B2_VA + (i as u64) * PAGE_SIZE_4K);
             let pa = crate::mm::addr::PhysAddr::new(base_pa.as_u64() + (i as u64) * PAGE_SIZE_4K);
@@ -597,7 +666,7 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
             idx = unsafe { p.read_volatile() as usize };
             acc = acc.wrapping_add(idx as u64);
         }
-        cyc_4k[r] = cpu::rdtsc_end().saturating_sub(t0);
+        let elapsed = cpu::rdtsc_end().saturating_sub(t0);
         arch::sti();
         core::hint::black_box(acc);
 
@@ -605,8 +674,10 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
             let va = VirtAddr::new(AGENT_B2_VA + (i as u64) * PAGE_SIZE_4K);
             let _ = vmm::unmap_4k(va).map_err(|_| "B2 unmap_4k failed")?;
         }
+        Ok(elapsed)
+    };
 
-        // 2. 映射为单条 2M 只读 PDE (PS=1) 并扫完同一 512 页指针追逐
+    let measure_2m = || -> Result<u64, &'static str> {
         vmm::map_2m(VirtAddr::new(AGENT_B2_VA), base_pa, ro_flags)
             .map_err(|_| "B2 map_2m failed")?;
         vmm::flush_tlb_current();
@@ -620,31 +691,63 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
             idx2 = unsafe { p.read_volatile() as usize };
             acc2 = acc2.wrapping_add(idx2 as u64);
         }
-        cyc_2m[r] = cpu::rdtsc_end().saturating_sub(t1);
+        let elapsed = cpu::rdtsc_end().saturating_sub(t1);
         arch::sti();
         core::hint::black_box(acc2);
 
         let _ = vmm::unmap_2m(VirtAddr::new(AGENT_B2_VA)).map_err(|_| "B2 unmap_2m failed")?;
+        Ok(elapsed)
+    };
+
+    // 严格按 (r & 1) 奇偶轮交替执行 4K->2M 与 2M->4K 指针追逐，与 Suite 1 保持同口径消除热身偏差
+    for r in 0..ROUNDS {
+        if (r & 1) == 0 {
+            cyc_4k[r] = measure_4k()?;
+            cyc_2m[r] = measure_2m()?;
+        } else {
+            cyc_2m[r] = measure_2m()?;
+            cyc_4k[r] = measure_4k()?;
+        }
     }
 
-    // 3. 验证单页写时触发在线 2M->4K 裂变仅分配 1×4 KiB 数据帧（512x 节省），同时核验沙箱硬配额墙拦截
+    // 3. 实测 2M->4K 在线裂变单页写入物理数据页增量（经真实 SandboxMemAccount 前后差值验证 == 1 页 / 4 KiB）
     let splits_before = vmm::cow_2m_split_count();
-    let mut user_as = address_space::AddressSpace::new_user().map_err(|_| "B2 new_user")?;
+    let cow_acc = Arc::new(SandboxMemAccount::new_unlimited());
+    let mut user_as = address_space::AddressSpace::new_user_with_account(Arc::clone(&cow_acc), false)
+        .map_err(|_| "B2 new_user")?;
     let tpl_va = user_as
         .map_shared_2m_template(base_pa, true)
         .map_err(|_| "B2 map_shared_2m_template")?;
-    // 模拟单页写触发在线 2M->4K CoW 裂变
+    let vm_pages_before = cow_acc.vm_pages();
     let target_va = tpl_va + 3 * PAGE_SIZE_4K;
     let cow_pa = user_as
         .resolve_user_page_for_uaccess(target_va, true)
         .map_err(|_| "B2 2M->4K CoW resolve failed")?;
+    let vm_pages_after = cow_acc.vm_pages();
     let orig_page3_pa = base_pa.as_u64() + 3 * PAGE_SIZE_4K;
     if cow_pa.as_u64() == orig_page3_pa {
         return Err("B2 2M->4K CoW did not privatize faulting 4K page");
     }
+    let split_cow_pages = vm_pages_after.saturating_sub(vm_pages_before) as u64;
+    let split_cow_data_kib = split_cow_pages * 4;
     let splits_after = vmm::cow_2m_split_count();
     let cow_2m_splits_delta = splits_after.saturating_sub(splits_before);
     drop(user_as);
+
+    // 3b. 真实 2M 私有拷贝对照组（通过 Buddy 前后真实 free_frames 差值实测 == 512 页 / 2048 KiB，零硬编码常量）
+    let free_before_full = buddy::stats().free_frames;
+    let full_copy_pa = buddy::alloc_2m_template_frames().ok_or("B2 full 2M copy alloc failed")?;
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            base_pa.as_mut_ptr::<u8>() as *const u8,
+            full_copy_pa.as_mut_ptr::<u8>(),
+            PAGES * (PAGE_SIZE_4K as usize),
+        );
+    }
+    let free_after_full = buddy::stats().free_frames;
+    let full_copy_pages = free_before_full.saturating_sub(free_after_full) as u64;
+    let full_copy_kib = full_copy_pages * 4;
+    buddy::dec_2m_subframes_refcount_and_free(full_copy_pa);
     buddy::dec_2m_subframes_refcount_and_free(base_pa);
 
     // 4. 校验统一沙箱配额账本硬拦截（VM + Checkout Memory Tier 共享同一上限）
@@ -672,14 +775,18 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
         scan_4k_p95,
         scan_2m_med,
         scan_2m_p95,
-        split_cow_data_kib: 4,
-        full_copy_kib: 2048,
+        split_cow_data_kib,
+        full_copy_kib,
         quota_blocked,
         cow_2m_splits_delta,
     })
 }
 
-/// B3: 多 Agent 混合负载尾延迟对照（2 后台计算 Worker + 活跃 trash GC 下：RR+PIP OFF+同步回收 vs EEVDF+PIP ON+IDLE_GC 异步回收）。
+/// B3: 多 Agent 混合负载端到端锁竞争 3 组消融对照：
+///   1) `RR + PIP OFF + SyncGC`（基线）
+///   2) `EEVDF + PIP OFF + SyncGC`（单因子拆出 EEVDF 唤醒抢占收益）
+///   3) `EEVDF + PIP ON + IDLE_GC`（拆出 PIP 锁竞争继承 + IDLE_GC 后台回收隔离收益，实测 `pip_inherits > 0`）
+/// 全部组别保持 `b3-trash-load` 为 `AgentRole::Worker`，计时窗覆盖真实 `shared_lock.lock()` + `checkout::stat_checkout`。
 #[inline(never)]
 fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
     const SAMPLES: usize = 16;
@@ -691,9 +798,13 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         policy: SchedPolicy,
         pip_on: bool,
         sync_trash: bool,
-    ) -> Result<(u64, u64, u64, u64), &'static str> {
+    ) -> Result<(u64, u64, u64, u64, u64), &'static str> {
         let _ = sched::set_policy(policy);
         crate::sync::set_pip_enabled(pip_on);
+
+        // 为 Coordinator 创建一个专属 Checkout 以便在计时窗内执行真实 stat_checkout（覆盖 REGISTRY 锁路径）
+        let coord_wt_id = checkout::create_checkout("b3_coord_wt", "/etc", None)
+            .map_err(|_| "B3 create coord checkout")?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let wake_tsc = Arc::new(AtomicU64::new(0));
@@ -702,42 +813,61 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         let shared_lock = Arc::new(RtMutex::new(()));
         let lat_samples = Arc::new(crate::sync::IrqSpinLock::new([0u64; SAMPLES]));
 
-        // 启动 2 个后台重计算 Worker（模拟并发模型推理/编译任务）
+        let pip_before = sched::status().trace.pip_inherits;
+
+        // 1. 后台锁持有 Worker（模拟持有共享元数据/锁的后台任务，在临界区内主动让出以制造真实优先级反转场景）
         let mut bg_tids = Vec::new();
-        for i in 0..2usize {
-            let name = if i == 0 { "b3-worker-0" } else { "b3-worker-1" };
+        {
             let cfg = SpawnConfig::for_role(AgentRole::Worker);
             let stop_c = Arc::clone(&stop);
             let lock_c = Arc::clone(&shared_lock);
-            let tid = sched::spawn_with_config(name, cfg, move || {
+            let tid = sched::spawn_with_config("b3-worker-0", cfg, move || {
                 let mut acc = 0u64;
                 while !stop_c.load(Ordering::Acquire) {
-                    // 偶尔短暂持有共享锁以叠加 PIP/无 PIP 影响
-                    if (acc & 0x3FFF) == 0 {
+                    {
                         let _g = lock_c.lock();
                         for _ in 0..2000 {
                             acc = acc.wrapping_add(1);
                             core::hint::spin_loop();
                         }
-                    } else {
-                        for _ in 0..4000 {
+                        // 在持锁期间主动让出一次，使并发 CPU Worker 与唤醒的 Coordinator 真实撞锁并触发 PIP
+                        sched::yield_now();
+                        for _ in 0..1000 {
                             acc = acc.wrapping_add(1);
                             core::hint::spin_loop();
                         }
                     }
+                    for _ in 0..1000 {
+                        acc = acc.wrapping_add(1);
+                        core::hint::spin_loop();
+                    }
                     core::hint::black_box(acc);
                 }
             })
-            .map_err(|_| "B3 spawn worker")?;
+            .map_err(|_| "B3 spawn worker-0")?;
             bg_tids.push(tid);
         }
 
-        // 启动后台 Checkout 创建与 trash 销毁压力线程
-        let trash_cfg = SpawnConfig::for_role(if sync_trash {
-            AgentRole::Worker
-        } else {
-            AgentRole::IdleGc
-        });
+        // 2. 后台纯 CPU 竞争 Worker（模拟高算力并行推理/编译任务，在 PIP OFF 时压制持锁者）
+        {
+            let cfg = SpawnConfig::for_role(AgentRole::Worker);
+            let stop_c = Arc::clone(&stop);
+            let tid = sched::spawn_with_config("b3-worker-1", cfg, move || {
+                let mut acc = 0u64;
+                while !stop_c.load(Ordering::Acquire) {
+                    for _ in 0..4000 {
+                        acc = acc.wrapping_add(1);
+                        core::hint::spin_loop();
+                    }
+                    core::hint::black_box(acc);
+                }
+            })
+            .map_err(|_| "B3 spawn worker-1")?;
+            bg_tids.push(tid);
+        }
+
+        // 3. 后台 Checkout 创建与 trash 销毁负载线程（全部 3 组统一保持 AgentRole::Worker，仅内核 wt-trash-gc 为 IdleGc）
+        let trash_cfg = SpawnConfig::for_role(AgentRole::Worker);
         let stop_t = Arc::clone(&stop);
         let trash_tid = sched::spawn_with_config("b3-trash-load", trash_cfg, move || {
             static TRASH_PAYLOAD: [u8; 4096] = [0xA5u8; 4096];
@@ -758,12 +888,8 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         .map_err(|_| "B3 spawn trash load")?;
         bg_tids.push(trash_tid);
 
-        // 启动前台交互 Coordinator 工具调用线程（按信号量唤醒后立即测量 Wake->Dispatch 周期）
-        let coord_cfg = SpawnConfig {
-            base_prio: PRIO_NORMAL,
-            nice: AgentRole::Coordinator.nice(),
-            slice_ticks: AgentRole::Coordinator.slice_ticks(),
-        };
+        // 4. 前台交互 Coordinator 工具调用线程（SpawnConfig::for_role(Coordinator)，计时窗覆盖真实锁竞争 + stat_checkout）
+        let coord_cfg = SpawnConfig::for_role(AgentRole::Coordinator);
         let sem_c = Arc::clone(&tool_sem);
         let wake_c = Arc::clone(&wake_tsc);
         let ops_c = Arc::clone(&tool_ops);
@@ -772,21 +898,20 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         let coord_tid = sched::spawn_with_config("b3-coord", coord_cfg, move || {
             for s in 0..SAMPLES {
                 sem_c.down();
-                let now = cpu::rdtsc_end();
-                let w = wake_c.load(Ordering::Acquire);
-                let delta = now.saturating_sub(w);
-                lat_c.lock()[s] = delta;
-                // 短工具调用（含一次共享锁访问）
                 {
                     let _g = lock_coord.lock();
+                    let _ = checkout::stat_checkout(coord_wt_id);
                     ops_c.fetch_add(1, Ordering::AcqRel);
                 }
+                let now = cpu::rdtsc_end();
+                let w = wake_c.load(Ordering::Acquire);
+                lat_c.lock()[s] = now.saturating_sub(w);
             }
         })
         .map_err(|_| "B3 spawn coord")?;
 
-        // 主线程作为触发器：每 2 ticks 触发一次交互工具调用唤醒
-        sched::sleep_ticks(1);
+        // 公平预热 2 ticks 让后台任务与锁状态进入稳态，随后每 2 ticks 触发一次交互工具调用
+        sched::sleep_ticks(2);
         for _ in 0..SAMPLES {
             wake_tsc.store(cpu::rdtsc_start(), Ordering::Release);
             tool_sem.up();
@@ -798,24 +923,31 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         for tid in bg_tids {
             sched::join(tid);
         }
+        let pip_after = sched::status().trace.pip_inherits;
+        let _ = checkout::discard_checkout(coord_wt_id, None, true);
         checkout::gc_drain();
         sched::reap_exited();
 
         let mut copy = *lat_samples.lock();
         let (med, p95, avg) = stats_med_p95_avg(&mut copy);
         let ops = tool_ops.load(Ordering::Acquire);
-        Ok((med, p95, avg, ops))
+        let pip_delta = pip_after.saturating_sub(pip_before);
+        Ok((med, p95, avg, ops, pip_delta))
     }
 
+    // 3 组消融对照：RR+PIP_OFF+SyncGC -> EEVDF+PIP_OFF+SyncGC -> EEVDF+PIP_ON+IDLE_GC
     let rr_res = run_one_mode(SchedPolicy::Rr, false, true);
-    let eevdf_res = run_one_mode(SchedPolicy::Eevdf, true, false);
+    let eevdf_sync_res = run_one_mode(SchedPolicy::Eevdf, false, true);
+    let eevdf_async_res = run_one_mode(SchedPolicy::Eevdf, true, false);
 
     // 严格恢复原有调度策略与 PIP 状态
     let _ = sched::set_policy(saved_policy);
     crate::sync::set_pip_enabled(saved_pip);
 
-    let (rr_sync_med, rr_sync_p95, rr_sync_avg, rr_sync_ops) = rr_res?;
-    let (eevdf_async_med, eevdf_async_p95, eevdf_async_avg, eevdf_async_ops) = eevdf_res?;
+    let (rr_sync_med, rr_sync_p95, rr_sync_avg, rr_sync_ops, _) = rr_res?;
+    let (eevdf_sync_med, eevdf_sync_p95, eevdf_sync_avg, eevdf_sync_ops, _) = eevdf_sync_res?;
+    let (eevdf_async_med, eevdf_async_p95, eevdf_async_avg, eevdf_async_ops, eevdf_pip_inherits) =
+        eevdf_async_res?;
 
     Ok(AgentB3Report {
         samples: SAMPLES,
@@ -823,10 +955,15 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         rr_sync_p95,
         rr_sync_avg,
         rr_sync_ops,
+        eevdf_sync_med,
+        eevdf_sync_p95,
+        eevdf_sync_avg,
+        eevdf_sync_ops,
         eevdf_async_med,
         eevdf_async_p95,
         eevdf_async_avg,
         eevdf_async_ops,
+        eevdf_pip_inherits,
     })
 }
 
@@ -953,14 +1090,20 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
 
     let all_ok = b1.wt_create_med > 0
         && b1.copy_create_med > 0
+        && b1.src_copy_create_med > 0
+        && b1.wt_apply_med > 0
         && b1.wt_disk_writes == 0
         && b1.wt_mem_pages <= 2
         && b2.scan_4k_med > 0
         && b2.scan_2m_med > 0
+        && b2.split_cow_data_kib == 4
+        && b2.full_copy_kib == 2048
         && b2.quota_blocked
         && b2.cow_2m_splits_delta >= 1
         && b3.rr_sync_ops == b3.samples as u64
+        && b3.eevdf_sync_ops == b3.samples as u64
         && b3.eevdf_async_ops == b3.samples as u64
+        && b3.eevdf_pip_inherits > 0
         && b4.direct_lookup_med > 0
         && b4.fenced_lookup_med > 0
         && b4.zero_on_free_med > 0
@@ -979,10 +1122,20 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
         all_ok,
     };
 
+    print_bench_agent_report(&rep, tsc_hz);
+    Ok(rep)
+}
+
+#[inline(never)]
+fn print_bench_agent_report(rep: &AgentBenchReport, tsc_hz: u64) {
+    let b1 = &rep.b1;
+    let b2 = &rep.b2;
+    let b3 = &rep.b3;
+    let b4 = &rep.b4;
     console::with_batch(|| {
         kprintln!("\x1b[1;36m--- Suite 6: AI-Native Execution Kernel Benchmarks (`bench-agent` B1-B4) ---\x1b[0m");
         kprintln!(
-            "  [B1 Worktree] Copy-All: create={}c ({}us) edit={}c snap+fork={}c discard={}c disk_wb={}",
+            "  [B1 Worktree] Copy-All(12f/40K): create={}c ({}us) edit={}c snap+fork={}c discard={}c disk_wb={}",
             b1.copy_create_med,
             cycles_to_us(b1.copy_create_med, tsc_hz),
             b1.copy_edit_med,
@@ -991,17 +1144,27 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
             b1.copy_disk_writes
         );
         kprintln!(
-            "  [B1 Worktree] Checkout: create={}c ({}us) edit={}c snap+fork={}c discard={}c mem={}p disk_wb={}",
+            "  [B1 Worktree] Source-Only(4f/8K): create={}c ({}us) disk_wb={}",
+            b1.src_copy_create_med,
+            cycles_to_us(b1.src_copy_create_med, tsc_hz),
+            b1.src_copy_disk_writes
+        );
+        kprintln!(
+            "  [B1 Worktree] Checkout: create={}c ({}us) edit={}c snap+fork={}c discard={}c apply(1f-WAL)={}c ({}us, wb={}) gc_drain={}c mem={}p disk_wb={}",
             b1.wt_create_med,
             cycles_to_us(b1.wt_create_med, tsc_hz),
             b1.wt_edit_med,
             b1.wt_snapfork_med,
             b1.wt_discard_med,
+            b1.wt_apply_med,
+            cycles_to_us(b1.wt_apply_med, tsc_hz),
+            b1.wt_apply_disk_writes,
+            b1.wt_gc_drain_med,
             b1.wt_mem_pages,
             b1.wt_disk_writes
         );
         kprintln!(
-            "[BENCH][AGENT_B1] rounds={} copy_create_med={} copy_create_us={} copy_edit_med={} copy_snapfork_med={} copy_discard_med={} copy_disk_wb={} wt_create_med={} wt_create_us={} wt_edit_med={} wt_snapfork_med={} wt_discard_med={} wt_mem_pages={} wt_disk_wb={}",
+            "[BENCH][AGENT_B1] rounds={} copy_create_med={} copy_create_us={} copy_edit_med={} copy_snapfork_med={} copy_discard_med={} copy_disk_wb={} src_copy_create_med={} src_copy_create_us={} src_copy_disk_wb={} wt_create_med={} wt_create_us={} wt_edit_med={} wt_snapfork_med={} wt_discard_med={} wt_apply_med={} wt_apply_us={} wt_apply_disk_wb={} wt_gc_drain_med={} wt_mem_pages={} wt_disk_wb={}",
             b1.rounds,
             b1.copy_create_med,
             cycles_to_us(b1.copy_create_med, tsc_hz),
@@ -1009,17 +1172,24 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
             b1.copy_snapfork_med,
             b1.copy_discard_med,
             b1.copy_disk_writes,
+            b1.src_copy_create_med,
+            cycles_to_us(b1.src_copy_create_med, tsc_hz),
+            b1.src_copy_disk_writes,
             b1.wt_create_med,
             cycles_to_us(b1.wt_create_med, tsc_hz),
             b1.wt_edit_med,
             b1.wt_snapfork_med,
             b1.wt_discard_med,
+            b1.wt_apply_med,
+            cycles_to_us(b1.wt_apply_med, tsc_hz),
+            b1.wt_apply_disk_writes,
+            b1.wt_gc_drain_med,
             b1.wt_mem_pages,
             b1.wt_disk_writes
         );
 
         kprintln!(
-            "  [B2 2M->4K ] 4K-RO scan med={}c p95={}c | 2M-RO scan med={}c p95={}c | CoW write={}KiB vs {}KiB (512x) | quota_blocked={}",
+            "  [B2 2M->4K ] 4K-RO scan med={}c p95={}c | 2M-RO scan med={}c p95={}c | CoW write={}KiB vs {}KiB (measured Buddy/account delta) | quota_blocked={}",
             b2.scan_4k_med,
             b2.scan_4k_p95,
             b2.scan_2m_med,
@@ -1042,27 +1212,34 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
         );
 
         kprintln!(
-            "  [B3 TailLat] RR+PIP_OFF+SyncGC: med={}c p95={}c avg={}c ops={} | EEVDF+PIP_ON+IDLE_GC: med={}c p95={}c avg={}c ops={}",
+            "  [B3 TailLat] RR+PIP_OFF+SyncGC: med={}c p95={}c avg={}c | EEVDF+PIP_OFF+SyncGC: med={}c p95={}c avg={}c | EEVDF+PIP_ON+IDLE_GC: med={}c p95={}c avg={}c pip_inherits={}",
             b3.rr_sync_med,
             b3.rr_sync_p95,
             b3.rr_sync_avg,
-            b3.rr_sync_ops,
+            b3.eevdf_sync_med,
+            b3.eevdf_sync_p95,
+            b3.eevdf_sync_avg,
             b3.eevdf_async_med,
             b3.eevdf_async_p95,
             b3.eevdf_async_avg,
-            b3.eevdf_async_ops
+            b3.eevdf_pip_inherits
         );
         kprintln!(
-            "[BENCH][AGENT_B3] samples={} rr_sync_med={} rr_sync_p95={} rr_sync_avg={} rr_sync_ops={} eevdf_async_med={} eevdf_async_p95={} eevdf_async_avg={} eevdf_async_ops={}",
+            "[BENCH][AGENT_B3] samples={} rr_sync_med={} rr_sync_p95={} rr_sync_avg={} rr_sync_ops={} eevdf_sync_med={} eevdf_sync_p95={} eevdf_sync_avg={} eevdf_sync_ops={} eevdf_async_med={} eevdf_async_p95={} eevdf_async_avg={} eevdf_async_ops={} eevdf_pip_inherits={}",
             b3.samples,
             b3.rr_sync_med,
             b3.rr_sync_p95,
             b3.rr_sync_avg,
             b3.rr_sync_ops,
+            b3.eevdf_sync_med,
+            b3.eevdf_sync_p95,
+            b3.eevdf_sync_avg,
+            b3.eevdf_sync_ops,
             b3.eevdf_async_med,
             b3.eevdf_async_p95,
             b3.eevdf_async_avg,
-            b3.eevdf_async_ops
+            b3.eevdf_async_ops,
+            b3.eevdf_pip_inherits
         );
 
         let overlay_delta = b4.fenced_lookup_med.saturating_sub(b4.direct_lookup_med);
@@ -1096,6 +1273,4 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
             if rep.all_ok { "ok" } else { "fail" }
         );
     });
-
-    Ok(rep)
 }

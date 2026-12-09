@@ -36,8 +36,8 @@ use crate::sched::eevdf::{EevdfRunQueue, calc_vslice, weight_for_nice};
 use crate::sched::mlfq::MlfqRunQueue;
 use crate::sched::rr::{RR_QUANTUM_TICKS, RrRunQueue};
 use crate::sched::task::{
-    CpuContext, GuardedStack, PRIO_IDLE, PRIO_NORMAL, SpawnConfig, Task, TaskSnapshot, TaskState,
-    TaskTable, Tid, WaitReason,
+    AgentRole, CpuContext, GuardedStack, PRIO_COORDINATOR, PRIO_IDLE, PRIO_NORMAL, PRIO_RT_LOW,
+    SpawnConfig, Task, TaskSnapshot, TaskState, TaskTable, Tid, WaitReason,
 };
 use crate::sched::trace::{SchedPolicy, SchedReason, TraceStats};
 use crate::sync::rt_mutex::{self, RtMutexError};
@@ -353,6 +353,42 @@ impl Scheduler {
         true
     }
 
+    /// 同步公平带任务的 PIP 临时 EEVDF 权重/截止时间与 MLFQ 队列级别（提升与解锁恢复对称生效）。
+    fn sync_pip_fair_boost_locked(&mut self, tid: Tid) {
+        let avg_v = self.eevdf.update_avg_vruntime(&self.tasks, None);
+        let Some(t) = self.tasks.get_mut(&tid) else {
+            return;
+        };
+        if t.is_rt_band() {
+            return;
+        }
+        if t.effective_prio > t.base_prio {
+            let donor_weight = if t.effective_prio >= PRIO_COORDINATOR {
+                weight_for_nice(AgentRole::Coordinator.nice())
+            } else {
+                weight_for_nice(AgentRole::Worker.nice())
+            };
+            t.weight = t.base_weight.max(donor_weight);
+            // 提升持锁者资格与虚拟截止时间，使 EEVDF 立即优先派发持锁者以尽快释锁
+            t.eligible_time = t.eligible_time.min(avg_v);
+            let boost_slice = t.slice_ticks.min(AgentRole::Coordinator.slice_ticks());
+            t.vdeadline = t.eligible_time.saturating_add(calc_vslice(boost_slice, t.weight));
+            if t.mlfq_level > 0 {
+                t.mlfq_level = 0;
+                t.quantum_remaining = MlfqRunQueue::quantum_for_level(0);
+            }
+        } else {
+            t.weight = t.base_weight;
+            t.vdeadline = t
+                .eligible_time
+                .saturating_add(calc_vslice(t.slice_ticks, t.weight));
+            if t.agent_role == AgentRole::IdleGc {
+                t.mlfq_level = 3;
+                t.quantum_remaining = MlfqRunQueue::quantum_for_level(3);
+            }
+        }
+    }
+
     /// 若 `tid` 处于就绪态，在改变其 `effective_prio` 后将其重排至正确的优先带队列。
     fn reposition_if_ready_locked(&mut self, tid: Tid) {
         let is_ready = self
@@ -365,11 +401,11 @@ impl Scheduler {
         }
     }
 
-    /// 判断当前是否有更高优先级任务需要立即抢占 `current_tid`。
+    /// 判断当前是否有更高优先级 RT 任务需要立即抢占 `current_tid`。
     fn should_preempt_for_rt(&self) -> bool {
         let cur_tid = self.current_tid;
         let highest_rt = self.highest_rt_ready_prio();
-        if highest_rt <= PRIO_NORMAL {
+        if highest_rt < PRIO_RT_LOW {
             return false;
         }
         if cur_tid == IDLE_TID {
@@ -1404,8 +1440,13 @@ pub fn set_policy(new_policy: SchedPolicy) -> usize {
             t.vlag = 0;
         }
         SchedPolicy::Mlfq => {
-            t.mlfq_level = 0;
-            t.quantum_remaining = MlfqRunQueue::quantum_for_level(0);
+            let lvl = if t.agent_role == AgentRole::IdleGc && t.effective_prio <= t.base_prio {
+                3
+            } else {
+                0
+            };
+            t.mlfq_level = lvl;
+            t.quantum_remaining = MlfqRunQueue::quantum_for_level(lvl);
         }
         SchedPolicy::Rr => {
             t.quantum_remaining = RR_QUANTUM_TICKS;
@@ -1510,7 +1551,7 @@ pub fn on_timer_tick() {
             };
 
             let highest_rt = sched.highest_rt_ready_prio();
-            if highest_rt > cur_prio && highest_rt > PRIO_NORMAL {
+            if highest_rt > cur_prio && highest_rt >= PRIO_RT_LOW {
                 need_resched = true;
             } else if is_rt {
                 // RT 优先带同优先级按时间片轮转，更高优先级已在上方触发抢占
@@ -1675,6 +1716,7 @@ pub(crate) fn set_pip_enabled(enabled: bool) {
             }
         }
         for &(tid, old_p, new_p) in &updates[..update_len] {
+            sched.sync_pip_fair_boost_locked(tid);
             sched.reposition_if_ready_locked(tid);
             if new_p > old_p {
                 trace::record(cur_tid, tid, policy, SchedReason::PipInherit);
@@ -1829,6 +1871,7 @@ fn propagate_pip_chain_locked(
         if let Some(owner) = sched.tasks.get_mut(&owner_tid) {
             owner.effective_prio = donor_prio;
         }
+        sched.sync_pip_fair_boost_locked(owner_tid);
         sched.reposition_if_ready_locked(owner_tid);
         trace::record(trigger_tid, owner_tid, policy, SchedReason::PipInherit);
         any_boost = true;
@@ -1898,6 +1941,7 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
             if let Some(cur) = sched.tasks.get_mut(&cur_tid) {
                 cur.effective_prio = recomputed;
             }
+            sched.sync_pip_fair_boost_locked(cur_tid);
             trace::record(cur_tid, cur_tid, policy, SchedReason::PipRestore);
         }
 
@@ -1937,6 +1981,7 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
                 }
             }
 
+            let mut next_boosted = false;
             if let Some(nt) = sched.tasks.get_mut(&next_tid) {
                 nt.waiting_on = None;
                 if !nt.owned_mutexes.contains(&mutex_id) {
@@ -1944,8 +1989,12 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
                 }
                 if rem_max_prio > nt.effective_prio {
                     nt.effective_prio = rem_max_prio;
+                    next_boosted = true;
                     trace::record(cur_tid, next_tid, policy, SchedReason::PipInherit);
                 }
+            }
+            if next_boosted {
+                sched.sync_pip_fair_boost_locked(next_tid);
             }
             let _ = sched.wake_task_for_reason_locked(
                 next_tid,
@@ -2089,25 +2138,77 @@ pub fn current_agent_role() -> task::AgentRole {
 }
 
 /// 单调调整当前任务的 AI Agent QoS 调度角色（只降不升：仅允许向更低权重角色降权，提权返回 `Err(())`）。
+/// 降权后同步更新 `base_prio`/`effective_prio`/`base_weight`/MLFQ 队列级数并按当前策略立即检查 `NEED_RESCHED`。
 pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRole, ()> {
     if !is_active() {
         return Err(());
     }
-    let mut sched = SCHED.lock();
-    let cur = sched.current_tid;
-    let Some(t) = sched.tasks.get_mut(&cur) else {
-        return Err(());
+    let need_resched = {
+        let mut sched = SCHED.lock();
+        let cur = sched.current_tid;
+        let policy = sched.policy;
+
+        let (cur_role, owned_mutexes) = match sched.tasks.get(&cur) {
+            Some(t) => (t.agent_role, t.owned_mutexes.clone()),
+            None => return Err(()),
+        };
+        // 严格单调降权规则：Coordinator(0) -> Worker(1) -> IdleGc(2)；禁止逆向提权！
+        if (new_role as u8) < (cur_role as u8) {
+            return Err(());
+        }
+
+        let new_base_prio = new_role.base_prio();
+        let mut eff = new_base_prio;
+        if pip_enabled() {
+            for &mid in &owned_mutexes {
+                if let Some(m) = sched.pi_mutexes.get(&mid) {
+                    for &wtid in &m.waiters {
+                        if let Some(wt) = sched.tasks.get(&wtid) {
+                            eff = eff.max(wt.effective_prio);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (cur_ve, cur_vd, cur_lvl) = {
+            let Some(t) = sched.tasks.get_mut(&cur) else {
+                return Err(());
+            };
+            t.agent_role = new_role;
+            t.base_prio = new_base_prio;
+            t.effective_prio = eff;
+            t.nice = new_role.nice();
+            t.base_weight = weight_for_nice(t.nice);
+            t.slice_ticks = new_role.slice_ticks();
+            if eff <= new_base_prio {
+                t.weight = t.base_weight;
+                let vslice = calc_vslice(t.slice_ticks, t.weight);
+                t.vdeadline = t.eligible_time.saturating_add(vslice);
+                if new_role == AgentRole::IdleGc {
+                    t.mlfq_level = 3;
+                    t.quantum_remaining = MlfqRunQueue::quantum_for_level(3);
+                }
+            }
+            (t.eligible_time, t.vdeadline, t.mlfq_level)
+        };
+        if eff > new_base_prio {
+            sched.sync_pip_fair_boost_locked(cur);
+        }
+
+        let sched_ref = &mut *sched;
+        sched_ref.should_preempt_for_rt()
+            || match policy {
+                SchedPolicy::Eevdf => sched_ref
+                    .eevdf
+                    .should_preempt_current(&sched_ref.tasks, cur, cur_ve, cur_vd),
+                SchedPolicy::Mlfq => sched_ref.mlfq.has_higher_than(cur_lvl),
+                SchedPolicy::Rr => false,
+            }
     };
-    // 严格单调降权规则：Coordinator(0) -> Worker(1) -> IdleGc(2)；禁止逆向提权！
-    if (new_role as u8) < (t.agent_role as u8) {
-        return Err(());
+    if need_resched {
+        NEED_RESCHED.store(true, Ordering::Release);
     }
-    t.agent_role = new_role;
-    t.nice = new_role.nice();
-    t.weight = weight_for_nice(t.nice);
-    t.slice_ticks = new_role.slice_ticks();
-    let vslice = calc_vslice(t.slice_ticks, t.weight);
-    t.vdeadline = t.eligible_time.saturating_add(vslice);
     Ok(new_role)
 }
 

@@ -198,6 +198,7 @@ run_case() {
         "[BENCH][END] status=ok"
         "[PASS] M7 AI-Native Execution Kernel (demo agent + bench-agent B1-B4):"
         "[PASS] M4 Benchmark Suite (bench-all): 4 suites + workload closure verified (mem+sched+storage+ring3+workload, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
+        "[PASS] M7a Review Hardening Regressions:"
         "[PASS] M5 VMware Console/Scanline/Serial:"
         "[SMOKE] PASS: M4 assertions verified"
     )
@@ -270,5 +271,5 @@ run_serial_none_case "uefi" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL SMOKE TESTS PASSED: 3 full-serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 77/77 markers + exit 33, mutated ATA ext4 e2fsck -fn=0, zero scratch residue, base-fixture RO btrfs check=0) + 2 -serial none modes (BIOS, UEFI: exit 33 / no-hang)"
+echo "==> ALL SMOKE TESTS PASSED: 3 full-serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 78/78 markers + exit 33, mutated ATA ext4 e2fsck -fn=0, zero scratch residue, base-fixture RO btrfs check=0) + 2 -serial none modes (BIOS, UEFI: exit 33 / no-hang)"
 echo "============================================================"

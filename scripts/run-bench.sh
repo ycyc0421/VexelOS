@@ -8,7 +8,7 @@ set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
 OUT_MD="${2:-docs/BENCHMARKS.md}"
-TIMEOUT_SECS="${BENCH_TIMEOUT:-120}"
+TIMEOUT_SECS="${BENCH_TIMEOUT:-240}"
 
 if [[ ! -f "${ISO_PATH}" ]]; then
     echo "ERROR: Production ISO not found: ${ISO_PATH}" >&2
@@ -165,6 +165,10 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     time.sleep(0.3)
 
 if end_status is None:
+    if os.path.exists(serial_log):
+        with open(serial_log, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.read().splitlines()[-40:]
+        sys.stderr.write("--- Last 40 lines of serial log ---\n" + "\n".join(tail) + "\n")
     raise SystemExit("ERROR: Timed out waiting for '[BENCH][END] status=...'")
 if end_status != "ok":
     raise SystemExit(f"ERROR: Benchmark suite reported fail-closed end status={end_status}")
@@ -408,6 +412,10 @@ if int(agent_b1.get("wt_disk_wb", "1")) != 0:
     failures.append(f"AGENT_B1 wt_disk_wb={agent_b1.get('wt_disk_wb')} (expected 0)")
 if agent_b2.get("quota_blocked") != "true":
     failures.append(f"AGENT_B2 quota_blocked={agent_b2.get('quota_blocked')} (expected true)")
+if int(agent_b2.get("split_cow_kib", "0")) != 4 or int(agent_b2.get("full_copy_kib", "0")) != 2048:
+    failures.append(f"AGENT_B2 measured CoW/full_copy KiB mismatch: {agent_b2.get('split_cow_kib')} vs {agent_b2.get('full_copy_kib')}")
+if int(agent_b3.get("eevdf_pip_inherits", "0")) <= 0:
+    failures.append(f"AGENT_B3 eevdf_pip_inherits={agent_b3.get('eevdf_pip_inherits')} (expected > 0)")
 
 if failures:
     raise SystemExit("ERROR: Benchmark fail-closed gate rejected run:\n  - " + "\n  - ".join(failures))
@@ -591,27 +599,36 @@ Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> C
 | **2M→4K CoW + Hard Quota Fence** | `cow_2m_splits=+{agent_demo['cow_2m_splits']}`, `quota_deny=+{agent_demo['quota_deny']}`, `zero_on_free=+{agent_demo['zfree_pages']}p` | `PASS` (runaway `-12`, sibling `0`) |
 | **Zero-Leak & Clean ext4** | `exit={agent_demo['exit']}`, `wall={agent_demo['wall_cyc']}` cyc, `buddy_leaked={agent_demo['buddy_leaked']}`, `slub_leaked={agent_demo['slub_leaked']}`, `scratch_clean={agent_demo['scratch_clean']}` | **`AGENT DEMO PASS`** |
 
-### 7.2 B1 — Worktree Isolation Efficiency (`Copy-All` vs `VexelOS Native Checkout`, `{agent_b1['rounds']}` rounds)
+### 7.2 B1 — Worktree Isolation Efficiency (`Copy-All` vs `Source-Only` vs `VexelOS Native Checkout`, `{agent_b1['rounds']}` rounds)
+
+> **Workload & Durability Boundary**: Baseline tree contains 4 `Source` files (2 KiB each = 8 KiB) + 8 `Cache` artifacts (4 KiB each = 32 KiB, total 40 KiB) on `ext4` with strict JBD2 WAL + hardware `ATA CMD_CACHE_FLUSH` per transaction. `Copy-All` and `Source-Only` persist every copied file synchronously through ext4 JBD2 WAL; `VexelOS Checkout` isolates transient speculative edits in volatile Buddy `MemTier` RAM (`0` disk writebacks during create/edit/snap+fork/discard), and only invokes `ext4` JBD2 WAL when an accepted patch is explicitly committed via `wt_apply` (1 file). Background `gc_drain` reclaim latency is measured and reported separately below.
 
 | Mode | Create (`med cyc` / `us`) | Single Edit (`med cyc`) | Snap + Fork (`med cyc`) | Discard (`med cyc`) | Extra RAM (`pages`) | ext4 Disk Writebacks |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Traditional Copy-All** | {agent_b1['copy_create_med']} ({agent_b1['copy_create_us']} us) | {agent_b1['copy_edit_med']} | {agent_b1['copy_snapfork_med']} | {agent_b1['copy_discard_med']} | — | {agent_b1['copy_disk_wb']} |
-| **VexelOS Checkout (Fence + MemTier + `trash`)** | **{agent_b1['wt_create_med']} ({agent_b1['wt_create_us']} us)** | **{agent_b1['wt_edit_med']}** | **{agent_b1['wt_snapfork_med']}** | **{agent_b1['wt_discard_med']}** | **{agent_b1['wt_mem_pages']}** | **{agent_b1['wt_disk_wb']}** |
+| **Traditional Copy-All (4 Src + 8 Cache = 40 KiB, WAL)** | {agent_b1['copy_create_med']} ({agent_b1['copy_create_us']} us) | {agent_b1['copy_edit_med']} | {agent_b1['copy_snapfork_med']} | {agent_b1['copy_discard_med']} | — | {agent_b1['copy_disk_wb']} |
+| **Source-Only Copy (4 Src = 8 KiB, WAL Control)** | {agent_b1['src_copy_create_med']} ({agent_b1['src_copy_create_us']} us) | — | — | — | — | {agent_b1['src_copy_disk_wb']} |
+| **VexelOS Checkout (Transient MemTier + `trash`)** | **{agent_b1['wt_create_med']} ({agent_b1['wt_create_us']} us)** | **{agent_b1['wt_edit_med']}** | **{agent_b1['wt_snapfork_med']}** | **{agent_b1['wt_discard_med']}** | **{agent_b1['wt_mem_pages']}** | **{agent_b1['wt_disk_wb']}** |
 
-### 7.3 B2 — 2 MiB Shared Template Scan (`4K` vs `2M`), Online `2M→4K` Split & Quota Fence (`{agent_b2['rounds']}` rounds)
+- **Accepted-Patch Commit (`wt_apply`, 1 modified file via `ext4` JBD2 WAL + read-back fingerprint verify)**: `{agent_b1['wt_apply_med']}` cyc (`{agent_b1['wt_apply_us']}` us), `ext4` writebacks = `{agent_b1['wt_apply_disk_wb']}`.
+- **Background `IDLE_GC` Trash Reclaim (`gc_drain`, 2 discarded checkouts)**: `{agent_b1['wt_gc_drain_med']}` cyc (decoupled off the foreground `discard` path).
 
-| Metric | 4 KiB Mapping / Full Copy | 2 MiB Shared Template (`2M→4K` CoW) | Verification |
+### 7.3 B2 — 2 MiB Shared Template Scan (`4K` vs `2M`, Odd/Even Alternated), Measured `2M→4K` Split Delta & Quota Fence (`{agent_b2['rounds']}` rounds)
+
+| Metric | 4 KiB Mapping / Real 2 MiB Full Copy | 2 MiB Shared Template (`2M→4K` CoW) | Verification |
 | :--- | ---: | ---: | :--- |
-| **512-Page RO Pointer-Chase (`med` / `p95` cyc)** | {agent_b2['scan_4k_med']} / {agent_b2['scan_4k_p95']} | **{agent_b2['scan_2m_med']} / {agent_b2['scan_2m_p95']}** | Identical 2 MiB physical backing |
-| **Single-Page Write Memory Expansion** | {agent_b2['full_copy_kib']} KiB | **{agent_b2['split_cow_kib']} KiB** (512× data savings) | `cow_2m_splits=+{agent_b2['cow_2m_splits']}` |
+| **512-Page RO Pointer-Chase (`med` / `p95` cyc)** | {agent_b2['scan_4k_med']} / {agent_b2['scan_4k_p95']} | **{agent_b2['scan_2m_med']} / {agent_b2['scan_2m_p95']}** | Strict even/odd `(r & 1)` alternation, identical 2 MiB backing |
+| **Single-Page Write Physical Memory Expansion** | {agent_b2['full_copy_kib']} KiB (Buddy Δ = 512p) | **{agent_b2['split_cow_kib']} KiB** (Account Δ = 1p, 512× savings) | Measured live (`cow_2m_splits=+{agent_b2['cow_2m_splits']}`) |
 | **Unified Hard Quota Fence (VM + MemTier)** | Unbounded | Hard wall enforced (`quota_blocked={agent_b2['quota_blocked']}`) | Zero sibling collateral impact |
 
-### 7.4 B3 — Multi-Agent Mixed-Workload Tail Latency (`{agent_b3['samples']}` interactive tool calls under 2 CPU Workers + active `trash` GC)
+### 7.4 B3 — Multi-Agent Mixed-Workload End-to-End Lock Contention Ablation (`{agent_b3['samples']}` tool calls under 2 CPU Workers + `Worker` Trash Load)
 
-| Scheduler + GC Mode | `Wake->Dispatch` Median (`cyc`) | P95 (`cyc`) | Mean (`cyc`) | Completed Ops |
-| :--- | ---: | ---: | ---: | ---: |
-| **`RR + PIP OFF + Sync Trash Free`** | {agent_b3['rr_sync_med']} | {agent_b3['rr_sync_p95']} | {agent_b3['rr_sync_avg']} | {agent_b3['rr_sync_ops']} |
-| **`EEVDF + PIP ON + IDLE_GC Async Trash`** | **{agent_b3['eevdf_async_med']}** | **{agent_b3['eevdf_async_p95']}** | **{agent_b3['eevdf_async_avg']}** | {agent_b3['eevdf_async_ops']} |
+> **Ablation Methodology**: Across all 3 modes, `b3-worker-0` (lock holder), `b3-worker-1` (CPU contender), and `b3-trash-load` all run as `AgentRole::Worker` (only the kernel `wt-trash-gc` background thread runs as `AgentRole::IdleGc`). Each sample measures full end-to-end latency from `Semaphore::up()` through `b3-coord` (`AgentRole::Coordinator`, `prio=12`, `weight=9548`) acquiring the contended `RtMutex` and executing `checkout::stat_checkout()`.
+
+| Ablation Group (Scheduler + PIP + Trash Reclaim) | End-to-End Median (`cyc`) | P95 (`cyc`) | Mean (`cyc`) | Completed Ops | `PIP` Inherits |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **1. `RR + PIP OFF + SyncGC`** (Baseline) | {agent_b3['rr_sync_med']} | {agent_b3['rr_sync_p95']} | {agent_b3['rr_sync_avg']} | {agent_b3['rr_sync_ops']} | 0 |
+| **2. `EEVDF + PIP OFF + SyncGC`** (+EEVDF wakeup preemption) | {agent_b3['eevdf_sync_med']} | {agent_b3['eevdf_sync_p95']} | {agent_b3['eevdf_sync_avg']} | {agent_b3['eevdf_sync_ops']} | 0 |
+| **3. `EEVDF + PIP ON + IDLE_GC`** (+PIP lock boost + async GC) | **{agent_b3['eevdf_async_med']}** | **{agent_b3['eevdf_async_p95']}** | **{agent_b3['eevdf_async_avg']}** | {agent_b3['eevdf_async_ops']} | **{agent_b3['eevdf_pip_inherits']}** |
 
 ### 7.5 B4 — Honest Security Overhead (`{agent_b4['rounds']}` rounds, Unvarnished Measured Cost)
 

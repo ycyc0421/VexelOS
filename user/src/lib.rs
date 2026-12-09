@@ -64,6 +64,7 @@ pub const ENOENT: i64 = -2;
 pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EEXIST: i64 = -17;
+pub const EINVAL: i64 = -22;
 pub const ECAPMODE: i64 = -94;
 pub const ESTALE: i64 = -116;
 pub const ECONFLICT: i64 = -117;

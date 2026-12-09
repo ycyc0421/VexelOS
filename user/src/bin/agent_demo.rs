@@ -12,8 +12,8 @@
 #![no_main]
 
 use vexel_user::{
-    AGENT_ROLE_COORDINATOR, AGENT_ROLE_WORKER, EACCES, ECAPMODE, ECONFLICT, ENOENT, ENOMEM, EPERM,
-    ESTALE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE,
+    AGENT_ROLE_COORDINATOR, AGENT_ROLE_WORKER, EACCES, ECAPMODE, ECONFLICT, EINVAL, ENOENT, ENOMEM,
+    EPERM, ESTALE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE,
     UserSandboxMemStat, UserStat, UserWtStat, WT_DISCARD_IF_TOUCHED, print, print_i64, print_u64,
     sys_cap_enter, sys_close, sys_exit, sys_fork, sys_mmap_anon, sys_open, sys_read,
     sys_sandbox_bind_wt, sys_sandbox_get_mem_stat, sys_sandbox_map_template_2m,
@@ -63,6 +63,14 @@ pub extern "C" fn _start() -> ! {
         fail("step1:wt_create(agent-b)", wt_b_raw);
     }
     let wt_b = wt_b_raw as u64;
+
+    // 校验严禁以 "/" 或 "/wt" 作为 Checkout 基线 (防 REGISTRY 自锁 Panic)
+    if sys_wt_create(b"agent-bad-root\0", b"/\0") != EINVAL {
+        fail("step1:wt_create(/) expected EINVAL", -1);
+    }
+    if sys_wt_create(b"agent-bad-wt\0", b"/wt\0") != EINVAL {
+        fail("step1:wt_create(/wt) expected EINVAL", -1);
+    }
 
     // 校验 Hidden (.venv/pyvenv.cfg) 彻底隐身 (ENOENT)
     let hidden_r = sys_wt_open(wt_a, b".venv/pyvenv.cfg\0", O_RDONLY, 0);
@@ -184,7 +192,26 @@ pub extern "C" fn _start() -> ! {
     if wa != pid_a || st_a != 0 {
         fail("step2:agent-a child exit", st_a as i64);
     }
-    print("[agent_demo] Step 2 PASS: cap_enter + Secret(.env)=EACCES + /etc/hostname=ECAPMODE + cross_wt=EACCES + role_up=EPERM\n");
+    // 验证未绑定 Checkout 的 cap_mode 沙箱（cur == 0）绝不可通过 SANDBOX_OP_BIND_WT 后天劫持他人 Checkout
+    let pid_hijack = sys_fork();
+    if pid_hijack < 0 {
+        fail("step2:fork hijack probe", pid_hijack);
+    }
+    if pid_hijack == 0 {
+        if sys_cap_enter() != 0 {
+            sys_exit(31);
+        }
+        if sys_sandbox_bind_wt(wt_a) != ECAPMODE {
+            sys_exit(32);
+        }
+        sys_exit(0);
+    }
+    let mut st_hj: i32 = -1;
+    let wh = sys_waitpid(pid_hijack, &mut st_hj);
+    if wh != pid_hijack || st_hj != 0 {
+        fail("step2:cap_mode unbound bind_wt expected ECAPMODE", st_hj as i64);
+    }
+    print("[agent_demo] Step 2 PASS: cap_enter + Secret(.env)=EACCES + /etc/hostname=ECAPMODE + unbound_bind=ECAPMODE + cross_wt=EACCES + role_up=EPERM\n");
 
     // ------------------------------------------------------------------
     // Step 3: 宿主更新 cache/app.o 推进 fence_epoch -> 旧 agent-a 屏蔽 (ENOENT)，新开 agent-c 可见
@@ -397,6 +424,38 @@ pub extern "C" fn _start() -> ! {
     if ok_rm != 0 {
         fail("step6:discard wt_fork with fresh touched_seq", ok_rm);
     }
+
+    // 验证 53-bit file_id 跨代防串号：销毁并立即复用同名同槽位 Checkout 后，旧 FD 必须稳定返回 ESTALE (-116)
+    let wt_gen1_raw = sys_wt_create(b"agent-reuse\0", b"/mnt/ext4/.agent_demo_base\0");
+    if wt_gen1_raw <= 0 {
+        fail("step6:wt_create(agent-reuse gen1)", wt_gen1_raw);
+    }
+    let wt_gen1 = wt_gen1_raw as u64;
+    let stale_fd = sys_wt_open(wt_gen1, b"src/app.rs\0", O_RDONLY, 0);
+    if stale_fd < 0 {
+        fail("step6:open agent-reuse gen1 src/app.rs", stale_fd);
+    }
+    if sys_wt_discard(wt_gen1, 0, 0) != 0 {
+        fail("step6:discard agent-reuse gen1", -1);
+    }
+    let wt_gen2_raw = sys_wt_create(b"agent-reuse\0", b"/mnt/ext4/.agent_demo_base\0");
+    if wt_gen2_raw <= 0 {
+        fail("step6:wt_create(agent-reuse gen2)", wt_gen2_raw);
+    }
+    let wt_gen2 = wt_gen2_raw as u64;
+    let mut stale_st = UserStat::default();
+    if sys_stat(stale_fd as u64, &mut stale_st) != ESTALE {
+        let _ = sys_close(stale_fd as u64);
+        let _ = sys_wt_discard(wt_gen2, 0, 0);
+        fail("step6:cross-gen stale FD stat expected ESTALE", -1);
+    }
+    if sys_read(stale_fd as u64, &mut buf) != ESTALE {
+        let _ = sys_close(stale_fd as u64);
+        let _ = sys_wt_discard(wt_gen2, 0, 0);
+        fail("step6:cross-gen stale FD read expected ESTALE", -1);
+    }
+    let _ = sys_close(stale_fd as u64);
+    let _ = sys_wt_discard(wt_gen2, 0, 0);
 
     // 清理 wt_a / wt_b 并验证销毁后旧句柄返回 ESTALE (-116)
     if sys_wt_discard(wt_a, 0, 0) != 0 {

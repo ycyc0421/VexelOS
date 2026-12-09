@@ -942,7 +942,7 @@ fn draw_panel_memory(
     // 2. 中部卡片：Linux Buddy Order 0..10 水平柱状图 + 1 行紧凑 AI-Native 内存摘要
     let y_buddy = content_top + kpi_h + 10;
     let compact = avail_h < 640;
-    let buddy_row_h = if compact { 18 } else { 24 };
+    let buddy_row_h = if compact { 16 } else { 24 };
     let buddy_h = 34 + NUM_ORDERS * buddy_row_h + if compact { 22 } else { 26 };
 
     draw_card(
@@ -2373,7 +2373,8 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         Some(BG_CARD),
     );
     my += 20;
-    for m in f.mounts.iter().take(4) {
+    let max_mounts = if cw >= 860 { 5 } else { 4 };
+    for m in f.mounts.iter().take(max_mounts) {
         if my + 16 > top.saturating_add(top_h).saturating_sub(4) {
             break;
         }
@@ -2466,7 +2467,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             ACCENT_TEAL,
             Some(BG_CARD),
             format_args!(
-                "Checkouts: active={} snaps={} fence={} trash={} (mem={}p) | Denials: capmode={} secret={} quota={} conflict={}",
+                "Checkouts: active={} snaps={} fence={} trash={} (mem={}p) | Denials: capmode={} secret={} quota={} conflict={} role={}",
                 f.wt.active_checkouts,
                 f.wt.total_snaps,
                 f.wt.fence_masks,
@@ -2476,6 +2477,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                 f.audit_st.secret_denials,
                 f.audit_st.quota_denials,
                 f.audit_st.conflict_denials,
+                f.audit_st.role_denials,
             ),
         );
     } else {
@@ -2486,7 +2488,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             ACCENT_TEAL,
             Some(BG_CARD),
             format_args!(
-                "WT: act={} snp={} fnc={} trsh={} | Deny: cap={} sec={} qta={} cnf={}",
+                "WT: act={} snp={} fnc={} trsh={} | Deny: cap={} sec={} qta={} cnf={} rol={}",
                 f.wt.active_checkouts,
                 f.wt.total_snaps,
                 f.wt.fence_masks,
@@ -2495,6 +2497,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                 f.audit_st.secret_denials,
                 f.audit_st.quota_denials,
                 f.audit_st.conflict_denials,
+                f.audit_st.role_denials,
             ),
         );
     }
