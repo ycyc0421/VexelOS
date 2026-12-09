@@ -25,6 +25,8 @@ pub enum VfsError {
     InvalidPath,
     ReadOnly,
     NoSpace,
+    QuotaExceeded,
+    PermissionDenied,
     IoError,
     Unsupported,
     Corrupt(&'static str),
@@ -50,6 +52,8 @@ impl fmt::Display for VfsError {
             Self::InvalidPath => write!(f, "invalid path"),
             Self::ReadOnly => write!(f, "read-only filesystem"),
             Self::NoSpace => write!(f, "no space left on device"),
+            Self::QuotaExceeded => write!(f, "memory quota exceeded"),
+            Self::PermissionDenied => write!(f, "permission denied"),
             Self::IoError => write!(f, "I/O error"),
             Self::Unsupported => write!(f, "operation not supported"),
             Self::Corrupt(msg) => write!(f, "corrupt filesystem: {}", msg),
@@ -552,7 +556,9 @@ pub fn write_at(path: &str, offset: u64, data: &[u8]) -> Result<usize, VfsError>
     if r.trailing_slash {
         return Err(VfsError::NotDir);
     }
-    r.fs.write_at(&r.rel_path, offset, data)
+    let n = r.fs.write_at(&r.rel_path, offset, data)?;
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(n)
 }
 
 /// 创建文件（若不存在）并覆写全部内容。
@@ -573,10 +579,13 @@ pub fn write_all(path: &str, data: &[u8]) -> Result<usize, VfsError> {
         }
         Err(e) => return Err(e),
     }
-    if data.is_empty() {
-        return Ok(0);
-    }
-    r.fs.write_at(&r.rel_path, 0, data)
+    let n = if data.is_empty() {
+        0
+    } else {
+        r.fs.write_at(&r.rel_path, 0, data)?
+    };
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(n)
 }
 
 /// 创建空文件。
@@ -586,7 +595,9 @@ pub fn create(path: &str, mode: u16) -> Result<Metadata, VfsError> {
     if r.trailing_slash || r.leaf_is_dot_or_dotdot {
         return Err(VfsError::InvalidPath);
     }
-    r.fs.create(&r.rel_path, mode)
+    let m = r.fs.create(&r.rel_path, mode)?;
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(m)
 }
 
 /// 创建目录。
@@ -595,7 +606,9 @@ pub fn mkdir(path: &str, mode: u16) -> Result<Metadata, VfsError> {
     if r.leaf_is_dot_or_dotdot {
         return Err(VfsError::InvalidPath);
     }
-    r.fs.mkdir(&r.rel_path, mode)
+    let m = r.fs.mkdir(&r.rel_path, mode)?;
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(m)
 }
 
 /// 删除文件或空目录（严格拒绝 `.`、`..` 与根目录作为删除目标）。
@@ -604,7 +617,9 @@ pub fn unlink(path: &str) -> Result<(), VfsError> {
     if r.leaf_is_dot_or_dotdot || r.rel_path.is_empty() {
         return Err(VfsError::InvalidPath);
     }
-    r.fs.unlink(&r.rel_path)
+    r.fs.unlink(&r.rel_path)?;
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(())
 }
 
 /// 按已绑定的稳定 `(path, expected_ino)` 查询元数据（拒绝路径替换重定向）。
@@ -641,7 +656,9 @@ pub fn write_bound(
     if r.trailing_slash {
         return Err(VfsError::NotDir);
     }
-    r.fs.write_bound(&r.rel_path, expected_ino, offset, data)
+    let n = r.fs.write_bound(&r.rel_path, expected_ino, offset, data)?;
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(n)
 }
 
 /// 按已绑定的稳定 `(path, expected_ino)` 原子删除常规文件（单文件系统锁内校验 inode 与文件类型，消除 TOCTOU）。
@@ -650,7 +667,9 @@ pub fn unlink_bound(path: &str, expected_ino: u64) -> Result<(), VfsError> {
     if r.trailing_slash || r.leaf_is_dot_or_dotdot || r.rel_path.is_empty() {
         return Err(VfsError::InvalidPath);
     }
-    r.fs.unlink_bound(&r.rel_path, expected_ino)
+    r.fs.unlink_bound(&r.rel_path, expected_ino)?;
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(())
 }
 
 /// 截断文件大小。
@@ -660,7 +679,9 @@ pub fn truncate(path: &str, new_size: u64) -> Result<(), VfsError> {
     if r.trailing_slash {
         return Err(VfsError::NotDir);
     }
-    r.fs.truncate(&r.rel_path, new_size)
+    r.fs.truncate(&r.rel_path, new_size)?;
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(())
 }
 
 /// 同步全部已挂载文件系统并刷回页缓存脏页。

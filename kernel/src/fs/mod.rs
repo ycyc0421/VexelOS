@@ -5,8 +5,10 @@
 //! - `/proc`       : 动态 Linux `/proc` 实时遥测文件系统
 //! - `/mnt/ext4`   : 标准 Linux `ext4` 读写文件系统（Extent Tree + JBD2 日志）
 //! - `/mnt/btrfs`  : 原生真实 Linux `Btrfs` 只读 B-Tree/快照检查器（CRC32C 逐节点校验）
+//! - `/wt`         : M7 内核原生 AI-Native Checkout 隔离文件系统（四类路径 + Fence + Memory Tier）
 
 pub mod btrfs;
+pub mod checkout;
 pub mod crc32c;
 pub mod ext4;
 pub mod initrd;
@@ -227,6 +229,11 @@ pub fn init() -> FsInitSummary {
             serial_println!("[VexelOS] VFS: no mountable btrfs block device found");
         }
     }
+
+    // 5. 挂载 M7 内核原生 AI-Native Checkout 隔离引擎于 /wt
+    let wt_fs = Arc::new(checkout::WorktreeFs);
+    let _ = vfs::mount("/wt", "checkout", wt_fs);
+    serial_println!("[VexelOS] VFS: mounted AI-Native Checkout engine at /wt");
 
     FsInitSummary {
         initrd_entries,

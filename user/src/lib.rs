@@ -23,12 +23,50 @@ pub const SYS_CAP_DERIVE: u64 = 200;
 pub const SYS_CAP_REVOKE: u64 = 201;
 pub const SYS_CAP_RIGHTS: u64 = 202;
 pub const SYS_CAP_ENTER: u64 = 203;
+pub const SYS_SANDBOX_CTL: u64 = 204;
+pub const SYS_WT_CREATE: u64 = 210;
+pub const SYS_WT_CTL: u64 = 211;
+
+// `SYS_SANDBOX_CTL` 子操作码
+pub const SANDBOX_OP_SET_ROLE: u64 = 1;
+pub const SANDBOX_OP_GET_ROLE: u64 = 2;
+pub const SANDBOX_OP_SET_MEM_QUOTA: u64 = 3;
+pub const SANDBOX_OP_GET_MEM_STAT: u64 = 4;
+pub const SANDBOX_OP_MAP_TEMPLATE_2M: u64 = 5;
+pub const SANDBOX_OP_ENABLE_ZERO_ON_FREE: u64 = 6;
+pub const SANDBOX_OP_BIND_WT: u64 = 7;
+
+// 三级 AI Agent QoS 角色
+pub const AGENT_ROLE_COORDINATOR: u64 = 0;
+pub const AGENT_ROLE_WORKER: u64 = 1;
+pub const AGENT_ROLE_IDLE_GC: u64 = 2;
+
+// `SYS_WT_CTL` 子操作码
+pub const WT_OP_OPEN: u64 = 1;
+pub const WT_OP_SNAP: u64 = 2;
+pub const WT_OP_FORK: u64 = 3;
+pub const WT_OP_DIFF: u64 = 4;
+pub const WT_OP_APPLY: u64 = 5;
+pub const WT_OP_DISCARD: u64 = 6;
+pub const WT_OP_STAT: u64 = 7;
+pub const WT_OP_FENCE_BUMP: u64 = 8;
+pub const WT_OP_RENAME: u64 = 9;
+pub const WT_OP_UNLINK: u64 = 10;
+pub const WT_OP_GC_DRAIN: u64 = 11;
+
+// `WT_OP_DISCARD` 标志位
+pub const WT_DISCARD_IF_TOUCHED: u64 = 1 << 0;
+pub const WT_DISCARD_SYNC_FREE: u64 = 1 << 1;
 
 // 错误码常量
+pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
+pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EEXIST: i64 = -17;
 pub const ECAPMODE: i64 = -94;
+pub const ESTALE: i64 = -116;
+pub const ECONFLICT: i64 = -117;
 pub const EREVOKED: i64 = -128;
 
 // 打开标志
@@ -59,6 +97,38 @@ pub struct UserStat {
     pub size: u64,
     pub mode: u32,
     pub file_type: u32,
+}
+
+/// 与内核 `UserSandboxMemStat` 严格对齐的 48 字节沙箱统一内存配额统计。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UserSandboxMemStat {
+    pub quota_pages: u32,
+    pub used_pages: u32,
+    pub vm_pages: u32,
+    pub wt_mem_pages: u32,
+    pub quota_hits: u64,
+    pub zero_on_free_pages: u64,
+    pub cow_2m_splits: u64,
+    pub role: u32,
+    pub _pad: u32,
+}
+
+/// 与内核 `UserWtStat` 严格对齐的 64 字节 Checkout 状态摘要。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UserWtStat {
+    pub wt_id: u64,
+    pub fence_epoch: u64,
+    pub touched_seq: u64,
+    pub cache_fence_masks: u64,
+    pub secret_denials: u64,
+    pub slot: u32,
+    pub generation: u32,
+    pub mem_pages: u32,
+    pub snap_count: u32,
+    pub source_dirty: u32,
+    pub _pad: u32,
 }
 
 #[inline(always)]
@@ -119,6 +189,26 @@ pub unsafe fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
             in("rdi") a1,
             in("rsi") a2,
             in("rdx") a3,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
             out("rcx") _,
             out("r11") _,
             options(nostack)
@@ -216,6 +306,185 @@ pub fn sys_cap_enter() -> i64 {
 #[inline]
 pub fn sys_unlink(path_nul: &[u8], expected_ino: u64) -> i64 {
     unsafe { syscall2(SYS_UNLINK, path_nul.as_ptr() as u64, expected_ino) }
+}
+
+#[inline]
+pub fn sys_sandbox_set_role(role: u64) -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_SET_ROLE, role, 0) }
+}
+
+#[inline]
+pub fn sys_sandbox_get_role() -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_GET_ROLE, 0, 0) }
+}
+
+#[inline]
+pub fn sys_sandbox_set_mem_quota(max_pages: u32) -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_SET_MEM_QUOTA, max_pages as u64, 0) }
+}
+
+#[inline]
+pub fn sys_sandbox_get_mem_stat(st: &mut UserSandboxMemStat) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_SANDBOX_CTL,
+            SANDBOX_OP_GET_MEM_STAT,
+            (st as *mut UserSandboxMemStat) as u64,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_sandbox_map_template_2m(as_huge_2m: bool) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_SANDBOX_CTL,
+            SANDBOX_OP_MAP_TEMPLATE_2M,
+            u64::from(as_huge_2m),
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_sandbox_enable_zero_on_free() -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_ENABLE_ZERO_ON_FREE, 0, 0) }
+}
+
+#[inline]
+pub fn sys_sandbox_bind_wt(wt_id: u64) -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_BIND_WT, wt_id, 0) }
+}
+
+#[inline]
+pub fn sys_wt_create(name_nul: &[u8], base_path_nul: &[u8]) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_WT_CREATE,
+            name_nul.as_ptr() as u64,
+            base_path_nul.as_ptr() as u64,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_open(wt_id: u64, rel_nul: &[u8], flags: u32, mode: u16) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            wt_id,
+            WT_OP_OPEN,
+            rel_nul.as_ptr() as u64,
+            flags as u64,
+            mode as u64,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_snap(wt_id: u64) -> i64 {
+    unsafe { syscall5(SYS_WT_CTL, wt_id, WT_OP_SNAP, 0, 0, 0) }
+}
+
+#[inline]
+pub fn sys_wt_fork(wt_id: u64, new_name_nul: &[u8]) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            wt_id,
+            WT_OP_FORK,
+            new_name_nul.as_ptr() as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_diff(wt_id: u64, out_buf: &mut [u8]) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            wt_id,
+            WT_OP_DIFF,
+            out_buf.as_mut_ptr() as u64,
+            out_buf.len() as u64,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_apply(wt_id: u64) -> i64 {
+    unsafe { syscall5(SYS_WT_CTL, wt_id, WT_OP_APPLY, 0, 0, 0) }
+}
+
+#[inline]
+pub fn sys_wt_discard(wt_id: u64, flags: u64, expected_touched: u64) -> i64 {
+    unsafe { syscall5(SYS_WT_CTL, wt_id, WT_OP_DISCARD, flags, expected_touched, 0) }
+}
+
+#[inline]
+pub fn sys_wt_stat(wt_id: u64, st: &mut UserWtStat) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            wt_id,
+            WT_OP_STAT,
+            (st as *mut UserWtStat) as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_fence_bump(abs_path_nul: &[u8]) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            0,
+            WT_OP_FENCE_BUMP,
+            abs_path_nul.as_ptr() as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_rename(wt_id: u64, old_rel_nul: &[u8], new_rel_nul: &[u8]) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            wt_id,
+            WT_OP_RENAME,
+            old_rel_nul.as_ptr() as u64,
+            new_rel_nul.as_ptr() as u64,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_unlink(wt_id: u64, rel_nul: &[u8]) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            wt_id,
+            WT_OP_UNLINK,
+            rel_nul.as_ptr() as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_gc_drain() -> i64 {
+    unsafe { syscall5(SYS_WT_CTL, 0, WT_OP_GC_DRAIN, 0, 0, 0) }
 }
 
 /// 在 Ring 3 读取串行化硬件时间戳起始边界 (`lfence; rdtsc; lfence`，无 `nomem`，零 XMM/x87)。

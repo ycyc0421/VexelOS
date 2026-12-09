@@ -1,4 +1,4 @@
-//! M3b Ring 3 系统调用分发器（15 个精炼操作系统原理系统调用 + Capsicum 能力调用 + CoW `fork()`）。
+//! M3b + M7 Ring 3 系统调用分发器（20 个精炼操作系统原理系统调用：POSIX 基础 + Capsicum 能力 + CoW `fork()` + AI-Native Checkout/沙箱控制）。
 //!
 //! 系统调用号约定（x86_64 Linux 风格寄存器 ABI：`rax=nr, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5, r9=a6`）：
 //! - `0`   `SYS_READ(fd, buf, len)`
@@ -18,21 +18,28 @@
 //! - `201` `SYS_CAP_REVOKE(fd)`
 //! - `202` `SYS_CAP_RIGHTS(fd)`
 //! - `203` `SYS_CAP_ENTER()`（不可逆进入 Capsicum 能力模式，禁止全局路径访问）
+//! - `204` `SYS_SANDBOX_CTL(op, arg1, arg2)`（三级 Agent QoS 降权、统一硬内存配额、2M 共享模板映射、Zero-on-Free、绑定 Checkout）
+//! - `210` `SYS_WT_CREATE(name_ptr, base_path_ptr, flags)`（创建内核原生 AI-Native Checkout，返回 `wt_id`）
+//! - `211` `SYS_WT_CTL(wt_id, op, arg1, arg2, arg3)`（单入口复用 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`）
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::syscall::SyscallFrame;
+use crate::fs::checkout::{self, CheckoutError};
 use crate::fs::vfs::{self, FileType, VfsError};
+use crate::mm::address_space;
+use crate::mm::buddy;
 use crate::mm::vma::VmaFlags;
-use crate::mm::vmm::VmmError;
+use crate::mm::vmm::{self, VmmError};
 use crate::sched;
+use crate::sched::task::AgentRole;
 use crate::sync::TaskMutex;
 use crate::user::cap::{self, AuditEventKind, CapError, CapRights, FdTarget, OpenFileInner};
 use crate::user::{self, UserProcess, uaccess};
 use crate::kprint;
 
-// 系统调用号常量
+// 系统调用号常量（共 20 个）
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
@@ -50,8 +57,34 @@ pub const SYS_CAP_DERIVE: u64 = 200;
 pub const SYS_CAP_REVOKE: u64 = 201;
 pub const SYS_CAP_RIGHTS: u64 = 202;
 pub const SYS_CAP_ENTER: u64 = 203;
+pub const SYS_SANDBOX_CTL: u64 = 204;
+pub const SYS_WT_CREATE: u64 = 210;
+pub const SYS_WT_CTL: u64 = 211;
+
+// `SYS_SANDBOX_CTL` 子操作码
+pub const SANDBOX_OP_SET_ROLE: u64 = 1;
+pub const SANDBOX_OP_GET_ROLE: u64 = 2;
+pub const SANDBOX_OP_SET_MEM_QUOTA: u64 = 3;
+pub const SANDBOX_OP_GET_MEM_STAT: u64 = 4;
+pub const SANDBOX_OP_MAP_TEMPLATE_2M: u64 = 5;
+pub const SANDBOX_OP_ENABLE_ZERO_ON_FREE: u64 = 6;
+pub const SANDBOX_OP_BIND_WT: u64 = 7;
+
+// `SYS_WT_CTL` 子操作码
+pub const WT_OP_OPEN: u64 = 1;
+pub const WT_OP_SNAP: u64 = 2;
+pub const WT_OP_FORK: u64 = 3;
+pub const WT_OP_DIFF: u64 = 4;
+pub const WT_OP_APPLY: u64 = 5;
+pub const WT_OP_DISCARD: u64 = 6;
+pub const WT_OP_STAT: u64 = 7;
+pub const WT_OP_FENCE_BUMP: u64 = 8;
+pub const WT_OP_RENAME: u64 = 9;
+pub const WT_OP_UNLINK: u64 = 10;
+pub const WT_OP_GC_DRAIN: u64 = 11;
 
 // 统一负值错误码（与 user/src/lib.rs 严格对齐）
+pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
 pub const EIO: i64 = -5;
 pub const EBADF: i64 = -9;
@@ -69,6 +102,10 @@ pub const EROFS: i64 = -30;
 pub const ENOSYS: i64 = -38;
 /// FreeBSD Capsicum 能力模式拒绝错误码（禁止全局路径环境权限访问）。
 pub const ECAPMODE: i64 = -94;
+/// Checkout 槽位句柄已失效或代际过期。
+pub const ESTALE: i64 = -116;
+/// 三路哈希合并冲突或乐观 `if_touched` 删除冲突。
+pub const ECONFLICT: i64 = -117;
 pub const EREVOKED: i64 = -128;
 
 // `SYS_OPEN` 打开标志
@@ -101,6 +138,38 @@ pub struct UserStat {
     pub file_type: u32,
 }
 
+/// 暴露给用户态 `SYS_SANDBOX_CTL(SANDBOX_OP_GET_MEM_STAT)` 的统一内存配额统计（48 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserSandboxMemStat {
+    pub quota_pages: u32,
+    pub used_pages: u32,
+    pub vm_pages: u32,
+    pub wt_mem_pages: u32,
+    pub quota_hits: u64,
+    pub zero_on_free_pages: u64,
+    pub cow_2m_splits: u64,
+    pub role: u32,
+    pub _pad: u32,
+}
+
+/// 暴露给用户态 `SYS_WT_CTL(WT_OP_STAT)` 的 Checkout 状态摘要（64 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserWtStat {
+    pub wt_id: u64,
+    pub fence_epoch: u64,
+    pub touched_seq: u64,
+    pub cache_fence_masks: u64,
+    pub secret_denials: u64,
+    pub slot: u32,
+    pub generation: u32,
+    pub mem_pages: u32,
+    pub snap_count: u32,
+    pub source_dirty: u32,
+    pub _pad: u32,
+}
+
 static TOTAL_SYSCALLS: AtomicU64 = AtomicU64::new(0);
 
 /// 返回累计完成的 Ring 3 系统调用总数。
@@ -120,8 +189,25 @@ fn vfs_err_to_errno(e: VfsError) -> i64 {
         VfsError::InvalidPath => EINVAL,
         VfsError::ReadOnly => EROFS,
         VfsError::NoSpace => ENOSPC,
+        VfsError::QuotaExceeded => ENOMEM,
+        VfsError::PermissionDenied => EACCES,
         VfsError::IoError | VfsError::Corrupt(_) => EIO,
         VfsError::NotEmpty | VfsError::Unsupported => EINVAL,
+    }
+}
+
+#[inline]
+fn checkout_err_to_errno(e: CheckoutError) -> i64 {
+    match e {
+        CheckoutError::NotFound => ENOENT,
+        CheckoutError::AlreadyExists => EEXIST,
+        CheckoutError::InvalidPath => EINVAL,
+        CheckoutError::AccessDenied => EACCES,
+        CheckoutError::QuotaExceeded | CheckoutError::SlotsFull => ENOMEM,
+        CheckoutError::Stale => ESTALE,
+        CheckoutError::Conflict => ECONFLICT,
+        CheckoutError::ReadOnly => EROFS,
+        CheckoutError::IoError => EIO,
     }
 }
 
@@ -149,8 +235,8 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     let a1 = frame.rdi;
     let a2 = frame.rsi;
     let a3 = frame.rdx;
-    let _a4 = frame.r10;
-    let _a5 = frame.r8;
+    let a4 = frame.r10;
+    let a5 = frame.r8;
     let _a6 = frame.r9;
 
     let ret: i64 = match nr {
@@ -184,6 +270,9 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_CAP_REVOKE => sys_cap_revoke(&proc, a1),
         SYS_CAP_RIGHTS => sys_cap_rights(&proc, a1),
         SYS_CAP_ENTER => sys_cap_enter(&proc),
+        SYS_SANDBOX_CTL => sys_sandbox_ctl(&proc, a1, a2, a3),
+        SYS_WT_CREATE => sys_wt_create(&proc, a1, a2, a3),
+        SYS_WT_CTL => sys_wt_ctl(&proc, a1, a2, a3, a4, a5),
         _ => ENOSYS,
     };
 
@@ -353,6 +442,16 @@ fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
                 if written < chunk {
                     break;
                 }
+            }
+            if total > 0 && f.mountpoint != "/wt" {
+                let abs = if f.mountpoint == "/" {
+                    alloc::format!("/{}", f.rel_path)
+                } else if f.rel_path.is_empty() {
+                    f.mountpoint.clone()
+                } else {
+                    alloc::format!("{}/{}", f.mountpoint, f.rel_path)
+                };
+                checkout::note_host_path_change(&abs);
             }
             total as i64
         }
@@ -563,6 +662,21 @@ fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64) -> i64 {
         Ok(va) => va as i64,
         Err(VmmError::InvalidFlags) => EINVAL,
         Err(VmmError::PermissionDenied) => EACCES,
+        Err(VmmError::OutOfMemory) => {
+            drop(as_guard);
+            if proc.mem_account.quota_pages().is_some() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::MemQuotaDenied,
+                    -1,
+                    0,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "sys_mmap_anon quota wall",
+                );
+            }
+            ENOMEM
+        }
         Err(_) => ENOMEM,
     }
 }
@@ -581,16 +695,19 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
         child_as,
         child_caps,
         parent.in_cap_mode(),
+        parent.bound_wt_id(),
     ));
     let mut child_frame = *parent_frame;
     child_frame.rax = 0; // fork() 在子进程中返回 0
 
-    let child_tid = match sched::spawn_user_task(
+    let parent_role = sched::current_agent_role();
+    let child_tid = match sched::spawn_user_task_with_role(
         "user-fork",
         child_pml4,
         child_pcid,
         Arc::clone(&child_proc),
         child_frame,
+        parent_role,
     ) {
         Ok(tid) => tid,
         Err(_) => return ENOMEM,
@@ -780,6 +897,8 @@ fn sys_cap_rights(proc: &UserProcess, fd_raw: u64) -> i64 {
 fn sys_cap_enter(proc: &UserProcess) -> i64 {
     let was_entered = proc.in_cap_mode();
     proc.enter_cap_mode();
+    // 进入不可逆 Capsicum 沙箱时自动激活 Zero-on-Free 敏感页帧释放清零策略
+    proc.address_space.lock().enable_zero_on_free();
     if !was_entered {
         cap::record_cap_event(
             proc.pid(),
@@ -831,7 +950,479 @@ fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -> i64 {
         resolved.fs.unlink(&resolved.rel_path)
     };
     match res {
-        Ok(()) => 0,
+        Ok(()) => {
+            checkout::note_host_path_change(&resolved.abs_path);
+            0
+        }
         Err(e) => vfs_err_to_errno(e),
     }
+}
+
+/// 校验 Checkout 相对路径安全边界（拒绝绝对路径、空串、NUL 与 `..` 路径穿越）。
+fn validate_wt_rel_path(rel: &str) -> Result<&str, i64> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.bytes().any(|b| b == 0) {
+        return Err(EINVAL);
+    }
+    for seg in trimmed.split('/') {
+        if seg == ".." {
+            return Err(EACCES);
+        }
+    }
+    Ok(trimmed)
+}
+
+/// M7 沙箱统一控制入口：三级 Agent QoS 单调降权、硬内存配额、2M 共享模板、Zero-on-Free 与绑定 Checkout。
+fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
+    match op {
+        SANDBOX_OP_SET_ROLE => {
+            let Some(new_role) = AgentRole::from_u64(arg1) else {
+                return EINVAL;
+            };
+            match sched::set_current_agent_role(new_role) {
+                Ok(r) => r as i64,
+                Err(()) => {
+                    cap::record_cap_event(
+                        proc.pid(),
+                        AuditEventKind::RoleEscalationDenied,
+                        -1,
+                        arg1,
+                        CapRights::EMPTY,
+                        CapRights::EMPTY,
+                        "role self-escalation denied",
+                    );
+                    EPERM
+                }
+            }
+        }
+        SANDBOX_OP_GET_ROLE => sched::current_agent_role() as i64,
+        SANDBOX_OP_SET_MEM_QUOTA => {
+            let Ok(limit) = u32::try_from(arg1) else {
+                return EINVAL;
+            };
+            match proc.mem_account.tighten_quota(limit) {
+                Ok(q) => {
+                    proc.address_space.lock().enable_zero_on_free();
+                    q as i64
+                }
+                Err(()) => {
+                    cap::record_cap_event(
+                        proc.pid(),
+                        AuditEventKind::RoleEscalationDenied,
+                        -1,
+                        arg1,
+                        CapRights::EMPTY,
+                        CapRights::EMPTY,
+                        "mem_quota raise denied",
+                    );
+                    EPERM
+                }
+            }
+        }
+        SANDBOX_OP_GET_MEM_STAT => {
+            let (zpages, _) = buddy::zero_on_free_stats();
+            let st = UserSandboxMemStat {
+                quota_pages: proc
+                    .mem_account
+                    .quota_pages()
+                    .unwrap_or(address_space::MEM_QUOTA_UNLIMITED),
+                used_pages: proc.mem_account.used_pages(),
+                vm_pages: proc.mem_account.vm_pages(),
+                wt_mem_pages: proc.mem_account.wt_mem_pages(),
+                quota_hits: proc.mem_account.quota_hits(),
+                zero_on_free_pages: zpages,
+                cow_2m_splits: vmm::cow_2m_split_count(),
+                role: sched::current_agent_role() as u32,
+                _pad: 0,
+            };
+            let raw = unsafe {
+                core::slice::from_raw_parts(
+                    (&st as *const UserSandboxMemStat) as *const u8,
+                    core::mem::size_of::<UserSandboxMemStat>(),
+                )
+            };
+            match uaccess::copy_to_user(&proc.address_space, arg1, raw) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        SANDBOX_OP_MAP_TEMPLATE_2M => {
+            let as_huge = arg1 != 0;
+            let base_pa = match address_space::get_or_init_shared_template_2m() {
+                Ok(pa) => pa,
+                Err(_) => return ENOMEM,
+            };
+            match proc
+                .address_space
+                .lock()
+                .map_shared_2m_template(base_pa, as_huge)
+            {
+                Ok(va) => va as i64,
+                Err(VmmError::OutOfMemory | VmmError::NoVirtualSpace) => ENOMEM,
+                Err(_) => EINVAL,
+            }
+        }
+        SANDBOX_OP_ENABLE_ZERO_ON_FREE => {
+            proc.address_space.lock().enable_zero_on_free();
+            0
+        }
+        SANDBOX_OP_BIND_WT => {
+            if arg1 == 0 {
+                return EINVAL;
+            }
+            if proc.in_cap_mode() {
+                let cur = proc.bound_wt_id();
+                if cur != 0 && cur != arg1 {
+                    cap::record_cap_event(
+                        proc.pid(),
+                        AuditEventKind::CapModeDenied,
+                        -1,
+                        arg1,
+                        CapRights::EMPTY,
+                        CapRights::EMPTY,
+                        "CAPMODE_REBIND_WT",
+                    );
+                    return ECAPMODE;
+                }
+            }
+            if let Err(e) = checkout::bind_account(arg1, Arc::clone(&proc.mem_account)) {
+                return checkout_err_to_errno(e);
+            }
+            proc.bind_wt_id(arg1);
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
+/// M7 创建内核原生 AI-Native Checkout（能力模式下拒绝，返回 `wt_id`）。
+fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u64, _flags: u64) -> i64 {
+    if proc.in_cap_mode() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapModeDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::EMPTY,
+            "CAPMODE_WT_CREATE",
+        );
+        return ECAPMODE;
+    }
+    let name = match uaccess::copy_user_str(&proc.address_space, name_ptr, 64) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let base_path =
+        match uaccess::copy_user_str(&proc.address_space, base_path_ptr, uaccess::MAX_USER_STR_LEN)
+        {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+    match checkout::create_checkout(&name, &base_path, Some(Arc::clone(&proc.mem_account))) {
+        Ok(wt_id) => wt_id as i64,
+        Err(e) => checkout_err_to_errno(e),
+    }
+}
+
+/// M7 Checkout 统一控制入口（复用单系统调用实现 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`）。
+fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
+    // 能力模式严格权限边界：仅允许对绑定到本沙箱的 `wt_id` 执行受限文件操作，禁止跨沙箱越权与全局写回
+    if proc.in_cap_mode() {
+        let allowed_in_cap = matches!(op, WT_OP_OPEN | WT_OP_STAT | WT_OP_RENAME | WT_OP_UNLINK);
+        if !allowed_in_cap {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::CapModeDenied,
+                -1,
+                wt_id,
+                CapRights::EMPTY,
+                CapRights::EMPTY,
+                "CAPMODE_WT_CTL",
+            );
+            return ECAPMODE;
+        }
+        let bound = proc.bound_wt_id();
+        if bound == 0 || bound != wt_id {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::CapDenied,
+                -1,
+                wt_id,
+                CapRights::EMPTY,
+                CapRights::READ,
+                "wt cross-sandbox denied",
+            );
+            return EACCES;
+        }
+    }
+
+    match op {
+        WT_OP_OPEN => sys_wt_open(proc, wt_id, arg1, arg2 as u32, arg3 as u16),
+        WT_OP_SNAP => match checkout::snap_checkout(wt_id) {
+            Ok(snap_id) => snap_id as i64,
+            Err(e) => checkout_err_to_errno(e),
+        },
+        WT_OP_FORK => {
+            let new_name = match uaccess::copy_user_str(&proc.address_space, arg1, 64) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match checkout::fork_checkout(wt_id, &new_name, Some(Arc::clone(&proc.mem_account))) {
+                Ok(child_id) => child_id as i64,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        WT_OP_DIFF => {
+            let diffs = match checkout::diff_checkout(wt_id) {
+                Ok(d) => d,
+                Err(e) => return checkout_err_to_errno(e),
+            };
+            if arg1 != 0 && arg2 > 0 {
+                let mut text = alloc::string::String::new();
+                for (tag, path) in &diffs {
+                    text.push(*tag);
+                    text.push(' ');
+                    text.push_str(path);
+                    text.push('\n');
+                }
+                let max_copy = (arg2 as usize).min(text.len());
+                if let Err(e) =
+                    uaccess::copy_to_user(&proc.address_space, arg1, &text.as_bytes()[..max_copy])
+                {
+                    return e;
+                }
+            }
+            diffs.len() as i64
+        }
+        WT_OP_APPLY => match checkout::apply_checkout(wt_id) {
+            Ok(n) => n as i64,
+            Err(e) => checkout_err_to_errno(e),
+        },
+        WT_OP_DISCARD => {
+            let expected_touched = if (arg1 & 1) != 0 { Some(arg2) } else { None };
+            let sync_free = (arg1 & 2) != 0;
+            match checkout::discard_checkout(wt_id, expected_touched, sync_free) {
+                Ok(()) => 0,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        WT_OP_STAT => {
+            let st = match checkout::stat_checkout(wt_id) {
+                Ok(s) => s,
+                Err(e) => return checkout_err_to_errno(e),
+            };
+            let ust = UserWtStat {
+                wt_id: st.wt_id,
+                fence_epoch: st.fence_epoch,
+                touched_seq: st.touched_seq,
+                cache_fence_masks: st.cache_fence_masks,
+                secret_denials: st.secret_denials,
+                slot: st.slot,
+                generation: st.generation,
+                mem_pages: st.mem_pages,
+                snap_count: st.snap_count,
+                source_dirty: st.source_dirty,
+                _pad: 0,
+            };
+            let raw = unsafe {
+                core::slice::from_raw_parts(
+                    (&ust as *const UserWtStat) as *const u8,
+                    core::mem::size_of::<UserWtStat>(),
+                )
+            };
+            match uaccess::copy_to_user(&proc.address_space, arg1, raw) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        WT_OP_FENCE_BUMP => {
+            let abs_path =
+                match uaccess::copy_user_str(&proc.address_space, arg1, uaccess::MAX_USER_STR_LEN) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+            match checkout::bump_fence_for_path(&abs_path) {
+                Ok(epoch) => epoch as i64,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        WT_OP_RENAME => {
+            let old_raw =
+                match uaccess::copy_user_str(&proc.address_space, arg1, uaccess::MAX_USER_STR_LEN) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+            let new_raw =
+                match uaccess::copy_user_str(&proc.address_space, arg2, uaccess::MAX_USER_STR_LEN) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+            let old_rel = match validate_wt_rel_path(&old_raw) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let new_rel = match validate_wt_rel_path(&new_raw) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match checkout::rename_in_checkout(wt_id, old_rel, new_rel, proc.in_cap_mode()) {
+                Ok(()) => 0,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        WT_OP_UNLINK => {
+            let raw =
+                match uaccess::copy_user_str(&proc.address_space, arg1, uaccess::MAX_USER_STR_LEN) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+            let rel = match validate_wt_rel_path(&raw) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match checkout::unlink_in_checkout(wt_id, rel, proc.in_cap_mode()) {
+                Ok(()) => 0,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        WT_OP_GC_DRAIN => {
+            checkout::gc_drain();
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
+/// 在指定 Checkout 内打开相对路径文件并返回 Capsicum 能力 FD（内核强制执行 Hidden/Secret/Fence 策略）。
+fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u16) -> i64 {
+    let acc = flags & O_ACCMODE;
+    if acc == 3 || (flags & !(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC)) != 0 {
+        return EINVAL;
+    }
+    let want_read = acc == O_RDONLY || acc == O_RDWR;
+    let want_write = acc == O_WRONLY || acc == O_RDWR;
+    let want_creat = (flags & O_CREAT) != 0;
+    let want_excl = (flags & O_EXCL) != 0;
+    let want_trunc = (flags & O_TRUNC) != 0;
+
+    let raw_rel =
+        match uaccess::copy_user_str(&proc.address_space, rel_ptr, uaccess::MAX_USER_STR_LEN) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+    let rel = match validate_wt_rel_path(&raw_rel) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+
+    // 内核强制路径分类策略：Hidden 彻底隐身，cap_mode 沙箱严格拒读/拒写 Secret 凭据并记入 F4 审计环
+    let class = checkout::classify_path(rel);
+    if class.is_hidden() {
+        return ENOENT;
+    }
+    if class.is_secret() && proc.in_cap_mode() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::SecretDenied,
+            -1,
+            wt_id,
+            CapRights::EMPTY,
+            if want_write {
+                CapRights::WRITE
+            } else {
+                CapRights::READ
+            },
+            "SECRET_PATH_BLOCKED",
+        );
+        // 同步通过 Checkout lookup 递增该实例的 secret_denials 统计
+        let wt_name = match checkout::name_for_id(wt_id) {
+            Ok(n) => n,
+            Err(e) => return checkout_err_to_errno(e),
+        };
+        let _ = vfs::stat(&alloc::format!("/wt/{}/{}", wt_name, rel));
+        return EACCES;
+    }
+
+    let wt_name = match checkout::name_for_id(wt_id) {
+        Ok(n) => n,
+        Err(e) => return checkout_err_to_errno(e),
+    };
+    let wt_root = alloc::format!("/wt/{}", wt_name);
+    let resolved = match vfs::resolve_from(&wt_root, rel) {
+        Ok(r) => r,
+        Err(e) => return vfs_err_to_errno(e),
+    };
+
+    let mut rights = CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE;
+    if want_read {
+        rights |= CapRights::READ;
+    }
+    if want_write {
+        rights |= CapRights::WRITE;
+    }
+
+    let fd = match proc.cap_table.lock().reserve_fd() {
+        Ok(fd) => fd,
+        Err(e) => return cap_err_to_errno(e),
+    };
+    let token_id = match cap::create_root_token(rights) {
+        Ok(id) => id,
+        Err(e) => {
+            proc.cap_table.lock().cancel_reserved_fd(fd);
+            return cap_err_to_errno(e);
+        }
+    };
+
+    let meta = match resolved.fs.lookup(&resolved.rel_path) {
+        Ok(m) => {
+            if want_creat && want_excl {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return EEXIST;
+            }
+            if m.file_type == FileType::Dir {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return EISDIR;
+            }
+            if want_write
+                && want_trunc
+                && let Err(e) = resolved.fs.truncate(&resolved.rel_path, 0)
+            {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return vfs_err_to_errno(e);
+            }
+            m
+        }
+        Err(VfsError::NotFound) if want_creat => {
+            let create_mode = if mode == 0 { 0o644 } else { mode & 0o777 };
+            match resolved.fs.create(&resolved.rel_path, create_mode) {
+                Ok(m) => m,
+                Err(e) => {
+                    cap::release_token(token_id);
+                    proc.cap_table.lock().cancel_reserved_fd(fd);
+                    return vfs_err_to_errno(e);
+                }
+            }
+        }
+        Err(e) => {
+            cap::release_token(token_id);
+            proc.cap_table.lock().cancel_reserved_fd(fd);
+            return vfs_err_to_errno(e);
+        }
+    };
+
+    let target = FdTarget::VfsFile(Arc::new(TaskMutex::new(OpenFileInner {
+        fs: resolved.fs,
+        mountpoint: resolved.mountpoint,
+        rel_path: resolved.rel_path,
+        ino: meta.ino,
+        file_type: meta.file_type,
+        offset: 0,
+        open_flags: flags,
+    })));
+    proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
+    fd as i64
 }
