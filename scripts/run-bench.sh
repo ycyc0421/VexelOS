@@ -211,6 +211,11 @@ ring3_syscall = {}
 ring3_cow = {}
 ring3_fork = {}
 workload = {}
+agent_demo = {}
+agent_b1 = {}
+agent_b2 = {}
+agent_b3 = {}
+agent_b4 = {}
 end_kv = {}
 
 # P1-2: Strict independent storage backend verification (no fallback defaults!)
@@ -256,6 +261,16 @@ for line in raw_lines:
         ring3 = parse_kv(line)
     elif line.startswith("[BENCH][WORKLOAD]"):
         workload = parse_kv(line)
+    elif line.startswith("[BENCH][AGENT_DEMO]"):
+        agent_demo = parse_kv(line)
+    elif line.startswith("[BENCH][AGENT_B1]"):
+        agent_b1 = parse_kv(line)
+    elif line.startswith("[BENCH][AGENT_B2]"):
+        agent_b2 = parse_kv(line)
+    elif line.startswith("[BENCH][AGENT_B3]"):
+        agent_b3 = parse_kv(line)
+    elif line.startswith("[BENCH][AGENT_B4]"):
+        agent_b4 = parse_kv(line)
     elif line.startswith("[BENCH][END]"):
         end_kv = parse_kv(line)
 
@@ -283,6 +298,11 @@ required = [
     ("RING3_ELF.fork_clone", ring3_fork),
     ("RING3", ring3),
     ("WORKLOAD", workload),
+    ("AGENT_DEMO", agent_demo),
+    ("AGENT_B1", agent_b1),
+    ("AGENT_B2", agent_b2),
+    ("AGENT_B3", agent_b3),
+    ("AGENT_B4", agent_b4),
     ("END", end_kv),
 ]
 missing = [name for name, val in required if not val]
@@ -373,6 +393,21 @@ if int(workload.get("buddy_leaked", "1")) != 0 or int(workload.get("slub_leaked"
     failures.append(f"WORKLOAD leaked resources: buddy={workload.get('buddy_leaked')} slub={workload.get('slub_leaked')}")
 if workload.get("scratch_clean") != "true":
     failures.append(f"WORKLOAD scratch_clean={workload.get('scratch_clean')} (expected true)")
+
+if agent_demo.get("status") != "pass":
+    failures.append(f"AGENT_DEMO status={agent_demo.get('status')} (expected pass)")
+if int(agent_demo.get("buddy_leaked", "1")) != 0 or int(agent_demo.get("slub_leaked", "1")) != 0:
+    failures.append(f"AGENT_DEMO leaked resources: buddy={agent_demo.get('buddy_leaked')} slub={agent_demo.get('slub_leaked')}")
+if agent_demo.get("scratch_clean") != "true":
+    failures.append(f"AGENT_DEMO scratch_clean={agent_demo.get('scratch_clean')} (expected true)")
+if agent_b4.get("status") != "ok":
+    failures.append(f"AGENT_B4 status={agent_b4.get('status')} (expected ok)")
+if int(agent_b4.get("buddy_leaked", "1")) != 0 or int(agent_b4.get("slub_leaked", "1")) != 0:
+    failures.append(f"AGENT_B leaked resources: buddy={agent_b4.get('buddy_leaked')} slub={agent_b4.get('slub_leaked')}")
+if int(agent_b1.get("wt_disk_wb", "1")) != 0:
+    failures.append(f"AGENT_B1 wt_disk_wb={agent_b1.get('wt_disk_wb')} (expected 0)")
+if agent_b2.get("quota_blocked") != "true":
+    failures.append(f"AGENT_B2 quota_blocked={agent_b2.get('quota_blocked')} (expected true)")
 
 if failures:
     raise SystemExit("ERROR: Benchmark fail-closed gate rejected run:\n  - " + "\n  - ".join(failures))
@@ -544,7 +579,55 @@ Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> C
 
 ---
 
-## 7. Raw Machine-Readable Serial Output
+## 7. Suite 6 — M7 AI-Native Execution Kernel Closure (`demo agent`) & Benchmarks (`bench-agent` B1–B4)
+
+### 7.1 Flagship 6-Step AI-Native Closure (`demo agent` / `/bin/agent_demo.elf`)
+
+| Verification Step | Measured Evidence | Result |
+| :--- | :--- | :--- |
+| **Checkout Isolation & Fence** | `fence_masks=+{agent_demo['fence_masks']}` (host `cache/app.o` update masked in old Checkout, visible in fresh Checkout) | `PASS` |
+| **Capsicum + Secret + Role Audit** | `secret_deny=+{agent_demo['secret_deny']}`, `capmode_deny=+{agent_demo['capmode_deny']}`, `role_deny=+{agent_demo['role_deny']}` | `PASS` (live in `F4` `AUDIT_RING`) |
+| **3-Way Conflict + `if-touched`** | `conflict_deny=+{agent_demo['conflict_deny']}` (`ECONFLICT=-117`, main tree intact after JBD2 WAL apply) | `PASS` |
+| **2M→4K CoW + Hard Quota Fence** | `cow_2m_splits=+{agent_demo['cow_2m_splits']}`, `quota_deny=+{agent_demo['quota_deny']}`, `zero_on_free=+{agent_demo['zfree_pages']}p` | `PASS` (runaway `-12`, sibling `0`) |
+| **Zero-Leak & Clean ext4** | `exit={agent_demo['exit']}`, `wall={agent_demo['wall_cyc']}` cyc, `buddy_leaked={agent_demo['buddy_leaked']}`, `slub_leaked={agent_demo['slub_leaked']}`, `scratch_clean={agent_demo['scratch_clean']}` | **`AGENT DEMO PASS`** |
+
+### 7.2 B1 — Worktree Isolation Efficiency (`Copy-All` vs `VexelOS Native Checkout`, `{agent_b1['rounds']}` rounds)
+
+| Mode | Create (`med cyc` / `us`) | Single Edit (`med cyc`) | Snap + Fork (`med cyc`) | Discard (`med cyc`) | Extra RAM (`pages`) | ext4 Disk Writebacks |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Traditional Copy-All** | {agent_b1['copy_create_med']} ({agent_b1['copy_create_us']} us) | {agent_b1['copy_edit_med']} | {agent_b1['copy_snapfork_med']} | {agent_b1['copy_discard_med']} | — | {agent_b1['copy_disk_wb']} |
+| **VexelOS Checkout (Fence + MemTier + `trash`)** | **{agent_b1['wt_create_med']} ({agent_b1['wt_create_us']} us)** | **{agent_b1['wt_edit_med']}** | **{agent_b1['wt_snapfork_med']}** | **{agent_b1['wt_discard_med']}** | **{agent_b1['wt_mem_pages']}** | **{agent_b1['wt_disk_wb']}** |
+
+### 7.3 B2 — 2 MiB Shared Template Scan (`4K` vs `2M`), Online `2M→4K` Split & Quota Fence (`{agent_b2['rounds']}` rounds)
+
+| Metric | 4 KiB Mapping / Full Copy | 2 MiB Shared Template (`2M→4K` CoW) | Verification |
+| :--- | ---: | ---: | :--- |
+| **512-Page RO Pointer-Chase (`med` / `p95` cyc)** | {agent_b2['scan_4k_med']} / {agent_b2['scan_4k_p95']} | **{agent_b2['scan_2m_med']} / {agent_b2['scan_2m_p95']}** | Identical 2 MiB physical backing |
+| **Single-Page Write Memory Expansion** | {agent_b2['full_copy_kib']} KiB | **{agent_b2['split_cow_kib']} KiB** (512× data savings) | `cow_2m_splits=+{agent_b2['cow_2m_splits']}` |
+| **Unified Hard Quota Fence (VM + MemTier)** | Unbounded | Hard wall enforced (`quota_blocked={agent_b2['quota_blocked']}`) | Zero sibling collateral impact |
+
+### 7.4 B3 — Multi-Agent Mixed-Workload Tail Latency (`{agent_b3['samples']}` interactive tool calls under 2 CPU Workers + active `trash` GC)
+
+| Scheduler + GC Mode | `Wake->Dispatch` Median (`cyc`) | P95 (`cyc`) | Mean (`cyc`) | Completed Ops |
+| :--- | ---: | ---: | ---: | ---: |
+| **`RR + PIP OFF + Sync Trash Free`** | {agent_b3['rr_sync_med']} | {agent_b3['rr_sync_p95']} | {agent_b3['rr_sync_avg']} | {agent_b3['rr_sync_ops']} |
+| **`EEVDF + PIP ON + IDLE_GC Async Trash`** | **{agent_b3['eevdf_async_med']}** | **{agent_b3['eevdf_async_p95']}** | **{agent_b3['eevdf_async_avg']}** | {agent_b3['eevdf_async_ops']} |
+
+### 7.5 B4 — Honest Security Overhead (`{agent_b4['rounds']}` rounds, Unvarnished Measured Cost)
+
+> Security isolation is never free. Below are the exact measured per-operation CPU cycle costs of VexelOS's kernel-enforced AI-Native safety primitives on this machine:
+
+| Security Mechanism | Baseline (`med` / `p95` cyc) | Hardened Path (`med` / `p95` cyc) | Honest Overhead (`delta cyc/op`) |
+| :--- | ---: | ---: | ---: |
+| **Checkout Overlay + PathClass + Fence Lookup** | {agent_b4['direct_med']} / {agent_b4['direct_p95']} | {agent_b4['fenced_med']} / {agent_b4['fenced_p95']} | **+{agent_b4['overlay_delta']} cyc** |
+| **PathClass (`Secret`) + Capsicum Rights Check** | — | {agent_b4['cap_secret_med']} | **{agent_b4['cap_secret_med']} cyc** |
+| **`Zero-on-Free` 4 KiB Page Sanitization** | {agent_b4['plain_free_med']} (plain free) | {agent_b4['zfree_med']} / {agent_b4['zfree_p95']} | **+{agent_b4['zfree_delta']} cyc / 4 KiB page** |
+
+- **M7 Zero-Leak Verification**: `buddy_leaked = {agent_b4['buddy_leaked']}`, `slub_leaked = {agent_b4['slub_leaked']}`, `slub_large_leaked = {agent_b4['slub_large_leaked']}` (`PASS`).
+
+---
+
+## 8. Raw Machine-Readable Serial Output
 
 ```text
 {chr(10).join(bench_lines)}

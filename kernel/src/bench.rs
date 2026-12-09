@@ -164,6 +164,8 @@ pub struct BenchAllReport {
     pub storage: Option<StorageSuiteReport>,
     pub ring3: Option<Ring3SuiteReport>,
     pub workload: Option<WorkloadReport>,
+    pub agent_demo: Option<crate::agent_bench::AgentDemoReport>,
+    pub agent_bench: Option<crate::agent_bench::AgentBenchReport>,
     pub all_ok: bool,
 }
 
@@ -325,6 +327,7 @@ fn bench_4k_vs_2m_cold_tlb() -> Result<PagingBenchResult, &'static str> {
 }
 
 /// 执行 Suite 1：Memory Suite (4K vs 2M 交替配对指针追逐 + Buddy O0/O9 + SLUB 64B/512B)。
+#[inline(never)]
 fn run_suite_memory() -> Result<MemSuiteReport, &'static str> {
     // 预热 SLUB kmalloc-64 / kmalloc-512 缓存页，避免首次懒分配页帧混入 Buddy 泄露核算
     let layout64 = Layout::from_size_align(64, 64).unwrap();
@@ -421,6 +424,7 @@ fn run_suite_memory() -> Result<MemSuiteReport, &'static str> {
 }
 
 /// 执行 Suite 2：Scheduler & Sync Suite (RR / MLFQ / EEVDF + 有界 20-tick Mars Pathfinder PIP)。
+#[inline(never)]
 fn run_suite_sched() -> Result<SchedSuiteReport, &'static str> {
     if !pit::is_calibrated() {
         return Err("PIT 100Hz not calibrated");
@@ -493,6 +497,7 @@ fn cleanup_owned_ext4_scratch(scratch_path: &str, created_ino: u64) -> Result<(u
 }
 
 /// 执行 Suite 3：Storage & Cache Suite (隔离基线 LRU vs Clock + 独占临时文件 ext4 Write/Sync、Cached Read 与 Unlink/Sync)。
+#[inline(never)]
 fn run_suite_storage(tsc_hz: Option<u64>) -> Result<StorageSuiteReport, &'static str> {
     // 1. 严格隔离空白基线的 Page Cache LRU vs Clock 对比微基准
     let cache = page_cache::benchmark_lru_vs_clock().map_err(|_| "page cache benchmark failed")?;
@@ -589,6 +594,7 @@ fn run_suite_storage(tsc_hz: Option<u64>) -> Result<StorageSuiteReport, &'static
 }
 
 /// 执行 Suite 4：Ring 3 Isolation & CoW Suite (`/bin/bench_syscall.elf` + 严格零泄露核验)。
+#[inline(never)]
 fn run_suite_ring3() -> Result<Ring3SuiteReport, &'static str> {
     // 1. 预热 1 轮稳定 SLUB 懒分配缓存，再对实测轮次执行严格零泄露校验
     kprintln!("[BENCH][RING3_WARMUP] warming up Ring 3 ELF & slab caches...");
@@ -642,6 +648,7 @@ fn run_suite_ring3() -> Result<Ring3SuiteReport, &'static str> {
 /// 运行旗舰跨子系统端到端闭环（`demo workload`）：
 /// 将 `Btrfs RO 校验快照 -> Capsicum cap_enter/CoW 沙箱 -> EEVDF/PIP 混合负载竞争 -> ext4 JBD2 WAL 持久化校验 -> F1–F4 遥测`
 /// 焊为同一因果链，输出单屏结构化汇总、机器可读 `[BENCH][WORKLOAD]` 标记与 `WORKLOAD PASS`。
+#[inline(never)]
 pub fn run_demo_workload() -> Result<WorkloadReport, &'static str> {
     if !pit::is_calibrated() {
         return Err("PIT 100Hz not calibrated");
@@ -870,6 +877,7 @@ pub fn print_workload_report(w: &WorkloadReport) {
 }
 
 /// 运行完整定量微基准套件（4 项单维微基准 + 旗舰端到端 `demo workload` 闭环）并输出自动化串口标记。
+#[inline(never)]
 pub fn run_all_benchmarks() -> BenchAllReport {
     let cpu_feat = cpu::features();
     let cpu_st = cpu::active_state();
@@ -1213,6 +1221,22 @@ pub fn run_all_benchmarks() -> BenchAllReport {
         }
     };
 
+    // Suite 6: M7 AI-Native Execution Kernel Closure (`demo agent`) & Quantitative Suite (`bench-agent` B1-B4)
+    let agent_demo = match crate::agent_bench::run_demo_agent() {
+        Ok(d) => Some(d),
+        Err(e) => {
+            kprintln!("\x1b[33m[BENCH][AGENT_DEMO] FAILED:\x1b[0m {}", e);
+            None
+        }
+    };
+    let agent_bench = match crate::agent_bench::run_bench_agent() {
+        Ok(ab) => Some(ab),
+        Err(e) => {
+            kprintln!("\x1b[33m[BENCH][AGENT_B] FAILED:\x1b[0m {}", e);
+            None
+        }
+    };
+
     // Fail-Closed 门禁：仅当全部 4 大套件与端到端 workload 闭环均运行成功、核心不变量满足且真实泄露严格为 0 时方输出 status=ok
     let mem_ok = mem.is_some_and(|m| {
         m.buddy_leaked_frames == 0
@@ -1262,14 +1286,17 @@ pub fn run_all_benchmarks() -> BenchAllReport {
             && r.slub_leaked_large_pages == 0
     });
     let workload_ok = workload.is_some_and(|w| w.passed);
+    let agent_demo_ok = agent_demo.is_some_and(|d| d.passed);
+    let agent_bench_ok = agent_bench.is_some_and(|ab| ab.all_ok);
 
-    let all_ok = mem_ok && sched_ok && storage_ok && ring3_ok && workload_ok;
+    let all_ok =
+        mem_ok && sched_ok && storage_ok && ring3_ok && workload_ok && agent_demo_ok && agent_bench_ok;
     if all_ok {
         kprintln!("[BENCH][END] status=ok");
     } else {
         kprintln!(
-            "[BENCH][END] status=fail mem_ok={} sched_ok={} storage_ok={} ring3_ok={} workload_ok={}",
-            mem_ok, sched_ok, storage_ok, ring3_ok, workload_ok
+            "[BENCH][END] status=fail mem_ok={} sched_ok={} storage_ok={} ring3_ok={} workload_ok={} agent_demo_ok={} agent_bench_ok={}",
+            mem_ok, sched_ok, storage_ok, ring3_ok, workload_ok, agent_demo_ok, agent_bench_ok
         );
     }
 
@@ -1282,6 +1309,8 @@ pub fn run_all_benchmarks() -> BenchAllReport {
         storage,
         ring3,
         workload,
+        agent_demo,
+        agent_bench,
         all_ok,
     }
 }

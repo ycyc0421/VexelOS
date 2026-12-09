@@ -189,7 +189,14 @@ run_case() {
         "[BENCH][RING3]"
         "[BENCH][WORKLOAD]"
         "WORKLOAD PASS"
+        "[BENCH][AGENT_DEMO]"
+        "AGENT DEMO PASS"
+        "[BENCH][AGENT_B1]"
+        "[BENCH][AGENT_B2]"
+        "[BENCH][AGENT_B3]"
+        "[BENCH][AGENT_B4]"
         "[BENCH][END] status=ok"
+        "[PASS] M7 AI-Native Execution Kernel (demo agent + bench-agent B1-B4):"
         "[PASS] M4 Benchmark Suite (bench-all): 4 suites + workload closure verified (mem+sched+storage+ring3+workload, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
         "[PASS] M5 VMware Console/Scanline/Serial:"
         "[SMOKE] PASS: M4 assertions verified"
@@ -210,8 +217,8 @@ run_case() {
         debugfs -R "stat /m3a_smoke/extent_depth1_a.bin" "${ext4_work}" | grep -Fq "Size: 24576"
         debugfs -R "stat /m3a_smoke/unwritten.bin" "${ext4_work}" | grep -Fq "Size: 12288"
         debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}" | grep -Fq "Size: 2777096"
-        if debugfs -R "ls /" "${ext4_work}" | grep -Eq '\.(cap_demo|wl)_'; then
-            echo "FAIL [${mode}]: residual .cap_demo_* or .wl_* scratch file found on ext4!" >&2
+        if debugfs -R "ls /" "${ext4_work}" | grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b4_base)'; then
+            echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
             return 1
         fi
         echo "PASS [${mode^^}]: post-QEMU e2fsck -fn exited 0 & persisted ext4 extents verified (zero scratch residue)!"
@@ -263,5 +270,5 @@ run_serial_none_case "uefi" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL SMOKE TESTS PASSED: 3 full-serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 70/70 markers + exit 33, mutated ATA ext4 e2fsck -fn=0, zero scratch residue, base-fixture RO btrfs check=0) + 2 -serial none modes (BIOS, UEFI: exit 33 / no-hang)"
+echo "==> ALL SMOKE TESTS PASSED: 3 full-serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 77/77 markers + exit 33, mutated ATA ext4 e2fsck -fn=0, zero scratch residue, base-fixture RO btrfs check=0) + 2 -serial none modes (BIOS, UEFI: exit 33 / no-hang)"
 echo "============================================================"
