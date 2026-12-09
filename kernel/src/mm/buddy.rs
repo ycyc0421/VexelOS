@@ -39,6 +39,12 @@ pub const SLAB_CACHE_NONE: u8 = u8::MAX;
 
 /// `PageMeta::flags` 标志：该物理页帧属于可分配常规 RAM。
 const PG_USABLE: u8 = 1 << 0;
+/// `PageMeta::flags` 标志：敏感沙箱/Checkout 物理帧，归还 Buddy 前必须确定性清零 4096 字节（Zero-on-Free）。
+const PG_ZERO_ON_FREE: u8 = 1 << 1;
+
+/// 敏感页帧释放确定性归零（Zero-on-Free）累计清零页数与序列化 RDTSC 周期统计。
+static ZERO_ON_FREE_PAGES: AtomicU64 = AtomicU64::new(0);
+static ZERO_ON_FREE_CYCLES: AtomicU64 = AtomicU64::new(0);
 
 /// 物理页帧生命周期状态。
 #[repr(u8)]
@@ -528,6 +534,7 @@ impl BuddyAllocator {
         m.state = PageState::Allocated;
         m.order = order as u8;
         m.refcount = 1;
+        m.flags = PG_USABLE;
         m.slab_cache = SLAB_CACHE_NONE;
         m.slab_freelist = SLAB_FREELIST_NONE;
         m.slab_inuse = 0;
@@ -591,6 +598,22 @@ impl BuddyAllocator {
             pfn,
             meta.refcount
         );
+
+        if (meta.flags & PG_ZERO_ON_FREE) != 0 {
+            let t0 = crate::arch::cpu::rdtsc_start();
+            unsafe {
+                core::ptr::write_bytes(
+                    phys.as_mut_ptr::<u8>(),
+                    0,
+                    block_pages * (PAGE_SIZE_4K as usize),
+                );
+            }
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            let dt = crate::arch::cpu::rdtsc_end().saturating_sub(t0);
+            self.meta_mut(pfn).flags &= !PG_ZERO_ON_FREE;
+            ZERO_ON_FREE_PAGES.fetch_add(block_pages as u64, Ordering::AcqRel);
+            ZERO_ON_FREE_CYCLES.fetch_add(dt, Ordering::AcqRel);
+        }
 
         if meta.state == PageState::Slab {
             self.slab_frames = self.slab_frames.saturating_sub(1);
@@ -1110,4 +1133,158 @@ pub fn stats() -> BuddyStats {
 #[allow(dead_code)]
 pub fn snapshot_frame_map(out: &mut [FrameMapBucketState]) -> usize {
     BUDDY.lock().snapshot_frame_map(out)
+}
+
+/// 返回敏感页帧 Zero-on-Free 累计清零统计 `(zeroed_pages, total_cycles)`。
+#[inline]
+pub fn zero_on_free_stats() -> (u64, u64) {
+    (
+        ZERO_ON_FREE_PAGES.load(Ordering::Acquire),
+        ZERO_ON_FREE_CYCLES.load(Ordering::Acquire),
+    )
+}
+
+/// 为已分配物理页帧打上 `PG_ZERO_ON_FREE` 敏感归零标记（释放归还 Buddy 前强制清零 4096 字节）。
+#[allow(dead_code)]
+pub fn mark_zero_on_free(phys: PhysAddr) {
+    if !phys.is_aligned(PAGE_SIZE_4K) {
+        return;
+    }
+    let mut guard = BUDDY.lock();
+    if !guard.initialized {
+        return;
+    }
+    let pfn = phys.pfn();
+    if pfn < guard.total_pfn_slots {
+        let m = guard.meta_mut(pfn);
+        if (m.flags & PG_USABLE) != 0 && m.state == PageState::Allocated {
+            m.flags |= PG_ZERO_ON_FREE;
+        }
+    }
+}
+
+/// 分配单个已清零且标记 `PG_ZERO_ON_FREE` 的敏感 4 KiB 物理页帧（用于 Checkout Memory Tier / 敏感沙箱）。
+pub fn alloc_frame_sensitive(headroom_frames: usize) -> Option<PhysAddr> {
+    let phys = {
+        let mut guard = BUDDY.lock();
+        if !guard.initialized || guard.free_frames <= headroom_frames {
+            return None;
+        }
+        let pa = guard.alloc_order(0)?;
+        let pfn = pa.pfn();
+        guard.meta_mut(pfn).flags |= PG_ZERO_ON_FREE;
+        pa
+    };
+    unsafe {
+        core::ptr::write_bytes(phys.as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+    }
+    Some(phys)
+}
+
+/// 非阻塞尝试为用户态敏感沙箱分配单个清零且标记 `PG_ZERO_ON_FREE` 的 4 KiB 帧（供 `#PF` 使用）。
+pub fn try_alloc_user_frame_sensitive(headroom_frames: usize) -> Result<Option<PhysAddr>, ()> {
+    let Some(mut guard) = BUDDY.try_lock() else {
+        return Err(());
+    };
+    if !guard.initialized || guard.free_frames <= headroom_frames {
+        return Ok(None);
+    }
+    let phys = guard.alloc_order(0);
+    if let Some(pa) = phys {
+        let pfn = pa.pfn();
+        guard.meta_mut(pfn).flags |= PG_ZERO_ON_FREE;
+    }
+    drop(guard);
+    if let Some(pa) = phys {
+        unsafe {
+            core::ptr::write_bytes(pa.as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+        }
+        Ok(Some(pa))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 分配 2 MiB 物理连续对齐块并拆分为 512 个独立 Order-0 `Allocated` 帧（初始 `refcount=1`），
+/// 使该物理区域既可作为硬件 2 MiB 只读共享大页 (`PDE.PS=1`) 映射以享极低 TLB 缺失，
+/// 又支持单页 `2M -> 4K` CoW 裂变后其余 511 页精确独立引用计数与归零自动伙伴合并回 Order 9。
+pub fn alloc_2m_template_frames() -> Option<PhysAddr> {
+    let base_pa = {
+        let mut guard = BUDDY.lock();
+        if !guard.initialized || guard.free_frames <= KERNEL_BUDDY_HEADROOM_FRAMES + 512 {
+            return None;
+        }
+        let pa = guard.alloc_order(ORDER_2M)?;
+        let base_pfn = pa.pfn();
+        for i in 0..512usize {
+            let m = guard.meta_mut(base_pfn + i);
+            m.state = PageState::Allocated;
+            m.order = 0;
+            m.refcount = 1;
+            m.flags = PG_USABLE;
+            m.slab_cache = SLAB_CACHE_NONE;
+            m.slab_freelist = SLAB_FREELIST_NONE;
+            m.slab_inuse = 0;
+            m.prev = PFN_NONE;
+            m.next = PFN_NONE;
+        }
+        pa
+    };
+    unsafe {
+        core::ptr::write_bytes(base_pa.as_mut_ptr::<u8>(), 0, 512 * (PAGE_SIZE_4K as usize));
+    }
+    Some(base_pa)
+}
+
+/// 在单次 Buddy 锁内为 2 MiB 模板区的全部 512 个 4 KiB 子帧递增引用计数（用于共享 2M 映射与 `fork()`）。
+pub fn inc_2m_subframes_refcount(base_pa: PhysAddr) {
+    assert!(
+        base_pa.is_aligned((512 * PAGE_SIZE_4K) as u64),
+        "inc_2m_subframes_refcount: base_pa not 2 MiB aligned"
+    );
+    let mut guard = BUDDY.lock();
+    assert!(guard.initialized, "Buddy allocator not initialized");
+    let base_pfn = base_pa.pfn();
+    assert!(
+        base_pfn + 512 <= guard.total_pfn_slots,
+        "inc_2m_subframes_refcount: range out of bounds"
+    );
+    for i in 0..512usize {
+        let m = guard.meta_mut(base_pfn + i);
+        assert_eq!(m.state, PageState::Allocated);
+        assert_eq!(m.order, 0);
+        assert!(m.refcount >= 1);
+        m.refcount = m
+            .refcount
+            .checked_add(1)
+            .expect("inc_2m_subframes_refcount: refcount overflow");
+    }
+}
+
+/// 在单次 Buddy 锁内为 2 MiB 模板区的全部 512 个 4 KiB 子帧递减引用计数并在归零时释放回 Buddy（自动合并至 Order 9）。
+pub fn dec_2m_subframes_refcount_and_free(base_pa: PhysAddr) {
+    assert!(
+        base_pa.is_aligned((512 * PAGE_SIZE_4K) as u64),
+        "dec_2m_subframes_refcount_and_free: base_pa not 2 MiB aligned"
+    );
+    let mut guard = BUDDY.lock();
+    assert!(guard.initialized, "Buddy allocator not initialized");
+    let base_pfn = base_pa.pfn();
+    assert!(
+        base_pfn + 512 <= guard.total_pfn_slots,
+        "dec_2m_subframes_refcount_and_free: range out of bounds"
+    );
+    for i in 0..512usize {
+        let pfn = base_pfn + i;
+        let m = guard.meta_mut(pfn);
+        assert!((m.flags & PG_USABLE) != 0);
+        assert_eq!(m.state, PageState::Allocated);
+        assert_eq!(m.order, 0);
+        assert!(m.refcount >= 1);
+        m.refcount -= 1;
+        if m.refcount == 0 {
+            let pa = PhysAddr::new((pfn as u64) << PAGE_SHIFT_4K);
+            guard.free_order(pa, 0, false);
+        }
+    }
 }

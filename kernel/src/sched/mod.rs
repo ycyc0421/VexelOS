@@ -983,8 +983,27 @@ pub fn spawn_user_task(
     user_proc: Arc<crate::user::UserProcess>,
     initial_frame: arch::syscall::UserEntryFrame,
 ) -> Result<Tid, VmmError> {
+    spawn_user_task_with_role(
+        name,
+        pml4_phys,
+        pcid,
+        user_proc,
+        initial_frame,
+        task::AgentRole::Coordinator,
+    )
+}
+
+/// 按指定 AI Agent QoS 角色派生 Ring 3 用户态任务（`fork()` 用于继承父进程角色，防止提权）。
+pub fn spawn_user_task_with_role(
+    name: &str,
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Arc<crate::user::UserProcess>,
+    initial_frame: arch::syscall::UserEntryFrame,
+    role: task::AgentRole,
+) -> Result<Tid, VmmError> {
     reap_exited();
-    let cfg = SpawnConfig::default();
+    let cfg = SpawnConfig::for_role(role);
     let task_slot = RawTaskSlot::alloc()?;
     let stack = GuardedStack::alloc()?;
     let tramp = task_entry_trampoline as *const () as usize as u64;
@@ -2054,6 +2073,42 @@ pub fn try_handle_current_user_pf(cr2: u64, error_code: u64) -> Result<UserPfOut
         return Err("user AddressSpace lock contended during #PF");
     };
     as_guard.try_handle_user_page_fault(cr2, error_code)
+}
+
+/// 返回当前运行任务的 AI Agent QoS 调度角色。
+#[inline]
+pub fn current_agent_role() -> task::AgentRole {
+    if !is_active() {
+        return task::AgentRole::Worker;
+    }
+    let sched = SCHED.lock();
+    sched
+        .tasks
+        .get(&sched.current_tid)
+        .map_or(task::AgentRole::Worker, |t| t.agent_role)
+}
+
+/// 单调调整当前任务的 AI Agent QoS 调度角色（只降不升：仅允许向更低权重角色降权，提权返回 `Err(())`）。
+pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRole, ()> {
+    if !is_active() {
+        return Err(());
+    }
+    let mut sched = SCHED.lock();
+    let cur = sched.current_tid;
+    let Some(t) = sched.tasks.get_mut(&cur) else {
+        return Err(());
+    };
+    // 严格单调降权规则：Coordinator(0) -> Worker(1) -> IdleGc(2)；禁止逆向提权！
+    if (new_role as u8) < (t.agent_role as u8) {
+        return Err(());
+    }
+    t.agent_role = new_role;
+    t.nice = new_role.nice();
+    t.weight = weight_for_nice(t.nice);
+    t.slice_ticks = new_role.slice_ticks();
+    let vslice = calc_vslice(t.slice_ticks, t.weight);
+    t.vdeadline = t.eligible_time.saturating_add(vslice);
+    Ok(new_role)
 }
 
 /// 返回当前运行任务累计执行的 PIT 滴答数（供确定性 CPU-hog 负载使用）。

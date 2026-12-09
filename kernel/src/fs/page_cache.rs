@@ -27,6 +27,142 @@ use crate::sync::{IrqSpinLock, TaskMutex};
 
 /// 默认最大缓存页数（128 页 = 512 KiB）。
 pub const DEFAULT_CACHE_CAPACITY: usize = 128;
+/// 内联零堆分配哈希索引槽位数（2× 满载容量，负载因子 ≤ 0.5，杜绝 SLUB 节点抖动）。
+const PAGE_INDEX_CAP: usize = 256;
+const PAGE_INDEX_EMPTY: u16 = u16::MAX;
+
+#[derive(Clone, Copy)]
+struct IndexBucket {
+    block_no: u64,
+    dev_id: u32,
+    slot: u16,
+}
+
+impl IndexBucket {
+    const fn empty() -> Self {
+        Self {
+            block_no: 0,
+            dev_id: 0,
+            slot: PAGE_INDEX_EMPTY,
+        }
+    }
+
+    #[inline]
+    const fn key(self) -> PageKey {
+        PageKey {
+            dev_id: self.dev_id,
+            block_no: self.block_no,
+        }
+    }
+
+    #[inline]
+    const fn matches(self, key: &PageKey) -> bool {
+        self.dev_id == key.dev_id && self.block_no == key.block_no
+    }
+}
+
+/// 固定容量开放定址线性探测索引（首次写入单次分配 256×16B = 4 KiB，后续零堆分配/零 SLUB 抖动且栈占用仅 24B）。
+struct PageIndex {
+    buckets: Vec<IndexBucket>,
+}
+
+impl PageIndex {
+    const fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn ensure_init(&mut self) {
+        if self.buckets.is_empty() {
+            self.buckets.resize(PAGE_INDEX_CAP, IndexBucket::empty());
+        }
+    }
+
+    #[inline]
+    const fn hash(key: &PageKey) -> usize {
+        let mut x = key.block_no.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (key.dev_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        (x as usize) & (PAGE_INDEX_CAP - 1)
+    }
+
+    #[inline]
+    fn get(&self, key: &PageKey) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mut idx = Self::hash(key);
+        for _ in 0..PAGE_INDEX_CAP {
+            let b = self.buckets[idx];
+            if b.slot == PAGE_INDEX_EMPTY {
+                return None;
+            }
+            if b.matches(key) {
+                return Some(b.slot as usize);
+            }
+            idx = (idx + 1) & (PAGE_INDEX_CAP - 1);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: PageKey, slot: usize) {
+        self.ensure_init();
+        let mut idx = Self::hash(&key);
+        for _ in 0..PAGE_INDEX_CAP {
+            let b = &mut self.buckets[idx];
+            if b.slot == PAGE_INDEX_EMPTY || b.matches(&key) {
+                b.dev_id = key.dev_id;
+                b.block_no = key.block_no;
+                b.slot = slot as u16;
+                return;
+            }
+            idx = (idx + 1) & (PAGE_INDEX_CAP - 1);
+        }
+        panic!("PageIndex overflow (capacity={})", PAGE_INDEX_CAP);
+    }
+
+    fn remove(&mut self, key: &PageKey) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mut idx = Self::hash(key);
+        for _ in 0..PAGE_INDEX_CAP {
+            let b = self.buckets[idx];
+            if b.slot == PAGE_INDEX_EMPTY {
+                return None;
+            }
+            if b.matches(key) {
+                let removed = b.slot as usize;
+                let mut hole = idx;
+                let mut cur = (hole + 1) & (PAGE_INDEX_CAP - 1);
+                while self.buckets[cur].slot != PAGE_INDEX_EMPTY {
+                    let home = Self::hash(&self.buckets[cur].key());
+                    let dist_cur = cur.wrapping_sub(home) & (PAGE_INDEX_CAP - 1);
+                    let dist_hole = hole.wrapping_sub(home) & (PAGE_INDEX_CAP - 1);
+                    if dist_hole < dist_cur {
+                        self.buckets[hole] = self.buckets[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1) & (PAGE_INDEX_CAP - 1);
+                }
+                self.buckets[hole] = IndexBucket::empty();
+                return Some(removed);
+            }
+            idx = (idx + 1) & (PAGE_INDEX_CAP - 1);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        for b in &mut self.buckets {
+            *b = IndexBucket::empty();
+        }
+    }
+}
 
 /// 页缓存替换淘汰策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +330,7 @@ struct PageCache {
     policy: CachePolicy,
     capacity: usize,
     entries: Vec<CacheEntry>,
-    index: BTreeMap<PageKey, usize>,
+    index: PageIndex,
     /// 已向块设备写回扇区但尚未成功完成 `dev.flush()` 的设备表（跨缓存淘汰持久保持）。
     pending_flush: BTreeMap<u32, Arc<dyn BlockDevice>>,
     clock_hand: usize,
@@ -211,7 +347,7 @@ impl PageCache {
             policy: CachePolicy::Lru,
             capacity: DEFAULT_CACHE_CAPACITY,
             entries: Vec::new(),
-            index: BTreeMap::new(),
+            index: PageIndex::new(),
             pending_flush: BTreeMap::new(),
             clock_hand: 0,
             access_seq: 0,
@@ -313,7 +449,7 @@ static PAGE_CACHE: IrqSpinLock<PageCache> = IrqSpinLock::new(PageCache::new());
 fn writeback_key_under_io(key: PageKey, allow_wal_pinned: bool) -> Result<bool, BlockError> {
     let (dev, frame_pa) = {
         let mut pc = PAGE_CACHE.lock();
-        let Some(&slot) = pc.index.get(&key) else {
+        let Some(slot) = pc.index.get(&key) else {
             return Ok(false);
         };
         let entry = &mut pc.entries[slot];
@@ -327,7 +463,7 @@ fn writeback_key_under_io(key: PageKey, allow_wal_pinned: bool) -> Result<bool, 
     let io_res = write_frame_to_disk_unlocked(dev.as_ref(), key.block_no, frame_pa);
 
     let mut pc = PAGE_CACHE.lock();
-    if let Some(&slot) = pc.index.get(&key) {
+    if let Some(slot) = pc.index.get(&key) {
         pc.entries[slot].io_pinned = pc.entries[slot].io_pinned.saturating_sub(1);
         if io_res.is_ok() {
             pc.entries[slot].dirty = false;
@@ -369,7 +505,7 @@ fn evict_one_unpinned_under_io() -> Result<Option<PhysAddr>, BlockError> {
             let _ = writeback_key_under_io(dirty_key, false)?;
             // 写回完成后再原子摘除该（现已干净且未钉扎的）槽位
             let mut pc = PAGE_CACHE.lock();
-            if let Some(&slot) = pc.index.get(&dirty_key)
+            if let Some(slot) = pc.index.get(&dirty_key)
                 && !pc.entries[slot].dirty
                 && !pc.entries[slot].is_pinned()
             {
@@ -399,7 +535,7 @@ where
     // 1. 快速命中路径（纳秒级内存操作）
     {
         let mut pc = PAGE_CACHE.lock();
-        if let Some(&slot) = pc.index.get(&key) {
+        if let Some(slot) = pc.index.get(&key) {
             pc.hits = pc.hits.saturating_add(1);
             let seq = pc.next_seq();
             let entry = &mut pc.entries[slot];
@@ -436,6 +572,10 @@ where
 
     // 3. 将填充完毕的页帧登记入页缓存并执行用户读写回调
     let mut pc = PAGE_CACHE.lock();
+    if pc.entries.capacity() < pc.capacity {
+        let need = pc.capacity.saturating_sub(pc.entries.len());
+        pc.entries.reserve_exact(need);
+    }
     let seq = pc.next_seq();
     let slot = pc.entries.len();
     pc.entries.push(CacheEntry {
@@ -572,7 +712,7 @@ pub fn write_block_direct(
     let mut pc = PAGE_CACHE.lock();
     pc.pending_flush.insert(dev_id, Arc::clone(dev));
     let key = PageKey { dev_id, block_no };
-    if let Some(&slot) = pc.index.get(&key) {
+    if let Some(slot) = pc.index.get(&key) {
         pc.entries[slot].as_mut_slice().copy_from_slice(data);
         pc.entries[slot].dirty = false;
     }
@@ -694,23 +834,54 @@ fn write_bytes_internal(
     Ok(touched)
 }
 
-/// 解除指定元数据块集合的 WAL 钉扎（在 JBD2 提交落盘或事务中止后调用）。
+/// 解除指定元数据块集合的 WAL 钉扎（在 JBD2 提交落盘准备 Checkpoint 时调用）。
 pub fn unpin_wal_blocks(dev_id: u32, blocks: &[u64]) {
     let mut pc = PAGE_CACHE.lock();
     for &block_no in blocks {
         let key = PageKey { dev_id, block_no };
-        if let Some(&slot) = pc.index.get(&key) {
+        if let Some(slot) = pc.index.get(&key) {
             pc.entries[slot].wal_pinned = false;
         }
     }
 }
 
+/// 事务中止或失败路径专用：在 `PAGE_CACHE_IO` 序列化下丢弃全部未提交脏元数据页（清除 `dirty` 与 `wal_pinned` 并移出缓存），
+/// 迫使后续读从盘上重载干净 before-image，彻底防止通用 `vfs::sync_all()` 绕过 WAL 将未提交脏元数据写回主页。
+pub fn abort_wal_blocks(dev_id: u32, blocks: &[u64]) {
+    if blocks.is_empty() {
+        return;
+    }
+    let _io = PAGE_CACHE_IO.lock();
+    let mut frames_to_free: Vec<PhysAddr> = Vec::new();
+    {
+        let mut pc = PAGE_CACHE.lock();
+        for &block_no in blocks {
+            let key = PageKey { dev_id, block_no };
+            if let Some(slot) = pc.index.get(&key) {
+                pc.entries[slot].dirty = false;
+                pc.entries[slot].wal_pinned = false;
+                if pc.entries[slot].io_pinned == 0 {
+                    let frame_pa = pc.entries[slot].frame_pa;
+                    pc.index.remove(&key);
+                    pc.remove_slot_swap(slot);
+                    frames_to_free.push(frame_pa);
+                }
+            }
+        }
+    }
+    for pa in frames_to_free {
+        buddy::free_frame(pa);
+    }
+}
+
 /// 清除并丢弃已释放物理块在页缓存中的脏标志与 WAL 钉扎（供 `ext4::free_block` 调用，防止已释放块被写回污染磁盘）。
+/// 与 `discard_device` 一致获取 `PAGE_CACHE_IO` 串行化，确保 `free_block` 返回前不存在针对该块的在途写回竞态。
 pub fn discard_block(dev_id: u32, block_no: u64) {
+    let _io = PAGE_CACHE_IO.lock();
     let frame_to_free: Option<PhysAddr> = {
         let mut pc = PAGE_CACHE.lock();
         let key = PageKey { dev_id, block_no };
-        if let Some(&slot) = pc.index.get(&key) {
+        if let Some(slot) = pc.index.get(&key) {
             pc.entries[slot].dirty = false;
             pc.entries[slot].wal_pinned = false;
             if pc.entries[slot].io_pinned == 0 {
@@ -747,7 +918,7 @@ pub fn is_block_dirty(dev_id: u32, block_no: u64) -> bool {
     let key = PageKey { dev_id, block_no };
     pc.index
         .get(&key)
-        .is_some_and(|&slot| pc.entries[slot].dirty)
+        .is_some_and(|slot| pc.entries[slot].dirty)
 }
 
 /// 将指定块集合回写至底层设备并执行 `dev.flush()`（用于 WAL data=ordered 刷盘与 checkpoint 主页写回）。
@@ -953,7 +1124,7 @@ pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
                 dev_id: BENCH_DEV_ID,
                 block_no,
             };
-            if let Some(&slot) = pc.index.get(&key) {
+            if let Some(slot) = pc.index.get(&key) {
                 pc.hits = pc.hits.saturating_add(1);
                 let seq = pc.next_seq();
                 let entry = &mut pc.entries[slot];

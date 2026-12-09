@@ -173,6 +173,7 @@ pub extern "C" fn _start() -> ! {
     if sys_stat(out_root_fd as u64, &mut out_st) != 0 || out_st.ino == 0 {
         let _ = sys_close(out_root_fd as u64);
         let _ = sys_close(in_root_fd as u64);
+        let _ = sys_unlink(&path_buf[..path_len], out_st.ino);
         sys_exit(5);
     }
     let out_ino = out_st.ino;

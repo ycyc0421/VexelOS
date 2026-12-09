@@ -429,13 +429,13 @@ impl Ext4Inner {
     /// 开始一笔 WAL 元数据事务（防卫性清理残留钉扎，建议经 [`start_tx`] RAII 守卫调用）。
     fn begin_tx(&mut self) {
         if !self.tx_meta_blocks.is_empty() {
-            page_cache::unpin_wal_blocks(self.dev_id, &self.tx_meta_blocks);
+            page_cache::abort_wal_blocks(self.dev_id, &self.tx_meta_blocks);
             self.tx_meta_blocks.clear();
         }
         self.tx_data_blocks.clear();
     }
 
-    /// 开启受 RAII 保护的 WAL 事务守卫：任何 `?` 错误早退或作用域退出前未显式 `commit()` 均自动 `abort_tx()` 解钉扎。
+    /// 开启受 RAII 保护的 WAL 事务守卫：任何 `?` 错误早退或作用域退出前未显式 `commit()` 均自动 `abort_tx()` 丢弃未提交脏元数据。
     fn start_tx(&mut self) -> Ext4TxGuard<'_> {
         self.begin_tx();
         Ext4TxGuard {
@@ -444,13 +444,32 @@ impl Ext4Inner {
         }
     }
 
-    /// 中止事务时解除全部 WAL 页钉扎，防止钉扎帧滞留。
+    /// 中止事务时在 `PAGE_CACHE_IO` 序列化下彻底丢弃所有未提交脏元数据页（清除 `dirty` 与 `wal_pinned` 并重载干净 before-image），
+    /// 严禁通用 `vfs::sync_all()` 将未提交脏元数据绕过 WAL 刷回磁盘主页；若无法干净重载则冻结只读。
     fn abort_tx(&mut self) {
-        if !self.tx_meta_blocks.is_empty() {
-            page_cache::unpin_wal_blocks(self.dev_id, &self.tx_meta_blocks);
-            self.tx_meta_blocks.clear();
+        if !self.tx_data_blocks.is_empty() {
+            let data_blks = core::mem::take(&mut self.tx_data_blocks);
+            page_cache::abort_wal_blocks(self.dev_id, &data_blks);
         }
-        self.tx_data_blocks.clear();
+        if !self.tx_meta_blocks.is_empty() {
+            let meta_blks = core::mem::take(&mut self.tx_meta_blocks);
+            page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+            // 从盘上干净 before-image 重新同步内存超级块与块组描述符，防止内存计数漂移
+            match Self::parse_superblock(self.dev_id, &self.dev) {
+                Ok(sb) => match Self::load_groups(self.dev_id, &self.dev, &sb) {
+                    Ok(groups) => {
+                        self.sb = sb;
+                        self.groups = groups;
+                    }
+                    Err(_) => {
+                        self.read_only = true;
+                    }
+                },
+                Err(_) => {
+                    self.read_only = true;
+                }
+            }
+        }
     }
 
     /// 严格按 WAL 持久化顺序提交当前事务：
@@ -493,7 +512,8 @@ impl Ext4Inner {
             for &blk in &meta_blks {
                 let mut buf = vec![0u8; BLOCK_SIZE_4K];
                 if let Err(e) = self.read_block(blk, &mut buf) {
-                    page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+                    page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                    self.read_only = true;
                     return Err(e);
                 }
                 staged.push((blk, buf));
@@ -504,30 +524,34 @@ impl Ext4Inner {
 
             // 2a+3. 直接写 JBD2 描述符块+日志数据块 -> flush -> 写提交块 -> flush
             if let Err(e) = self.write_jbd2_txn_ordered(start, seq, &staged, true) {
-                page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+                page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.read_only = true;
                 return Err(e);
             }
 
             // 4. 发布 s_start -> flush（此后掉电均可由 replay_journal 完整重放）
             self.jbd2.start = start;
             if let Err(e) = self.write_jbd2_superblock_direct() {
-                page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+                // s_start 写入中途失败时部分扇区可能已落盘，必须立即冻结只读并丢弃未 Checkpoint 脏元数据页，
+                // 彻底阻断后续同 sequence 事务覆写日志以及通用 vfs::sync_all 绕过 WAL 刷盘主页！
+                page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.read_only = true;
                 return Err(e);
             }
             if let Err(e) = page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()) {
-                page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
-                // s_start 可能已到达介质，冻结卷为只读防止后续事务以相同 sequence 覆盖已提交日志
+                page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
                 self.read_only = true;
                 return Err(VfsError::from(e));
             }
 
             // 5. Checkpoint：解除钉扎并将全部元数据主页写回磁盘 + flush
             //    一旦日志提交块与 s_start 已持久化，Checkpoint I/O 失败必须将卷切为 read_only=true，
-            //    严禁后续事务以相同 sequence 覆写尚未完成 Checkpoint 的已提交日志！
+            //    并清除剩余脏元数据页标志，严禁通用 sync_all 在只读冻结后继续写回或后续事务覆写已提交日志！
             page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
             if let Err(e) =
                 page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
             {
+                page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
                 self.read_only = true;
                 return Err(VfsError::from(e));
             }
@@ -3532,7 +3556,10 @@ pub fn verify_tx_guard_and_checkpoint_safety(base: &Ext4Fs) -> Result<(), VfsErr
         let g = base.inner.lock();
         Arc::clone(&g.dev)
     };
-    let overlay = Arc::new(OverlayBlockDevice::new("ext4-tx-guard-ov", lower_dev));
+    let overlay = Arc::new(OverlayBlockDevice::new(
+        "ext4-tx-guard-ov",
+        Arc::clone(&lower_dev),
+    ));
     let fault_dev = Arc::new(FaultInjectDev {
         inner: overlay,
         armed: AtomicBool::new(false),
@@ -3544,16 +3571,18 @@ pub fn verify_tx_guard_and_checkpoint_safety(base: &Ext4Fs) -> Result<(), VfsErr
     let dev_id = register_device(dev_trait.clone(), "fault-overlay", "ext4");
 
     let res = (|| -> Result<(), VfsError> {
-        let sb_fs = Ext4Fs::mount(dev_id, dev_trait)?;
+        let sb_fs = Ext4Fs::mount(dev_id, dev_trait.clone())?;
         if sb_fs.read_only() {
             return Err(VfsError::ReadOnly);
         }
 
-        // 1. 验证 Ext4TxGuard 早退自动解钉扎 + free_block 同步清除 PageCache 脏标志
+        // 1. 验证 Ext4TxGuard 早退自动丢弃未提交脏元数据 + sync_device 绝不刷盘未提交元数据 + free_block 清脏
         {
+            let free_before = { sb_fs.inner.lock().sb.free_blocks_count };
             let mut g = sb_fs.inner.lock();
-            let allocated_blk: u64 = {
+            let (bm_blk, allocated_blk): (u64, u64) = {
                 let mut tx = g.start_tx();
+                let bm = tx.groups[0].block_bitmap as u64;
                 let blk = tx.alloc_block(false)?;
                 if !page_cache::is_block_dirty(dev_id, blk) {
                     return Err(VfsError::Corrupt("allocated block should be dirty before free_block"));
@@ -3565,16 +3594,72 @@ pub fn verify_tx_guard_and_checkpoint_safety(base: &Ext4Fs) -> Result<(), VfsErr
                 if page_cache::is_block_dirty(dev_id, blk) {
                     return Err(VfsError::Corrupt("free_block left dirty block in PageCache"));
                 }
-                // 故意不调用 tx.commit()，模拟中途 `?` 早退触发 Drop -> abort_tx()
-                blk
+                // 再分配一个块并故意不调用 tx.commit()，模拟事务中途失败触发 Drop -> abort_tx()
+                let _uncommitted_blk = tx.alloc_block(false)?;
+                (bm, blk)
             };
             let _ = allocated_blk;
             if page_cache::wal_pinned_count(dev_id) != 0 {
                 return Err(VfsError::Corrupt("Ext4TxGuard drop leaked wal_pinned pages"));
             }
+            if page_cache::is_block_dirty(dev_id, bm_blk) {
+                return Err(VfsError::Corrupt("abort_tx left dirty uncommitted metadata block in PageCache"));
+            }
+            if g.sb.free_blocks_count != free_before {
+                return Err(VfsError::Corrupt("abort_tx failed to reload clean before-image superblock"));
+            }
+            drop(g);
+            // 显式触发 sync_device：严禁将任何中止事务的未提交元数据刷回主盘
+            let flushed_after_abort = page_cache::sync_device(dev_id, dev_trait.as_ref())
+                .map_err(VfsError::from)?;
+            if flushed_after_abort != 0 {
+                return Err(VfsError::Corrupt("sync_device flushed uncommitted metadata after abort_tx"));
+            }
         }
 
-        // 2. 注入 Checkpoint 写回 I/O 错误：验证 s_start 持久化后失败将卷安全冻结为 read_only=true
+        // 2. 注入 write_jbd2_superblock_direct (发布 s_start，flush#2 之后) 写错误：
+        //    验证立即冻结 read_only=true、清除脏页使 sync_device 绝不绕过 WAL 刷盘、并拒绝后续写
+        {
+            let ov_sstart = Arc::new(OverlayBlockDevice::new(
+                "ext4-sstart-ov",
+                Arc::clone(&lower_dev),
+            ));
+            let sstart_dev = Arc::new(FaultInjectDev {
+                inner: ov_sstart,
+                armed: AtomicBool::new(false),
+                flushes_seen: AtomicU32::new(0),
+                // flush#1(desc+data), flush#2(commit) -> 紧接着写 s_start (write_jbd2_superblock_direct) 触发 I/O 错误
+                fail_writes_after_flushes: 2,
+            });
+            let sstart_trait: Arc<dyn BlockDevice> = sstart_dev.clone();
+            let sstart_id = register_device(sstart_trait.clone(), "sstart-fault-ov", "ext4");
+            let sstart_res = (|| -> Result<(), VfsError> {
+                let sfs = Ext4Fs::mount(sstart_id, sstart_trait.clone())?;
+                sstart_dev.flushes_seen.store(0, Ordering::Release);
+                sstart_dev.armed.store(true, Ordering::Release);
+                if sfs.create("sstart_fail_probe.txt", 0o644).is_ok() {
+                    return Err(VfsError::Corrupt("expected s_start write_jbd2_superblock_direct failure"));
+                }
+                if !sfs.read_only() {
+                    return Err(VfsError::Corrupt("ext4 failed to freeze read_only on s_start write error"));
+                }
+                if !matches!(sfs.create("sstart_after_ro.txt", 0o644), Err(VfsError::ReadOnly)) {
+                    return Err(VfsError::Corrupt("ext4 allowed write after s_start read_only freeze"));
+                }
+                sstart_dev.armed.store(false, Ordering::Release);
+                let synced = page_cache::sync_device(sstart_id, sstart_trait.as_ref())
+                    .map_err(VfsError::from)?;
+                if synced != 0 {
+                    return Err(VfsError::Corrupt("sync_device flushed dirty metadata bypassing WAL after s_start failure"));
+                }
+                Ok(())
+            })();
+            page_cache::discard_device(sstart_id);
+            unregister_device(sstart_id);
+            sstart_res?;
+        }
+
+        // 3. 注入 Checkpoint 写回 I/O 错误：验证 s_start 持久化后失败将卷安全冻结为 read_only=true 且 sync 零绕过写回
         fault_dev.flushes_seen.store(0, Ordering::Release);
         fault_dev.armed.store(true, Ordering::Release);
         let ckp_res = sb_fs.create("ckp_fail_probe.txt", 0o644);
@@ -3589,6 +3674,12 @@ pub fn verify_tx_guard_and_checkpoint_safety(base: &Ext4Fs) -> Result<(), VfsErr
         }
         if page_cache::wal_pinned_count(dev_id) != 0 {
             return Err(VfsError::Corrupt("Checkpoint failure left wal_pinned pages"));
+        }
+        fault_dev.armed.store(false, Ordering::Release);
+        let synced_after_ckp = page_cache::sync_device(dev_id, dev_trait.as_ref())
+            .map_err(VfsError::from)?;
+        if synced_after_ckp != 0 {
+            return Err(VfsError::Corrupt("sync_device flushed dirty metadata after Checkpoint RO freeze"));
         }
         Ok(())
     })();

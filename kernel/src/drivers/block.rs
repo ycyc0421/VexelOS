@@ -14,10 +14,21 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::boot::BootModule;
 use crate::drivers::ata;
+use crate::mm::addr::PhysAddr;
+use crate::mm::buddy;
 use crate::sync::{IrqSpinLock, TaskMutex};
+
+/// 全局所有活跃 `RamDisk` 按需物化的 4 KiB 虚拟磁盘叠加物理帧数（供零泄漏审计与页缓存同口径扣除）。
+static RAMDISK_OVERLAY_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+/// 返回当前所有活跃 `RamDisk` 占用的 4 KiB 叠加物理帧总数。
+pub fn ramdisk_overlay_frames() -> usize {
+    RAMDISK_OVERLAY_FRAMES.load(Ordering::Acquire)
+}
 
 /// 标准磁盘扇区大小（512 字节）。
 pub const SECTOR_SIZE: usize = 512;
@@ -84,39 +95,61 @@ pub fn validate_sector_io(total_sectors: u64, lba: u64, buf_len: usize) -> Resul
 }
 
 /// 4 KiB 页叠加型 RAMDisk：
-/// - 读操作优先命中已写入的 4 KiB 脏页，否则直接零拷贝读取静态后备切片（或全零）；
-/// - 写操作仅在需要时按 4 KiB 页懒分配叠加块，支持任意容量镜像且绝不触发 Buddy >4 MiB 大块分配。
+/// - 读操作优先命中已写入的 4 KiB Buddy 脏页，否则直接零拷贝读取静态后备切片（或全零）；
+/// - 写操作仅在需要时按 4 KiB Buddy 页帧懒分配叠加块并计入 `RAMDISK_OVERLAY_FRAMES`（零 SLUB/BTreeMap 抖动）。
 pub struct RamDisk {
     name: String,
     backing: Option<&'static [u8]>,
     total_sectors: u64,
     read_only: bool,
-    overrides: TaskMutex<BTreeMap<u64, Vec<u8>>>,
+    overrides: TaskMutex<Vec<Option<PhysAddr>>>,
+}
+
+impl Drop for RamDisk {
+    fn drop(&mut self) {
+        let mut overrides = self.overrides.lock();
+        let mut freed = 0usize;
+        for slot in overrides.iter_mut() {
+            if let Some(pa) = slot.take() {
+                buddy::free_frame(pa);
+                freed += 1;
+            }
+        }
+        if freed > 0 {
+            RAMDISK_OVERLAY_FRAMES.fetch_sub(freed, Ordering::AcqRel);
+        }
+    }
 }
 
 impl RamDisk {
     /// 从静态 Limine 启动模块切片构造零拷贝/写时叠加 RAMDisk。
     pub fn from_static(name: &str, backing: &'static [u8], read_only: bool) -> Self {
         let total_sectors = (backing.len() / SECTOR_SIZE) as u64;
+        let total_pages = if read_only {
+            0
+        } else {
+            total_sectors.div_ceil(SECTORS_PER_4K) as usize
+        };
         Self {
             name: String::from(name),
             backing: Some(backing),
             total_sectors,
             read_only,
-            overrides: TaskMutex::new(BTreeMap::new()),
+            overrides: TaskMutex::new(vec![None; total_pages]),
         }
     }
 
-    /// 构造指定字节容量的空白可写 RAMDisk（按 4 KiB 页按需分配）。
+    /// 构造指定字节容量的空白可写 RAMDisk（按 4 KiB Buddy 页帧按需分配）。
     #[allow(dead_code)]
     pub fn new_zeroed(name: &str, size_bytes: usize) -> Self {
         let total_sectors = (size_bytes / SECTOR_SIZE) as u64;
+        let total_pages = total_sectors.div_ceil(SECTORS_PER_4K) as usize;
         Self {
             name: String::from(name),
             backing: None,
             total_sectors,
             read_only: false,
-            overrides: TaskMutex::new(BTreeMap::new()),
+            overrides: TaskMutex::new(vec![None; total_pages]),
         }
     }
 
@@ -150,11 +183,15 @@ impl BlockDevice for RamDisk {
         let overrides = self.overrides.lock();
         for i in 0..count {
             let cur_lba = lba + i;
-            let page_idx = cur_lba / SECTORS_PER_4K;
+            let page_idx = (cur_lba / SECTORS_PER_4K) as usize;
             let off_in_page = ((cur_lba % SECTORS_PER_4K) as usize) * SECTOR_SIZE;
             let dst = &mut buf[(i as usize) * SECTOR_SIZE..((i as usize) + 1) * SECTOR_SIZE];
 
-            if let Some(page) = overrides.get(&page_idx) {
+            if let Some(&Some(pa)) = overrides.get(page_idx) {
+                // SAFETY: `pa` 为本 `RamDisk` 独占持有的 4 KiB Buddy 帧且已持有 `overrides` 锁。
+                let page = unsafe {
+                    core::slice::from_raw_parts(pa.to_virt().as_u64() as *const u8, BLOCK_SIZE_4K)
+                };
                 dst.copy_from_slice(&page[off_in_page..off_in_page + SECTOR_SIZE]);
             } else if let Some(raw) = self.backing {
                 let byte_off = (cur_lba as usize) * SECTOR_SIZE;
@@ -178,15 +215,32 @@ impl BlockDevice for RamDisk {
         let mut overrides = self.overrides.lock();
         for i in 0..count {
             let cur_lba = lba + i;
-            let page_idx = cur_lba / SECTORS_PER_4K;
+            let page_idx = (cur_lba / SECTORS_PER_4K) as usize;
             let off_in_page = ((cur_lba % SECTORS_PER_4K) as usize) * SECTOR_SIZE;
             let src = &buf[(i as usize) * SECTOR_SIZE..((i as usize) + 1) * SECTOR_SIZE];
 
-            let page = overrides.entry(page_idx).or_insert_with(|| {
-                let mut p = vec![0u8; BLOCK_SIZE_4K];
-                self.read_backing_page(page_idx, &mut p);
-                p
-            });
+            let slot = overrides.get_mut(page_idx).ok_or(BlockError::OutOfRange)?;
+            let pa = match *slot {
+                Some(existing) => existing,
+                None => {
+                    let frame = buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?;
+                    // SAFETY: 新分配的 4 KiB Buddy 帧经 HHDM 线性映射且独占可写。
+                    let dst_page = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            frame.to_virt().as_u64() as *mut u8,
+                            BLOCK_SIZE_4K,
+                        )
+                    };
+                    self.read_backing_page(page_idx as u64, dst_page);
+                    *slot = Some(frame);
+                    RAMDISK_OVERLAY_FRAMES.fetch_add(1, Ordering::AcqRel);
+                    frame
+                }
+            };
+            // SAFETY: `pa` 为本 `RamDisk` 独占持有的 4 KiB Buddy 帧且已持有 `overrides` 锁。
+            let page = unsafe {
+                core::slice::from_raw_parts_mut(pa.to_virt().as_u64() as *mut u8, BLOCK_SIZE_4K)
+            };
             page[off_in_page..off_in_page + SECTOR_SIZE].copy_from_slice(src);
         }
         Ok(())

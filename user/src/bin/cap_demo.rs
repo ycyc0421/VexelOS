@@ -81,18 +81,31 @@ pub extern "C" fn _start() -> ! {
         sys_exit(1);
     }
 
-    // 验证 O_EXCL 对已存在文件严格返回 EEXIST
+    // 验证 O_EXCL 对已存在文件严格返回 EEXIST（任何早退分支均先按 inode-bound 清理临时文件）
     let dup_rc = sys_open(&path_buf[..path_len], O_RDWR | O_CREAT | O_EXCL, 0o644);
     if dup_rc != EEXIST {
         print("[cap_demo.elf] FAIL expected EEXIST on duplicate O_EXCL, got ");
         print_i64(dup_rc);
         print("\n");
+        if dup_rc >= 0 {
+            let _ = sys_close(dup_rc as u64);
+        }
+        let mut tmp_st = UserStat::default();
+        let ino = if sys_stat(parent_fd as u64, &mut tmp_st) == 0 {
+            tmp_st.ino
+        } else {
+            0
+        };
+        let _ = sys_close(parent_fd as u64);
+        let _ = sys_unlink(&path_buf[..path_len], ino);
         sys_exit(2);
     }
 
     let mut root_st = UserStat::default();
     if sys_stat(parent_fd as u64, &mut root_st) != 0 || root_st.ino == 0 {
         print("[cap_demo.elf] FAIL stat scratch root_fd\n");
+        let _ = sys_close(parent_fd as u64);
+        let _ = sys_unlink(&path_buf[..path_len], root_st.ino);
         sys_exit(2);
     }
     let scratch_ino = root_st.ino;

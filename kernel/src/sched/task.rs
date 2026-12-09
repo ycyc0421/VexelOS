@@ -333,12 +333,80 @@ fn release_or_quarantine_slot(slot_idx: usize, all_unmapped: bool) {
     }
 }
 
+/// M7 AI-Native 三级 Agent QoS 调度角色（严格单调降权：只降不升）。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentRole {
+    /// 高权重交互协调器 / 短工具调用（`nice=-10`, weight=9548, slice=2 ticks，受 EEVDF 唤醒抢占 + PIP 保护）。
+    Coordinator = 0,
+    /// 常规后台执行任务（`nice=0`, weight=1024, slice=4 ticks）。
+    Worker = 1,
+    /// 最低权重异步 `trash` GC 后台回收角色（`nice=+19`, weight=15, slice=1 tick）。
+    IdleGc = 2,
+}
+
+impl AgentRole {
+    pub const fn from_u64(v: u64) -> Option<Self> {
+        match v {
+            0 => Some(Self::Coordinator),
+            1 => Some(Self::Worker),
+            2 => Some(Self::IdleGc),
+            _ => None,
+        }
+    }
+
+    pub const fn nice(self) -> i8 {
+        match self {
+            Self::Coordinator => -10,
+            Self::Worker => 0,
+            Self::IdleGc => 19,
+        }
+    }
+
+    pub const fn slice_ticks(self) -> u64 {
+        match self {
+            Self::Coordinator => 2,
+            Self::Worker => DEFAULT_SLICE_TICKS,
+            Self::IdleGc => 1,
+        }
+    }
+
+    pub const fn from_nice(nice: i8) -> Self {
+        if nice <= -5 {
+            Self::Coordinator
+        } else if nice >= 15 {
+            Self::IdleGc
+        } else {
+            Self::Worker
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Coordinator => "COORD",
+            Self::Worker => "WORKR",
+            Self::IdleGc => "IDLGC",
+        }
+    }
+}
+
 /// 任务启动配置参数。
 #[derive(Clone, Copy, Debug)]
 pub struct SpawnConfig {
     pub base_prio: u8,
     pub nice: i8,
     pub slice_ticks: u64,
+}
+
+impl SpawnConfig {
+    pub const fn for_role(role: AgentRole) -> Self {
+        Self {
+            base_prio: PRIO_NORMAL,
+            nice: role.nice(),
+            slice_ticks: role.slice_ticks(),
+        }
+    }
 }
 
 impl Default for SpawnConfig {
@@ -359,6 +427,7 @@ pub struct Task {
     pub state: TaskState,
     pub base_prio: u8,
     pub effective_prio: u8,
+    pub agent_role: AgentRole,
     // EEVDF 字段（全整数定点运算，含跨滴答余数进位与休眠/唤醒有界符号 lag）
     #[allow(dead_code)]
     pub nice: i8,
@@ -442,6 +511,7 @@ impl Task {
             state: TaskState::Ready,
             base_prio: cfg.base_prio,
             effective_prio: cfg.base_prio,
+            agent_role: AgentRole::from_nice(cfg.nice),
             nice: cfg.nice,
             weight,
             slice_ticks: cfg.slice_ticks.clamp(1, MAX_SLICE_TICKS),
@@ -516,6 +586,7 @@ impl Task {
             state: TaskState::Ready,
             base_prio: cfg.base_prio,
             effective_prio: cfg.base_prio,
+            agent_role: AgentRole::from_nice(cfg.nice),
             nice: cfg.nice,
             weight,
             slice_ticks: cfg.slice_ticks.clamp(1, MAX_SLICE_TICKS),
@@ -576,6 +647,8 @@ pub struct TaskSnapshot {
     pub pcid: u16,
     #[allow(dead_code)]
     pub is_user: bool,
+    #[allow(dead_code)]
+    pub agent_role: AgentRole,
 }
 
 impl TaskSnapshot {
@@ -597,6 +670,7 @@ impl TaskSnapshot {
             stack_top_va: t.stack.as_ref().map_or(0, |s| s.stack_top_va().as_u64()),
             pcid: t.pcid,
             is_user: t.user_proc.is_some(),
+            agent_role: t.agent_role,
         }
     }
 

@@ -4,7 +4,7 @@
 //! - [`cap`]：FreeBSD Capsicum 风格能力文件描述符表、单调衰减派生、级联吊销与安全审计环形缓冲；
 //! - [`uaccess`]：安全跨特权级拷贝（`copy_from_user`/`copy_to_user`/`copy_user_str`）；
 //! - [`elf`]：严格 `W^X` 与溢出检查的静态 ELF64 加载器；
-//! - [`syscall`]：15 个精炼 Ring 3 系统调用与 Copy-on-Write `fork()` 分发器；
+//! - [`syscall`]：20 个精炼 Ring 3 系统调用（含 Capsicum 能力调用、CoW `fork()`、AI-Native Checkout 与沙箱配额/QoS 控制）；
 //! - 进程生命周期：`exec_elf_from_vfs`、`waitpid_for_parent`、`run_elf_and_wait`、`terminate_current_user_task`。
 
 pub mod cap;
@@ -14,11 +14,11 @@ pub mod uaccess;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::syscall::UserEntryFrame;
 use crate::fs::vfs;
-use crate::mm::address_space::AddressSpace;
+use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
 use crate::sched;
 use crate::sched::task::{Tid, WaitReason};
 use crate::sync::IrqSpinLock;
@@ -125,6 +125,10 @@ pub struct UserProcess {
     parent_pid: AtomicU32,
     /// FreeBSD Capsicum 不可逆能力模式标志（一旦由 `SYS_CAP_ENTER` 置位则禁止退出，且 `fork()` 强制继承）。
     cap_mode: AtomicBool,
+    /// 进程绑定的内核 Checkout 句柄（`0` 表示未绑定；`fork()` 继承，限制 `cap_mode` 子沙箱仅可访问自有 Checkout）。
+    bound_wt_id: AtomicU64,
+    /// 与 `AddressSpace` 共享的无锁统一沙箱内存配额账本（虚存按需/CoW 页 + Checkout Memory Tier 写缓冲页合一记账）。
+    pub mem_account: Arc<SandboxMemAccount>,
     pub address_space: IrqSpinLock<AddressSpace>,
     pub cap_table: IrqSpinLock<CapTable>,
     children: IrqSpinLock<Vec<Tid>>,
@@ -132,7 +136,7 @@ pub struct UserProcess {
 
 impl UserProcess {
     pub fn new(parent_pid: Tid, address_space: AddressSpace, cap_table: CapTable) -> Self {
-        Self::new_with_cap_mode(parent_pid, address_space, cap_table, false)
+        Self::new_with_cap_mode(parent_pid, address_space, cap_table, false, 0)
     }
 
     pub fn new_with_cap_mode(
@@ -140,15 +144,29 @@ impl UserProcess {
         address_space: AddressSpace,
         cap_table: CapTable,
         cap_mode: bool,
+        bound_wt_id: u64,
     ) -> Self {
+        let mem_account = address_space.mem_account();
         Self {
             pid: AtomicU32::new(0),
             parent_pid: AtomicU32::new(parent_pid),
             cap_mode: AtomicBool::new(cap_mode),
+            bound_wt_id: AtomicU64::new(bound_wt_id),
+            mem_account,
             address_space: IrqSpinLock::new(address_space),
             cap_table: IrqSpinLock::new(cap_table),
             children: IrqSpinLock::new(Vec::new()),
         }
+    }
+
+    #[inline]
+    pub fn bound_wt_id(&self) -> u64 {
+        self.bound_wt_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn bind_wt_id(&self, wt_id: u64) {
+        self.bound_wt_id.store(wt_id, Ordering::Release);
     }
 
     /// 不可逆单向进入 Capsicum 能力模式（禁止所有基于全局路径的环境权限访问）。

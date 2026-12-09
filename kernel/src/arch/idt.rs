@@ -684,6 +684,20 @@ fn handle_page_fault(frame: &TrapFrame) {
             Ok(UserPfOutcome::CowResolved) => {
                 return;
             }
+            Ok(UserPfOutcome::QuotaExceeded(reason)) => {
+                let pid = crate::sched::current_tid_lockfree();
+                serial_println!(
+                    "[USER #PF] Trapped MEM_QUOTA breach (pid={}, cr2={:#018x}, err={:#x}, rip={:#018x}, reason={}); terminating runaway sandbox with -12 (ENOMEM)",
+                    pid,
+                    cr2,
+                    err,
+                    frame.rip,
+                    reason
+                );
+                crate::user::cap::try_record_quota_fault(pid, cr2, frame.rip, reason);
+                drop(pf_guard);
+                crate::user::terminate_current_user_task(-12);
+            }
             Ok(UserPfOutcome::Denied(reason)) | Err(reason) => {
                 let pid = crate::sched::current_tid_lockfree();
                 serial_println!(
@@ -777,7 +791,7 @@ fn dump_page_fault_diagnostics(frame: &TrapFrame, cr2: u64, reason: &str) {
             walk.mapped,
             walk.page_size,
             walk.phys_addr,
-            walk.flags
+            walk.display_flags()
         );
         serial_println!(
             "    PML4[{:3}]={:#018x}  PDPT[{:3}]={:?}",

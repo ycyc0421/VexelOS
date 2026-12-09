@@ -69,6 +69,14 @@ static ACTIVE_IST1_GUARD_VA: AtomicU64 = AtomicU64::new(0);
 static KERNEL_PML4_PHYS: AtomicU64 = AtomicU64::new(0);
 /// 累计成功执行的 2 MiB 大页在线分裂次数（供 M4 F2 HUD 遥测展示）。
 static SPLIT_2M_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 累计用户态 2 MiB 共享模板写时在线裂变为 512×4 KiB 的次数（M7 AI-Native CoW 2M->4K）。
+static COW_2M_SPLIT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 返回累计用户态 2M->4K CoW 在线裂变次数。
+#[inline]
+pub fn cow_2m_split_count() -> u64 {
+    COW_2M_SPLIT_COUNT.load(Ordering::Acquire)
+}
 
 /// GOP 帧缓冲页表缓存属性配置结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,6 +372,52 @@ pub enum VmmError {
     NoVirtualSpace,
 }
 
+/// 按实际页表叶粒度正确解码并格式化标志位（4K PTE bit 7 显示为 `PAT` 而非 `PS`）。
+#[derive(Clone, Copy, Debug)]
+pub struct PageFlagsDisplay {
+    flags: PageFlags,
+    page_size: Option<PageSize>,
+}
+
+impl fmt::Display for PageFlagsDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        let mut emit = |on: bool, name: &str| -> fmt::Result {
+            if on {
+                if !first {
+                    f.write_str("|")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+            Ok(())
+        };
+        let fl = self.flags;
+        let is_4k = self.page_size == Some(PageSize::Size4K);
+        emit(fl.contains(PageFlags::PRESENT), "P")?;
+        emit(fl.contains(PageFlags::WRITABLE), "W")?;
+        emit(fl.contains(PageFlags::USER), "U")?;
+        emit(fl.contains(PageFlags::WRITE_THROUGH), "PWT")?;
+        emit(fl.contains(PageFlags::NO_CACHE), "PCD")?;
+        emit(fl.contains(PageFlags::ACCESSED), "A")?;
+        emit(fl.contains(PageFlags::DIRTY), "D")?;
+        if is_4k {
+            // 4 KiB PTE 中 bit 7 为 PAT，非 PS
+            emit((fl.bits() & PTE_4K_PAT) != 0, "PAT")?;
+            emit(fl.contains(PageFlags::GLOBAL), "G")?;
+        } else {
+            emit(fl.contains(PageFlags::HUGE_PAGE), "PS")?;
+            emit(fl.contains(PageFlags::GLOBAL), "G")?;
+            emit((fl.bits() & PDE_2M_PAT) != 0, "PAT")?;
+        }
+        emit(fl.contains(PageFlags::NO_EXECUTE), "NX")?;
+        if first {
+            f.write_str("NONE")?;
+        }
+        Ok(())
+    }
+}
+
 /// 完整 4 级页表跟踪结果（供 `walk` 命令、`#PF` 诊断与 M4 HUD 使用）。
 #[derive(Clone, Copy, Debug)]
 pub struct PageWalkResult {
@@ -381,6 +435,17 @@ pub struct PageWalkResult {
     pub page_size: Option<PageSize>,
     pub phys_addr: Option<PhysAddr>,
     pub flags: PageFlags,
+}
+
+impl PageWalkResult {
+    /// 返回按叶页大小精确区分 4K `PAT` (bit 7) 与 2M/1G `PS` (bit 7) + `PAT` (bit 12) 的格式化视图。
+    #[inline]
+    pub const fn display_flags(&self) -> PageFlagsDisplay {
+        PageFlagsDisplay {
+            flags: self.flags,
+            page_size: self.page_size,
+        }
+    }
 }
 
 /// 4 KiB 对齐的 512 项硬件页表结构。
@@ -872,7 +937,17 @@ pub fn clone_user_pages_cow(src_pml4_phys: PhysAddr, dst_pml4_phys: PhysAddr) ->
                             continue;
                         }
                         if (pde & PageFlags::HUGE_PAGE.bits()) != 0 {
-                            return Err(VmmError::HugePageConflict);
+                            // 2 MiB 用户共享只读模板大页：O(1) 克隆单条只读 PDE 至子地址空间并批量递增 512 子帧引用计数
+                            let pa_2m = PhysAddr::new(pde & PHYS_ADDR_MASK_2M);
+                            let cow_bits = (pde & LEAF_FLAGS_MASK_2M) & !PageFlags::WRITABLE.bits();
+                            let cow_flags = PageFlags::from_bits_truncate(cow_bits);
+                            let va_raw = ((pml4_idx as u64) << 39)
+                                | ((pdpt_idx as u64) << 30)
+                                | ((pd_idx as u64) << 21);
+                            map_user_2m_in_locked(dst_pml4_phys, VirtAddr::new(va_raw), pa_2m, cow_flags)?;
+                            buddy::inc_2m_subframes_refcount(pa_2m);
+                            src_pd.entries[pd_idx] = (pa_2m.as_u64() & PHYS_ADDR_MASK_2M) | cow_bits;
+                            continue;
                         }
                         let src_pt = table_at(PhysAddr::new(pde & PHYS_ADDR_MASK_4K));
                         for pt_idx in 0..512usize {
@@ -983,23 +1058,29 @@ fn destroy_user_half_locked(pml4_phys: PhysAddr, pcid: u16, free_pml4_self: bool
                     if (pde & PageFlags::HUGE_PAGE.bits()) != 0 {
                         let leaf_2m = PhysAddr::new(pde & PHYS_ADDR_MASK_2M);
                         let pfn = leaf_2m.pfn();
-                        if matches!(
-                            buddy::inspect_page(pfn),
-                            Some((buddy::PageState::Allocated, ord, _)) if ord as usize == buddy::ORDER_2M
-                        ) {
-                            crate::serial_println!(
-                                "[VMM][WARN] destroy_user_half: reclaiming owned user 2M leaf pa={:#018x}",
-                                leaf_2m.as_u64()
-                            );
-                            buddy::free_order(leaf_2m, buddy::ORDER_2M);
-                        } else {
-                            crate::serial_println!(
-                                "[VMM][ERROR] destroy_user_half: unexpected non-Buddy 2M leaf at pml4[{}] pdpt[{}] pd[{}] ({:#018x})",
-                                pml4_idx,
-                                pdpt_idx,
-                                pd_idx,
-                                pde
-                            );
+                        match buddy::inspect_page(pfn) {
+                            Some((buddy::PageState::Allocated, 0, _)) => {
+                                // M7 2 MiB 共享模板大页（由 512 个独立 Order-0 帧构成）：批量递减引用并在归零时自动合并回 Buddy
+                                buddy::dec_2m_subframes_refcount_and_free(leaf_2m);
+                            }
+                            Some((buddy::PageState::Allocated, ord, _))
+                                if ord as usize == buddy::ORDER_2M =>
+                            {
+                                crate::serial_println!(
+                                    "[VMM][WARN] destroy_user_half: reclaiming owned user 2M leaf pa={:#018x}",
+                                    leaf_2m.as_u64()
+                                );
+                                buddy::free_order(leaf_2m, buddy::ORDER_2M);
+                            }
+                            _ => {
+                                crate::serial_println!(
+                                    "[VMM][ERROR] destroy_user_half: unexpected non-Buddy 2M leaf at pml4[{}] pdpt[{}] pd[{}] ({:#018x})",
+                                    pml4_idx,
+                                    pdpt_idx,
+                                    pd_idx,
+                                    pde
+                                );
+                            }
                         }
                         continue;
                     }
@@ -1414,6 +1495,183 @@ pub fn split_2m_page(va: VirtAddr) -> Result<PhysAddr, VmmError> {
     flush_tlb_current();
     SPLIT_2M_COUNT.fetch_add(1, Ordering::AcqRel);
     Ok(pt_phys)
+}
+
+/// 在指定用户 PML4 中映射单个 2 MiB 共享只读模板大页（`PDE.PS=1, USER=1, GLOBAL=0`，调用方已持有 `VMM_LOCK`）。
+fn map_user_2m_in_locked(
+    pml4_phys: PhysAddr,
+    va: VirtAddr,
+    pa: PhysAddr,
+    flags: PageFlags,
+) -> Result<(), VmmError> {
+    if !va.is_canonical() {
+        return Err(VmmError::NonCanonicalAddress);
+    }
+    if !va.is_aligned(PAGE_SIZE_2M) || !pa.is_aligned(PAGE_SIZE_2M) {
+        return Err(VmmError::UnalignedAddress);
+    }
+    if va.is_higher_half() || !flags.contains(PageFlags::USER) || flags.contains(PageFlags::GLOBAL) {
+        return Err(VmmError::InvalidFlags);
+    }
+
+    let pml4_idx = va.pml4_index();
+    let pdpt_idx = va.pdpt_index();
+    let pd_idx = va.pd_index();
+
+    unsafe {
+        let pml4 = table_at(pml4_phys);
+        let (pdpt, old_pml4e, created_pdpt) =
+            get_or_alloc_next_table(&mut pml4.entries[pml4_idx], true, false)?;
+
+        let (pd, old_pdpte, created_pd) =
+            match get_or_alloc_next_table(&mut pdpt.entries[pdpt_idx], true, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    pml4.entries[pml4_idx] = old_pml4e;
+                    if let Some(pdpt_pa) = created_pdpt {
+                        invalidate_all_pcids();
+                        flush_tlb_current();
+                        buddy::free_frame(pdpt_pa);
+                    }
+                    return Err(e);
+                }
+            };
+
+        let pde = &mut pd.entries[pd_idx];
+        if (*pde & PageFlags::PRESENT.bits()) != 0 {
+            pdpt.entries[pdpt_idx] = old_pdpte;
+            pml4.entries[pml4_idx] = old_pml4e;
+            if created_pd.is_some() || created_pdpt.is_some() {
+                invalidate_all_pcids();
+                flush_tlb_current();
+            }
+            if let Some(pd_pa) = created_pd {
+                buddy::free_frame(pd_pa);
+            }
+            if let Some(pdpt_pa) = created_pdpt {
+                buddy::free_frame(pdpt_pa);
+            }
+            return Err(VmmError::AlreadyMapped);
+        }
+
+        let hw_flags = ((flags | PageFlags::PRESENT | PageFlags::HUGE_PAGE).sanitize_for_hw()
+            & LEAF_FLAGS_MASK_2M)
+            & !PageFlags::GLOBAL.bits();
+        *pde = (pa.as_u64() & PHYS_ADDR_MASK_2M) | hw_flags;
+    }
+
+    if pml4_phys == active_pml4_phys() {
+        invlpg(va);
+    }
+    Ok(())
+}
+
+/// 在指定用户 PML4 中建立 2 MiB 共享只读模板大页映射（不改变物理帧引用计数，由调用方对称管理）。
+pub fn map_user_2m_in(
+    pml4_phys: PhysAddr,
+    va: VirtAddr,
+    pa: PhysAddr,
+    flags: PageFlags,
+) -> Result<(), VmmError> {
+    let _guard = VMM_LOCK.lock();
+    map_user_2m_in_locked(pml4_phys, va, pa, flags)
+}
+
+/// 在指定用户 PML4 中将 2 MiB 共享只读大页在线无损裂变为 512×4 KiB 只读 PTE（精确保留 `USER`/`NX`/`PAT` 并剥离 `GLOBAL`）。
+fn split_user_2m_in_locked(
+    pml4_phys: PhysAddr,
+    va: VirtAddr,
+    from_pf: bool,
+) -> Result<PhysAddr, VmmError> {
+    if !va.is_canonical() || va.is_higher_half() {
+        return Err(VmmError::NonCanonicalAddress);
+    }
+    let base_va = va.align_down(PAGE_SIZE_2M);
+
+    let pt_phys = unsafe {
+        let pml4 = table_at(pml4_phys);
+        let pml4e = pml4.entries[base_va.pml4_index()];
+        if (pml4e & PageFlags::PRESENT.bits()) == 0 {
+            return Err(VmmError::NotMapped);
+        }
+        let pdpt = table_at(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
+        let pdpte = pdpt.entries[base_va.pdpt_index()];
+        if (pdpte & PageFlags::PRESENT.bits()) == 0 {
+            return Err(VmmError::NotMapped);
+        }
+        if (pdpte & PageFlags::HUGE_PAGE.bits()) != 0 {
+            return Err(VmmError::HugePageConflict);
+        }
+        let pd = table_at(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
+        let pde = &mut pd.entries[base_va.pd_index()];
+        if (*pde & PageFlags::PRESENT.bits()) == 0 {
+            return Err(VmmError::NotMapped);
+        }
+        if (*pde & PageFlags::HUGE_PAGE.bits()) == 0 {
+            return Err(VmmError::NotHugePage);
+        }
+
+        let old_pde = *pde;
+        let base_pa = old_pde & PHYS_ADDR_MASK_2M;
+
+        // 保留常规属性位，强制清除 WRITABLE & GLOBAL，并精确转换 PAT 位（PDE bit 12 -> PTE bit 7）
+        let preserve_mask = (PageFlags::PRESENT
+            | PageFlags::USER
+            | PageFlags::WRITE_THROUGH
+            | PageFlags::NO_CACHE
+            | PageFlags::ACCESSED
+            | PageFlags::DIRTY
+            | PageFlags::NO_EXECUTE)
+            .sanitize_for_hw();
+        let mut pte_flags = old_pde & preserve_mask;
+        if (old_pde & PDE_2M_PAT) != 0 {
+            pte_flags |= PTE_4K_PAT;
+        }
+
+        let new_pt_phys = if from_pf {
+            match buddy::try_alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES) {
+                Ok(Some(pa)) => pa,
+                Ok(None) => return Err(VmmError::OutOfMemory),
+                Err(()) => return Err(VmmError::LockContended),
+            }
+        } else {
+            buddy::alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES)
+                .ok_or(VmmError::OutOfMemory)?
+        };
+
+        let new_pt = table_at(new_pt_phys);
+        for i in 0..512usize {
+            let page_pa = base_pa + (i as u64) * PAGE_SIZE_4K;
+            new_pt.entries[i] = (page_pa & PHYS_ADDR_MASK_4K) | pte_flags;
+        }
+
+        let new_pde_flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+        *pde = (new_pt_phys.as_u64() & PHYS_ADDR_MASK_4K) | new_pde_flags.bits();
+        new_pt_phys
+    };
+
+    invalidate_all_pcids();
+    if pml4_phys == active_pml4_phys() {
+        invlpg(base_va);
+        flush_tlb_current();
+    }
+    SPLIT_2M_COUNT.fetch_add(1, Ordering::AcqRel);
+    COW_2M_SPLIT_COUNT.fetch_add(1, Ordering::AcqRel);
+    Ok(pt_phys)
+}
+
+/// 供 `#PF` 非阻塞调用：将用户 2 MiB 共享大页在线裂变为 512×4 KiB 只读 PTE。
+pub fn try_split_user_2m_in_from_pf(pml4_phys: PhysAddr, va: VirtAddr) -> Result<PhysAddr, VmmError> {
+    let Some(_guard) = VMM_LOCK.try_lock() else {
+        return Err(VmmError::LockContended);
+    };
+    split_user_2m_in_locked(pml4_phys, va, true)
+}
+
+/// 供常规内核路径（`uaccess`）调用：将用户 2 MiB 共享大页在线裂变为 512×4 KiB 只读 PTE。
+pub fn split_user_2m_in(pml4_phys: PhysAddr, va: VirtAddr) -> Result<PhysAddr, VmmError> {
+    let _guard = VMM_LOCK.lock();
+    split_user_2m_in_locked(pml4_phys, va, false)
 }
 
 /// 若包含 `va` 的最底层 4 KiB PT（及连带清空的 PD/PDPT）已全部清空且属于 Buddy 分配页，

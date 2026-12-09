@@ -573,6 +573,10 @@ pub enum AuditEventKind {
     CapModeDenied,
     UserFault,
     SysretBlocked,
+    SecretDenied,
+    MemQuotaDenied,
+    RoleEscalationDenied,
+    ConflictDenied,
 }
 
 impl AuditEventKind {
@@ -586,6 +590,10 @@ impl AuditEventKind {
             Self::CapModeDenied => "CAPMODE_DENY",
             Self::UserFault => "USER_FAULT",
             Self::SysretBlocked => "SYSRET_BLK",
+            Self::SecretDenied => "SECRET_DENY",
+            Self::MemQuotaDenied => "MEM_QUOTA",
+            Self::RoleEscalationDenied => "ROLE_DENY",
+            Self::ConflictDenied => "WT_CONFLICT",
         }
     }
 }
@@ -636,6 +644,10 @@ pub struct AuditStats {
     pub cap_mode_denials: u64,
     pub user_faults: u64,
     pub sysret_blocked: u64,
+    pub secret_denials: u64,
+    pub quota_denials: u64,
+    pub role_denials: u64,
+    pub conflict_denials: u64,
 }
 
 struct AuditRing {
@@ -661,6 +673,10 @@ impl AuditRing {
                 cap_mode_denials: 0,
                 user_faults: 0,
                 sysret_blocked: 0,
+                secret_denials: 0,
+                quota_denials: 0,
+                role_denials: 0,
+                conflict_denials: 0,
             },
         }
     }
@@ -678,6 +694,10 @@ impl AuditRing {
             AuditEventKind::CapModeDenied => self.stats.cap_mode_denials += 1,
             AuditEventKind::UserFault => self.stats.user_faults += 1,
             AuditEventKind::SysretBlocked => self.stats.sysret_blocked += 1,
+            AuditEventKind::SecretDenied => self.stats.secret_denials += 1,
+            AuditEventKind::MemQuotaDenied => self.stats.quota_denials += 1,
+            AuditEventKind::RoleEscalationDenied => self.stats.role_denials += 1,
+            AuditEventKind::ConflictDenied => self.stats.conflict_denials += 1,
         }
         let idx = (self.head + self.len) % AUDIT_RING_CAP;
         self.buf[idx] = ev;
@@ -724,6 +744,25 @@ pub fn try_record_user_fault(pid: Tid, fault_va: u64, fault_rip: u64, detail: &'
             tick: 0,
             pid,
             kind: AuditEventKind::UserFault,
+            fd: -1,
+            token_id: 0,
+            rights: CapRights::EMPTY,
+            req_rights: CapRights::EMPTY,
+            fault_va,
+            fault_rip,
+            detail,
+        });
+    }
+}
+
+/// 非阻塞记录 Ring 3 沙箱触及硬内存配额墙事件（供 `#PF` 与内存配额拦截路径调用，绝不自旋死锁）。
+pub fn try_record_quota_fault(pid: Tid, fault_va: u64, fault_rip: u64, detail: &'static str) {
+    if let Some(mut ring) = AUDIT_RING.try_lock() {
+        ring.push(CapAuditEvent {
+            seq: 0,
+            tick: 0,
+            pid,
+            kind: AuditEventKind::MemQuotaDenied,
             fd: -1,
             token_id: 0,
             rights: CapRights::EMPTY,

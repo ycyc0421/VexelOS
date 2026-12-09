@@ -37,8 +37,11 @@ const CMD_WRITE_PIO_EXT: u8 = 0x34;
 const CMD_CACHE_FLUSH: u8 = 0xE7;
 const CMD_CACHE_FLUSH_EXT: u8 = 0xEA;
 
-/// 轮询超时上限（避免无硬件/异常控制器永久自旋）。
-const MAX_POLL_ITERS: usize = 200_000;
+/// 常规轮询超时上限（避免无硬件/异常控制器永久自旋）。
+const MAX_POLL_ITERS: usize = 2_000_000;
+/// `CMD_CACHE_FLUSH` 持久刷盘超时（开中断时按 PIT 100 Hz 墙钟最多等待 15 秒，关中断回退迭代上限）。
+const FLUSH_TIMEOUT_TICKS: u64 = 1500;
+const MAX_FLUSH_POLL_ITERS: usize = 30_000_000;
 /// 单次 PIO 命令最大扇区数。
 const MAX_CHUNK_SECTORS: u64 = 64;
 /// LBA28 任务寄存器最大可寻址扇区数（合法 LBA 0..=0x0FFF_FFFE）。
@@ -92,6 +95,37 @@ unsafe fn wait_not_busy(io_base: u16) -> Result<u8, BlockError> {
         core::hint::spin_loop();
     }
     Err(BlockError::Timeout)
+}
+
+/// 等待 `CMD_CACHE_FLUSH` 完成（BSY 清零）：对标 ATA 规范为刷盘提供更宽裕的墙钟超时，防止宿主 `fdatasync()` 瞬时抖动误判超时。
+unsafe fn wait_not_busy_flush(io_base: u16) -> Result<u8, BlockError> {
+    let start_ticks = crate::arch::pit::ticks();
+    let if_enabled = crate::arch::are_interrupts_enabled();
+    let mut iters = 0usize;
+    loop {
+        let st = unsafe { inb(io_base + 7) };
+        if st == 0xFF {
+            return Err(BlockError::IoError);
+        }
+        if (st & SR_BSY) == 0 {
+            return Ok(st);
+        }
+        iters = iters.saturating_add(1);
+        if if_enabled {
+            if (iters & 0x3FF) == 0 {
+                let elapsed = crate::arch::pit::ticks().wrapping_sub(start_ticks);
+                if elapsed >= FLUSH_TIMEOUT_TICKS {
+                    return Err(BlockError::Timeout);
+                }
+            }
+            if iters >= MAX_FLUSH_POLL_ITERS {
+                return Err(BlockError::Timeout);
+            }
+        } else if iters >= MAX_FLUSH_POLL_ITERS {
+            return Err(BlockError::Timeout);
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// 等待 BSY==0 且 DRDY==1；仅在 BSY 清零后检查状态，超时返回 `Timeout`。
@@ -456,7 +490,7 @@ impl BlockDevice for AtaPioDevice {
                 },
             );
             delay_400ns(self.ctrl_base);
-            let st = wait_not_busy(self.io_base)?;
+            let st = wait_not_busy_flush(self.io_base)?;
             if (st & (SR_ERR | SR_DF)) != 0 {
                 return Err(BlockError::IoError);
             }
