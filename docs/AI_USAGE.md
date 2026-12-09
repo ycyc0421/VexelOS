@@ -37,7 +37,7 @@
 - **阶段 / 里程碑**：`M0`（M0 加固收口，为 M1 PMM/VMM/IDT 奠定安全基线）
 - **日期**：`2026-12-08`
 - **工具与模型**：
-  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（只读代码/构建/合规审查）
+  - 独立交叉审查：`Astra`（只读代码/构建/合规审查）
   - 加固实现与验证：Antigravity Agent（Gemini 大语言模型）
 - **使用场景与采纳决策**：
   1. **采纳并落地的 P0/P1 安全与兼容性加固**：
@@ -84,7 +84,7 @@
 - **阶段 / 里程碑**：`M1`（M1 安全/合规收口与 VMware 实机键盘兼容性加固）
 - **日期**：`2026-12-08`
 - **工具与模型**：
-  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（M1 只读代码/内存安全/中断安全/合规审查）
+  - 独立交叉审查：`Astra`（M1 只读代码/内存安全/中断安全/合规审查）
   - 加固实现、VMware 实机反馈修复与验证：Antigravity Agent（Gemini 大语言模型）
 - **使用场景与采纳决策**：
   1. **采纳并落地的 3 项 P0 级关键安全修复**：
@@ -133,7 +133,7 @@
 - **阶段 / 里程碑**：`M2`（M2 调度与同步子系统加固收口及 M3 Ring 3 `TSS.RSP0` 就绪）
 - **日期**：`2026-12-08`
 - **工具与模型**：
-  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（M2 只读代码/并发安全/调度算法/基准评测审查）
+  - 独立交叉审查：`Astra`（M2 只读代码/并发安全/调度算法/基准评测审查）
   - 加固实现、新增冒烟验证与文档更新：Antigravity Agent（Gemini 大语言模型）
 - **使用场景与采纳决策**：
   1. **采纳并落地的 5 项 P0 级修复**：
@@ -182,7 +182,7 @@
 - **阶段 / 里程碑**：`M3a`（存储驱动、页缓存、VFS、`ext4`/JBD2 与 `Btrfs` 安全加固收口，为 M3b Ring 3 命名空间铺路）
 - **日期**：`2026-12-08`
 - **工具与模型**：
-  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（M3a 只读代码/存储安全/文件系统崩溃一致性/锁纪律审查）
+  - 独立交叉审查：`Astra`（M3a 只读代码/存储安全/文件系统崩溃一致性/锁纪律审查）
   - 加固实现、真实子卷生成与全量验证：Antigravity Agent（Gemini 大语言模型）
 - **使用场景与采纳决策**：
   1. **采纳并落地的 10 项 P0 级修复**：
@@ -229,7 +229,7 @@
 - **阶段 / 里程碑**：`M3b`（Ring 3 安全加固收口与自动化产物洁净门禁）
 - **日期**：`2026-12-09`
 - **工具与模型**：
-  - 独立交叉审查：`opencodex/MDKJ/gpt-6.2-astra`（M3b 只读代码/特权切换/内存配额/Capsicum/ELF64/产物合规审查）
+  - 独立交叉审查：`Astra`（M3b 只读代码/特权切换/内存配额/Capsicum/ELF64/产物合规审查）
   - 加固实现、安全回归测试与全量实测验证：Antigravity Agent（Gemini 大语言模型）
 - **使用场景与采纳决策**：
   1. **采纳并落地的 4 项 P0 级修复**：
@@ -390,4 +390,22 @@
 - **人工审查与实测验证**：
   - `bash scripts/build-docs-pdf.sh` 重出 16 页 PDF（`2,839,700` 字节，单次参考 SHA-256 `60d6658f2692e49b3726a9de733ff29757664e01e6068d56591d49949100c013`），`pdffonts`/`pdfinfo` 均 **0 Poppler warnings**、**0 专有字体**，双层扫描 **0 `file://` URI**（`objects=8094, streams=2502, zlib_decoded=2485, raw_streams=17`），10/10 目录短锚点有效，`pdftoppm` 渲染封面/目录与 F4 章节页目检通过并清理 `/tmp` 临时图；
   - 全仓 9 个 Markdown 文件 71 条相对链接 / 8 张图片 / 10 个 TOC 锚点 100% 通过；`VMWARE_CHECKLIST.md` 凭据检查命令实测 `git_grep_rc=1`（洁净）且正例 5/5 命中；模拟缺失 `pdffonts` 时脚本 fail-closed 报错退出且未生成目标文件；`git diff --name-only main` 严格限定在 8 个允许文件内。
-- **对应 Commit**：见 `ycyc/m5-docs-release` 分支 M5 阶段三最终收口提交。
+- **对应 Commit**：`a1bdc0e`（`ycyc/m5-docs-release` 分支 M5 阶段三最终收口提交）。
+
+---
+
+### [M5-04] VMware 实机体验专项修复（MEM 口径、分片 `ScanlineBuffer`、批处理与 64-bit MMIO、COM1 熔断）与 AI 命名规范清理
+
+- **阶段 / 里程碑**：`M5`（阶段四：VMware 实机问题专项修复、高分辨率 `2xBUF`+HUD 适配、全仓 AI 命名去网关前缀及文档/基准/截图/PDF 全链路同步）
+- **日期**：`2026-12-09`
+- **工具与模型**：Antigravity Agent（Gemini 大语言模型）
+- **使用场景与采纳决策**：
+  1. **状态栏与 HUD 内存口径统一（`mm/buddy.rs`、`console.rs`、`hud.rs`、`shell.rs`、`main.rs`）**：引入统一的 `BuddyStats::{used_mib,free_mib,total_mib}`（向上取整且钳位 `<= total_mib`），将控制台顶栏改为 `MEM:<used>/<total>M`、HUD 宽/窄顶栏同步改为已用内存口径，并在 F1 面板与 `sysinfo`/`buddyinfo` 完整展示精确 `Used / Free / Total` 帧数与 MiB。
+  2. **VMware `ls` 流畅度、>4 MiB 分片双缓冲与串口防假死加固（`console.rs`、`fb.rs`、`shell.rs`、`serial.rs`、`boot/limine.conf`）**：实现 512B 栈上 `_kprint` 聚合与可嵌套 RAII `console::with_batch`（覆盖多行 Shell 命令与启动横幅）、标量 64-bit 对齐 `blit_scanline_slice`（零 SIMD）、按扫描行分片且单片 `<= 1 MiB`/总上限 `16 MiB` 的 `ScanlineBuffer`（适配控制台与 `HudSurface`，配合 `limine.conf` `resolution: 1280x800x32`）、COM1 8 次连续超时自动熔断器；只读核查确认内核未覆写 Limine 帧缓冲 PAT/WC PTE 且 `ata`/`fs` 在 `ls` 路径无多余全盘探测或锁争用。
+  3. **`.gitmessage` 与文档 AI 命名去网关前缀**：更新 `.gitmessage` 注释规范并清理 `docs/{DESIGN,AI_USAGE,DEVLOG}.md` 中的历史本地代理/网关前缀为干净的 `Astra`，全仓检索确认 0 命中。
+  4. **新增自检与全链路同步**：在 `selftest.rs` 新增 `test_m5_vmware_console_and_serial`（接入 `scripts/smoke-test.sh` 66/66 标记），完成零警告构建、`verify-iso`、5 模式冒烟、`1920×1080` (>4 MiB) QEMU `2xBUF`+HUD 实测、`make bench`、`make screenshot` 与 `scripts/build-docs-pdf.sh` 离线 PDF 重出。
+- **第三方来源与依赖核验**：
+  - 零新增外部 Cargo Crate（`Cargo.lock` 保持不变，生产与冒烟构建全部 `--locked` 零警告）；保留 `ext4 RW + Btrfs RO` 既定存储设计。
+- **人工审查与实测验证**：
+  - `make verify-iso` 通过（生产 ISO `30,433,280` 字节，`sha256=327d2117015e48ad5a523a09c8b751d5abcdd5ec5e5bbfdb6ce34ffff8b7d85c`，生产内核 `xmm=0 x87=0 crc32=0 out_f4=0 in_f4=0 mov_f4=0 smoke=0`，5 用户 ELF 洁净）；`make test-smoke` 5 模式全绿（66/66 标记、`e2fsck -fn=0`、`btrfs check --readonly=0`、冒烟前后生产 ISO SHA-256 一致）；`1920×1080 @ 32bpp` 实测确认 `2xBUF` 与 `F1–F4` HUD 正常切换；4 张刷新 HUD PNG 与重出 PDF 关键页均经目检确认无误。
+- **对应 Commit**：见 `ycyc/m5-vmware-fix` 分支本次专项修复提交记录。

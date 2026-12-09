@@ -26,7 +26,7 @@
 
 ### M0 交叉审查（Astra）与加固决策记录
 
-在 M0 初版验证通过（`425091d`）后，团队引入 `opencodex/MDKJ/gpt-6.2-astra` 对 M0 代码、构建脚本与合规文档执行了只读交叉审查，并逐项评估形成了**采纳落地**与**延后至 M5**两类决策：
+在 M0 初版验证通过（`425091d`）后，团队引入 `Astra` 对 M0 代码、构建脚本与合规文档执行了只读交叉审查，并逐项评估形成了**采纳落地**与**延后至 M5**两类决策：
 
 - **已在本轮 M0 加固中采纳并落地**：
   1. **GOP Framebuffer P0/P1 安全加固（`kernel/src/fb.rs`）**：校验非空地址、`MemoryModel::RGB`、非零尺寸、16/24/32 bpp、`width * bytes_per_pixel <= pitch`、`pitch * height <= isize::MAX` 与 RGB 掩码合法性；按 64-bit 精确线性公式缩放任意 `mask_size`；仅在地址与 pitch 严格满足 4B/2B 对齐时使用 `u32`/`u16` `write_volatile`，其余情况安全退回逐字节 `u8` `write_volatile`；异常格式记录串口警告后跳过绘屏。
@@ -103,7 +103,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 
 ### M1 交叉审查（Astra）与 VMware 实机 PS/2 加固记录
 
-在 M1 初版合入（`7484918`）后，团队引入 `opencodex/MDKJ/gpt-6.2-astra` 对 M1 全量代码与合规产物执行只读交叉审查，同时结合真机 VMware 启动实测反馈（进入图形控制台后键盘无法输入），形成了**采纳落地**与**显式延后**决策并完成收口加固：
+在 M1 初版合入（`7484918`）后，团队引入 `Astra` 对 M1 全量代码与合规产物执行只读交叉审查，同时结合真机 VMware 启动实测反馈（进入图形控制台后键盘无法输入），形成了**采纳落地**与**显式延后**决策并完成收口加固：
 
 - **采纳并落地的安全、兼容性与合规修复**：
   1. **3 项 P0 级修复**：
@@ -173,7 +173,7 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 
 ### M2 交叉审查（Astra）与深度安全/调度加固记录
 
-在 M2 初版完成验证（`5f6659f`）后，团队引入 `opencodex/MDKJ/gpt-6.2-astra` 对 M2 同步原语、调度核心、受保护栈管理、EEVDF/MLFQ 精度及基准测试进行了独立只读交叉审查，并逐项采纳落地全部 **5 项 P0 + 6 项 P1 + 3 项高价值 P2** 加固修复：
+在 M2 初版完成验证（`5f6659f`）后，团队引入 `Astra` 对 M2 同步原语、调度核心、受保护栈管理、EEVDF/MLFQ 精度及基准测试进行了独立只读交叉审查，并逐项采纳落地全部 **5 项 P0 + 6 项 P1 + 3 项高价值 P2** 加固修复：
 
 - **采纳并落地的核心修复**：
   1. **`RtMutex` / `Semaphore` 并发与死锁安全（P0 #1, #2, #4 + P1 #7；`sync/rt_mutex.rs`、`sync/semaphore.rs`、`sched/mod.rs`）**：
@@ -555,3 +555,31 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
    - 明确区分 `-display none` 无头模式（虚机内仍保留 `-vga std` 后台帧缓冲供 `scripts/capture-screenshot.sh` 抓取，仅缺少宿主机图形交互窗口供学生实时按键观察 HUD）与 `-vga none` 无显卡拒绝进入 HUD。
 4. **`docs/DESIGN.md`、`docs/TEACHING_MANUAL.md`、`docs/VMWARE_CHECKLIST.md` F4 审计条目上限与 640px 摘要口径统一**：
    - 对照 `kernel/src/hud.rs`（`draw_card` 宽度保护 `w > title_px + 48` 与 `max_rows = aud_h.saturating_sub(58) / 20`），统一写明 F4 底部按视口动态展示最近**最多 `20` 条**（`1280×800`）或**最多 `6` 条**（`640×480`）上限，并明确 `640px` 窄视口下摘要区切换为紧凑/精简展示（省略宽屏右侧完整全量汇总行）。
+
+---
+
+## M5 阶段四：VMware 实机专项修复（MEM 口径、分片 `ScanlineBuffer`、批处理与 64-bit MMIO、COM1 熔断）与 AI 命名规范清理
+
+- **日期**：`2026-12-09`
+- **分支**：`ycyc/m5-vmware-fix`（基于 `main` `a1bdc0e`；严格保持 `ext4 RW + Btrfs RO` 稳健存储设计、零新增外部 Crate、`Cargo.lock` 不变）
+
+### 根因定位与修复落地
+
+1. **顶部状态栏与 HUD 头部“疑似 512MB 满内存”误导显示修复（`mm/buddy.rs`、`console.rs`、`hud.rs`、`shell.rs`、`main.rs`）**：
+   - **根因**：旧状态栏打印 `BUDDY:{}/{}M` 与 HUD 顶栏打印 `MEM {}/{}M` 传入的分子为 `free_mib`，导致 512 MiB 虚拟机实际仅使用 ~9 MiB 时显示 `460/472M`，容易直观误判为内存爆满。
+   - **修复**：在 `BuddyStats` 上统一定义 `total_mib()`、`free_mib()` 与向上取整且钳位不超过总量的 `used_mib() = used_frames.div_ceil(256).min(total_mib)`；在 `StatusTelemetry` 与 `HeaderSnap` 显式携带 `used_mib`；顶栏改为 `MEM:<used>/<total>M`，HUD 宽屏改为 `MEM <used>/<total>M`、640px 窄屏改为 `<policy>|<used>M|<secs>s`；同步在 F1 面板 KPI 卡与 Buddy 卡片右侧及 `sysinfo`/`buddyinfo`/启动横幅中统一展示精确 `Used / Free / Total` 帧数与 MiB。
+2. **彻底消除 VMware `ls` 卡顿与多行输出 GOP MMIO 刷新风暴（`console.rs`、`fb.rs`、`shell.rs`、`boot/limine.conf`、`serial.rs`）**：
+   - **`_kprint` 栈上聚合 + RAII `console::with_batch`**：以 512 字节栈上 `BufferedDualWriter` 合并单次格式化调用的全部片段；新增支持任意嵌套深度与提前返回安全的 `BatchGuard` / `console::with_batch`，批处理期间持续向 RAM 后备缓冲光栅化并直出串口（不阻塞日志），仅在最外层守卫 `Drop` 时执行单次脏区 MMIO 提交；覆盖 `ls`/`help`/`sysinfo`/`buddyinfo`/`slabinfo`/`vma`/`walk`/`ps`/`sched`/`cat`/`stat`/`mount`/`cache`/`btrfs`/`ext4-journal-demo`/`audit`/`demo *`/`bench-mem`/`bench-sched` 及启动横幅。
+   - **标量 64-bit 对齐 MMIO 拷贝加速（零 SIMD）**：在 `fb.rs` 的 `blit_scanline_slice` 中，对 32bpp 且扫描行 `dst`/`src` 均满足 8 字节对齐的路径采用纯标量 `*mut u64` `write_volatile` 每次写入 2 个像素（奇数宽度尾部回落单个 `u32` `write_volatile`），MMIO 事务数减半且经 `verify-iso` 确认 `xmm=0 x87=0`。
+   - **突破 4 MiB Buddy 连续上限的按扫描行分片 `ScanlineBuffer` + `limine.conf` 分辨率提示**：`boot/limine.conf` 增加 `resolution: 1280x800x32`；将 `backbuf` 与 `hud_backbuf` 升级为 `Vec<u64>` 8 字节对齐的按扫描行分片 `ScanlineBuffer`（单分片 `<= 1 MiB` 对应 Buddy Order `<= 8`、全路径 `try_reserve_exact` 可失败分配、总上限提升至 `16 MiB`，完整覆盖 `1280×1024`/`1920×1080`/`2560×1440` @ 32bpp 且 OOM 优雅退化不 Panic），完整实现跨分片零闪烁 `scroll_rows_up` 与 `HudSurface` 适配。
+   - **COM1 虚拟串口 TX 卡死熔断器**：在 `serial.rs` 引入连续超时计数 `TX_CONSECUTIVE_TIMEOUTS` 与纯状态机 `advance_tx_breaker_state`（任意成功发送立即归零，连续 `8` 次超时或浮空总线 `0xFF` 立即将 `SERIAL_AVAILABLE` 置 `false` 熔断，`write_str_plain`/`SerialWriterUnlocked` 立即中止剩余字符遍历），防止 VMware 未接后端/阻塞的虚拟 COM1 引发百万次 VM-Exit 假死，同时 100% 保持正常 QEMU 串口与 `-serial none` 行为。
+   - **只读核查结论（PAT/WC 页表属性 & `ls`/`ata`/`fs` 慢路径）**：
+     - 核查 `kernel/src/mm/mod.rs` 与 `kernel/src/mm/vmm.rs` 确认：内核仅在软件 `VmaMap` 中登记 `gop.framebuffer` 区间，**从未覆写 Limine 建立的帧缓冲页表项或 PAT/WC 缓存属性**，且 `protect_4k` / `split_2m_page` 均完整保留 `PWT | PCD | PAT` 位。
+     - 核查 `shell.rs` `cmd_ls`、`drivers/ata.rs` 与 `fs/{vfs,initrd,procfs,ext4,btrfs}.rs` 确认：`ata::probe_all()` 仅在启动期执行一次，`ext4`/`btrfs` 块读取均命中页缓存，不存在 `ls` 期间重复磁盘探测或忙等锁争用；实机卡顿根因确为前述碎片化 `_kprint` + 逐行整屏 MMIO 刷新风暴 + 虚拟串口未熔断自旋。
+3. **`.gitmessage` 与文档 AI 命名去网关前缀**：
+   - 更新 `.gitmessage` 注释明确要求 `AI-Tool` 填写干净的工具/模型简称（严禁本地代理/中转网关前缀）；清理 `docs/DESIGN.md`、`docs/AI_USAGE.md`、`docs/DEVLOG.md` 中所有历史代理前缀为干净的 `Astra`，全仓检索确认 **0 命中**。
+4. **新增自检与全链路同步验证**：
+   - 在 `kernel/src/selftest.rs` 新增 `test_m5_vmware_console_and_serial`（覆盖 `1920×1080` >4 MiB 分片 `ScanlineBuffer` 跨分片读写/滚动/零泄漏、嵌套 `with_batch` 单次 MMIO 提交、`StatusTelemetry` `MEM used/total` 口径与隔离本地 COM1 TX 熔断器状态机）并接入 `scripts/smoke-test.sh`（66/66 标记）。
+   - `make iso && make iso-smoke` 全部 `--locked` **0 warnings**；`make verify-iso` 全通（生产 ISO `30,433,280` 字节，`sha256=327d2117015e48ad5a523a09c8b751d5abcdd5ec5e5bbfdb6ce34ffff8b7d85c`，生产内核 `xmm=0 x87=0 crc32=0 out_f4=0 in_f4=0 mov_f4=0 smoke=0`，5 用户 ELF 洁净）；`make test-smoke` 5 模式全绿且冒烟前后生产 ISO SHA-256 严格一致。
+   - 额外完成 **`1920×1080 @ 32bpp`（7.91 MiB > 4 MiB）** QEMU UEFI 实测：确认启动进入 `| 2xBUF`、`MEM:9/439M`、`ls /` 与 `ls /mnt/ext4` 流畅响应，并完整切换 `F1–F4` HUD（F1 显示 `MEM 17/439M` 与 `~5Hz | 2xBUF (IF=1)`）后 `Esc` 无损返回 Shell。
+   - 重跑 `make bench` 刷新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)、重跑 `make screenshot` 刷新并目检全部 4 张 `1280×800` HUD PNG，并重出 [`docs/VexelOS-系统设计文档.pdf`](./VexelOS-系统设计文档.pdf) 通过全部 fail-closed 门禁。

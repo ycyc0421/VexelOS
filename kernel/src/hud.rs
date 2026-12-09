@@ -422,8 +422,8 @@ impl HudController {
         let header = HeaderSnap {
             panel,
             ticks,
-            free_mib: (buddy_st.free_frames * 4) / 1024,
-            total_mib: (buddy_st.total_frames * 4) / 1024,
+            used_mib: buddy_st.used_mib(),
+            total_mib: buddy_st.total_mib(),
             policy_name: if sched::is_active() {
                 sched::current_policy().short_name()
             } else {
@@ -514,7 +514,7 @@ impl Drop for HudController {
 struct HeaderSnap {
     panel: HudPanel,
     ticks: u64,
-    free_mib: usize,
+    used_mib: usize,
     total_mib: usize,
     policy_name: &'static str,
 }
@@ -784,7 +784,7 @@ fn draw_frame_chrome(fb: &mut HudSurface<'_>, hdr: &HeaderSnap) {
                 right_avail,
                 FG_PRIMARY,
                 Some(BG_HEADER),
-                format_args!("{}|{}M|{}s", hdr.policy_name, hdr.free_mib, secs),
+                format_args!("{}|{}M|{}s", hdr.policy_name, hdr.used_mib, secs),
             );
         } else {
             fb.draw_fmt_clipped(
@@ -795,7 +795,7 @@ fn draw_frame_chrome(fb: &mut HudSurface<'_>, hdr: &HeaderSnap) {
                 Some(BG_HEADER),
                 format_args!(
                     "{} | MEM {}/{}M | UP {}.{}s",
-                    hdr.policy_name, hdr.free_mib, hdr.total_mib, secs, tenths
+                    hdr.policy_name, hdr.used_mib, hdr.total_mib, secs, tenths
                 ),
             );
         }
@@ -858,9 +858,9 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
     let gap = 10usize;
     let box_w = content_w.saturating_sub(gap * 3) / 4;
 
-    let total_mib = (b.total_frames * 4) / 1024;
-    let free_mib = (b.free_frames * 4) / 1024;
-    let used_mib = (b.used_frames * 4) / 1024;
+    let total_mib = b.total_mib();
+    let free_mib = b.free_mib();
+    let used_mib = b.used_mib();
     let used_pct = if b.total_frames > 0 {
         (b.used_frames * 100) / b.total_frames
     } else {
@@ -884,8 +884,8 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
         fb,
         0,
         "PHYSICAL RAM (BUDDY)",
-        format_args!("{} / {} MiB Free ({}% used)", free_mib, total_mib, used_pct),
-        format_args!("used={}M slab={}p meta={}p", used_mib, b.slab_frames, b.metadata_frames),
+        format_args!("Used {} / {} MiB ({}%)", used_mib, total_mib, used_pct),
+        format_args!("free={}M ({}p) used={}p", free_mib, b.free_frames, b.used_frames),
         ACCENT_CYAN,
     );
     draw_kpi(
@@ -893,7 +893,7 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
         1,
         "BUDDY OPS (ALLOC/FREE)",
         format_args!("{} alloc / {} free", b.alloc_count, b.free_count),
-        format_args!("free_frames={} total={}", b.free_frames, b.total_frames),
+        format_args!("tot={}p slab={}p meta={}p", b.total_frames, b.slab_frames, b.metadata_frames),
         ACCENT_GREEN,
     );
     draw_kpi(
@@ -927,8 +927,8 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
         buddy_h,
         "Linux Buddy Allocator - Free Blocks by Order (0..=10)",
         Some(format_args!(
-            "Free={} MiB ({} frames) | Splits={} | Coalesces={}",
-            free_mib, b.free_frames, b.split_count, b.coalesce_count
+            "Used={}M ({}p) | Free={}M ({}p) | Total={}M ({}p)",
+            used_mib, b.used_frames, free_mib, b.free_frames, total_mib, b.total_frames
         )),
     );
 

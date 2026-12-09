@@ -7,8 +7,8 @@
 # AI 辅助开发合规披露（依据 2026 全国大学生计算机系统能力大赛操作系统设计赛章程第八条）
 # 请务必将下方 <REQUIRED: ...> 占位符替换为真实披露信息后再提交：
 #   AI-Assisted: yes | no
-#   AI-Tool: <工具与模型名称，未借助 AI 则填 none>
+#   AI-Tool: <干净的工具或模型简称，例如 Antigravity Agent (Gemini) / Astra / Carbon；严禁包含本地代理或中转网关前缀（如 proxy/gateway/...）；未借助 AI 则填 none>
 #   AI-Scope: <AI 参与范围，如脚手架生成/代码审查/加固实现/文档撰写；未借助 AI 则填 none>
 AI-Assisted: <REQUIRED: yes | no>
-AI-Tool: <REQUIRED: tool/model name or none>
+AI-Tool: <REQUIRED: clean tool/model name (e.g. Antigravity Agent (Gemini), Astra, Carbon) or none>
 AI-Scope: <REQUIRED: scope of AI assistance or none>

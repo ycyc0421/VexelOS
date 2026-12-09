@@ -204,6 +204,7 @@ impl<'a> FramebufferCanvas<'a> {
 
     /// 将打包后的像素值写入 RAM 后备缓冲区的 `(x, y)` 处（供双缓冲控制台零闪烁绘屏使用）。
     #[inline]
+    #[allow(dead_code)]
     pub fn write_pixel_to_backbuf(&self, backbuf: &mut [u8], x: usize, y: usize, packed: u32) {
         if x >= self.width || y >= self.height {
             return;
@@ -216,22 +217,56 @@ impl<'a> FramebufferCanvas<'a> {
         }
     }
 
-    /// 将后备缓冲区中 `[y_start, y_end)` 扫描行安全、对齐地批量提交至 GOP MMIO。
-    pub fn blit_scanlines(&mut self, backbuf: &[u8], y_start: usize, y_end: usize) {
-        let y0 = y_start.min(self.height);
-        let y1 = y_end.min(self.height);
-        if y0 >= y1 || backbuf.len() < self.total_bytes {
+    /// 将单个连续扫描行切片 `src_rows`（起点对应屏幕第 `src_y_base` 行，每行 `pitch` 字节）
+    /// 中 `[y_start, y_end)` 扫描行安全、对齐地批量提交至 GOP MMIO。
+    ///
+    /// 当 32bpp 且当前扫描行 `dst` 与 `src` 均满足 8 字节对齐时，采用纯标量 `*mut u64`
+    /// `write_volatile` 每次写入 2 个像素（奇数宽度尾部回落单个 `u32` `write_volatile`），
+    /// 将 MMIO 事务数减半且严格零 SIMD/XMM 指令。
+    pub fn blit_scanline_slice(
+        &mut self,
+        src_rows: &[u8],
+        src_y_base: usize,
+        y_start: usize,
+        y_end: usize,
+    ) {
+        if self.pitch == 0 {
             return;
         }
+        let y0 = y_start.max(src_y_base).min(self.height);
+        let max_src_rows = src_rows.len() / self.pitch;
+        let src_y_end = src_y_base.saturating_add(max_src_rows).min(self.height);
+        let y1 = y_end.min(src_y_end);
+        if y0 >= y1 {
+            return;
+        }
+
         let row_bytes = self.width * self.bytes_per_pixel;
-        let back_ptr = backbuf.as_ptr();
+        let src_base_ptr = src_rows.as_ptr();
 
         for y in y0..y1 {
-            let row_off = y * self.pitch;
+            let dst_off = y * self.pitch;
+            let src_off = (y - src_y_base) * self.pitch;
             unsafe {
-                let dst = self.base_ptr.add(row_off);
-                let src = back_ptr.add(row_off);
+                let dst = self.base_ptr.add(dst_off);
+                let src = src_base_ptr.add(src_off);
                 match self.write_mode {
+                    PixelWriteMode::AlignedU32
+                        if (dst as usize).is_multiple_of(8) && (src as usize).is_multiple_of(8) =>
+                    {
+                        let pairs = self.width / 2;
+                        let d64 = dst.cast::<u64>();
+                        let s64 = src.cast::<u64>();
+                        for i in 0..pairs {
+                            d64.add(i).write_volatile(s64.add(i).read());
+                        }
+                        if (self.width & 1) != 0 {
+                            let tail = pairs * 2;
+                            dst.cast::<u32>()
+                                .add(tail)
+                                .write_volatile(src.cast::<u32>().add(tail).read());
+                        }
+                    }
                     PixelWriteMode::AlignedU32 if (src as usize).is_multiple_of(4) => {
                         let d32 = dst.cast::<u32>();
                         let s32 = src.cast::<u32>();
@@ -254,6 +289,15 @@ impl<'a> FramebufferCanvas<'a> {
                 }
             }
         }
+    }
+
+    /// 将整帧后备缓冲区中 `[y_start, y_end)` 扫描行安全、对齐地批量提交至 GOP MMIO。
+    #[allow(dead_code)]
+    pub fn blit_scanlines(&mut self, backbuf: &[u8], y_start: usize, y_end: usize) {
+        if backbuf.len() < self.total_bytes {
+            return;
+        }
+        self.blit_scanline_slice(backbuf, 0, y_start, y_end);
     }
 
     /// 写入单个像素（自动执行边界裁剪，并保证绝对不发生未对齐 volatile 写）。

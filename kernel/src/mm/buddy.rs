@@ -125,6 +125,28 @@ pub struct BuddyStats {
     pub free_count: u64,
 }
 
+impl BuddyStats {
+    /// 已托管物理内存总量（MiB，向下取整）。
+    #[inline]
+    pub const fn total_mib(&self) -> usize {
+        self.total_frames / 256
+    }
+
+    /// 当前空闲物理内存（MiB，向下取整）。
+    #[inline]
+    pub const fn free_mib(&self) -> usize {
+        self.free_frames / 256
+    }
+
+    /// 当前已用物理内存（MiB，向上取整并钳位至 `total_mib`，避免小占用误显 `0/total` 或舍入越界）。
+    #[inline]
+    pub const fn used_mib(&self) -> usize {
+        let total = self.total_mib();
+        let used = self.used_frames.div_ceil(256);
+        if used > total { total } else { used }
+    }
+}
+
 /// 面向 M4 HUD 的粗粒度物理帧图状态编码。
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

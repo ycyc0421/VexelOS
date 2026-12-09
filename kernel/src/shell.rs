@@ -315,7 +315,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         }
         "test-hugepage" => selftest::test_hugepage_split(),
         "test-demand" => selftest::test_demand_paging(),
-        "bench-mem" => match selftest::try_run_bench_mem() {
+        "bench-mem" => console::with_batch(|| match selftest::try_run_bench_mem() {
             Ok(b) => {
                 kprintln!("\x1b[1;36m=== Memory Microbenchmark (RDTSC) ===\x1b[0m");
                 kprintln!(
@@ -338,14 +338,14 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
             Err(reason) => {
                 kprintln!("\x1b[33m[WARN]\x1b[0m bench-mem skipped: {}", reason);
             }
-        },
+        }),
         "clear" => console::clear(),
         "ps" => cmd_ps(),
         "sched" => cmd_sched(parts.next()),
         "demo" => {
             match parts.next() {
-                Some("pip") => demo::cmd_demo_pip(parts.next()),
-                Some("lock") => demo::cmd_demo_lock(),
+                Some("pip") => console::with_batch(|| demo::cmd_demo_pip(parts.next())),
+                Some("lock") => console::with_batch(demo::cmd_demo_lock),
                 Some("cow") => cmd_demo_cow(),
                 Some("cap") => cmd_demo_cap(),
                 Some("fault") => cmd_demo_fault(),
@@ -356,7 +356,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         }
         "exec" => cmd_exec(parts.next()),
         "audit" => cmd_audit(),
-        "bench-sched" => demo::cmd_bench_sched(),
+        "bench-sched" => console::with_batch(demo::cmd_bench_sched),
         "ls" => cmd_ls(parts.next()),
         "cat" => cmd_cat(parts.next()),
         "write" => cmd_write(cmdline),
@@ -382,144 +382,165 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
 }
 
 fn cmd_help() {
-    kprintln!("\x1b[1;36mVexelOS M4 Kernel Commands:\x1b[0m");
-    kprintln!("  \x1b[33mhelp\x1b[0m                      Show this command list");
-    kprintln!("  \x1b[33mhud <1|2|3|4|off>\x1b[0m         Open 4-panel GOP Telemetry HUD (or press F1-F4; Esc/F5/q exits)");
-    kprintln!("  \x1b[33mbench-all\x1b[0m                 Run full M4 RDTSC quantitative microbenchmark suite (4 suites)");
-    kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
-    kprintln!("  \x1b[33mbuddyinfo\x1b[0m / \x1b[33mslabinfo\x1b[0m      Buddy physical allocator & SLUB heap cache stats");
-    kprintln!("  \x1b[33mvma\x1b[0m / \x1b[33mwalk <hex_va>\x1b[0m       List kernel VMAs or 4-level page table walk");
-    kprintln!("  \x1b[33mtest-hugepage\x1b[0m / \x1b[33mtest-demand\x1b[0m / \x1b[33mbench-mem\x1b[0m  M1 paging & SLUB tests");
-    kprintln!("  \x1b[33mps\x1b[0m / \x1b[33msched [status|rr|mlfq|eevdf|trace]\x1b[0m  M2 tasks & scheduler control");
-    kprintln!("  \x1b[33mdemo pip [off|on|compare]\x1b[0m / \x1b[33mdemo lock\x1b[0m / \x1b[33mbench-sched\x1b[0m  M2 sync & sched demos");
-    kprintln!("  \x1b[33mls [path]\x1b[0m / \x1b[33mcat <path>\x1b[0m / \x1b[33mstat <path>\x1b[0m     VFS browse, read & metadata");
-    kprintln!("  \x1b[33mwrite <path> <text>\x1b[0m / \x1b[33mmkdir <path>\x1b[0m / \x1b[33mrm <path>\x1b[0m  VFS/ext4 write & mutate");
-    kprintln!("  \x1b[33mmount\x1b[0m / \x1b[33msync\x1b[0m              Show mounted filesystems & block devices / flush dirty pages");
-    kprintln!("  \x1b[33mcache [status|lru|clock|bench]\x1b[0m  Page Cache telemetry, hot-switch & benchmark");
-    kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
-    kprintln!("  \x1b[33mext4-journal-demo\x1b[0m         JBD2 committed replay vs torn transaction rollback demo");
-    kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
-    kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m  M3b Ring 3 CoW fork, Capsicum & fault demos");
-    kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
-    kprintln!("  \x1b[33mclear\x1b[0m                     Clear console output viewport");
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36mVexelOS M4 Kernel Commands:\x1b[0m");
+        kprintln!("  \x1b[33mhelp\x1b[0m                      Show this command list");
+        kprintln!("  \x1b[33mhud <1|2|3|4|off>\x1b[0m         Open 4-panel GOP Telemetry HUD (or press F1-F4; Esc/F5/q exits)");
+        kprintln!("  \x1b[33mbench-all\x1b[0m                 Run full M4 RDTSC quantitative microbenchmark suite (4 suites)");
+        kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
+        kprintln!("  \x1b[33mbuddyinfo\x1b[0m / \x1b[33mslabinfo\x1b[0m      Buddy physical allocator & SLUB heap cache stats");
+        kprintln!("  \x1b[33mvma\x1b[0m / \x1b[33mwalk <hex_va>\x1b[0m       List kernel VMAs or 4-level page table walk");
+        kprintln!("  \x1b[33mtest-hugepage\x1b[0m / \x1b[33mtest-demand\x1b[0m / \x1b[33mbench-mem\x1b[0m  M1 paging & SLUB tests");
+        kprintln!("  \x1b[33mps\x1b[0m / \x1b[33msched [status|rr|mlfq|eevdf|trace]\x1b[0m  M2 tasks & scheduler control");
+        kprintln!("  \x1b[33mdemo pip [off|on|compare]\x1b[0m / \x1b[33mdemo lock\x1b[0m / \x1b[33mbench-sched\x1b[0m  M2 sync & sched demos");
+        kprintln!("  \x1b[33mls [path]\x1b[0m / \x1b[33mcat <path>\x1b[0m / \x1b[33mstat <path>\x1b[0m     VFS browse, read & metadata");
+        kprintln!("  \x1b[33mwrite <path> <text>\x1b[0m / \x1b[33mmkdir <path>\x1b[0m / \x1b[33mrm <path>\x1b[0m  VFS/ext4 write & mutate");
+        kprintln!("  \x1b[33mmount\x1b[0m / \x1b[33msync\x1b[0m              Show mounted filesystems & block devices / flush dirty pages");
+        kprintln!("  \x1b[33mcache [status|lru|clock|bench]\x1b[0m  Page Cache telemetry, hot-switch & benchmark");
+        kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
+        kprintln!("  \x1b[33mext4-journal-demo\x1b[0m         JBD2 committed replay vs torn transaction rollback demo");
+        kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
+        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m  M3b Ring 3 CoW fork, Capsicum & fault demos");
+        kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
+        kprintln!("  \x1b[33mclear\x1b[0m                     Clear console output viewport");
+    });
 }
 
 fn cmd_sysinfo(ctx: &SysMeta<'_>) {
-    let f = cpu::features();
-    let s = cpu::active_state();
-    kprintln!("\x1b[1;36m=== VexelOS M3a System Info ===\x1b[0m");
-    kprintln!(
-        "  Bootloader : {} {}  |  Firmware: {}",
-        ctx.bootloader_name, ctx.bootloader_ver, ctx.firmware_name
-    );
-    kprintln!(
-        "  CPU Vendor : {}  |  Est. Clock: ~{} MHz (tsc_per_tick={})",
-        s.vendor_str().trim(),
-        pit::estimated_cpu_mhz(),
-        pit::tsc_per_tick()
-    );
-    kprintln!(
-        "  Active Bits: NXE={} WP={} PGE={} SMEP={} PCIDE={}",
-        s.nxe_enabled, s.wp_enabled, s.pge_enabled, s.smep_enabled, s.pcide_enabled
-    );
-    kprintln!(
-        "  CPUID Caps : nx={} pcid={} invpcid={} smep={} smap={} pdpe1gb={} apic={} tsc={} inv_tsc={}",
-        f.nx, f.pcid, f.invpcid, f.smep, f.smap, f.pdpe1gb, f.apic, f.tsc, f.invariant_tsc
-    );
-    kprintln!(
-        "  Addressing : HHDM={:#018x}  KernelVirt={:#018x}  KernelPhys={:#018x}",
-        hhdm_offset(),
-        ctx.kernel_virt,
-        ctx.kernel_phys
-    );
-    kprintln!(
-        "  PML4 / IST : CR3_PML4={:#018x}  IST1_TOP={:#018x}",
-        vmm::active_pml4_phys().as_u64(),
-        gdt::ist1_stack_top()
-    );
-    kprintln!(
-        "  Timer/Traps: PIT=100Hz ticks={} uptime={}ms  #BP={}  #PF(demand)={}  PS/2_irqs={}",
-        pit::ticks(),
-        pit::uptime_ms(),
-        idt::breakpoint_count(),
-        idt::demand_fault_count(),
-        ps2::irq_count()
-    );
+    console::with_batch(|| {
+        let f = cpu::features();
+        let s = cpu::active_state();
+        let b = buddy::stats();
+        kprintln!("\x1b[1;36m=== VexelOS M4 System Info ===\x1b[0m");
+        kprintln!(
+            "  Bootloader : {} {}  |  Firmware: {}",
+            ctx.bootloader_name, ctx.bootloader_ver, ctx.firmware_name
+        );
+        kprintln!(
+            "  CPU Vendor : {}  |  Est. Clock: ~{} MHz (tsc_per_tick={})",
+            s.vendor_str().trim(),
+            pit::estimated_cpu_mhz(),
+            pit::tsc_per_tick()
+        );
+        kprintln!(
+            "  Memory     : Used {} MiB ({} frames) | Free {} MiB ({} frames) | Total {} MiB ({} frames)",
+            b.used_mib(),
+            b.used_frames,
+            b.free_mib(),
+            b.free_frames,
+            b.total_mib(),
+            b.total_frames
+        );
+        kprintln!(
+            "  Active Bits: NXE={} WP={} PGE={} SMEP={} PCIDE={}",
+            s.nxe_enabled, s.wp_enabled, s.pge_enabled, s.smep_enabled, s.pcide_enabled
+        );
+        kprintln!(
+            "  CPUID Caps : nx={} pcid={} invpcid={} smep={} smap={} pdpe1gb={} apic={} tsc={} inv_tsc={}",
+            f.nx, f.pcid, f.invpcid, f.smep, f.smap, f.pdpe1gb, f.apic, f.tsc, f.invariant_tsc
+        );
+        kprintln!(
+            "  Addressing : HHDM={:#018x}  KernelVirt={:#018x}  KernelPhys={:#018x}",
+            hhdm_offset(),
+            ctx.kernel_virt,
+            ctx.kernel_phys
+        );
+        kprintln!(
+            "  PML4 / IST : CR3_PML4={:#018x}  IST1_TOP={:#018x}",
+            vmm::active_pml4_phys().as_u64(),
+            gdt::ist1_stack_top()
+        );
+        kprintln!(
+            "  Timer/Traps: PIT=100Hz ticks={} uptime={}ms  #BP={}  #PF(demand)={}  PS/2_irqs={}",
+            pit::ticks(),
+            pit::uptime_ms(),
+            idt::breakpoint_count(),
+            idt::demand_fault_count(),
+            ps2::irq_count()
+        );
+    });
 }
 
 fn cmd_buddyinfo() {
-    let st = buddy::stats();
-    kprintln!("\x1b[1;36m=== /proc/buddyinfo (Linux Buddy Order 0..=10) ===\x1b[0m");
-    kprintln!(
-        "  Total: {} frames ({} MiB) | Free: {} ({} MiB) | Used: {} (Slab: {}, Meta: {})",
-        st.total_frames,
-        (st.total_frames * 4) / 1024,
-        st.free_frames,
-        (st.free_frames * 4) / 1024,
-        st.used_frames,
-        st.slab_frames,
-        st.metadata_frames
-    );
-    kprintln!(
-        "  Ops  : allocs={} frees={} splits={} coalesces={}",
-        st.alloc_count, st.free_count, st.split_count, st.coalesce_count
-    );
-    kprintln!("  Order   BlockSize   FreeBlocks    FreeKiB");
-    for order in 0..buddy::NUM_ORDERS {
-        let block_kib = 4usize << order;
-        let count = st.free_blocks_by_order[order];
-        let free_kib = count * block_kib;
+    console::with_batch(|| {
+        let st = buddy::stats();
+        kprintln!("\x1b[1;36m=== /proc/buddyinfo (Linux Buddy Order 0..=10) ===\x1b[0m");
         kprintln!(
-            "  {:5}   {:6} KiB   {:10}   {:8} KiB",
-            order, block_kib, count, free_kib
+            "  Total: {} frames ({} MiB) | Used: {} ({} MiB) | Free: {} ({} MiB) (Slab: {}, Meta: {})",
+            st.total_frames,
+            st.total_mib(),
+            st.used_frames,
+            st.used_mib(),
+            st.free_frames,
+            st.free_mib(),
+            st.slab_frames,
+            st.metadata_frames
         );
-    }
+        kprintln!(
+            "  Ops  : allocs={} frees={} splits={} coalesces={}",
+            st.alloc_count, st.free_count, st.split_count, st.coalesce_count
+        );
+        kprintln!("  Order   BlockSize   FreeBlocks    FreeKiB");
+        for order in 0..buddy::NUM_ORDERS {
+            let block_kib = 4usize << order;
+            let count = st.free_blocks_by_order[order];
+            let free_kib = count * block_kib;
+            kprintln!(
+                "  {:5}   {:6} KiB   {:10}   {:8} KiB",
+                order, block_kib, count, free_kib
+            );
+        }
+    });
 }
 
 fn cmd_slabinfo() {
-    let snap = slub::snapshot();
-    kprintln!("\x1b[1;36m=== /proc/slabinfo (Linux SLUB Kernel Heap) ===\x1b[0m");
-    kprintln!("  Cache          ObjSz  ActiveObjs  TotalObjs  Slabs(P/F)  Pages  Allocs   Frees");
-    for c in &snap.caches {
+    console::with_batch(|| {
+        let snap = slub::snapshot();
+        kprintln!("\x1b[1;36m=== /proc/slabinfo (Linux SLUB Kernel Heap) ===\x1b[0m");
+        kprintln!("  Cache          ObjSz  ActiveObjs  TotalObjs  Slabs(P/F)  Pages  Allocs   Frees");
+        for c in &snap.caches {
+            kprintln!(
+                "  {:<13}  {:5}  {:10}  {:9}  {:4}({}/{})   {:5}  {:6}  {:6}",
+                c.name,
+                c.object_size,
+                c.active_objects,
+                c.total_objects,
+                c.active_slabs,
+                c.partial_slabs,
+                c.full_slabs,
+                c.pages,
+                c.alloc_count,
+                c.free_count
+            );
+        }
         kprintln!(
-            "  {:<13}  {:5}  {:10}  {:9}  {:4}({}/{})   {:5}  {:6}  {:6}",
-            c.name,
-            c.object_size,
-            c.active_objects,
-            c.total_objects,
-            c.active_slabs,
-            c.partial_slabs,
-            c.full_slabs,
-            c.pages,
-            c.alloc_count,
-            c.free_count
+            "  Totals: active_objs={} slab_pages={} | Large(>2K Buddy): allocs={} frees={} active_pages={}",
+            snap.total_active_objects,
+            snap.total_slab_pages,
+            snap.large_alloc_count,
+            snap.large_free_count,
+            snap.large_active_pages
         );
-    }
-    kprintln!(
-        "  Totals: active_objs={} slab_pages={} | Large(>2K Buddy): allocs={} frees={} active_pages={}",
-        snap.total_active_objects,
-        snap.total_slab_pages,
-        snap.large_alloc_count,
-        snap.large_free_count,
-        snap.large_active_pages
-    );
+    });
 }
 
 fn cmd_vma() {
-    let areas = vma::snapshot();
-    kprintln!("\x1b[1;36m=== Kernel Virtual Memory Areas (VmaMap: {} entries) ===\x1b[0m", areas.len());
-    kprintln!("  Start                End                  SizeKiB   Flags    Kind           Name");
-    for a in &areas {
-        kprintln!(
-            "  {:#018x}   {:#018x}   {:7}   {}  {:<13}  {}",
-            a.start,
-            a.end,
-            a.size() / 1024,
-            a.flags,
-            a.kind,
-            a.name
-        );
-    }
+    console::with_batch(|| {
+        let areas = vma::snapshot();
+        kprintln!("\x1b[1;36m=== Kernel Virtual Memory Areas (VmaMap: {} entries) ===\x1b[0m", areas.len());
+        kprintln!("  Start                End                  SizeKiB   Flags    Kind           Name");
+        for a in &areas {
+            kprintln!(
+                "  {:#018x}   {:#018x}   {:7}   {}  {:<13}  {}",
+                a.start,
+                a.end,
+                a.size() / 1024,
+                a.flags,
+                a.kind,
+                a.name
+            );
+        }
+    });
 }
 
 fn parse_hex_u64(s: &str) -> Option<u64> {
@@ -532,81 +553,85 @@ fn parse_hex_u64(s: &str) -> Option<u64> {
 }
 
 fn cmd_walk(arg: &str) {
-    let Some(raw_va) = parse_hex_u64(arg) else {
-        kprintln!("\x1b[31mInvalid hex address:\x1b[0m '{}'", arg);
-        return;
-    };
-    let va = VirtAddr::new(raw_va);
-    let w = vmm::walk_va(va);
+    console::with_batch(|| {
+        let Some(raw_va) = parse_hex_u64(arg) else {
+            kprintln!("\x1b[31mInvalid hex address:\x1b[0m '{}'", arg);
+            return;
+        };
+        let va = VirtAddr::new(raw_va);
+        let w = vmm::walk_va(va);
 
-    kprintln!("\x1b[1;36m=== 4-Level Page Table Walk: {:#018x} ===\x1b[0m", raw_va);
-    kprintln!(
-        "  PML4[{:3}] = {:#018x}",
-        w.pml4_idx, w.pml4_entry
-    );
-    if let Some(e) = w.pdpt_entry {
-        kprintln!("  PDPT[{:3}] = {:#018x}", w.pdpt_idx, e);
-    }
-    if let Some(e) = w.pd_entry {
-        kprintln!("  PD  [{:3}] = {:#018x}", w.pd_idx, e);
-    }
-    if let Some(e) = w.pt_entry {
-        kprintln!("  PT  [{:3}] = {:#018x}", w.pt_idx, e);
-    }
+        kprintln!("\x1b[1;36m=== 4-Level Page Table Walk: {:#018x} ===\x1b[0m", raw_va);
+        kprintln!(
+            "  PML4[{:3}] = {:#018x}",
+            w.pml4_idx, w.pml4_entry
+        );
+        if let Some(e) = w.pdpt_entry {
+            kprintln!("  PDPT[{:3}] = {:#018x}", w.pdpt_idx, e);
+        }
+        if let Some(e) = w.pd_entry {
+            kprintln!("  PD  [{:3}] = {:#018x}", w.pd_idx, e);
+        }
+        if let Some(e) = w.pt_entry {
+            kprintln!("  PT  [{:3}] = {:#018x}", w.pt_idx, e);
+        }
 
-    if w.mapped {
-        kprintln!(
-            "  Result    : \x1b[32mMAPPED\x1b[0m  size={}  phys={:#018x}  flags=[{}]",
-            w.page_size.unwrap(),
-            w.phys_addr.unwrap().as_u64(),
-            w.flags
-        );
-    } else {
-        kprintln!(
-            "  Result    : \x1b[33mUNMAPPED\x1b[0m (canonical={}, page_aligned={})",
-            va.is_canonical(),
-            raw_va.is_multiple_of(PAGE_SIZE_4K)
-        );
-    }
+        if w.mapped {
+            kprintln!(
+                "  Result    : \x1b[32mMAPPED\x1b[0m  size={}  phys={:#018x}  flags=[{}]",
+                w.page_size.unwrap(),
+                w.phys_addr.unwrap().as_u64(),
+                w.flags
+            );
+        } else {
+            kprintln!(
+                "  Result    : \x1b[33mUNMAPPED\x1b[0m (canonical={}, page_aligned={})",
+                va.is_canonical(),
+                raw_va.is_multiple_of(PAGE_SIZE_4K)
+            );
+        }
+    });
 }
 
 fn cmd_ps() {
-    let policy = sched::current_policy();
-    let snaps = sched::task_snapshots();
-    kprintln!(
-        "\x1b[1;36m=== Live Task Table (Active Policy: {}, Tasks: {}) ===\x1b[0m",
-        policy,
-        snaps.len()
-    );
-    kprintln!("  TID  NAME            STATE      PRIO(B/E)  POLICY  VRUNTIME     VDEADLINE    TICKS   SWITCHES");
-    for t in &snaps {
-        let pol_label = if t.tid == sched::IDLE_TID {
-            "IDLE"
-        } else if t.effective_prio > sched::task::PRIO_NORMAL {
-            "RT/PIP"
-        } else {
-            policy.short_name()
-        };
+    console::with_batch(|| {
+        let policy = sched::current_policy();
+        let snaps = sched::task_snapshots();
         kprintln!(
-            "  {:3}  {:<14}  {:<9}  {:2}/{:<2} (Q{})  {:<6}  {:11}  {:11}  {:5}   {:8}",
-            t.tid,
-            t.name(),
-            t.state.short_label(),
-            t.base_prio,
-            t.effective_prio,
-            t.mlfq_level,
-            pol_label,
-            t.vruntime,
-            t.vdeadline,
-            t.ticks_run,
-            t.switches,
+            "\x1b[1;36m=== Live Task Table (Active Policy: {}, Tasks: {}) ===\x1b[0m",
+            policy,
+            snaps.len()
         );
-    }
+        kprintln!("  TID  NAME            STATE      PRIO(B/E)  POLICY  VRUNTIME     VDEADLINE    TICKS   SWITCHES");
+        for t in &snaps {
+            let pol_label = if t.tid == sched::IDLE_TID {
+                "IDLE"
+            } else if t.effective_prio > sched::task::PRIO_NORMAL {
+                "RT/PIP"
+            } else {
+                policy.short_name()
+            };
+            kprintln!(
+                "  {:3}  {:<14}  {:<9}  {:2}/{:<2} (Q{})  {:<6}  {:11}  {:11}  {:5}   {:8}",
+                t.tid,
+                t.name(),
+                t.state.short_label(),
+                t.base_prio,
+                t.effective_prio,
+                t.mlfq_level,
+                pol_label,
+                t.vruntime,
+                t.vdeadline,
+                t.ticks_run,
+                t.switches,
+            );
+        }
+    });
 }
 
 fn cmd_sched(arg: Option<&str>) {
     match arg.unwrap_or("status") {
-        "status" => {
+        "status" => console::with_batch(|| {
             let st = sched::status();
             kprintln!("\x1b[1;36m=== VexelOS M2 Scheduler Status ===\x1b[0m");
             kprintln!(
@@ -637,7 +662,7 @@ fn cmd_sched(arg: Option<&str>) {
                 st.trace.tick_preempts,
                 st.trace.mlfq_boosts
             );
-        }
+        }),
         "rr" => {
             let moved = sched::set_policy(SchedPolicy::Rr);
             console::refresh_status_bar();
@@ -662,7 +687,7 @@ fn cmd_sched(arg: Option<&str>) {
                 moved
             );
         }
-        "trace" => {
+        "trace" => console::with_batch(|| {
             let events = trace::snapshot_recent(20);
             let st = trace::stats();
             kprintln!(
@@ -685,7 +710,7 @@ fn cmd_sched(arg: Option<&str>) {
                     ev.reason
                 );
             }
-        }
+        }),
         other => {
             kprintln!(
                 "\x1b[33mUsage:\x1b[0m sched [status|rr|mlfq|eevdf|trace]  (got '{}')",
@@ -700,134 +725,138 @@ fn cmd_sched(arg: Option<&str>) {
 // ============================================================================
 
 fn cmd_ls(path: Option<&str>) {
-    let target = path.unwrap_or("/");
-    match vfs::readdir(target) {
-        Ok(entries) => {
-            let norm = vfs::normalize_path(target).unwrap_or_else(|_| String::from(target));
-            kprintln!(
-                "\x1b[1;36m=== ls {} ({} entries) ===\x1b[0m",
-                norm,
-                entries.len()
-            );
-            for e in entries {
-                let child_path = if norm == "/" {
-                    alloc::format!("/{}", e.name)
-                } else {
-                    alloc::format!("{}/{}", norm, e.name)
-                };
-                let size = vfs::stat(&child_path).map(|m| m.size).unwrap_or(0);
-                let color = match e.file_type {
-                    vfs::FileType::Dir => "\x1b[1;34m",
-                    vfs::FileType::Symlink => "\x1b[36m",
-                    _ => "\x1b[0m",
-                };
+    console::with_batch(|| {
+        let target = path.unwrap_or("/");
+        match vfs::readdir(target) {
+            Ok(entries) => {
+                let norm = vfs::normalize_path(target).unwrap_or_else(|_| String::from(target));
                 kprintln!(
-                    "  [{}]  ino={:<8} {:8} B  {}{}\x1b[0m",
-                    e.file_type.short_tag(),
-                    e.ino,
-                    size,
-                    color,
-                    e.name
+                    "\x1b[1;36m=== ls {} ({} entries) ===\x1b[0m",
+                    norm,
+                    entries.len()
                 );
+                for e in entries {
+                    let child_path = if norm == "/" {
+                        alloc::format!("/{}", e.name)
+                    } else {
+                        alloc::format!("{}/{}", norm, e.name)
+                    };
+                    let size = vfs::stat(&child_path).map(|m| m.size).unwrap_or(0);
+                    let color = match e.file_type {
+                        vfs::FileType::Dir => "\x1b[1;34m",
+                        vfs::FileType::Symlink => "\x1b[36m",
+                        _ => "\x1b[0m",
+                    };
+                    kprintln!(
+                        "  [{}]  ino={:<8} {:8} B  {}{}\x1b[0m",
+                        e.file_type.short_tag(),
+                        e.ino,
+                        size,
+                        color,
+                        e.name
+                    );
+                }
             }
+            Err(e) => kprintln!("\x1b[31mls '{}':\x1b[0m {}", target, e),
         }
-        Err(e) => kprintln!("\x1b[31mls '{}':\x1b[0m {}", target, e),
-    }
+    });
 }
 
 fn cmd_cat(path: Option<&str>) {
-    let Some(target) = path else {
-        kprintln!("\x1b[33mUsage:\x1b[0m cat <path>  (e.g. cat /proc/cacheinfo)");
-        return;
-    };
-    const CHUNK_BYTES: usize = 4096;
-    const MAX_DISPLAY: usize = 4096;
-
-    let meta = match vfs::stat(target) {
-        Ok(m) => m,
-        Err(e) => {
-            kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e);
+    console::with_batch(|| {
+        let Some(target) = path else {
+            kprintln!("\x1b[33mUsage:\x1b[0m cat <path>  (e.g. cat /proc/cacheinfo)");
             return;
-        }
-    };
-    if meta.file_type == vfs::FileType::Dir {
-        kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, vfs::VfsError::IsDir);
-        return;
-    }
+        };
+        const CHUNK_BYTES: usize = 4096;
+        const MAX_DISPLAY: usize = 4096;
 
-    // 固定 4 KiB 流式分块读取，绝不一次性缓冲超大文件触发 SLUB 4 MiB 上限
-    let mut buf = alloc::vec![0u8; CHUNK_BYTES];
-    let mut offset = 0u64;
-    let mut total_read = 0u64;
-    let mut displayed = 0usize;
-    let mut ended_with_nl = true;
-    let mut printed_binary = false;
-
-    loop {
-        let n = match vfs::read_at(target, offset, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
+        let meta = match vfs::stat(target) {
+            Ok(m) => m,
             Err(e) => {
                 kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e);
                 return;
             }
         };
-        total_read = total_read.saturating_add(n as u64);
-        offset = offset.saturating_add(n as u64);
+        if meta.file_type == vfs::FileType::Dir {
+            kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, vfs::VfsError::IsDir);
+            return;
+        }
 
-        if displayed < MAX_DISPLAY && !printed_binary {
-            let take = n.min(MAX_DISPLAY - displayed);
-            let slice = &buf[..take];
-            match core::str::from_utf8(slice) {
-                Ok(text) => {
-                    kprint!("{}", text);
-                    ended_with_nl = text.ends_with('\n');
-                    displayed += take;
+        // 固定 4 KiB 流式分块读取，绝不一次性缓冲超大文件触发 SLUB 4 MiB 上限
+        let mut buf = alloc::vec![0u8; CHUNK_BYTES];
+        let mut offset = 0u64;
+        let mut total_read = 0u64;
+        let mut displayed = 0usize;
+        let mut ended_with_nl = true;
+        let mut printed_binary = false;
+
+        loop {
+            let n = match vfs::read_at(target, offset, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e);
+                    return;
                 }
-                Err(err) => {
-                    let valid_len = err.valid_up_to();
-                    if valid_len > 0 && displayed > 0 {
-                        if let Ok(text) = core::str::from_utf8(&slice[..valid_len]) {
-                            kprint!("{}", text);
-                            ended_with_nl = text.ends_with('\n');
-                            displayed += valid_len;
-                        }
-                    } else {
-                        printed_binary = true;
-                        kprintln!(
-                            "\x1b[33m[binary file: {} bytes; showing hex prefix]\x1b[0m",
-                            meta.size.max(total_read)
-                        );
-                        for (i, b) in slice.iter().take(64).enumerate() {
-                            kprint!("{:02x} ", b);
-                            if (i + 1) % 16 == 0 {
-                                kprintln!();
+            };
+            total_read = total_read.saturating_add(n as u64);
+            offset = offset.saturating_add(n as u64);
+
+            if displayed < MAX_DISPLAY && !printed_binary {
+                let take = n.min(MAX_DISPLAY - displayed);
+                let slice = &buf[..take];
+                match core::str::from_utf8(slice) {
+                    Ok(text) => {
+                        kprint!("{}", text);
+                        ended_with_nl = text.ends_with('\n');
+                        displayed += take;
+                    }
+                    Err(err) => {
+                        let valid_len = err.valid_up_to();
+                        if valid_len > 0 && displayed > 0 {
+                            if let Ok(text) = core::str::from_utf8(&slice[..valid_len]) {
+                                kprint!("{}", text);
+                                ended_with_nl = text.ends_with('\n');
+                                displayed += valid_len;
                             }
+                        } else {
+                            printed_binary = true;
+                            kprintln!(
+                                "\x1b[33m[binary file: {} bytes; showing hex prefix]\x1b[0m",
+                                meta.size.max(total_read)
+                            );
+                            for (i, b) in slice.iter().take(64).enumerate() {
+                                kprint!("{:02x} ", b);
+                                if (i + 1) % 16 == 0 {
+                                    kprintln!();
+                                }
+                            }
+                            kprintln!();
+                            ended_with_nl = true;
+                            displayed = MAX_DISPLAY;
                         }
-                        kprintln!();
-                        ended_with_nl = true;
-                        displayed = MAX_DISPLAY;
                     }
                 }
             }
+            // 已读过完整显示窗口后无需继续全盘扫描超大文件
+            if displayed >= MAX_DISPLAY && meta.size > total_read {
+                break;
+            }
         }
-        // 已读过完整显示窗口后无需继续全盘扫描超大文件
-        if displayed >= MAX_DISPLAY && meta.size > total_read {
-            break;
-        }
-    }
 
-    if !ended_with_nl {
-        kprintln!();
-    }
-    let full_size = meta.size.max(total_read);
-    if !printed_binary && full_size > displayed as u64 {
-        kprintln!(
-            "\x1b[90m... ({} more bytes omitted; total {} bytes, streamed in 4 KiB chunks)\x1b[0m",
-            full_size - displayed as u64,
-            full_size
-        );
-    }
+        if !ended_with_nl {
+            kprintln!();
+        }
+        let full_size = meta.size.max(total_read);
+        if !printed_binary && full_size > displayed as u64 {
+            kprintln!(
+                "\x1b[90m... ({} more bytes omitted; total {} bytes, streamed in 4 KiB chunks)\x1b[0m",
+                full_size - displayed as u64,
+                full_size
+            );
+        }
+    });
 }
 
 fn cmd_write(cmdline: &str) {
@@ -874,52 +903,56 @@ fn cmd_mkdir(path: Option<&str>) {
 }
 
 fn cmd_stat(path: Option<&str>) {
-    let Some(target) = path else {
-        kprintln!("\x1b[33mUsage:\x1b[0m stat <path>");
-        return;
-    };
-    match vfs::stat(target) {
-        Ok(m) => {
-            kprintln!("\x1b[1;36m=== stat {} ===\x1b[0m", target);
-            kprintln!(
-                "  Type: {} ({})  |  Inode: {}  |  Size: {} bytes  |  Mode: {:04o}  |  Links: {}  |  FS: {}",
-                m.file_type.short_tag().trim(),
-                m.file_type.mode_char(),
-                m.ino,
-                m.size,
-                m.mode,
-                m.nlink,
-                m.fs_type
-            );
+    console::with_batch(|| {
+        let Some(target) = path else {
+            kprintln!("\x1b[33mUsage:\x1b[0m stat <path>");
+            return;
+        };
+        match vfs::stat(target) {
+            Ok(m) => {
+                kprintln!("\x1b[1;36m=== stat {} ===\x1b[0m", target);
+                kprintln!(
+                    "  Type: {} ({})  |  Inode: {}  |  Size: {} bytes  |  Mode: {:04o}  |  Links: {}  |  FS: {}",
+                    m.file_type.short_tag().trim(),
+                    m.file_type.mode_char(),
+                    m.ino,
+                    m.size,
+                    m.mode,
+                    m.nlink,
+                    m.fs_type
+                );
+            }
+            Err(e) => kprintln!("\x1b[31mstat '{}':\x1b[0m {}", target, e),
         }
-        Err(e) => kprintln!("\x1b[31mstat '{}':\x1b[0m {}", target, e),
-    }
+    });
 }
 
 fn cmd_mount() {
-    kprintln!("\x1b[1;36m=== Mounted Filesystems (/proc/mounts) ===\x1b[0m");
-    for m in vfs::list_mounts() {
-        kprintln!(
-            "  {:<24} on {:<12} type {:<8} ({})",
-            m.source,
-            m.mountpoint,
-            m.fs_type,
-            if m.read_only { "ro" } else { "rw" }
-        );
-    }
-    kprintln!("\x1b[1;36m=== Registered Block Devices ===\x1b[0m");
-    for d in block::list_devices() {
-        kprintln!(
-            "  dev#{:<2} {:<10} {:<15} fs={:<6} sectors={:<7} ({} KiB) {}",
-            d.dev_id,
-            d.name,
-            d.kind,
-            d.detected_fs,
-            d.sector_count,
-            (d.sector_count * 512) / 1024,
-            if d.read_only { "RO" } else { "RW" }
-        );
-    }
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== Mounted Filesystems (/proc/mounts) ===\x1b[0m");
+        for m in vfs::list_mounts() {
+            kprintln!(
+                "  {:<24} on {:<12} type {:<8} ({})",
+                m.source,
+                m.mountpoint,
+                m.fs_type,
+                if m.read_only { "ro" } else { "rw" }
+            );
+        }
+        kprintln!("\x1b[1;36m=== Registered Block Devices ===\x1b[0m");
+        for d in block::list_devices() {
+            kprintln!(
+                "  dev#{:<2} {:<10} {:<15} fs={:<6} sectors={:<7} ({} KiB) {}",
+                d.dev_id,
+                d.name,
+                d.kind,
+                d.detected_fs,
+                d.sector_count,
+                (d.sector_count * 512) / 1024,
+                if d.read_only { "RO" } else { "RW" }
+            );
+        }
+    });
 }
 
 fn cmd_sync() {
@@ -939,7 +972,7 @@ fn cmd_sync() {
 }
 
 fn cmd_cache(arg: Option<&str>) {
-    match arg.unwrap_or("status") {
+    console::with_batch(|| match arg.unwrap_or("status") {
         "status" => {
             let st = page_cache::stats();
             let pm = st.hit_rate_permille();
@@ -998,142 +1031,146 @@ fn cmd_cache(arg: Option<&str>) {
             Err(e) => kprintln!("\x1b[31mcache bench failed:\x1b[0m {}", e),
         },
         other => kprintln!("\x1b[33mUsage:\x1b[0m cache [status|lru|clock|bench]  (got '{}')", other),
-    }
+    });
 }
 
 fn cmd_btrfs(subcmd: Option<&str>, arg: Option<&str>) {
-    let Some(btrfs) = fs::mounted_btrfs() else {
-        kprintln!("\x1b[31m[BTRFS]\x1b[0m No Btrfs filesystem mounted at /mnt/btrfs");
-        return;
-    };
-    match subcmd.unwrap_or("info") {
-        "info" => {
-            let info = btrfs.volume_info();
-            kprintln!("\x1b[1;36m=== Native Linux Btrfs Inspector (RO) ===\x1b[0m");
-            kprintln!(
-                "  Label: '{}'  |  UUID: {}",
-                info.label, info.uuid_str
-            );
-            kprintln!(
-                "  Superblock CRC32C: \x1b[32m{:#010x} [MATCH]\x1b[0m  |  Verified B-Tree Nodes: {}",
-                info.sb_crc32c, info.verified_nodes
-            );
-            kprintln!(
-                "  Geometry : sectorsize={}B  nodesize={}B  gen={}  used={} KiB / {} KiB",
-                info.sectorsize,
-                info.nodesize,
-                info.generation,
-                info.bytes_used / 1024,
-                info.total_bytes / 1024
-            );
-            kprintln!(
-                "  Roots    : root_logical={:#x} (phys={:#x})  chunk_root={:#x}  chunks={}  trees={}",
-                info.root_logical,
-                info.root_phys,
-                info.chunk_root_logical,
-                info.chunk_count,
-                info.subvol_count
-            );
-        }
-        "subvols" => {
-            let svs = btrfs.subvols();
-            kprintln!("\x1b[1;36m=== Btrfs Root Tree / Subvolumes ({} entries) ===\x1b[0m", svs.len());
-            kprintln!("  ID     NAME               LVL  GEN   ROOT_LOGICAL    ROOT_PHYS       RO");
-            for s in svs {
+    console::with_batch(|| {
+        let Some(btrfs) = fs::mounted_btrfs() else {
+            kprintln!("\x1b[31m[BTRFS]\x1b[0m No Btrfs filesystem mounted at /mnt/btrfs");
+            return;
+        };
+        match subcmd.unwrap_or("info") {
+            "info" => {
+                let info = btrfs.volume_info();
+                kprintln!("\x1b[1;36m=== Native Linux Btrfs Inspector (RO) ===\x1b[0m");
                 kprintln!(
-                    "  {:5}  {:<17}  {:3}  {:4}  {:#014x}  {:#014x}  {}",
-                    s.tree_id,
-                    s.name,
-                    s.level,
-                    s.generation,
-                    s.root_bytenr,
-                    s.root_phys,
-                    if s.read_only { "ro" } else { "rw" }
+                    "  Label: '{}'  |  UUID: {}",
+                    info.label, info.uuid_str
+                );
+                kprintln!(
+                    "  Superblock CRC32C: \x1b[32m{:#010x} [MATCH]\x1b[0m  |  Verified B-Tree Nodes: {}",
+                    info.sb_crc32c, info.verified_nodes
+                );
+                kprintln!(
+                    "  Geometry : sectorsize={}B  nodesize={}B  gen={}  used={} KiB / {} KiB",
+                    info.sectorsize,
+                    info.nodesize,
+                    info.generation,
+                    info.bytes_used / 1024,
+                    info.total_bytes / 1024
+                );
+                kprintln!(
+                    "  Roots    : root_logical={:#x} (phys={:#x})  chunk_root={:#x}  chunks={}  trees={}",
+                    info.root_logical,
+                    info.root_phys,
+                    info.chunk_root_logical,
+                    info.chunk_count,
+                    info.subvol_count
                 );
             }
-        }
-        "inspect" => {
-            let Some(raw_path) = arg else {
-                kprintln!("\x1b[33mUsage:\x1b[0m btrfs inspect <path>  (e.g. btrfs inspect /docs/large-extent.txt)");
-                return;
-            };
-            let rel = raw_path
-                .strip_prefix("/mnt/btrfs")
-                .unwrap_or(raw_path)
-                .trim_start_matches('/');
-            match btrfs.inspect_path(rel) {
-                Ok(rep) => {
-                    kprintln!("\x1b[1;36m=== Btrfs B-Tree & Extent Inspect: {} ===\x1b[0m", rep.path);
+            "subvols" => {
+                let svs = btrfs.subvols();
+                kprintln!("\x1b[1;36m=== Btrfs Root Tree / Subvolumes ({} entries) ===\x1b[0m", svs.len());
+                kprintln!("  ID     NAME               LVL  GEN   ROOT_LOGICAL    ROOT_PHYS       RO");
+                for s in svs {
                     kprintln!(
-                        "  Tree={}  Ino={}  Type={}  Size={} B  Mode={:04o}  B-Tree Depth={}",
-                        rep.tree_id,
-                        rep.ino,
-                        rep.file_type.short_tag().trim(),
-                        rep.size,
-                        rep.mode,
-                        rep.btree_depth
+                        "  {:5}  {:<17}  {:3}  {:4}  {:#014x}  {:#014x}  {}",
+                        s.tree_id,
+                        s.name,
+                        s.level,
+                        s.generation,
+                        s.root_bytenr,
+                        s.root_phys,
+                        if s.read_only { "ro" } else { "rw" }
                     );
-                    kprintln!("  Visited B-Tree Nodes ({}):", rep.visited_nodes.len());
-                    for n in &rep.visited_nodes {
+                }
+            }
+            "inspect" => {
+                let Some(raw_path) = arg else {
+                    kprintln!("\x1b[33mUsage:\x1b[0m btrfs inspect <path>  (e.g. btrfs inspect /docs/large-extent.txt)");
+                    return;
+                };
+                let rel = raw_path
+                    .strip_prefix("/mnt/btrfs")
+                    .unwrap_or(raw_path)
+                    .trim_start_matches('/');
+                match btrfs.inspect_path(rel) {
+                    Ok(rep) => {
+                        kprintln!("\x1b[1;36m=== Btrfs B-Tree & Extent Inspect: {} ===\x1b[0m", rep.path);
                         kprintln!(
-                            "    lvl={}  logical={:#010x} -> phys={:#010x}  items={:<3}  crc32c={:#010x} [\x1b[32mOK\x1b[0m]",
-                            n.level, n.logical, n.physical, n.nritems, n.crc32c
+                            "  Tree={}  Ino={}  Type={}  Size={} B  Mode={:04o}  B-Tree Depth={}",
+                            rep.tree_id,
+                            rep.ino,
+                            rep.file_type.short_tag().trim(),
+                            rep.size,
+                            rep.mode,
+                            rep.btree_depth
                         );
-                    }
-                    kprintln!("  EXTENT_DATA Mappings ({}):", rep.extents.len());
-                    for e in &rep.extents {
-                        if e.inline {
+                        kprintln!("  Visited B-Tree Nodes ({}):", rep.visited_nodes.len());
+                        for n in &rep.visited_nodes {
                             kprintln!(
-                                "    file_off={:<6}  INLINE  len={} B (embedded inside leaf item)",
-                                e.file_offset, e.length
-                            );
-                        } else if e.sparse {
-                            kprintln!(
-                                "    file_off={:<6}  SPARSE  len={} B (zero hole)",
-                                e.file_offset, e.length
-                            );
-                        } else {
-                            kprintln!(
-                                "    file_off={:<6}  REG     logical={:#010x} -> phys={:#010x}  len={} B",
-                                e.file_offset, e.logical, e.physical, e.length
+                                "    lvl={}  logical={:#010x} -> phys={:#010x}  items={:<3}  crc32c={:#010x} [\x1b[32mOK\x1b[0m]",
+                                n.level, n.logical, n.physical, n.nritems, n.crc32c
                             );
                         }
+                        kprintln!("  EXTENT_DATA Mappings ({}):", rep.extents.len());
+                        for e in &rep.extents {
+                            if e.inline {
+                                kprintln!(
+                                    "    file_off={:<6}  INLINE  len={} B (embedded inside leaf item)",
+                                    e.file_offset, e.length
+                                );
+                            } else if e.sparse {
+                                kprintln!(
+                                    "    file_off={:<6}  SPARSE  len={} B (zero hole)",
+                                    e.file_offset, e.length
+                                );
+                            } else {
+                                kprintln!(
+                                    "    file_off={:<6}  REG     logical={:#010x} -> phys={:#010x}  len={} B",
+                                    e.file_offset, e.logical, e.physical, e.length
+                                );
+                            }
+                        }
                     }
+                    Err(e) => kprintln!("\x1b[31mbtrfs inspect '{}':\x1b[0m {}", raw_path, e),
                 }
-                Err(e) => kprintln!("\x1b[31mbtrfs inspect '{}':\x1b[0m {}", raw_path, e),
             }
+            other => kprintln!("\x1b[33mUsage:\x1b[0m btrfs [info|subvols|inspect <path>]  (got '{}')", other),
         }
-        other => kprintln!("\x1b[33mUsage:\x1b[0m btrfs [info|subvols|inspect <path>]  (got '{}')", other),
-    }
+    });
 }
 
 fn cmd_ext4_journal_demo() {
-    let Some(ext4) = fs::mounted_ext4() else {
-        kprintln!("\x1b[31m[EXT4]\x1b[0m No ext4 filesystem mounted at /mnt/ext4");
-        return;
-    };
-    kprintln!("\x1b[1;36m=== ext4 JBD2 Crash-Recovery Demo (Committed Replay vs Torn Rollback) ===\x1b[0m");
-    match ext4.run_journal_recovery_demo() {
-        Ok(rep) => {
-            kprintln!(
-                "  Journal Base Seq    : {} (JBD2 inode 8, isolated CoW overlay)",
-                rep.initial_seq
-            );
-            kprintln!(
-                "  Committed Txn       : replayed={} txn ({} blk) -> data verified=\x1b[32m{}\x1b[0m",
-                rep.replayed_txns, rep.replayed_blocks, rep.committed_data_verified
-            );
-            kprintln!(
-                "  Uncommitted/Torn Txn: ignored={} txn -> rolled_back=\x1b[32m{}\x1b[0m",
-                rep.ignored_uncommitted, rep.torn_data_rolled_back
-            );
-            kprintln!(
-                "  Post-Recovery State : journal_clean (s_start==0) = \x1b[32m{}\x1b[0m",
-                rep.journal_clean_after
-            );
+    console::with_batch(|| {
+        let Some(ext4) = fs::mounted_ext4() else {
+            kprintln!("\x1b[31m[EXT4]\x1b[0m No ext4 filesystem mounted at /mnt/ext4");
+            return;
+        };
+        kprintln!("\x1b[1;36m=== ext4 JBD2 Crash-Recovery Demo (Committed Replay vs Torn Rollback) ===\x1b[0m");
+        match ext4.run_journal_recovery_demo() {
+            Ok(rep) => {
+                kprintln!(
+                    "  Journal Base Seq    : {} (JBD2 inode 8, isolated CoW overlay)",
+                    rep.initial_seq
+                );
+                kprintln!(
+                    "  Committed Txn       : replayed={} txn ({} blk) -> data verified=\x1b[32m{}\x1b[0m",
+                    rep.replayed_txns, rep.replayed_blocks, rep.committed_data_verified
+                );
+                kprintln!(
+                    "  Uncommitted/Torn Txn: ignored={} txn -> rolled_back=\x1b[32m{}\x1b[0m",
+                    rep.ignored_uncommitted, rep.torn_data_rolled_back
+                );
+                kprintln!(
+                    "  Post-Recovery State : journal_clean (s_start==0) = \x1b[32m{}\x1b[0m",
+                    rep.journal_clean_after
+                );
+            }
+            Err(e) => kprintln!("\x1b[31mext4-journal-demo failed:\x1b[0m {}", e),
         }
-        Err(e) => kprintln!("\x1b[31mext4-journal-demo failed:\x1b[0m {}", e),
-    }
+    });
 }
 
 // ============================================================================
@@ -1164,97 +1201,105 @@ fn cmd_exec(path: Option<&str>) {
 }
 
 fn cmd_demo_cow() {
-    let cow_before = address_space::cow_fault_count();
-    let demand_before = idt::demand_fault_count();
-    kprintln!("\x1b[1;36m=== Ring 3 Demand Paging + Copy-on-Write fork() Demo ===\x1b[0m");
-    match user::run_elf_and_wait("/bin/cow_demo.elf") {
-        Ok((pid, code)) => {
-            let cow_delta = address_space::cow_fault_count().saturating_sub(cow_before);
-            let demand_delta = idt::demand_fault_count().saturating_sub(demand_before);
-            kprintln!(
-                "\x1b[32m[DEMO COW]\x1b[0m pid={} exit={} | demand_pf=+{} cow_pf=+{} (isolated address spaces)",
-                pid, code, demand_delta, cow_delta
-            );
+    console::with_batch(|| {
+        let cow_before = address_space::cow_fault_count();
+        let demand_before = idt::demand_fault_count();
+        kprintln!("\x1b[1;36m=== Ring 3 Demand Paging + Copy-on-Write fork() Demo ===\x1b[0m");
+        match user::run_elf_and_wait("/bin/cow_demo.elf") {
+            Ok((pid, code)) => {
+                let cow_delta = address_space::cow_fault_count().saturating_sub(cow_before);
+                let demand_delta = idt::demand_fault_count().saturating_sub(demand_before);
+                kprintln!(
+                    "\x1b[32m[DEMO COW]\x1b[0m pid={} exit={} | demand_pf=+{} cow_pf=+{} (isolated address spaces)",
+                    pid, code, demand_delta, cow_delta
+                );
+            }
+            Err(e) => kprintln!("\x1b[31m[DEMO COW] Failed:\x1b[0m {}", e),
         }
-        Err(e) => kprintln!("\x1b[31m[DEMO COW] Failed:\x1b[0m {}", e),
-    }
+    });
 }
 
 fn cmd_demo_cap() {
-    kprintln!("\x1b[1;36m=== FreeBSD Capsicum Capability FD (CAP_DERIVE + CAP_REVOKE) Demo ===\x1b[0m");
-    match user::run_elf_and_wait("/bin/cap_demo.elf") {
-        Ok((pid, code)) => {
-            let _ = vfs::sync_all();
-            let st = user::cap::audit_stats();
-            kprintln!(
-                "\x1b[32m[DEMO CAP]\x1b[0m pid={} exit={} | audit: derives={} revokes={} EACCES={} EREVOKED={}",
-                pid, code, st.derives, st.revokes, st.cap_denials, st.revoked_denials
-            );
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== FreeBSD Capsicum Capability FD (CAP_DERIVE + CAP_REVOKE) Demo ===\x1b[0m");
+        match user::run_elf_and_wait("/bin/cap_demo.elf") {
+            Ok((pid, code)) => {
+                let _ = vfs::sync_all();
+                let st = user::cap::audit_stats();
+                kprintln!(
+                    "\x1b[32m[DEMO CAP]\x1b[0m pid={} exit={} | audit: derives={} revokes={} EACCES={} EREVOKED={}",
+                    pid, code, st.derives, st.revokes, st.cap_denials, st.revoked_denials
+                );
+            }
+            Err(e) => kprintln!("\x1b[31m[DEMO CAP] Failed:\x1b[0m {}", e),
         }
-        Err(e) => kprintln!("\x1b[31m[DEMO CAP] Failed:\x1b[0m {}", e),
-    }
+    });
 }
 
 fn cmd_demo_fault() {
-    kprintln!("\x1b[1;36m=== Ring 3 User-Fault Containment Demo (Illegal Kernel VA Read) ===\x1b[0m");
-    match user::run_elf_and_wait("/bin/fault_demo.elf") {
-        Ok((pid, code)) => {
-            kprintln!(
-                "\x1b[32m[DEMO FAULT]\x1b[0m pid={} terminated cleanly with status {} (SIGSEGV) - kernel healthy!",
-                pid, code
-            );
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== Ring 3 User-Fault Containment Demo (Illegal Kernel VA Read) ===\x1b[0m");
+        match user::run_elf_and_wait("/bin/fault_demo.elf") {
+            Ok((pid, code)) => {
+                kprintln!(
+                    "\x1b[32m[DEMO FAULT]\x1b[0m pid={} terminated cleanly with status {} (SIGSEGV) - kernel healthy!",
+                    pid, code
+                );
+            }
+            Err(e) => kprintln!("\x1b[31m[DEMO FAULT] Failed:\x1b[0m {}", e),
         }
-        Err(e) => kprintln!("\x1b[31m[DEMO FAULT] Failed:\x1b[0m {}", e),
-    }
+    });
 }
 
 fn cmd_audit() {
-    let st = user::cap::audit_stats();
-    let events = user::cap::audit_snapshot();
-    kprintln!(
-        "\x1b[1;36m=== Security Audit Ring Buffer (total={}, derives={}, revokes={}, EACCES={}, EREVOKED={}, faults={}) ===\x1b[0m",
-        st.total_events,
-        st.derives,
-        st.revokes,
-        st.cap_denials,
-        st.revoked_denials,
-        st.user_faults
-    );
-    if events.is_empty() {
-        kprintln!("  (no security audit events recorded yet; try 'demo cap' or 'demo fault')");
-        return;
-    }
-    kprintln!("  SEQ  TICK   PID  EVENT        FD   RIGHTS  DETAIL");
-    let start = events.len().saturating_sub(16);
-    for ev in &events[start..] {
-        if ev.kind == user::cap::AuditEventKind::UserFault
-            || ev.kind == user::cap::AuditEventKind::SysretBlocked
-        {
-            kprintln!(
-                "  {:3}  {:5}  {:3}  {:<11}  -    ------  {} (va={:#x} rip={:#x})",
-                ev.seq,
-                ev.tick,
-                ev.pid,
-                ev.kind.label(),
-                ev.detail,
-                ev.fault_va,
-                ev.fault_rip
-            );
-        } else {
-            kprintln!(
-                "  {:3}  {:5}  {:3}  {:<11}  {:2}   {}  {} (req={}, tok={})",
-                ev.seq,
-                ev.tick,
-                ev.pid,
-                ev.kind.label(),
-                ev.fd,
-                ev.rights,
-                ev.detail,
-                ev.req_rights,
-                ev.token_id
-            );
+    console::with_batch(|| {
+        let st = user::cap::audit_stats();
+        let events = user::cap::audit_snapshot();
+        kprintln!(
+            "\x1b[1;36m=== Security Audit Ring Buffer (total={}, derives={}, revokes={}, EACCES={}, EREVOKED={}, faults={}) ===\x1b[0m",
+            st.total_events,
+            st.derives,
+            st.revokes,
+            st.cap_denials,
+            st.revoked_denials,
+            st.user_faults
+        );
+        if events.is_empty() {
+            kprintln!("  (no security audit events recorded yet; try 'demo cap' or 'demo fault')");
+            return;
         }
-    }
+        kprintln!("  SEQ  TICK   PID  EVENT        FD   RIGHTS  DETAIL");
+        let start = events.len().saturating_sub(16);
+        for ev in &events[start..] {
+            if ev.kind == user::cap::AuditEventKind::UserFault
+                || ev.kind == user::cap::AuditEventKind::SysretBlocked
+            {
+                kprintln!(
+                    "  {:3}  {:5}  {:3}  {:<11}  -    ------  {} (va={:#x} rip={:#x})",
+                    ev.seq,
+                    ev.tick,
+                    ev.pid,
+                    ev.kind.label(),
+                    ev.detail,
+                    ev.fault_va,
+                    ev.fault_rip
+                );
+            } else {
+                kprintln!(
+                    "  {:3}  {:5}  {:3}  {:<11}  {:2}   {}  {} (req={}, tok={})",
+                    ev.seq,
+                    ev.tick,
+                    ev.pid,
+                    ev.kind.label(),
+                    ev.fd,
+                    ev.rights,
+                    ev.detail,
+                    ev.req_rights,
+                    ev.token_id
+                );
+            }
+        }
+    });
 }
 
 fn cmd_hud(arg: Option<&str>, hud: &mut HudController) {

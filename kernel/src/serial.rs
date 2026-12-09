@@ -9,10 +9,11 @@
 //! - 初始化阶段主动检测浮空总线（`LSR == 0xFF`）、Scratch 寄存器（`0x3FF`）读写
 //!   以及 16550 Loopback 自检；若未检测到可用 UART（例如未挂载虚拟串口的 VMware 或 `-serial none`），
 //!   后续所有串口输出与接收轮询立即零延迟返回，绝不阻塞启动。
-//! - 发送等待 LSR THRE 标志时显式拒绝 `0xFF` 浮空总线并设置有限自旋上限，超时直接丢弃该字节。
+//! - 发送等待 LSR THRE 标志时显式拒绝 `0xFF` 浮空总线并设置有限自旋上限；若虚拟 COM1 后端阻塞导致
+//!   连续多次发送超时，自动触发熔断器关闭串口输出，防止在 VMware 上引发百万次 VM-exit 假死。
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::arch::{inb, outb};
 use crate::sync::IrqSpinLock;
@@ -23,8 +24,14 @@ const COM1_PORT: u16 = 0x3F8;
 /// 发送/回环等待的最大自旋次数（防止无串口或阻塞时死等）。
 const TX_WAIT_LIMIT: usize = 10_000;
 
+/// 连续 TX 超时熔断阈值：达到该值后自动熔断关闭串口发送，避免阻塞控制台/Shell。
+pub const TX_CIRCUIT_BREAKER_THRESHOLD: u32 = 8;
+
 /// 标记 COM1 UART 是否已通过硬件探测并处于可用状态。
 static SERIAL_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// 连续 TX 发送超时计数（任意一次成功发送立即归零）。
+static TX_CONSECUTIVE_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 /// 串口输出互斥锁（保存并屏蔽中断，避免中断上下文与主循环日志交错或死锁）。
 static SERIAL_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
@@ -35,6 +42,7 @@ static SERIAL_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 /// 后续写入与接收操作将零延迟静默跳过。
 pub fn init() {
     SERIAL_AVAILABLE.store(false, Ordering::Release);
+    TX_CONSECUTIVE_TIMEOUTS.store(0, Ordering::Release);
 
     unsafe {
         // 1. 拒绝浮空总线（未挂载 UART 时 I/O 读取通常返回 0xFF）
@@ -115,14 +123,48 @@ pub fn try_read_byte() -> Option<u8> {
     }
 }
 
-/// 内部无锁发送单个字节（调用方须已持有 `SERIAL_LOCK` 或处于 Panic 兜底路径）。
+/// 串口 TX 熔断器纯状态机推进函数（返回 `true` 表示本次触发熔断）。
+///
+/// - `tx_ready == true`：发送成功，连续超时计数归零；
+/// - `tx_ready == false`：连续超时计数递增，达到 [`TX_CIRCUIT_BREAKER_THRESHOLD`] 时自动置
+///   `available = false` 熔断后续输出。
 #[inline]
-fn write_byte_unlocked(byte: u8) {
+pub fn advance_tx_breaker_state(
+    consecutive_timeouts: &AtomicU32,
+    available: &AtomicBool,
+    tx_ready: bool,
+) -> bool {
+    if tx_ready {
+        if consecutive_timeouts.load(Ordering::Relaxed) != 0 {
+            consecutive_timeouts.store(0, Ordering::Relaxed);
+        }
+        false
+    } else {
+        let count = consecutive_timeouts.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        if count >= TX_CIRCUIT_BREAKER_THRESHOLD {
+            available.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 内部无锁发送单个字节（调用方须已持有 `SERIAL_LOCK` 或处于 Panic 兜底路径）。
+/// 返回 `true` 表示串口仍可用，`false` 表示已熔断应立刻中止剩余字符遍历。
+#[inline]
+fn write_byte_unlocked(byte: u8) -> bool {
+    if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
+        return false;
+    }
     unsafe {
         let mut ready = false;
         for _ in 0..TX_WAIT_LIMIT {
             let lsr = inb(COM1_PORT + 5);
-            if lsr != 0xFF && (lsr & 0x20) != 0 {
+            if lsr == 0xFF {
+                break;
+            }
+            if (lsr & 0x20) != 0 {
                 ready = true;
                 break;
             }
@@ -130,6 +172,10 @@ fn write_byte_unlocked(byte: u8) {
         }
         if ready {
             outb(COM1_PORT, byte);
+            advance_tx_breaker_state(&TX_CONSECUTIVE_TIMEOUTS, &SERIAL_AVAILABLE, true);
+            true
+        } else {
+            !advance_tx_breaker_state(&TX_CONSECUTIVE_TIMEOUTS, &SERIAL_AVAILABLE, false)
         }
     }
 }
@@ -141,7 +187,7 @@ pub fn write_byte(byte: u8) {
         return;
     }
     let _guard = SERIAL_LOCK.lock();
-    write_byte_unlocked(byte);
+    let _ = write_byte_unlocked(byte);
 }
 
 /// 向 COM1 串口写入字符串，并自动剥离 ANSI CSI (`\x1b[...m`) 颜色转义序列，
@@ -154,6 +200,9 @@ pub fn write_str_plain(s: &str) {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
+            return;
+        }
         if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
             i += 2;
             while i < bytes.len() && !(bytes[i] >= 0x40 && bytes[i] <= 0x7E) {
@@ -165,10 +214,12 @@ pub fn write_str_plain(s: &str) {
             continue;
         }
         let b = bytes[i];
-        if b == b'\n' {
-            write_byte_unlocked(b'\r');
+        if b == b'\n' && !write_byte_unlocked(b'\r') {
+            return;
         }
-        write_byte_unlocked(b);
+        if !write_byte_unlocked(b) {
+            return;
+        }
         i += 1;
     }
 }
@@ -179,10 +230,15 @@ struct SerialWriterUnlocked;
 impl Write for SerialWriterUnlocked {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for &b in s.as_bytes() {
-            if b == b'\n' {
-                write_byte_unlocked(b'\r');
+            if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
+                break;
             }
-            write_byte_unlocked(b);
+            if b == b'\n' && !write_byte_unlocked(b'\r') {
+                break;
+            }
+            if !write_byte_unlocked(b) {
+                break;
+            }
         }
         Ok(())
     }

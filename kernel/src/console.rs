@@ -2,16 +2,20 @@
 //!
 //! 关键工程设计：
 //! - 依托已校验的 [`FramebufferCanvas`] 与 BSD-2-Clause Spleen 8×16 点阵字库；
-//! - 内存管理器就绪后通过 Buddy/SLUB 分配 RAM 后备缓冲区（Backbuffer），所有字符光栅化、
-//!   清屏与整屏滚动均在缓存 RAM 中完成，仅将脏扫描行区间 `[dirty_y_min, dirty_y_max)`
-//!   对齐提交至 GOP MMIO，实现零闪烁滚动；
-//! - 若分辨率超出单次 4 MiB Buddy 块上限或无 GOP 帧缓冲，自动优雅降级为直写/纯串口模式，绝不崩溃；
+//! - 内存管理器就绪后通过 Buddy/SLUB 分配按扫描行分片的 RAM 后备缓冲区（[`ScanlineBuffer`]，
+//!   每片 `<= 1 MiB`、总容量最高 `16 MiB`，彻底突破单块 4 MiB Buddy 连续上限，完整覆盖
+//!   `1280x1024`/`1920x1080`/`2560x1440` 等高分辨率 VMware UEFI GOP），所有字符光栅化、清屏与
+//!   跨分片整屏滚动均在缓存 RAM 中完成，仅将脏扫描行区间 `[dirty_y_min, dirty_y_max)` 通过标量
+//!   64-bit 对齐写提交至 GOP MMIO，实现零闪烁滚动；
+//! - 提供 512 字节栈上格式化聚合与可嵌套 RAII 批量提交守卫 [`with_batch`] / [`BatchGuard`]，
+//!   消除多行命令（如 `ls`/`help`/`ps`）的 GOP MMIO 刷新风暴；
+//! - 若分辨率超出 `16 MiB` 上限、内存耗尽或无 GOP 帧缓冲，自动优雅降级为直写/纯串口模式，绝不崩溃；
 //! - 内置完整 ANSI CSI SGR (`\x1b[...m`) 状态机与统一 `kprint!` / `kprintln!` 宏（同步向 COM1
 //!   输出剥离 ANSI 转义的纯文本日志，兼顾屏幕观感与自动化冒烟日志解析）。
 
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{self, cpu, pit};
 use crate::fb::{Color, FramebufferCanvas};
@@ -40,8 +44,354 @@ const TERM_PAD_Y: usize = 8;
 const CELL_W: usize = FONT_WIDTH;
 const CELL_H: usize = FONT_HEIGHT + 2;
 
-/// 单块连续 RAM 后备缓冲允许的最大字节数（4 MiB，对应 Buddy Order 10 上限）。
-const MAX_CONTIGUOUS_BACKBUF_BYTES: usize = 4 * 1024 * 1024;
+/// 分片 RAM 后备缓冲允许的最大总字节数（16 MiB，完整覆盖 1280×1024 / 1920×1080 / 2560×1440 @ 32bpp）。
+pub const MAX_BACKBUF_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// 单个扫描行分片的最大字节数（1 MiB，对应 Buddy Order 8，杜绝 >1 MiB 大块连续分配失败）。
+pub const MAX_BACKBUF_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// 单个 8 字节对齐的连续扫描行分片（持有整数条扫描线，确保每行满足 64-bit 对齐拷贝快路径）。
+struct ScanlineChunk {
+    words: Vec<u64>,
+    byte_len: usize,
+    rows: usize,
+}
+
+impl ScanlineChunk {
+    fn try_new(rows: usize, pitch: usize) -> Option<Self> {
+        let byte_len = rows.checked_mul(pitch)?;
+        let word_len = byte_len.div_ceil(8);
+        let mut words = Vec::new();
+        words.try_reserve_exact(word_len).ok()?;
+        words.resize(word_len, 0u64);
+        Some(Self {
+            words,
+            byte_len,
+            rows,
+        })
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `words` 由 `u64` 组成且 `words.len() * 8 >= byte_len`，无填充字节，任意位模式对 `u8` 合法。
+        unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.byte_len) }
+    }
+
+    #[inline]
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `words` 独占可变借用且 `words.len() * 8 >= byte_len`。
+        unsafe {
+            core::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.byte_len)
+        }
+    }
+}
+
+/// 按扫描行分片的 RAM 后备缓冲区（Striped/Chunked Backbuffer）。
+///
+/// 每片包含整数行完整扫描线、单分片体积 `<= 1 MiB`、使用可失败分配 `try_reserve_exact`，
+/// 从而在不增加 Buddy 连续分配阶数的前提下将最大双缓冲分辨率提升至 16 MiB（涵盖 1920×1080/2560×1440）。
+pub struct ScanlineBuffer {
+    width: usize,
+    height: usize,
+    pitch: usize,
+    bytes_per_pixel: usize,
+    rows_per_chunk: usize,
+    chunks: Vec<ScanlineChunk>,
+}
+
+impl ScanlineBuffer {
+    /// 尝试按扫描行分片分配 RAM 后备缓冲；超限或 OOM 时优雅返回 `None`（绝不 Panic）。
+    pub fn try_new(
+        width: usize,
+        height: usize,
+        pitch: usize,
+        bytes_per_pixel: usize,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 || !matches!(bytes_per_pixel, 2 | 3 | 4) {
+            return None;
+        }
+        let min_row_bytes = width.checked_mul(bytes_per_pixel)?;
+        if pitch < min_row_bytes || pitch > MAX_BACKBUF_CHUNK_BYTES {
+            return None;
+        }
+        let total_bytes = pitch.checked_mul(height)?;
+        if total_bytes > MAX_BACKBUF_TOTAL_BYTES {
+            return None;
+        }
+
+        let rows_per_chunk = (MAX_BACKBUF_CHUNK_BYTES / pitch).max(1).min(height);
+        let chunk_count = height.div_ceil(rows_per_chunk);
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(chunk_count).ok()?;
+
+        let mut remaining_rows = height;
+        while remaining_rows > 0 {
+            let chunk_rows = remaining_rows.min(rows_per_chunk);
+            let chunk = ScanlineChunk::try_new(chunk_rows, pitch)?;
+            chunks.push(chunk);
+            remaining_rows -= chunk_rows;
+        }
+
+        Some(Self {
+            width,
+            height,
+            pitch,
+            bytes_per_pixel,
+            rows_per_chunk,
+            chunks,
+        })
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+    pub fn rows_per_chunk(&self) -> usize {
+        self.rows_per_chunk
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+    pub fn max_chunk_bytes(&self) -> usize {
+        self.chunks.iter().map(|c| c.byte_len).max().unwrap_or(0)
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+    pub fn total_bytes(&self) -> usize {
+        self.pitch * self.height
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+    pub fn write_pixel(&mut self, x: usize, y: usize, packed: u32) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let c_idx = y / self.rows_per_chunk;
+        let local_row = y % self.rows_per_chunk;
+        let bpp = self.bytes_per_pixel;
+        let row_off = local_row * self.pitch;
+        let bytes = self.chunks[c_idx].as_bytes_mut();
+        if bpp == 4 && self.pitch.is_multiple_of(4) {
+            let ptr = bytes.as_mut_ptr().cast::<u32>();
+            let idx = (row_off / 4) + x;
+            unsafe {
+                ptr.add(idx).write(packed);
+            }
+        } else {
+            let off = row_off + x * bpp;
+            let px_bytes = packed.to_le_bytes();
+            bytes[off..off + bpp].copy_from_slice(&px_bytes[..bpp]);
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+    pub fn read_pixel(&self, x: usize, y: usize) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let c_idx = y / self.rows_per_chunk;
+        let local_row = y % self.rows_per_chunk;
+        let bpp = self.bytes_per_pixel;
+        let off = local_row * self.pitch + x * bpp;
+        let bytes = self.chunks[c_idx].as_bytes();
+        let mut raw = [0u8; 4];
+        raw[..bpp].copy_from_slice(&bytes[off..off + bpp]);
+        Some(u32::from_le_bytes(raw))
+    }
+
+    /// 按分片高速填充实心矩形（自动裁剪边界，32bpp 走 `u32` 写入快路径）。
+    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, packed: u32) {
+        let x_end = x.saturating_add(w).min(self.width);
+        let y_end = y.saturating_add(h).min(self.height);
+        if x >= x_end || y >= y_end {
+            return;
+        }
+        let bpp = self.bytes_per_pixel;
+        let pitch = self.pitch;
+        let rpc = self.rows_per_chunk;
+        let aligned32 = bpp == 4 && pitch.is_multiple_of(4);
+        let px_bytes = packed.to_le_bytes();
+
+        let first_c = y / rpc;
+        let last_c = (y_end - 1) / rpc;
+        for c_idx in first_c..=last_c {
+            let c_y_base = c_idx * rpc;
+            let c_rows = self.chunks[c_idx].rows;
+            let seg_y0 = y.max(c_y_base);
+            let seg_y1 = y_end.min(c_y_base + c_rows);
+            let buf = self.chunks[c_idx].as_bytes_mut();
+
+            if aligned32 {
+                let row_words = pitch / 4;
+                let base_ptr = buf.as_mut_ptr().cast::<u32>();
+                for py in seg_y0..seg_y1 {
+                    let row_start = (py - c_y_base) * row_words;
+                    for px in x..x_end {
+                        unsafe {
+                            base_ptr.add(row_start + px).write(packed);
+                        }
+                    }
+                }
+            } else {
+                for py in seg_y0..seg_y1 {
+                    let mut off = (py - c_y_base) * pitch + x * bpp;
+                    for _ in x..x_end {
+                        buf[off..off + bpp].copy_from_slice(&px_bytes[..bpp]);
+                        off += bpp;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 将 8×16 点阵字形（含可选下方行距行）写入分片后备缓冲。
+    pub fn draw_glyph(
+        &mut self,
+        x: usize,
+        y: usize,
+        glyph: &[u8; FONT_HEIGHT],
+        extra_rows: usize,
+        fg_packed: u32,
+        bg_packed: Option<u32>,
+    ) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let bpp = self.bytes_per_pixel;
+        let pitch = self.pitch;
+        let rpc = self.rows_per_chunk;
+        let aligned32 = bpp == 4 && pitch.is_multiple_of(4);
+        let cols_to_draw = FONT_WIDTH.min(self.width - x);
+
+        for (row, &bits) in glyph.iter().enumerate() {
+            let py = y + row;
+            if py >= self.height {
+                return;
+            }
+            let c_idx = py / rpc;
+            let local_row = py % rpc;
+            let buf = self.chunks[c_idx].as_bytes_mut();
+            if aligned32 {
+                let row_off = local_row * (pitch / 4);
+                let base_ptr = buf.as_mut_ptr().cast::<u32>();
+                for col in 0..cols_to_draw {
+                    let pixel = if (bits & (0x80 >> col)) != 0 {
+                        Some(fg_packed)
+                    } else {
+                        bg_packed
+                    };
+                    if let Some(p) = pixel {
+                        unsafe {
+                            base_ptr.add(row_off + x + col).write(p);
+                        }
+                    }
+                }
+            } else {
+                let row_off = local_row * pitch;
+                for col in 0..cols_to_draw {
+                    let pixel = if (bits & (0x80 >> col)) != 0 {
+                        Some(fg_packed)
+                    } else {
+                        bg_packed
+                    };
+                    if let Some(p) = pixel {
+                        let px_bytes = p.to_le_bytes();
+                        let off = row_off + (x + col) * bpp;
+                        buf[off..off + bpp].copy_from_slice(&px_bytes[..bpp]);
+                    }
+                }
+            }
+        }
+
+        if extra_rows > 0
+            && let Some(bg) = bg_packed
+        {
+            self.fill_rect(x, y + FONT_HEIGHT, cols_to_draw, extra_rows, bg);
+        }
+    }
+
+    /// 零闪烁跨分片向上滚动 `[y_top, y_bottom)` 扫描行区间 `delta_rows` 行。
+    ///
+    /// 同分片内使用 `copy_within`，跨分片时通过 `split_at_mut` 整段批量拷贝，零额外堆分配。
+    pub fn scroll_rows_up(&mut self, y_top: usize, y_bottom: usize, delta_rows: usize) {
+        let y0 = y_top.min(self.height);
+        let y1 = y_bottom.min(self.height);
+        if delta_rows == 0 || y0.saturating_add(delta_rows) >= y1 {
+            return;
+        }
+        let pitch = self.pitch;
+        let rpc = self.rows_per_chunk;
+        let total_copy_rows = y1 - y0 - delta_rows;
+        let mut copied = 0usize;
+
+        while copied < total_copy_rows {
+            let dst_y = y0 + copied;
+            let src_y = dst_y + delta_rows;
+            let dst_c = dst_y / rpc;
+            let dst_r = dst_y % rpc;
+            let src_c = src_y / rpc;
+            let src_r = src_y % rpc;
+
+            let dst_avail = self.chunks[dst_c].rows - dst_r;
+            let src_avail = self.chunks[src_c].rows - src_r;
+            let run = (total_copy_rows - copied).min(dst_avail).min(src_avail);
+            let bytes = run * pitch;
+
+            if dst_c == src_c {
+                let buf = self.chunks[dst_c].as_bytes_mut();
+                let src_off = src_r * pitch;
+                let dst_off = dst_r * pitch;
+                buf.copy_within(src_off..src_off + bytes, dst_off);
+            } else {
+                // `dst_y < src_y` 保证 `dst_c < src_c`
+                let (left, right) = self.chunks.split_at_mut(src_c);
+                let dst_buf = left[dst_c].as_bytes_mut();
+                let src_buf = right[0].as_bytes();
+                let dst_off = dst_r * pitch;
+                let src_off = src_r * pitch;
+                dst_buf[dst_off..dst_off + bytes]
+                    .copy_from_slice(&src_buf[src_off..src_off + bytes]);
+            }
+            copied += run;
+        }
+    }
+
+    /// 按脏区 `[y_start, y_end)` 将涉及的分片对齐提交至 GOP MMIO。
+    pub fn blit_to_canvas(
+        &self,
+        canvas: &mut FramebufferCanvas<'static>,
+        y_start: usize,
+        y_end: usize,
+    ) {
+        let y0 = y_start.min(self.height);
+        let y1 = y_end.min(self.height);
+        if y0 >= y1 {
+            return;
+        }
+        let first_c = y0 / self.rows_per_chunk;
+        let last_c = (y1 - 1) / self.rows_per_chunk;
+        for c_idx in first_c..=last_c {
+            let c_y_base = c_idx * self.rows_per_chunk;
+            let c_y_end = c_y_base + self.chunks[c_idx].rows;
+            let seg_y0 = y0.max(c_y_base);
+            let seg_y1 = y1.min(c_y_end);
+            if seg_y0 < seg_y1 {
+                canvas.blit_scanline_slice(
+                    self.chunks[c_idx].as_bytes(),
+                    c_y_base,
+                    seg_y0,
+                    seg_y1,
+                );
+            }
+        }
+    }
+}
 
 /// M4 Telemetry HUD 最小安全视口尺寸（低于此分辨率将显式拒绝进入模态 HUD）。
 pub const HUD_MIN_WIDTH: usize = 640;
@@ -81,6 +431,8 @@ enum AnsiState {
 #[derive(Clone, Copy)]
 pub struct StatusTelemetry {
     pub ticks: u64,
+    pub used_mib: usize,
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     pub free_mib: usize,
     pub total_mib: usize,
     pub slub_active_objs: usize,
@@ -94,8 +446,8 @@ pub struct StatusTelemetry {
 
 struct GfxConsole {
     canvas: FramebufferCanvas<'static>,
-    backbuf: Option<Vec<u8>>,
-    hud_backbuf: Option<Vec<u8>>,
+    backbuf: Option<ScanlineBuffer>,
+    hud_backbuf: Option<ScanlineBuffer>,
     term_x: usize,
     term_y: usize,
     cols: usize,
@@ -120,20 +472,10 @@ impl GfxConsole {
     fn new(canvas: FramebufferCanvas<'static>) -> Self {
         let width = canvas.width();
         let height = canvas.height();
-        let total_bytes = canvas.total_bytes();
 
-        // 在 Buddy/SLUB 就绪后分配 RAM 后备缓冲实现零闪烁双缓冲
-        let backbuf = if total_bytes <= MAX_CONTIGUOUS_BACKBUF_BYTES {
-            let mut buf = Vec::new();
-            if buf.try_reserve_exact(total_bytes).is_ok() {
-                buf.resize(total_bytes, 0);
-                Some(buf)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // 在 Buddy/SLUB 就绪后分配按扫描行分片的 RAM 后备缓冲（单分片 <= 1 MiB，支持高达 16 MiB 分辨率）
+        let backbuf =
+            ScanlineBuffer::try_new(width, height, canvas.pitch(), canvas.bytes_per_pixel());
 
         let term_x = TERM_PAD_X.min(width.saturating_sub(CELL_W));
         let term_y = (STATUS_BAR_HEIGHT + TERM_PAD_Y).min(height.saturating_sub(CELL_H));
@@ -193,8 +535,8 @@ impl GfxConsole {
             return;
         }
         if let Some(ref back) = self.backbuf {
-            self.canvas
-                .blit_scanlines(back, self.dirty_y_min, self.dirty_y_max);
+            back.blit_to_canvas(&mut self.canvas, self.dirty_y_min, self.dirty_y_max);
+            MMIO_FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         self.dirty_y_min = usize::MAX;
         self.dirty_y_max = 0;
@@ -208,16 +550,7 @@ impl GfxConsole {
         }
         let packed = self.canvas.pack_color(color);
         if let Some(ref mut back) = self.backbuf {
-            let bpp = self.canvas.bytes_per_pixel();
-            let pitch = self.canvas.pitch();
-            let px_bytes = packed.to_le_bytes();
-            for py in y..y_end {
-                let mut off = py * pitch + x * bpp;
-                for _ in x..x_end {
-                    back[off..off + bpp].copy_from_slice(&px_bytes[..bpp]);
-                    off += bpp;
-                }
-            }
+            back.fill_rect(x, y, x_end - x, y_end - y, packed);
             self.mark_dirty(y, y_end);
         } else {
             for py in y..y_end {
@@ -236,38 +569,14 @@ impl GfxConsole {
         let height = self.canvas.height();
 
         if let Some(ref mut back) = self.backbuf {
-            for (row, &bits) in glyph.iter().enumerate() {
-                let py = y + row;
-                if py >= height {
-                    break;
-                }
-                for col in 0..FONT_WIDTH {
-                    let px = x + col;
-                    if px >= width {
-                        break;
-                    }
-                    let packed = if (bits & (0x80 >> col)) != 0 {
-                        fg_packed
-                    } else {
-                        bg_packed
-                    };
-                    self.canvas.write_pixel_to_backbuf(back, px, py, packed);
-                }
-            }
-            // 填充字形下方行距像素，避免残影
-            for extra in FONT_HEIGHT..CELL_H {
-                let py = y + extra;
-                if py >= height {
-                    break;
-                }
-                for col in 0..FONT_WIDTH {
-                    let px = x + col;
-                    if px >= width {
-                        break;
-                    }
-                    self.canvas.write_pixel_to_backbuf(back, px, py, bg_packed);
-                }
-            }
+            back.draw_glyph(
+                x,
+                y,
+                glyph,
+                CELL_H.saturating_sub(FONT_HEIGHT),
+                fg_packed,
+                Some(bg_packed),
+            );
             self.mark_dirty(y, (y + CELL_H).min(height));
         } else {
             for (row, &bits) in glyph.iter().enumerate() {
@@ -308,7 +617,9 @@ impl GfxConsole {
         self.fill_rect_buf(0, 0, w, h, DEFAULT_BG);
         self.cur_col = 0;
         self.cur_row = 0;
-        self.flush();
+        if !is_batching() {
+            self.flush();
+        }
     }
 
     fn clear_terminal(&mut self) {
@@ -317,7 +628,9 @@ impl GfxConsole {
         self.fill_rect_buf(0, STATUS_BAR_HEIGHT, w, h.saturating_sub(STATUS_BAR_HEIGHT), DEFAULT_BG);
         self.cur_col = 0;
         self.cur_row = 0;
-        self.flush();
+        if !is_batching() {
+            self.flush();
+        }
     }
 
     /// 渲染顶部实时状态栏（零堆分配、单次脏区提交）。
@@ -344,8 +657,8 @@ impl GfxConsole {
         let tenths = (t.ticks % 100) / 10;
         let _ = write!(
             buf,
-            "| {}({}T) | TICKS:{} ({}.{}s) | BUDDY:{}/{}M | SLUB:{} ",
-            t.sched_policy, t.task_count, t.ticks, secs, tenths, t.free_mib, t.total_mib, t.slub_active_objs
+            "| {}({}T) | TICKS:{} ({}.{}s) | MEM:{}/{}M | SLUB:{} ",
+            t.sched_policy, t.task_count, t.ticks, secs, tenths, t.used_mib, t.total_mib, t.slub_active_objs
         );
         self.draw_str_at(x, text_y, buf.as_str(), DEFAULT_FG, STATUS_BG);
         x += buf.len * CELL_W;
@@ -367,7 +680,9 @@ impl GfxConsole {
             self.draw_str_at(x, text_y, mode_tag, STATUS_MUTED, STATUS_BG);
         }
 
-        self.flush();
+        if !is_batching() {
+            self.flush();
+        }
     }
 
     fn erase_cursor(&mut self) {
@@ -387,20 +702,14 @@ impl GfxConsole {
         self.cursor_visible = true;
     }
 
-    /// 零闪烁整行向上滚动（在 RAM Backbuffer 中 `copy_within`，再批量提交脏区）。
+    /// 零闪烁整行向上滚动（在分片 RAM Backbuffer 中跨分片批量拷贝，再单次提交脏区）。
     fn scroll_up_one_row(&mut self) {
-        let pitch = self.canvas.pitch();
         let term_top = self.term_y;
         let total_term_px_h = self.rows * CELL_H;
         let term_bottom = (term_top + total_term_px_h).min(self.canvas.height());
 
         if let Some(ref mut back) = self.backbuf {
-            let src_start = (term_top + CELL_H) * pitch;
-            let src_end = term_bottom * pitch;
-            let dst_start = term_top * pitch;
-            if src_end > src_start && src_end <= back.len() {
-                back.copy_within(src_start..src_end, dst_start);
-            }
+            back.scroll_rows_up(term_top, term_bottom, CELL_H);
             let last_row_y = term_top + (self.rows - 1) * CELL_H;
             self.fill_rect_buf(0, last_row_y, self.canvas.width(), CELL_H, DEFAULT_BG);
             self.mark_dirty(term_top, term_bottom);
@@ -557,9 +866,9 @@ impl GfxConsole {
         }
     }
 
-    fn write_str(&mut self, s: &str, flush_mmio: bool) {
+    fn write_str(&mut self, s: &str, hud_active: bool, flush_mmio: bool) {
         // HUD 激活期间禁止无后备缓冲的直写模式穿透覆盖前台画面
-        if !flush_mmio && self.backbuf.is_none() {
+        if hud_active && self.backbuf.is_none() {
             return;
         }
         let had_cursor = self.cursor_visible;
@@ -581,14 +890,16 @@ impl GfxConsole {
         if self.hud_backbuf.is_some() {
             return Ok(());
         }
-        let total_bytes = self.canvas.total_bytes();
-        if total_bytes > MAX_CONTIGUOUS_BACKBUF_BYTES {
-            return Err("GOP framebuffer exceeds 4 MiB HUD double-buffer limit");
+        if self.canvas.total_bytes() > MAX_BACKBUF_TOTAL_BYTES {
+            return Err("GOP framebuffer exceeds 16 MiB HUD double-buffer limit");
         }
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(total_bytes)
-            .map_err(|_| "HUD backbuffer allocation failed (insufficient contiguous RAM)")?;
-        buf.resize(total_bytes, 0);
+        let buf = ScanlineBuffer::try_new(
+            self.canvas.width(),
+            self.canvas.height(),
+            self.canvas.pitch(),
+            self.canvas.bytes_per_pixel(),
+        )
+        .ok_or("HUD backbuffer allocation failed (insufficient RAM)")?;
         self.hud_backbuf = Some(buf);
         Ok(())
     }
@@ -600,7 +911,8 @@ impl GfxConsole {
     fn blit_full_console_backbuf(&mut self) {
         let h = self.canvas.height();
         if let Some(ref back) = self.backbuf {
-            self.canvas.blit_scanlines(back, 0, h);
+            back.blit_to_canvas(&mut self.canvas, 0, h);
+            MMIO_FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         self.dirty_y_min = usize::MAX;
         self.dirty_y_max = 0;
@@ -609,12 +921,12 @@ impl GfxConsole {
 
 /// 面向 M4 4-Panel GOP Telemetry HUD 的安全双缓冲绘图表面。
 ///
-/// 所有绘制均先写入 RAM 后备缓冲（`hud_backbuf`，超限或碎片化时优雅降级为直写），
-/// 并在单次 `blit_scanlines` 中于开中断 (`IF=1`) 任务态 [`TaskMutex`] 下提交至 GOP MMIO，
+/// 所有绘制均先写入按扫描行分片的 RAM 后备缓冲（`hud_backbuf`，超限或碎片化时优雅降级为直写），
+/// 并在单次 `blit_to_canvas` 中于开中断 (`IF=1`) 任务态 [`TaskMutex`] 下提交至 GOP MMIO，
 /// 杜绝持有 `IrqSpinLock` 关中断刷屏导致的 PIT/PS2 丢中断问题。
 pub struct HudSurface<'a> {
     canvas: &'a mut FramebufferCanvas<'static>,
-    backbuf: Option<&'a mut [u8]>,
+    backbuf: Option<&'a mut ScanlineBuffer>,
 }
 
 impl<'a> HudSurface<'a> {
@@ -633,7 +945,7 @@ impl<'a> HudSurface<'a> {
         self.backbuf.is_some()
     }
 
-    /// 填充实心矩形（自动裁剪屏幕边界，4 BPP 对齐路径使用快速字宽填充）。
+    /// 填充实心矩形（自动裁剪屏幕边界，32bpp 对齐路径使用快速字宽填充）。
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
         let x_end = x.saturating_add(w).min(self.canvas.width());
         let y_end = y.saturating_add(h).min(self.canvas.height());
@@ -642,29 +954,7 @@ impl<'a> HudSurface<'a> {
         }
         let packed = self.canvas.pack_color(color);
         if let Some(ref mut back) = self.backbuf {
-            let bpp = self.canvas.bytes_per_pixel();
-            let pitch = self.canvas.pitch();
-            let px_bytes = packed.to_le_bytes();
-            if bpp == 4 && pitch.is_multiple_of(4) && (back.as_ptr() as usize).is_multiple_of(4) {
-                let row_words = pitch / 4;
-                let base_ptr = back.as_mut_ptr().cast::<u32>();
-                for py in y..y_end {
-                    let row_start = py * row_words;
-                    for px in x..x_end {
-                        unsafe {
-                            base_ptr.add(row_start + px).write(packed);
-                        }
-                    }
-                }
-            } else {
-                for py in y..y_end {
-                    let mut off = py * pitch + x * bpp;
-                    for _ in x..x_end {
-                        back[off..off + bpp].copy_from_slice(&px_bytes[..bpp]);
-                        off += bpp;
-                    }
-                }
-            }
+            back.fill_rect(x, y, x_end - x, y_end - y, packed);
         } else {
             for py in y..y_end {
                 for px in x..x_end {
@@ -709,59 +999,7 @@ impl<'a> HudSurface<'a> {
         let bg_packed = bg.map(|c| self.canvas.pack_color(c));
 
         if let Some(ref mut back) = self.backbuf {
-            let bpp = self.canvas.bytes_per_pixel();
-            let pitch = self.canvas.pitch();
-            let aligned32 = bpp == 4
-                && pitch.is_multiple_of(4)
-                && (back.as_ptr() as usize).is_multiple_of(4);
-            if aligned32 {
-                let row_words = pitch / 4;
-                let base_ptr = back.as_mut_ptr().cast::<u32>();
-                for (row, &bits) in glyph.iter().enumerate() {
-                    let py = y + row;
-                    if py >= height {
-                        break;
-                    }
-                    let row_off = py * row_words;
-                    for col in 0..FONT_WIDTH {
-                        let px = x + col;
-                        if px >= width {
-                            break;
-                        }
-                        let pixel = if (bits & (0x80 >> col)) != 0 {
-                            Some(fg_packed)
-                        } else {
-                            bg_packed
-                        };
-                        if let Some(p) = pixel {
-                            unsafe {
-                                base_ptr.add(row_off + px).write(p);
-                            }
-                        }
-                    }
-                }
-            } else {
-                for (row, &bits) in glyph.iter().enumerate() {
-                    let py = y + row;
-                    if py >= height {
-                        break;
-                    }
-                    for col in 0..FONT_WIDTH {
-                        let px = x + col;
-                        if px >= width {
-                            break;
-                        }
-                        let pixel = if (bits & (0x80 >> col)) != 0 {
-                            Some(fg_packed)
-                        } else {
-                            bg_packed
-                        };
-                        if let Some(p) = pixel {
-                            self.canvas.write_pixel_to_backbuf(back, px, py, p);
-                        }
-                    }
-                }
-            }
+            back.draw_glyph(x, y, glyph, 0, fg_packed, bg_packed);
         } else {
             for (row, &bits) in glyph.iter().enumerate() {
                 let py = y + row;
@@ -826,7 +1064,7 @@ impl<'a> HudSurface<'a> {
     fn commit(&mut self) {
         if let Some(ref back) = self.backbuf {
             let h = self.canvas.height();
-            self.canvas.blit_scanlines(back, 0, h);
+            back.blit_to_canvas(self.canvas, 0, h);
         }
     }
 }
@@ -870,6 +1108,67 @@ static GFX_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOUBLE_BUFFERED: AtomicBool = AtomicBool::new(false);
 static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONSOLE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+static BATCH_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static MMIO_FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// RAII 批量刷新守卫：支持任意嵌套深度，离开最外层守卫时自动执行单次脏区 GOP MMIO 提交。
+pub struct BatchGuard {
+    active: bool,
+}
+
+impl BatchGuard {
+    /// 进入一层批量刷新上下文（批处理期间字符持续写入 RAM 后备缓冲并同步直出串口）。
+    pub fn new() -> Self {
+        BATCH_DEPTH.fetch_add(1, Ordering::AcqRel);
+        Self { active: true }
+    }
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let prev = BATCH_DEPTH.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            flush_pending_mmio();
+        }
+    }
+}
+
+/// 查询当前是否处于批量刷新区间内。
+#[inline]
+pub fn is_batching() -> bool {
+    BATCH_DEPTH.load(Ordering::Acquire) > 0
+}
+
+/// 返回当前控制台累计 GOP MMIO 脏区提交次数（供自检核验批处理合并效果）。
+#[inline]
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+pub fn mmio_flush_count() -> u64 {
+    MMIO_FLUSH_COUNT.load(Ordering::Acquire)
+}
+
+/// 在 RAII 批量刷新上下文中执行闭包（支持嵌套与提前返回），最外层退出时单次提交脏区至 GOP MMIO。
+pub fn with_batch<R, F: FnOnce() -> R>(f: F) -> R {
+    let _guard = BatchGuard::new();
+    f()
+}
+
+fn flush_pending_mmio() {
+    if !is_gfx_active() || is_hud_active() || is_batching() {
+        return;
+    }
+    if sched::is_active() && !arch::are_interrupts_enabled() {
+        return;
+    }
+    if let Some(ref mut gfx) = *CONSOLE.lock() {
+        if !is_hud_active() && !is_batching() {
+            gfx.flush();
+        }
+    }
+}
 
 /// 初始化双缓冲 GOP 图形控制台（应在 Buddy/SLUB 就绪后调用以启用 RAM 后备缓冲）。
 ///
@@ -1007,7 +1306,7 @@ where
     }
     let mut surface = HudSurface {
         canvas: &mut gfx.canvas,
-        backbuf: gfx.hud_backbuf.as_deref_mut(),
+        backbuf: gfx.hud_backbuf.as_mut(),
     };
     let db = surface.is_double_buffered();
     if !db {
@@ -1024,21 +1323,16 @@ where
     (true, db, irqs_before_mmio && irqs_after_mmio)
 }
 
-/// 采集最新硬件与内存遥测快照并刷新顶部实时状态栏。
-pub fn refresh_status_bar() {
-    if !is_gfx_active() || is_hud_active() {
-        return;
-    }
-    if sched::is_active() && !arch::are_interrupts_enabled() {
-        return;
-    }
+/// 采集当前硬件与内存遥测快照（保证 `used_mib <= total_mib` 且语义与 HUD 一致）。
+pub fn collect_status_telemetry() -> StatusTelemetry {
     let b = buddy::stats();
     let s = slub::snapshot();
     let cpu_state = cpu::active_state();
-    let telemetry = StatusTelemetry {
+    StatusTelemetry {
         ticks: pit::ticks(),
-        free_mib: (b.free_frames * 4) / 1024,
-        total_mib: (b.total_frames * 4) / 1024,
+        used_mib: b.used_mib(),
+        free_mib: b.free_mib(),
+        total_mib: b.total_mib(),
         slub_active_objs: s.total_active_objects,
         sched_policy: if sched::is_active() {
             sched::current_policy().short_name()
@@ -1050,7 +1344,18 @@ pub fn refresh_status_bar() {
         pcid_on: cpu_state.pcide_enabled,
         smep_on: cpu_state.smep_enabled,
         double_buffered: is_double_buffered(),
-    };
+    }
+}
+
+/// 采集最新硬件与内存遥测快照并刷新顶部实时状态栏。
+pub fn refresh_status_bar() {
+    if !is_gfx_active() || is_hud_active() {
+        return;
+    }
+    if sched::is_active() && !arch::are_interrupts_enabled() {
+        return;
+    }
+    let telemetry = collect_status_telemetry();
 
     if let Some(ref mut gfx) = *CONSOLE.lock() {
         if !is_hud_active() {
@@ -1074,7 +1379,7 @@ pub fn set_cursor_visible(visible: bool) {
         } else {
             gfx.erase_cursor();
         }
-        if !is_hud_active() {
+        if !is_hud_active() && !is_batching() {
             gfx.flush();
         }
     }
@@ -1103,26 +1408,60 @@ pub fn write_str(s: &str) {
     }
     let mut guard = CONSOLE.lock();
     if let Some(ref mut gfx) = *guard {
-        let flush_mmio = !is_hud_active();
-        gfx.write_str(s, flush_mmio);
+        let hud_active = is_hud_active();
+        let flush_mmio = !hud_active && !is_batching();
+        gfx.write_str(s, hud_active, flush_mmio);
         CONSOLE_WRITE_SEQ.fetch_add(1, Ordering::Release);
     }
 }
 
-/// 内部格式化写入器，供 `kprint!` / `kprintln!` 宏使用。
-struct DualWriter;
+/// 512 字节栈上聚合格式化写入器，供 `kprint!` / `kprintln!` 宏使用，
+/// 将单次格式化调用的多个碎片合并为单次锁获取与单次脏区提交。
+struct BufferedDualWriter {
+    buf: [u8; 512],
+    len: usize,
+}
 
-impl Write for DualWriter {
+impl BufferedDualWriter {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 512],
+            len: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.len > 0 {
+            if let Ok(s) = core::str::from_utf8(&self.buf[..self.len]) {
+                write_str(s);
+            }
+            self.len = 0;
+        }
+    }
+}
+
+impl Write for BufferedDualWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_str(s);
+        let bytes = s.as_bytes();
+        if bytes.len() >= self.buf.len() {
+            self.flush();
+            write_str(s);
+            return Ok(());
+        }
+        if self.len + bytes.len() > self.buf.len() {
+            self.flush();
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
         Ok(())
     }
 }
 
 #[doc(hidden)]
 pub fn _kprint(args: fmt::Arguments<'_>) {
-    let mut w = DualWriter;
+    let mut w = BufferedDualWriter::new();
     let _ = w.write_fmt(args);
+    w.flush();
 }
 
 /// 向 GOP 双缓冲控制台与 COM1 串口同步格式化输出（不换行）。

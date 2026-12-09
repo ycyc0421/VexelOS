@@ -6,15 +6,15 @@
 
 | Parameter | Value |
 | :--- | :--- |
-| **Timestamp** | `2026-12-08 18:15:48 UTC` |
+| **Timestamp** | `2026-12-09 12:05:10 UTC` |
 | **QEMU Version** | `QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)` |
 | **Machine / RAM / Video** | `q35` / `256 MiB` / `-vga std` (GOP 1280×800) |
 | **Firmware** | `UEFI (OVMF: /usr/share/OVMF/OVMF_CODE_4M.fd)` |
 | **Acceleration** | `KVM (hardware virtualization, -cpu host)` |
 | **Storage Backend** | `ext4=RW(ata-pio)` (post-bench mutated image `e2fsck -fn` exit `0`), `btrfs=RO(ata-pio)` (base-fixture read-only image consistency check `btrfs check --readonly` exit `0`) |
-| **Guest CPU Telemetry** | `vendor=AuthenticAMD`, `pit_cal=true`, `est_mhz=2495 MHz`, `tsc_per_tick=24952764`, `tsc_hz=2495276400 Hz` |
+| **Guest CPU Telemetry** | `vendor=AuthenticAMD`, `pit_cal=true`, `est_mhz=2495 MHz`, `tsc_per_tick=24951191`, `tsc_hz=2495119100 Hz` |
 | **Active Hardware Protections** | `NXE=true`, `CPUID.PCID=false` / `CR4.PCIDE=false`, `SMEP=true` |
-| **Production ISO** | `build/vexel-os.iso` (`sha256=1ed6816c9b10bd7066466bf353b61b2d188d82c9f4b0dbfc940e0d64e7dab2d4`) |
+| **Production ISO** | `build/vexel-os.iso` (`sha256=327d2117015e48ad5a523a09c8b751d5abcdd5ec5e5bbfdb6ce34ffff8b7d85c`) |
 | **Exact Reproducible Command** | `make bench` (or inside VexelOS shell: `bench-all`) |
 
 ---
@@ -25,15 +25,15 @@ Measures TLB-miss impact across identical 2 MiB physical backing mapped via 512 
 
 | Workload | Sample Size | Median (`TSC ticks`) | Spread (`min .. max`, `IQR`) | Latency (`cyc/op`) | Notes / Speedup |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **4 KiB Paging Pointer-Chase** | 16 × 512 pages | 20362 | 20350 .. 43350 (IQR 25) | 39 | Baseline 4-level PT (`CR3` flushed) |
-| **2 MiB Huge-Page Pointer-Chase** | 16 × 512 pages | 17850 | 17825 .. 17875 (IQR 0) | 34 | **1.14x** vs 4 KiB paging |
+| **4 KiB Paging Pointer-Chase** | 16 × 512 pages | 21450 | 21425 .. 44850 (IQR 25) | 41 | Baseline 4-level PT (`CR3` flushed) |
+| **2 MiB Huge-Page Pointer-Chase** | 16 × 512 pages | 18550 | 18525 .. 26975 (IQR 50) | 36 | **1.15x** vs 4 KiB paging |
 | **Buddy Order 0 (4 KiB)** | 512 alloc+free | — | — | 59 | Single frame pop/coalesce |
-| **Buddy Order 9 (2 MiB)** | 64 alloc+free | — | — | 61 | 2 MiB aligned block pop/coalesce |
-| **SLUB `kmalloc-64`** | 1024 alloc+free | — | — | 123 | Fast-path slab freelist |
-| **SLUB `kmalloc-512`** | 1024 alloc+free | — | — | 122 | Medium slab freelist |
+| **Buddy Order 9 (2 MiB)** | 64 alloc+free | — | — | 75 | 2 MiB aligned block pop/coalesce |
+| **SLUB `kmalloc-64`** | 1024 alloc+free | — | — | 124 | Fast-path slab freelist |
+| **SLUB `kmalloc-512`** | 1024 alloc+free | — | — | 124 | Medium slab freelist |
 
 - **Memory Leak Check**: `buddy_leaked_frames = 0` (`PASS`, exact coalesce back to baseline).
-- **IRQ-Masked Chase Window Scope**: The longest measured 512-page pointer-chase pass on this run is ~17.3 us (`max=43350 TSC ticks`); this measured chase window **excludes** the preceding `CR3` TLB flush executed inside the brief `cli`..`sti` section and is **host- and load-dependent** rather than a universal hardware upper bound.
+- **IRQ-Masked Chase Window Scope**: The longest measured 512-page pointer-chase pass on this run is ~17.9 us (`max=44850 TSC ticks`); this measured chase window **excludes** the preceding `CR3` TLB flush executed inside the brief `cli`..`sti` section and is **host- and load-dependent** rather than a universal hardware upper bound.
 
 ---
 
@@ -45,16 +45,16 @@ Compares steady-state voluntary ping-pong context switch latency (excluding task
 
 | Policy | Steady Switches | Switch Latency (`cyc/sw`) | Wake Samples | `Wake2Dispatch` Avg (`cyc`) | Total Wake Wait (`ticks`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **RR** | 200 | 353 | 3 | 149696333 | 18 |
-| **MLFQ** | 200 | 269 | 3 | 600 | 0 |
-| **EEVDF** | 200 | 302 | 3 | 1241 | 0 |
+| **RR** | 200 | 353 | 3 | 149698091 | 18 |
+| **MLFQ** | 200 | 301 | 3 | 600 | 0 |
+| **EEVDF** | 200 | 362 | 3 | 1041 | 0 |
 
 ### 3.2 Mars Pathfinder Priority Inheritance Protocol (PIP — Bounded 20-Tick Trial)
 
 | Mode | `mpf-high` Wait (`ticks` / `ms`) | `mpf-high` Wait (`RDTSC` cycles) | `PipInherit` / `PipRestore` | Latency Reduction |
 | :--- | ---: | ---: | ---: | :--- |
-| **PIP OFF** | 22 ticks (220 ms) | 548853199 | 0 / 0 | Priority inversion in bounded 20-tick trial (`mpf-mid` preempts `mpf-low` for 20 ticks) |
-| **PIP ON** | 2 ticks (20 ms) | 49892325 | 1 / 1 | **11.0x** ticks / **11.00x** cycles faster |
+| **PIP OFF** | 22 ticks (220 ms) | 548865187 | 0 / 0 | Priority inversion in bounded 20-tick trial (`mpf-mid` preempts `mpf-low` for 20 ticks) |
+| **PIP ON** | 2 ticks (20 ms) | 49907975 | 1 / 1 | **11.0x** ticks / **10.99x** cycles faster |
 
 ---
 
@@ -75,9 +75,9 @@ Throughput is calculated directly from `(total_bytes, cycles, tsc_hz)` via 128-b
 
 | Operation | Payload | Cycles (`RDTSC`) | Est. Time (`us`) | Throughput (`KiB/s`) | Integrity & Cleanup |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **ext4 Seq Write + `sync_all`** | 128 KiB | 12477021547 | 5000256 | **26 KiB/s** | WAL + extent tree committed to `ata-pio` |
-| **Cached VFS/ext4 Read (incl. verify)** | 128 KiB | 279550 | 112 | **1142534 KiB/s** | `verified=true` (Page Cache hit + per-block tag verify) |
-| **ext4 Unlink + `sync_all`** | 1 owned scratch inode | 652699769 | 261574 | — | `cleaned=true` (`Err(NotFound)`, post-bench `e2fsck -fn` = `0`) |
+| **ext4 Seq Write + `sync_all`** | 128 KiB | 12903544880 | 5171515 | **25 KiB/s** | WAL + extent tree committed to `ata-pio` |
+| **Cached VFS/ext4 Read (incl. verify)** | 128 KiB | 244125 | 98 | **1308245 KiB/s** | `verified=true` (Page Cache hit + per-block tag verify) |
+| **ext4 Unlink + `sync_all`** | 1 owned scratch inode | 664474433 | 266310 | — | `cleaned=true` (`Err(NotFound)`, post-bench `e2fsck -fn` = `0`) |
 
 ---
 
@@ -87,10 +87,10 @@ Executed inside an unprivileged Ring 3 `no_std` ELF64 binary (`/bin/bench_syscal
 
 | Metric | Sample Size | Total Cycles (`RDTSC`) | Average (`cyc/op`) | Verification |
 | :--- | ---: | ---: | ---: | :--- |
-| **Ring 3 `SYS_GETPID` Round-Trip** | 1000 calls | 106925 | **106 cyc/call** | `SYSCALL`/`SYSRET` + `swapgs` |
-| **Ring 3 `fork()` Address-Space Clone** | 1 fork (4 shared pages) | 16575 | 16575 cyc | `isolated=ok` |
-| **Ring 3 CoW Write `#PF` Fault** | 4 pages | 6775 | **1693 cyc/page** | Kernel `cow_pf_delta=+6` |
-| **End-to-End ELF Wall & Accounting** | `syscalls=+1086` | 13988491 | — | `exit=0` |
+| **Ring 3 `SYS_GETPID` Round-Trip** | 1000 calls | 107100 | **107 cyc/call** | `SYSCALL`/`SYSRET` + `swapgs` |
+| **Ring 3 `fork()` Address-Space Clone** | 1 fork (4 shared pages) | 17450 | 17450 cyc | `isolated=ok` |
+| **Ring 3 CoW Write `#PF` Fault** | 4 pages | 6975 | **1743 cyc/page** | Kernel `cow_pf_delta=+6` |
+| **End-to-End ELF Wall & Accounting** | `syscalls=+1086` | 11699805 | — | `exit=0` |
 
 - **Zero-Leak Verification**: `buddy_leaked_frames = 0` (`page_cache_delta = 0`), `slub_leaked_objs = 0`, `slub_leaked_large_pages = 0` (`PASS`).
 
@@ -99,19 +99,19 @@ Executed inside an unprivileged Ring 3 `no_std` ELF64 binary (`/bin/bench_syscal
 ## 6. Raw Machine-Readable Serial Output
 
 ```text
-[BENCH][BEGIN] cpu_vendor=AuthenticAMD pit_cal=true est_mhz=2495 tsc_per_tick=24952764 tsc_hz=2495276400 nx=true pcid_cap=false pcide_active=false smep=true
-[BENCH][MEM] rounds=16 pages=512 cyc4k_med=20362 cyc4k_min=20350 cyc4k_max=43350 cyc4k_iqr=25 cyc4k_op=39 cyc2m_med=17850 cyc2m_min=17825 cyc2m_max=17875 cyc2m_iqr=0 cyc2m_op=34 speedup_x100=114 buddy_o0_cyc=59 buddy_o9_cyc=61 slub64_cyc=123 slub512_cyc=122 buddy_leaked=0
-[BENCH][SCHED_POL] policy=RR steady_sw=200 cyc_per_sw=353 wake_samples=3 wake_avg_cyc=149696333 wake_ticks=18
-[BENCH][SCHED_POL] policy=MLFQ steady_sw=200 cyc_per_sw=269 wake_samples=3 wake_avg_cyc=600 wake_ticks=0
-[BENCH][SCHED_POL] policy=EEVDF steady_sw=200 cyc_per_sw=302 wake_samples=3 wake_avg_cyc=1241 wake_ticks=0
-[BENCH][PIP] off_ticks=22 off_cycles=548853199 on_ticks=2 on_cycles=49892325 on_inherits=1 on_restores=1 tick_speedup_x10=110 cyc_speedup_x100=1100
-[BENCH][EXT4] blocks=32 bytes=131072 pit_cal=true wr_cycles=12477021547 wr_us=5000256 wr_kibs=26 rd_cycles=279550 rd_us=112 rd_kibs=1142534 unlink_cycles=652699769 unlink_us=261574 verified=true cleaned=true
+[BENCH][BEGIN] cpu_vendor=AuthenticAMD pit_cal=true est_mhz=2495 tsc_per_tick=24951191 tsc_hz=2495119100 nx=true pcid_cap=false pcide_active=false smep=true
+[BENCH][MEM] rounds=16 pages=512 cyc4k_med=21450 cyc4k_min=21425 cyc4k_max=44850 cyc4k_iqr=25 cyc4k_op=41 cyc2m_med=18550 cyc2m_min=18525 cyc2m_max=26975 cyc2m_iqr=50 cyc2m_op=36 speedup_x100=115 buddy_o0_cyc=59 buddy_o9_cyc=75 slub64_cyc=124 slub512_cyc=124 buddy_leaked=0
+[BENCH][SCHED_POL] policy=RR steady_sw=200 cyc_per_sw=353 wake_samples=3 wake_avg_cyc=149698091 wake_ticks=18
+[BENCH][SCHED_POL] policy=MLFQ steady_sw=200 cyc_per_sw=301 wake_samples=3 wake_avg_cyc=600 wake_ticks=0
+[BENCH][SCHED_POL] policy=EEVDF steady_sw=200 cyc_per_sw=362 wake_samples=3 wake_avg_cyc=1041 wake_ticks=0
+[BENCH][PIP] off_ticks=22 off_cycles=548865187 on_ticks=2 on_cycles=49907975 on_inherits=1 on_restores=1 tick_speedup_x10=110 cyc_speedup_x100=1099
+[BENCH][EXT4] blocks=32 bytes=131072 pit_cal=true wr_cycles=12903544880 wr_us=5171515 wr_kibs=25 rd_cycles=244125 rd_us=98 rd_kibs=1308245 unlink_cycles=664474433 unlink_us=266310 verified=true cleaned=true
 [BENCH][CACHE] cap=16 ops=160 lru_hits=96 lru_misses=64 lru_pm=600 lru_evict=48 clock_hits=72 clock_misses=88 clock_pm=450 clock_evict=72
 [BENCH][RING3_WARMUP] warming up Ring 3 ELF & slab caches...
 [BENCH][RING3_MEASURED] running /bin/bench_syscall.elf (1000x SYS_GETPID + 4-page CoW fork)...
-[BENCH][RING3_ELF] syscall_getpid iters=1000 total_cycles=106925 avg_cycles=106
-[BENCH][RING3_ELF] cow_fault pages=4 total_cycles=6775 avg_cycles=1693
-[BENCH][RING3_ELF] fork_clone cycles=16575 isolated=ok
-[BENCH][RING3] exit=0 syscalls_delta=1086 cow_pf_delta=6 wall_cycles=13988491 buddy_leaked=0 pc_delta=0 slub_leaked=0 slub_large_leaked=0
+[BENCH][RING3_ELF] syscall_getpid iters=1000 total_cycles=107100 avg_cycles=107
+[BENCH][RING3_ELF] cow_fault pages=4 total_cycles=6975 avg_cycles=1743
+[BENCH][RING3_ELF] fork_clone cycles=17450 isolated=ok
+[BENCH][RING3] exit=0 syscalls_delta=1086 cow_pf_delta=6 wall_cycles=11699805 buddy_leaked=0 pc_delta=0 slub_leaked=0 slub_large_leaked=0
 [BENCH][END] status=ok
 ```

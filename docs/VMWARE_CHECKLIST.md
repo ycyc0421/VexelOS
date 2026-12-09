@@ -1,6 +1,6 @@
 # VexelOS VMware 实机验收与希冀 GitLab 交付手册
 
-> **适用镜像**：VexelOS 生产混合 ISO `build/vexel-os.iso`（冻结基线 `v0.6.0-m4` / `eda2213`）  
+> **适用镜像**：VexelOS 生产混合 ISO `build/vexel-os.iso`（`v0.6.0-m4` + M5 VMware 实机专项加固）  
 > **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)
 
 ---
@@ -17,11 +17,11 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
 | **客户机操作系统** | **Other -> Other 64-bit**（或 Linux -> Other Linux 6.x kernel 64-bit） | 64 位长模式必需 |
 | **固件类型（Firmware）** | **UEFI（推荐主验收）** / **BIOS（双启兼容性复验）** | `build/vexel-os.iso` 同时包含 BIOS 与 UEFI El Torito 引导项；UEFI 模式下请**关闭 Secure Boot**（Limine 引导器未做微软第三方签名） |
 | **CPU 核心数** | **1 vCPU**（1 Socket × 1 Core） | 当前内核为单核 BSP 设计；多 vCPU 亦可启动（AP 保持停机） |
-| **内存大小（RAM）** | **256 MB ~ 1024 MB**（推荐 **512 MB**） | 最低建议 256 MB（保障双缓冲 GOP 控制台 + 4 MiB HUD 后备缓冲 + InitRD/ext4/Btrfs RAMDisk 裕度） |
-| **显示分辨率（GOP）** | **1280×800**（标准）与 **640×480**（窄屏边界复验） | 32-bit/24-bit/16-bit RGB 均自适应；HUD 最小支持 `640×400`，窄屏自动切换 72 列紧凑任务表 |
+| **内存大小（RAM）** | **256 MB ~ 1024 MB**（推荐 **512 MB**） | 最低建议 256 MB（保障分片双缓冲 GOP 控制台 + 独立 HUD 分片后备缓冲 + InitRD/ext4/Btrfs RAMDisk 裕度）；顶栏显示 `MEM:<used>/<total>M`（已用/总物理内存） |
+| **显示分辨率（GOP）** | **1280×800**（`limine.conf` 默认首选），支持高达 **1920×1080 / 2560×1440** 及 **640×480** 窄屏边界 | 32/24/16-bit RGB 自适应；分片 `ScanlineBuffer`（单片 `<= 1 MiB`、上限 `16 MiB`）彻底突破 4 MiB 连续上限，高分辨率仍保持 `2xBUF` 与完整 `F1–F4` HUD；窄屏最小 `640×400` |
 | **光驱（CD/DVD）** | 使用 ISO 映像文件 -> 指向 `build/vexel-os.iso`，勾选「启动时连接」 | 单 ISO 内置 `/boot/{vexel-os,initrd.tar,ext4.img,btrfs.img}` 与 `/notices/` |
 | **键盘输入** | 标准 **PS/2 键盘（i8042）**（VMware 默认启用） | 内核内置 100 Hz `ps2::poll()` 兜底 + IRQ1 排空 + 辅口鼠标包过滤，无需 USB 驱动 |
-| **串口（COM1，可选）** | 默认不挂载（验证无串口降级）；需采集日志时添加 **Serial Port (COM1 `0x3F8`)** 输出到文件或命名管道 | 无串口时浮空总线检测零延迟跳过；挂载串口时同步输出完整无 ANSI 文本日志 |
+| **串口（COM1，可选）** | 默认不挂载（验证无串口降级）；需采集日志时添加 **Serial Port (COM1 `0x3F8`)** 输出到文件或命名管道 | 无串口时浮空总线检测零延迟跳过；若挂载未接后端/阻塞的虚拟串口，连续 8 次 TX 超时自动触发熔断器，绝不拖慢 `ls`/Shell 响应 |
 | **硬盘（ATA PIO，可选）** | 默认无需添加硬盘（自动回退 Limine 模块 RAMDisk）；如需验证物理 ATA PIO 持久化，添加 **IDE 控制器** 虚拟盘（如 `IDE 0:0` 挂载原始 `ext4.img`） | 仅识别标准 IDE/ATA PIO (`0x1F0`/`0x170`)；若挂载含未支持特性的宿主盘，内核自动保护原盘不写入并回退 RAMDisk |
 
 > **提示（VMware UEFI 启动菜单）**：若 VMware UEFI 默认优先从空硬盘或网络 PXE 启动，可在开机画面按 **`Esc`** 或 **`F2`** 进入 VMware Boot Manager 选择 `EFI VMware Virtual SATA CDROM Drive` / `EFI VMware Virtual IDE CDROM Drive`。
@@ -34,8 +34,8 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
 
 | 序号 | 验收项目 | 实机操作步骤 | 预期现象与通过标准 | 状态 |
 | :---: | :--- | :--- | :--- | :---: |
-| **1** | **双模引导与启动自检** | 分别以 **UEFI（关闭 Secure Boot）** 与 **Legacy BIOS** 挂载 `build/vexel-os.iso` 开机 | 出现 Limine 3 秒引导菜单（回车立即进入）；点亮深石板 GOP 控制台，无花屏无重启；输出横幅 `VexelOS v0.6.0-m4`、`Storage : InitRD=... ext4=RW(...) btrfs=RO(...)` 与 `vexel> ` 提示符 | `[ ]` |
-| **2** | **PS/2 键盘输入与基础 Shell** | 在 `vexel> ` 下依次键入 `help`、`sysinfo`、`buddyinfo`、`slabinfo`、`mount`、`btrfs subvols`、`ext4-journal-demo`，并测试 `↑`/`↓` 历史与 `Backspace` | 键盘即时响应无丢键无连击，鼠标晃动不卡死键盘；`sysinfo` 显示真实 CPU 厂商与 `PS/2_irqs > 0`；`btrfs subvols` 列出 3 项（含 `subvol_rw [rw]` 与 `snap_ro [ro]`）；`ext4-journal-demo` 全绿通过 | `[ ]` |
+| **1** | **双模引导与启动自检** | 分别以 **UEFI（关闭 Secure Boot）** 与 **Legacy BIOS** 挂载 `build/vexel-os.iso` 开机 | 出现 Limine 3 秒引导菜单（回车立即进入）；点亮深石板 GOP 控制台，无花屏无重启；顶栏清晰显示 `MEM:<small_used>/<total>M` 与 `\| 2xBUF`（含高分辨率 `1280×1024`/`1920×1080`）；输出横幅 `VexelOS v0.6.0-m4`、`Storage : InitRD=... ext4=RW(...) btrfs=RO(...)` 与 `vexel> ` 提示符 | `[ ]` |
+| **2** | **PS/2 键盘输入与基础 Shell** | 在 `vexel> ` 下依次键入 `ls /`、`ls /mnt/ext4`、`help`、`sysinfo`、`buddyinfo`、`slabinfo`、`mount`、`btrfs subvols`、`ext4-journal-demo`，并测试 `↑`/`↓` 历史与 `Backspace` | 键盘即时响应无丢键无连击，`ls`/`help` 等多行命令经批处理单次提交瞬时输出不卡顿，鼠标晃动不卡死键盘；`sysinfo` 显示真实 CPU 厂商、已用/空闲/总内存与 `PS/2_irqs > 0`；`btrfs subvols` 列出 3 项（含 `subvol_rw [rw]` 与 `snap_ro [ro]`）；`ext4-journal-demo` 全绿通过 | `[ ]` |
 | **3** | **4 个 GOP HUD 面板切换与渲染** | 依次按 **`F1`** -> **`F2`**（按 4 次 `[Space]` 轮换 5 个预设 VA） -> **`F3`** -> **`F4`**（按 `[C]` 切换 `LRU`/`Clock`） | 全屏零闪烁切换，右下角显示 `~5Hz \| 2xBUF (IF=1)`；F1 显示 Buddy Order 0..10 与 SLUB 表；F2 显示 3 级 `2M HugeDemo` (`PS=1`) 与 `IST1 Guard (UNMAPPED)`；F4 显示 Page Cache、Btrfs 子卷与审计环 | `[ ]` |
 | **4** | **F3 策略热切换 `[1/2/3]` 与 PIP `[P]`** | 在 `F3:Sched/PIP` 面板依次按 **`1`**（RR）、**`2`**（MLFQ）、**`3`**（EEVDF），再按 **`P`** 触发 Mars Pathfinder PIP 对比 | 顶部 `Active Policy` 实时切换；按 `P` 后右上角卡片显示 `PIP OFF: wait=22 ticks (220ms)` vs `PIP ON: wait=2 ticks (20ms) \| ~11.0x faster`，中部甘特图同步出现琥珀色 `PipInherit` 与绿色 `PipRestore` 竖线 | `[ ]` |
 | **5** | **全栈微基准 `bench-all`** | 按 `Esc` 返回 Shell，输入 `bench-all` 等待 4 个 Suite 执行完毕 | 严格按序输出 `[BENCH][MEM]`（4K vs 2M 16 轮指针追逐 + Buddy/SLUB，`buddy_leaked=0`）、`[BENCH][SCHED_POL]`（RR/MLFQ/EEVDF，各 `wake_samples=3`）、`[BENCH][PIP]`、`[BENCH][EXT4]`（128 KiB 顺序写/缓存读/删除，`verified=true cleaned=true`）、`[BENCH][CACHE]`（隔离对比 LRU `60.0%` vs Clock `45.0%`）、`[BENCH][RING3]`（`exit=0 buddy_leaked=0 pc_delta=0 slub_leaked=0 slub_large_leaked=0`），末行必须打印 **`[BENCH][END] status=ok`** | `[ ]` |

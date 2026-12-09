@@ -247,34 +247,38 @@ fn print_m1_banner(
     mm_summary: &mm::MmInitSummary,
     cpu_state: &arch::cpu::CpuActiveState,
 ) {
-    let total_mib = (mm_summary.buddy.total_frames * 4) / 1024;
-    let free_mib = (mm_summary.buddy.free_frames * 4) / 1024;
+    let total_mib = mm_summary.buddy.total_mib();
+    let free_mib = mm_summary.buddy.free_mib();
+    let used_mib = mm_summary.buddy.used_mib();
 
-    kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
-    kprintln!("\x1b[1;37m  VexelOS v0.6.0-m4 \x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
-    kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
-    kprintln!(
-        "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",
-        info.bootloader_name,
-        info.bootloader_version,
-        info.firmware_name,
-        cpu_state.vendor_str().trim(),
-        if serial::is_available() { "0x3F8 Active" } else { "Absent (Safe)" }
-    );
-    kprintln!(
-        "  \x1b[36mMemory\x1b[0m   : Buddy {} MiB free / {} MiB managed ({} meta pages)  |  VMA entries: {}",
-        free_mib,
-        total_mib,
-        mm_summary.buddy.metadata_frames,
-        mm_summary.registered_vmas
-    );
-    kprintln!(
-        "  \x1b[36mPaging\x1b[0m   : PML4={:#018x}  HHDM={:#018x}  IST1_Guard={:#018x}",
-        mm::vmm::active_pml4_phys().as_u64(),
-        info.hhdm_offset,
-        mm_summary.ist1_guard_va.as_u64()
-    );
-    kprintln!();
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
+        kprintln!("\x1b[1;37m  VexelOS v0.6.0-m4 \x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
+        kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
+        kprintln!(
+            "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",
+            info.bootloader_name,
+            info.bootloader_version,
+            info.firmware_name,
+            cpu_state.vendor_str().trim(),
+            if serial::is_available() { "0x3F8 Active" } else { "Absent (Safe)" }
+        );
+        kprintln!(
+            "  \x1b[36mMemory\x1b[0m   : Buddy {} MiB used / {} MiB free / {} MiB total ({} meta pages)  |  VMA entries: {}",
+            used_mib,
+            free_mib,
+            total_mib,
+            mm_summary.buddy.metadata_frames,
+            mm_summary.registered_vmas
+        );
+        kprintln!(
+            "  \x1b[36mPaging\x1b[0m   : PML4={:#018x}  HHDM={:#018x}  IST1_Guard={:#018x}",
+            mm::vmm::active_pml4_phys().as_u64(),
+            info.hhdm_offset,
+            mm_summary.ist1_guard_va.as_u64()
+        );
+        kprintln!();
+    });
 }
 
 /// 仅在 `qemu-test` 下使用的可 `Send` 启动元数据快照。

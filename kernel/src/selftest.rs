@@ -3072,10 +3072,174 @@ pub fn test_m4_bench_all() {
     );
 }
 
+/// M5-1. 验证分片 `ScanlineBuffer`（含 >4 MiB 1920×1080 跨分片读写与滚动边界）、
+/// 嵌套 `console::with_batch` 单次 MMIO 提交、状态栏 `MEM used/total` 口径，以及 COM1 TX 熔断器状态机。
+#[cfg(feature = "qemu-test")]
+pub fn test_m5_vmware_console_and_serial() {
+    use core::sync::atomic::AtomicU32;
+    use crate::console::{
+        MAX_BACKBUF_CHUNK_BYTES, MAX_BACKBUF_TOTAL_BYTES, ScanlineBuffer,
+    };
+    use crate::serial::{self, TX_CIRCUIT_BREAKER_THRESHOLD};
+
+    sched::reap_exited();
+    let buddy_before = buddy::stats().free_frames;
+
+    // 1. 模拟 >4 MiB 1920x1080x32 (7.91 MiB) 分片 ScanlineBuffer：每片 <= 1 MiB、跨分片像素读写/填充/滚动无损
+    {
+        let width = 1920usize;
+        let height = 1080usize;
+        let pitch = width * 4;
+        let mut sb = ScanlineBuffer::try_new(width, height, pitch, 4)
+            .expect("1920x1080x32 striped ScanlineBuffer allocation must succeed");
+        assert!(sb.total_bytes() > 4 * 1024 * 1024);
+        assert!(sb.total_bytes() <= MAX_BACKBUF_TOTAL_BYTES);
+        assert!(sb.chunk_count() >= 8, "1920x1080x32 must span >= 8 <=1MiB chunks");
+        assert!(
+            sb.max_chunk_bytes() <= MAX_BACKBUF_CHUNK_BYTES,
+            "every ScanlineBuffer chunk must be <= 1 MiB (got {})",
+            sb.max_chunk_bytes()
+        );
+
+        let rpc = sb.rows_per_chunk();
+        assert!(rpc > 18 && rpc < height);
+
+        // 跨分片边界写入哨兵像素并执行跨分片矩形填充与 18px 向上滚动
+        let boundary_y = rpc;
+        let px_above = 0x0011_2233u32;
+        let px_at = 0x00AA_BBCCu32;
+        let px_below = 0x0044_5566u32;
+        sb.fill_rect(10, boundary_y - 2, 16, 4, px_above);
+        sb.write_pixel(15, boundary_y, px_at);
+        sb.write_pixel(15, boundary_y + 18, px_below);
+        assert_eq!(sb.read_pixel(10, boundary_y - 2), Some(px_above));
+        assert_eq!(sb.read_pixel(15, boundary_y), Some(px_at));
+        assert_eq!(sb.read_pixel(15, boundary_y + 18), Some(px_below));
+
+        // 向上滚动 18 行（跨分片边界将 chunk 1 的行搬入 chunk 0）
+        sb.scroll_rows_up(0, height, 18);
+        assert_eq!(
+            sb.read_pixel(15, boundary_y - 18),
+            Some(px_at),
+            "cross-chunk scroll_rows_up lost pixel from chunk boundary"
+        );
+        assert_eq!(
+            sb.read_pixel(15, boundary_y),
+            Some(px_below),
+            "cross-chunk scroll_rows_up lost pixel below boundary"
+        );
+
+        // 超过 16 MiB 上限时必须优雅返回 None（绝不 Panic）
+        assert!(
+            ScanlineBuffer::try_new(4096, 2160, 4096 * 4, 4).is_none(),
+            ">16 MiB ScanlineBuffer must return None gracefully"
+        );
+    }
+
+    // 校验 1920x1080 分片缓冲释放后零 Buddy 帧泄漏
+    let buddy_after_sb = buddy::stats().free_frames;
+    assert_eq!(
+        buddy_after_sb, buddy_before,
+        "1920x1080 ScanlineBuffer leaked Buddy frames ({} -> {})",
+        buddy_before, buddy_after_sb
+    );
+
+    // 2. 校验嵌套 console::with_batch 提前返回仍恢复计数，且整段批处理仅触发 1 次 MMIO 提交
+    assert!(!console::is_batching());
+    let flushes_before = console::mmio_flush_count();
+    let early_ret: usize = console::with_batch(|| {
+        assert!(console::is_batching());
+        let inner_val = console::with_batch(|| {
+            assert!(console::is_batching());
+            kprintln!("[M5-SELFTEST] nested batch line 1");
+            kprintln!("[M5-SELFTEST] nested batch line 2");
+            assert_eq!(
+                console::mmio_flush_count(),
+                flushes_before,
+                "mid-batch writes must not flush GOP MMIO prematurely"
+            );
+            42usize
+        });
+        assert!(
+            console::is_batching(),
+            "outer batch must remain active after inner BatchGuard drops"
+        );
+        assert_eq!(
+            console::mmio_flush_count(),
+            flushes_before,
+            "inner BatchGuard drop must not flush GOP MMIO while outer batch is active"
+        );
+        inner_val
+    });
+    assert_eq!(early_ret, 42);
+    assert!(!console::is_batching(), "batch depth must return to 0 on exit");
+    let flushes_after = console::mmio_flush_count();
+    assert_eq!(
+        flushes_after,
+        flushes_before + 1,
+        "outermost BatchGuard drop must coalesce all lines into exactly 1 MMIO flush ({} -> {})",
+        flushes_before,
+        flushes_after
+    );
+
+    // 3. 校验状态栏 StatusTelemetry MEM used/total 口径一致性（绝不出现 used > total 或 0/total）
+    let b = buddy::stats();
+    let t = console::collect_status_telemetry();
+    assert_eq!(t.used_mib, b.used_mib());
+    assert_eq!(t.free_mib, b.free_mib());
+    assert_eq!(t.total_mib, b.total_mib());
+    assert!(t.total_mib > 0, "total_mib must be > 0");
+    assert!(
+        t.used_mib > 0 && t.used_mib <= t.total_mib,
+        "used_mib ({}) must satisfy 0 < used_mib <= total_mib ({})",
+        t.used_mib,
+        t.total_mib
+    );
+    assert!(
+        t.used_mib < t.total_mib / 2,
+        "sanity check: idle kernel used_mib ({}) should be small compared to total_mib ({})",
+        t.used_mib,
+        t.total_mib
+    );
+
+    // 4. 在完全隔离的本地原子变量上校验 COM1 TX 熔断器状态机（绝不触碰真实 COM1）
+    let sim_timeouts = AtomicU32::new(0);
+    let sim_avail = AtomicBool::new(true);
+    for _ in 0..(TX_CIRCUIT_BREAKER_THRESHOLD - 1) {
+        assert!(
+            !serial::advance_tx_breaker_state(&sim_timeouts, &sim_avail, false),
+            "breaker must not trip before reaching threshold"
+        );
+        assert!(sim_avail.load(Ordering::Acquire));
+    }
+    // 任意一次成功发送必须立即将连续超时计数归零
+    assert!(!serial::advance_tx_breaker_state(&sim_timeouts, &sim_avail, true));
+    assert_eq!(sim_timeouts.load(Ordering::Acquire), 0);
+    assert!(sim_avail.load(Ordering::Acquire));
+
+    // 连续超时达到阈值必须精确触发熔断
+    for i in 1..=TX_CIRCUIT_BREAKER_THRESHOLD {
+        let tripped = serial::advance_tx_breaker_state(&sim_timeouts, &sim_avail, false);
+        if i < TX_CIRCUIT_BREAKER_THRESHOLD {
+            assert!(!tripped && sim_avail.load(Ordering::Acquire));
+        } else {
+            assert!(tripped && !sim_avail.load(Ordering::Acquire));
+        }
+    }
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M5 VMware Console/Scanline/Serial: 1920x1080 striped(<=1M/chunk,0-leak), nested-batch(1-flush), MEM={}/{}M, tx-breaker({}) ok",
+        t.used_mib,
+        t.total_mib,
+        TX_CIRCUIT_BREAKER_THRESHOLD
+    );
+}
+
 /// 仅限 `qemu-test`：在多任务 TID 1 中执行 M4 遥测 HUD 与全栈定量微基准自检套件。
 #[cfg(feature = "qemu-test")]
 pub fn run_all_m4_selftests(kernel_virt_base: u64) {
     kprintln!("\x1b[1;36m--- VexelOS M4 Telemetry HUD & Quantitative Microbenchmark Self-Tests ---\x1b[0m");
     test_m4_hud_render_and_switch(kernel_virt_base);
     test_m4_bench_all();
+    test_m5_vmware_console_and_serial();
 }
