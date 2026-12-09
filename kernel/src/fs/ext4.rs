@@ -493,6 +493,7 @@ impl Ext4Inner {
                 self.dev.as_ref(),
                 &data_blks,
             ) {
+                page_cache::abort_wal_blocks(self.dev_id, &data_blks);
                 self.abort_tx();
                 return Err(VfsError::from(e));
             }
@@ -569,8 +570,13 @@ impl Ext4Inner {
             }
         } else {
             page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
-            page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
-                .map_err(VfsError::from)?;
+            if let Err(e) =
+                page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
+            {
+                page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.read_only = true;
+                return Err(VfsError::from(e));
+            }
         }
         Ok(())
     }
@@ -3335,16 +3341,9 @@ impl Filesystem for Ext4Fs {
             extra_isize: extra,
         };
         Ext4Inner::init_empty_extent_root(&mut child);
-        if let Err(e) = tx.write_inode(&child) {
-            let _ = tx.free_inode(new_ino_num, false);
-            let _ = tx.commit();
-            return Err(e);
-        }
-        if let Err(e) = tx.dir_add_entry(&mut parent, name, new_ino_num, FT_REG_FILE) {
-            let _ = tx.free_inode(new_ino_num, false);
-            let _ = tx.commit();
-            return Err(e);
-        }
+        // 失败分支直接早退交由 Ext4TxGuard::drop -> abort_tx() 丢弃全部未提交脏页并重载干净 sb/groups
+        tx.write_inode(&child)?;
+        tx.dir_add_entry(&mut parent, name, new_ino_num, FT_REG_FILE)?;
         tx.commit()?;
         Ok(child.to_metadata())
     }
@@ -3384,14 +3383,7 @@ impl Filesystem for Ext4Fs {
         };
         Ext4Inner::init_empty_extent_root(&mut child);
 
-        let dir_blk = match tx.get_or_alloc_dir_block(&mut child, 0) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = tx.free_inode(new_ino_num, true);
-                let _ = tx.commit();
-                return Err(e);
-            }
-        };
+        let dir_blk = tx.get_or_alloc_dir_block(&mut child, 0)?;
 
         let mut buf = vec![0u8; BLOCK_SIZE_4K];
         put_le32(&mut buf, 0, new_ino_num);
@@ -3408,13 +3400,7 @@ impl Filesystem for Ext4Fs {
         buf[21] = b'.';
         tx.write_meta_block(dir_blk, &buf)?;
         tx.write_inode(&child)?;
-
-        if let Err(e) = tx.dir_add_entry(&mut parent, name, new_ino_num, FT_DIR) {
-            let _ = tx.extent_free_all(&mut child);
-            let _ = tx.free_inode(new_ino_num, true);
-            let _ = tx.commit();
-            return Err(e);
-        }
+        tx.dir_add_entry(&mut parent, name, new_ino_num, FT_DIR)?;
 
         parent.links_count = parent.links_count.saturating_add(1);
         tx.write_inode(&parent)?;
@@ -3657,6 +3643,52 @@ pub fn verify_tx_guard_and_checkpoint_safety(base: &Ext4Fs) -> Result<(), VfsErr
             page_cache::discard_device(sstart_id);
             unregister_device(sstart_id);
             sstart_res?;
+        }
+
+        // 4. 注入 commit_tx Step 1 (data=ordered 数据块写回，flush#0 之前) 写错误：
+        //    验证 data_blks 在 abort_tx 前已被 abort_wal_blocks 清脏，sync_device 绝不刷回中止事务的脏数据页！
+        {
+            let ov_data = Arc::new(OverlayBlockDevice::new(
+                "ext4-data-wb-ov",
+                Arc::clone(&lower_dev),
+            ));
+            let data_dev = Arc::new(FaultInjectDev {
+                inner: ov_data,
+                armed: AtomicBool::new(false),
+                flushes_seen: AtomicU32::new(0),
+                fail_writes_after_flushes: 0,
+            });
+            let data_trait: Arc<dyn BlockDevice> = data_dev.clone();
+            let data_id = register_device(data_trait.clone(), "data-wb-fault-ov", "ext4");
+            let data_res = (|| -> Result<(), VfsError> {
+                let dfs = Ext4Fs::mount(data_id, data_trait.clone())?;
+                dfs.create("data_fail_probe.bin", 0o644)?;
+                data_dev.flushes_seen.store(0, Ordering::Release);
+                data_dev.armed.store(true, Ordering::Release);
+                let payload = vec![0x5Au8; 4096];
+                if dfs.write_at("data_fail_probe.bin", 0, &payload).is_ok() {
+                    return Err(VfsError::Corrupt(
+                        "expected data=ordered Step 1 writeback failure",
+                    ));
+                }
+                if page_cache::wal_pinned_count(data_id) != 0 {
+                    return Err(VfsError::Corrupt(
+                        "Step 1 data writeback failure left wal_pinned pages",
+                    ));
+                }
+                data_dev.armed.store(false, Ordering::Release);
+                let synced = page_cache::sync_device(data_id, data_trait.as_ref())
+                    .map_err(VfsError::from)?;
+                if synced != 0 {
+                    return Err(VfsError::Corrupt(
+                        "Step 1 data writeback failure leaked dirty data block in PageCache",
+                    ));
+                }
+                Ok(())
+            })();
+            page_cache::discard_device(data_id);
+            unregister_device(data_id);
+            data_res?;
         }
 
         // 3. 注入 Checkpoint 写回 I/O 错误：验证 s_start 持久化后失败将卷安全冻结为 read_only=true 且 sync 零绕过写回

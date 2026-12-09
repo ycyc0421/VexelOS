@@ -1145,7 +1145,6 @@ pub fn zero_on_free_stats() -> (u64, u64) {
 }
 
 /// 为已分配物理页帧打上 `PG_ZERO_ON_FREE` 敏感归零标记（释放归还 Buddy 前强制清零 4096 字节）。
-#[allow(dead_code)]
 pub fn mark_zero_on_free(phys: PhysAddr) {
     if !phys.is_aligned(PAGE_SIZE_4K) {
         return;
@@ -1161,6 +1160,25 @@ pub fn mark_zero_on_free(phys: PhysAddr) {
             m.flags |= PG_ZERO_ON_FREE;
         }
     }
+}
+
+/// 非阻塞为已分配物理页帧打上 `PG_ZERO_ON_FREE` 标记（专供 `#PF` 上下文调用，锁竞争返回 `Err(())`）。
+pub fn try_mark_zero_on_free(phys: PhysAddr) -> Result<(), ()> {
+    if !phys.is_aligned(PAGE_SIZE_4K) {
+        return Ok(());
+    }
+    let mut guard = BUDDY.try_lock().ok_or(())?;
+    if !guard.initialized {
+        return Ok(());
+    }
+    let pfn = phys.pfn();
+    if pfn < guard.total_pfn_slots {
+        let m = guard.meta_mut(pfn);
+        if (m.flags & PG_USABLE) != 0 && m.state == PageState::Allocated {
+            m.flags |= PG_ZERO_ON_FREE;
+        }
+    }
+    Ok(())
 }
 
 /// 分配单个已清零且标记 `PG_ZERO_ON_FREE` 的敏感 4 KiB 物理页帧（用于 Checkout Memory Tier / 敏感沙箱）。

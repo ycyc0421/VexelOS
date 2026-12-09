@@ -27,8 +27,8 @@ use crate::sync::{IrqSpinLock, TaskMutex};
 
 /// 默认最大缓存页数（128 页 = 512 KiB）。
 pub const DEFAULT_CACHE_CAPACITY: usize = 128;
-/// 内联零堆分配哈希索引槽位数（2× 满载容量，负载因子 ≤ 0.5，杜绝 SLUB 节点抖动）。
-const PAGE_INDEX_CAP: usize = 256;
+/// 开放定址哈希索引槽位数（覆盖 `set_capacity(4..=512)` 时负载因子恒 ≤ 0.5，且为 WAL 弹性钉扎留足裕量）。
+const PAGE_INDEX_CAP: usize = 1024;
 const PAGE_INDEX_EMPTY: u16 = u16::MAX;
 
 #[derive(Clone, Copy)]
@@ -61,7 +61,8 @@ impl IndexBucket {
     }
 }
 
-/// 固定容量开放定址线性探测索引（首次写入单次分配 256×16B = 4 KiB，后续零堆分配/零 SLUB 抖动且栈占用仅 24B）。
+/// 固定容量开放定址线性探测索引（在 `PAGE_CACHE_IO` 开中断路径下一次性预分配 1024×16B = 16 KiB，
+/// 持有 `IrqSpinLock` 期间零堆分配、零 SLUB 抖动，并保证至少保留 1 个空哨兵桶）。
 struct PageIndex {
     buckets: Vec<IndexBucket>,
 }
@@ -74,9 +75,14 @@ impl PageIndex {
     }
 
     #[inline]
-    fn ensure_init(&mut self) {
-        if self.buckets.is_empty() {
-            self.buckets.resize(PAGE_INDEX_CAP, IndexBucket::empty());
+    fn is_initialized(&self) -> bool {
+        self.buckets.len() == PAGE_INDEX_CAP
+    }
+
+    #[inline]
+    fn install_buckets(&mut self, buckets: Vec<IndexBucket>) {
+        if self.buckets.len() != PAGE_INDEX_CAP {
+            self.buckets = buckets;
         }
     }
 
@@ -92,7 +98,7 @@ impl PageIndex {
 
     #[inline]
     fn get(&self, key: &PageKey) -> Option<usize> {
-        if self.buckets.is_empty() {
+        if self.buckets.len() != PAGE_INDEX_CAP {
             return None;
         }
         let mut idx = Self::hash(key);
@@ -109,8 +115,10 @@ impl PageIndex {
         None
     }
 
-    fn insert(&mut self, key: PageKey, slot: usize) {
-        self.ensure_init();
+    fn insert(&mut self, key: PageKey, slot: usize) -> bool {
+        if self.buckets.len() != PAGE_INDEX_CAP {
+            return false;
+        }
         let mut idx = Self::hash(&key);
         for _ in 0..PAGE_INDEX_CAP {
             let b = &mut self.buckets[idx];
@@ -118,15 +126,15 @@ impl PageIndex {
                 b.dev_id = key.dev_id;
                 b.block_no = key.block_no;
                 b.slot = slot as u16;
-                return;
+                return true;
             }
             idx = (idx + 1) & (PAGE_INDEX_CAP - 1);
         }
-        panic!("PageIndex overflow (capacity={})", PAGE_INDEX_CAP);
+        false
     }
 
     fn remove(&mut self, key: &PageKey) -> Option<usize> {
-        if self.buckets.is_empty() {
+        if self.buckets.len() != PAGE_INDEX_CAP {
             return None;
         }
         let mut idx = Self::hash(key);
@@ -139,7 +147,10 @@ impl PageIndex {
                 let removed = b.slot as usize;
                 let mut hole = idx;
                 let mut cur = (hole + 1) & (PAGE_INDEX_CAP - 1);
-                while self.buckets[cur].slot != PAGE_INDEX_EMPTY {
+                for _ in 0..PAGE_INDEX_CAP {
+                    if cur == idx || self.buckets[cur].slot == PAGE_INDEX_EMPTY {
+                        break;
+                    }
                     let home = Self::hash(&self.buckets[cur].key());
                     let dist_cur = cur.wrapping_sub(home) & (PAGE_INDEX_CAP - 1);
                     let dist_hole = hole.wrapping_sub(home) & (PAGE_INDEX_CAP - 1);
@@ -430,7 +441,7 @@ impl PageCache {
         self.entries.swap_remove(slot);
         if slot < self.entries.len() && slot != last {
             let moved_key = self.entries[slot].key;
-            self.index.insert(moved_key, slot);
+            let _ = self.index.insert(moved_key, slot);
         }
         if self.entries.is_empty() {
             self.clock_hand = 0;
@@ -519,6 +530,48 @@ fn evict_one_unpinned_under_io() -> Result<Option<PhysAddr>, BlockError> {
     }
 }
 
+/// 在 `PAGE_CACHE_IO` 序列化且开中断（`IF=1`）环境下预分配 `PageIndex` 桶表与 `entries` 容量，
+/// 彻底消除 `PAGE_CACHE` `IrqSpinLock`（`IF=0`）临界区内的堆分配。
+fn ensure_backing_storage_under_io() {
+    let (need_buckets, need_entries) = {
+        let pc = PAGE_CACHE.lock();
+        (
+            !pc.index.is_initialized(),
+            pc.entries.capacity() < PAGE_INDEX_CAP,
+        )
+    };
+    if !need_buckets && !need_entries {
+        return;
+    }
+    let new_buckets = if need_buckets {
+        Some(alloc::vec![IndexBucket::empty(); PAGE_INDEX_CAP])
+    } else {
+        None
+    };
+    let new_entries = if need_entries {
+        Some(Vec::with_capacity(PAGE_INDEX_CAP))
+    } else {
+        None
+    };
+    let old_entries = {
+        let mut pc = PAGE_CACHE.lock();
+        if let Some(buckets) = new_buckets
+            && !pc.index.is_initialized()
+        {
+            pc.index.install_buckets(buckets);
+        }
+        if let Some(mut entries) = new_entries
+            && pc.entries.capacity() < PAGE_INDEX_CAP
+        {
+            entries.extend(pc.entries.drain(..));
+            Some(core::mem::replace(&mut pc.entries, entries))
+        } else {
+            None
+        }
+    };
+    drop(old_entries);
+}
+
 /// 在持有 `PAGE_CACHE_IO` 的前提下，确保 `(dev_id, block_no)` 位于缓存中，并对其应用回调 `f`。
 fn with_cached_block_under_io<R, F>(
     dev_id: u32,
@@ -546,6 +599,9 @@ where
         pc.misses = pc.misses.saturating_add(1);
     }
 
+    // 1.5 在开中断路径完成索引桶与 entries 预分配，确保进入 IrqSpinLock 后零堆分配
+    ensure_backing_storage_under_io();
+
     // 2. 未命中：决定是否需要淘汰复用页帧，或直接从 Buddy 分配新页帧（均在锁外执行磁盘 I/O）
     let need_evict = {
         let pc = PAGE_CACHE.lock();
@@ -556,7 +612,14 @@ where
         if let Some(reused) = evict_one_unpinned_under_io()? {
             reused
         } else {
-            // 全部页帧均处于 WAL 钉扎态：临时弹性分配 Buddy 页帧以防死锁
+            // 全部页帧均处于 WAL 钉扎态：临时弹性分配 Buddy 页帧以防死锁（仍受 PAGE_INDEX_CAP-1 硬上限保护）
+            let full = {
+                let pc = PAGE_CACHE.lock();
+                pc.entries.len() + 1 >= PAGE_INDEX_CAP
+            };
+            if full {
+                return Err(BlockError::IoError);
+            }
             buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?
         }
     } else {
@@ -570,14 +633,20 @@ where
         return Err(e);
     }
 
-    // 3. 将填充完毕的页帧登记入页缓存并执行用户读写回调
+    // 3. 将填充完毕的页帧登记入页缓存并执行用户读写回调（全程零堆分配，绝不 panic）
     let mut pc = PAGE_CACHE.lock();
-    if pc.entries.capacity() < pc.capacity {
-        let need = pc.capacity.saturating_sub(pc.entries.len());
-        pc.entries.reserve_exact(need);
+    if pc.entries.len() + 1 >= PAGE_INDEX_CAP || pc.entries.len() >= pc.entries.capacity() {
+        drop(pc);
+        buddy::free_frame(frame_pa);
+        return Err(BlockError::IoError);
     }
     let seq = pc.next_seq();
     let slot = pc.entries.len();
+    if !pc.index.insert(key, slot) {
+        drop(pc);
+        buddy::free_frame(frame_pa);
+        return Err(BlockError::IoError);
+    }
     pc.entries.push(CacheEntry {
         key,
         dev: Arc::clone(dev),
@@ -588,7 +657,6 @@ where
         io_pinned: 0,
         wal_pinned: false,
     });
-    pc.index.insert(key, slot);
     Ok(f(&mut pc.entries[slot]))
 }
 
@@ -852,7 +920,7 @@ pub fn abort_wal_blocks(dev_id: u32, blocks: &[u64]) {
         return;
     }
     let _io = PAGE_CACHE_IO.lock();
-    let mut frames_to_free: Vec<PhysAddr> = Vec::new();
+    let mut frames_to_free: Vec<PhysAddr> = Vec::with_capacity(blocks.len());
     {
         let mut pc = PAGE_CACHE.lock();
         for &block_no in blocks {
@@ -1116,6 +1184,9 @@ pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
         let mut pc = PageCache::new();
         pc.policy = policy;
         pc.capacity = BENCH_CAP;
+        pc.index
+            .install_buckets(alloc::vec![IndexBucket::empty(); PAGE_INDEX_CAP]);
+        pc.entries.reserve_exact(BENCH_CAP);
 
         let mut buf = alloc::vec![0u8; BLOCK_SIZE_4K];
         let mut access_block = |block_no: u64| -> Result<(), BlockError> {

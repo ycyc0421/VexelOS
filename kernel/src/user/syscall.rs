@@ -191,6 +191,7 @@ fn vfs_err_to_errno(e: VfsError) -> i64 {
         VfsError::NoSpace => ENOSPC,
         VfsError::QuotaExceeded => ENOMEM,
         VfsError::PermissionDenied => EACCES,
+        VfsError::Stale => ESTALE,
         VfsError::IoError | VfsError::Corrupt(_) => EIO,
         VfsError::NotEmpty | VfsError::Unsupported => EINVAL,
     }
@@ -201,7 +202,7 @@ fn checkout_err_to_errno(e: CheckoutError) -> i64 {
     match e {
         CheckoutError::NotFound => ENOENT,
         CheckoutError::AlreadyExists => EEXIST,
-        CheckoutError::InvalidPath => EINVAL,
+        CheckoutError::InvalidPath | CheckoutError::NotEmpty => EINVAL,
         CheckoutError::AccessDenied => EACCES,
         CheckoutError::QuotaExceeded | CheckoutError::SlotsFull => ENOMEM,
         CheckoutError::Stale => ESTALE,
@@ -538,12 +539,13 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
                 proc.cap_table.lock().cancel_reserved_fd(fd);
                 return ENOTDIR;
             }
-            if want_write && want_trunc
-                && let Err(e) = resolved.fs.truncate(&resolved.rel_path, 0)
-            {
-                cap::release_token(token_id);
-                proc.cap_table.lock().cancel_reserved_fd(fd);
-                return vfs_err_to_errno(e);
+            if want_write && want_trunc {
+                if let Err(e) = resolved.fs.truncate(&resolved.rel_path, 0) {
+                    cap::release_token(token_id);
+                    proc.cap_table.lock().cancel_reserved_fd(fd);
+                    return vfs_err_to_errno(e);
+                }
+                checkout::note_host_path_change(&resolved.abs_path);
             }
             m
         }
@@ -555,7 +557,10 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
             }
             let create_mode = if mode == 0 { 0o644 } else { mode & 0o777 };
             match resolved.fs.create(&resolved.rel_path, create_mode) {
-                Ok(m) => m,
+                Ok(m) => {
+                    checkout::note_host_path_change(&resolved.abs_path);
+                    m
+                }
                 Err(e) => {
                     cap::release_token(token_id);
                     proc.cap_table.lock().cancel_reserved_fd(fd);
@@ -690,12 +695,13 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     let child_pcid = child_as.pcid();
     let child_caps = parent.cap_table.lock().clone_for_fork();
 
-    let child_proc = Arc::new(UserProcess::new_with_cap_mode(
+    let child_proc = Arc::new(UserProcess::new_with_lineage(
         parent.pid(),
         child_as,
         child_caps,
         parent.in_cap_mode(),
         parent.bound_wt_id(),
+        parent.child_lineage_pids(),
     ));
     let mut child_frame = *parent_frame;
     child_frame.rax = 0; // fork() 在子进程中返回 0
@@ -958,8 +964,8 @@ fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -> i64 {
     }
 }
 
-/// 校验 Checkout 相对路径安全边界（拒绝绝对路径、空串、NUL 与 `..` 路径穿越）。
-fn validate_wt_rel_path(rel: &str) -> Result<&str, i64> {
+/// 校验并规范化 Checkout 相对路径安全边界（折叠 `.` 与 `//`，拒绝绝对路径、空串、NUL 与 `..` 路径穿越）。
+fn validate_wt_rel_path(rel: &str) -> Result<alloc::string::String, i64> {
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.bytes().any(|b| b == 0) {
         return Err(EINVAL);
@@ -969,7 +975,7 @@ fn validate_wt_rel_path(rel: &str) -> Result<&str, i64> {
             return Err(EACCES);
         }
     }
-    Ok(trimmed)
+    checkout::normalize_rel_path(trimmed).map_err(|_| EINVAL)
 }
 
 /// M7 沙箱统一控制入口：三级 Agent QoS 单调降权、硬内存配额、2M 共享模板、Zero-on-Free 与绑定 Checkout。
@@ -1071,8 +1077,8 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
                 return EINVAL;
             }
             if proc.in_cap_mode() {
-                let cur = proc.bound_wt_id();
-                if cur != 0 && cur != arg1 {
+                // Capsicum 公理：进入 cap_mode 后严禁新绑或重绑任何未绑定 Checkout（含 cur == 0）
+                if proc.bound_wt_id() != arg1 {
                     cap::record_cap_event(
                         proc.pid(),
                         AuditEventKind::CapModeDenied,
@@ -1080,10 +1086,27 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
                         arg1,
                         CapRights::EMPTY,
                         CapRights::EMPTY,
-                        "CAPMODE_REBIND_WT",
+                        "CAPMODE_BIND_WT",
                     );
                     return ECAPMODE;
                 }
+                return 0;
+            }
+            let wt_owner = match checkout::owner_pid(arg1) {
+                Ok(pid) => pid,
+                Err(e) => return checkout_err_to_errno(e),
+            };
+            if !proc.is_authorized_for_wt_owner(wt_owner) && proc.bound_wt_id() != arg1 {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapDenied,
+                    -1,
+                    arg1,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "wt_bind unauthorized owner",
+                );
+                return EACCES;
             }
             if let Err(e) = checkout::bind_account(arg1, Arc::clone(&proc.mem_account)) {
                 return checkout_err_to_errno(e);
@@ -1119,7 +1142,12 @@ fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u64, _flags: 
             Ok(s) => s,
             Err(e) => return e,
         };
-    match checkout::create_checkout(&name, &base_path, Some(Arc::clone(&proc.mem_account))) {
+    match checkout::create_checkout_owned(
+        &name,
+        &base_path,
+        Some(Arc::clone(&proc.mem_account)),
+        proc.pid(),
+    ) {
         Ok(wt_id) => wt_id as i64,
         Err(e) => checkout_err_to_errno(e),
     }
@@ -1155,6 +1183,24 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
             );
             return EACCES;
         }
+    } else if !matches!(op, WT_OP_FENCE_BUMP | WT_OP_GC_DRAIN) {
+        // 非 cap_mode 下同样校验属主/血缘，防止无关进程仅凭猜数字 wt_id 控制他人 Checkout
+        let wt_owner = match checkout::owner_pid(wt_id) {
+            Ok(pid) => pid,
+            Err(e) => return checkout_err_to_errno(e),
+        };
+        if !proc.is_authorized_for_wt_owner(wt_owner) && proc.bound_wt_id() != wt_id {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::CapDenied,
+                -1,
+                wt_id,
+                CapRights::EMPTY,
+                CapRights::WRITE,
+                "wt_ctl unauthorized owner",
+            );
+            return EACCES;
+        }
     }
 
     match op {
@@ -1168,7 +1214,12 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            match checkout::fork_checkout(wt_id, &new_name, Some(Arc::clone(&proc.mem_account))) {
+            match checkout::fork_checkout_owned(
+                wt_id,
+                &new_name,
+                Some(Arc::clone(&proc.mem_account)),
+                proc.pid(),
+            ) {
                 Ok(child_id) => child_id as i64,
                 Err(e) => checkout_err_to_errno(e),
             }
@@ -1266,7 +1317,7 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            match checkout::rename_in_checkout(wt_id, old_rel, new_rel, proc.in_cap_mode()) {
+            match checkout::rename_in_checkout(wt_id, &old_rel, &new_rel, proc.in_cap_mode()) {
                 Ok(()) => 0,
                 Err(e) => checkout_err_to_errno(e),
             }
@@ -1281,7 +1332,7 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            match checkout::unlink_in_checkout(wt_id, rel, proc.in_cap_mode()) {
+            match checkout::unlink_in_checkout(wt_id, &rel, proc.in_cap_mode()) {
                 Ok(()) => 0,
                 Err(e) => checkout_err_to_errno(e),
             }
@@ -1317,7 +1368,7 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
     };
 
     // 内核强制路径分类策略：Hidden 彻底隐身，cap_mode 沙箱严格拒读/拒写 Secret 凭据并记入 F4 审计环
-    let class = checkout::classify_path(rel);
+    let class = checkout::classify_path(&rel);
     if class.is_hidden() {
         return ENOENT;
     }
@@ -1349,7 +1400,7 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
         Err(e) => return checkout_err_to_errno(e),
     };
     let wt_root = alloc::format!("/wt/{}", wt_name);
-    let resolved = match vfs::resolve_from(&wt_root, rel) {
+    let resolved = match vfs::resolve_from(&wt_root, &rel) {
         Ok(r) => r,
         Err(e) => return vfs_err_to_errno(e),
     };

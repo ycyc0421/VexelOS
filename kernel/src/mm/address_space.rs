@@ -341,9 +341,39 @@ impl AddressSpace {
         Arc::clone(&self.mem_account)
     }
 
-    #[inline]
+    /// 启用敏感页帧 Zero-on-Free 策略，并回溯标记当前地址空间中已映射的独占可写 4K 私有页（如栈、`.data`/`.bss`）。
     pub fn enable_zero_on_free(&mut self) {
         self.zero_on_free = true;
+        for &area in self.vmas.iter() {
+            if !area.flags.contains(VmaFlags::USER | VmaFlags::WRITE) {
+                continue;
+            }
+            let mut va = area.start & !(PAGE_SIZE_4K - 1);
+            while va < area.end {
+                let walk = vmm::walk_va_in(self.pml4_phys, VirtAddr::new(va));
+                if walk.mapped {
+                    match walk.page_size {
+                        Some(PageSize::Size4K) => {
+                            if let Some(pa) = walk.phys_addr
+                                && buddy::page_refcount(pa) == 1
+                            {
+                                buddy::mark_zero_on_free(pa);
+                            }
+                            va = va.saturating_add(PAGE_SIZE_4K);
+                        }
+                        Some(PageSize::Size2M) => {
+                            let next = (va & !(PAGE_SIZE_2M - 1)).saturating_add(PAGE_SIZE_2M);
+                            va = next.max(va.saturating_add(PAGE_SIZE_4K));
+                        }
+                        _ => {
+                            va = va.saturating_add(PAGE_SIZE_4K);
+                        }
+                    }
+                } else {
+                    va = va.saturating_add(PAGE_SIZE_4K);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -557,7 +587,13 @@ impl AddressSpace {
         if self.vmas.len() > MAX_USER_VMAS || self.resident_pages > MAX_USER_RESIDENT_PAGES {
             return Err(VmmError::OutOfMemory);
         }
-        let child_account = Arc::new(self.mem_account.fork_inherit());
+        let child_account = if self.mem_account.quota_pages().is_some() {
+            // 已受有限配额约束的沙箱 fork() 共享同一配额账本，杜绝借 fork() 倍增绕过硬上限
+            Arc::clone(&self.mem_account)
+        } else {
+            // 无限配额父进程（如协调器）派生独立子沙箱，创建独立账本以便后续单独施加配额
+            Arc::new(self.mem_account.fork_inherit())
+        };
         let mut child = Self::new_user_with_account(child_account, self.zero_on_free)?;
         self.vmas.mark_writable_user_cow();
         for &area in self.vmas.iter() {
@@ -658,6 +694,9 @@ impl AddressSpace {
                 return Err("corrupt zero refcount on CoW page");
             }
             if rc == 1 {
+                if self.zero_on_free {
+                    buddy::mark_zero_on_free(cur_pa);
+                }
                 vmm::remap_cow_4k_in(self.pml4_phys, page_va, None, new_flags)
                     .map_err(|_| "uaccess CoW promote failed")?;
                 inc_cow_fault_count();
@@ -793,7 +832,10 @@ impl AddressSpace {
 
             let new_flags = vma_to_page_flags(area.flags) | PageFlags::WRITABLE;
             if refcount == 1 {
-                // 仅当严格 refcount == 1（唯一独占引用）时就地将 PTE 晋升为可写并 invlpg
+                // 仅当严格 refcount == 1（唯一独占引用）时就地将 PTE 晋升为可写并 invlpg；敏感沙箱同步补标 PG_ZERO_ON_FREE
+                if self.zero_on_free && buddy::try_mark_zero_on_free(old_pa).is_err() {
+                    return Err("Buddy lock contended during CoW zero_on_free mark");
+                }
                 match vmm::try_remap_cow_4k_in_from_pf(self.pml4_phys, page_va, None, new_flags) {
                     Ok(_) => {
                         inc_cow_fault_count();

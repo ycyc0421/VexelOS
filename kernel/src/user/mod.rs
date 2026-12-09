@@ -127,6 +127,8 @@ pub struct UserProcess {
     cap_mode: AtomicBool,
     /// 进程绑定的内核 Checkout 句柄（`0` 表示未绑定；`fork()` 继承，限制 `cap_mode` 子沙箱仅可访问自有 Checkout）。
     bound_wt_id: AtomicU64,
+    /// `fork()` 继承血缘祖先 PID 链（按创建顺序，用于校验 Checkout 属主血缘，防无关进程凭数字 `wt_id` 越权劫持）。
+    lineage_pids: Vec<Tid>,
     /// 与 `AddressSpace` 共享的无锁统一沙箱内存配额账本（虚存按需/CoW 页 + Checkout Memory Tier 写缓冲页合一记账）。
     pub mem_account: Arc<SandboxMemAccount>,
     pub address_space: IrqSpinLock<AddressSpace>,
@@ -136,15 +138,16 @@ pub struct UserProcess {
 
 impl UserProcess {
     pub fn new(parent_pid: Tid, address_space: AddressSpace, cap_table: CapTable) -> Self {
-        Self::new_with_cap_mode(parent_pid, address_space, cap_table, false, 0)
+        Self::new_with_lineage(parent_pid, address_space, cap_table, false, 0, Vec::new())
     }
 
-    pub fn new_with_cap_mode(
+    pub fn new_with_lineage(
         parent_pid: Tid,
         address_space: AddressSpace,
         cap_table: CapTable,
         cap_mode: bool,
         bound_wt_id: u64,
+        lineage_pids: Vec<Tid>,
     ) -> Self {
         let mem_account = address_space.mem_account();
         Self {
@@ -152,11 +155,34 @@ impl UserProcess {
             parent_pid: AtomicU32::new(parent_pid),
             cap_mode: AtomicBool::new(cap_mode),
             bound_wt_id: AtomicU64::new(bound_wt_id),
+            lineage_pids,
             mem_account,
             address_space: IrqSpinLock::new(address_space),
             cap_table: IrqSpinLock::new(cap_table),
             children: IrqSpinLock::new(Vec::new()),
         }
+    }
+
+    /// 为 `fork()` 子进程构造继承血缘祖先列表（父祖先链 + 父进程自身 PID）。
+    pub fn child_lineage_pids(&self) -> Vec<Tid> {
+        let mut out = Vec::with_capacity(self.lineage_pids.len().min(31) + 1);
+        for &p in self.lineage_pids.iter().take(31) {
+            out.push(p);
+        }
+        let my_pid = self.pid();
+        if my_pid != 0 && !out.contains(&my_pid) {
+            out.push(my_pid);
+        }
+        out
+    }
+
+    /// 校验当前进程是否为 Checkout 创建者本人或其 `fork()` 血缘直系子孙。
+    #[inline]
+    pub fn is_authorized_for_wt_owner(&self, owner_pid: Tid) -> bool {
+        if owner_pid == 0 {
+            return false;
+        }
+        self.pid() == owner_pid || self.lineage_pids.contains(&owner_pid)
     }
 
     #[inline]
