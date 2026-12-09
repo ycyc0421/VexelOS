@@ -191,12 +191,12 @@ pub fn write_byte(byte: u8) {
 }
 
 /// 向 COM1 串口写入字符串，并自动剥离 ANSI CSI (`\x1b[...m`) 颜色转义序列，
-/// 保持自动化冒烟与串口日志纯文本可读。
+/// 保持自动化冒烟与串口日志纯文本可读（常规路径严格持有 `SERIAL_LOCK.lock()` 消除无锁并发穿透）。
 pub fn write_str_plain(s: &str) {
     if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
         return;
     }
-    let _guard = SERIAL_LOCK.try_lock();
+    let _guard = SERIAL_LOCK.lock();
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {

@@ -51,7 +51,7 @@ pub extern "C" fn _start() -> ! {
     arch::cli();
 
     serial::init();
-    serial_println!("[VexelOS] Booting VexelOS v0.6.0-m4 (26OS_HDK / T2026102699913644)");
+    serial_println!("[VexelOS] Booting VexelOS v0.7.0 (26OS_HDK / T2026102699913644)");
 
     let mut info = boot::init();
     log_boot_info(&info);
@@ -192,10 +192,10 @@ pub extern "C" fn _start() -> ! {
         sched::start_multitasking("shell", move || {
             selftest::run_all_m2_selftests(false);
             kprintln!(
-                "\x1b[36m[INFO]\x1b[0m M4 Telemetry HUD (F1-F4 / 'hud <1..4|off>') & Quantitative Benchmark ('bench-all') ready"
+                "\x1b[36m[INFO]\x1b[0m Telemetry HUD (F1-F4 / 'hud <1..4|off>'), 'demo workload' & 'bench-all' ready"
             );
             console::refresh_status_bar();
-            serial_println!("[VexelOS] M4 ready; launching interactive kernel shell.");
+            serial_println!("[VexelOS] v0.7.0 ready; launching interactive kernel shell.");
             shell::run(bl_name, bl_ver, fw_name, kphys, kvirt);
         });
     }
@@ -253,7 +253,7 @@ fn print_m1_banner(
 
     console::with_batch(|| {
         kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
-        kprintln!("\x1b[1;37m  VexelOS v0.6.0-m4 \x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
+        kprintln!("\x1b[1;37m  VexelOS v0.7.0 \x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
         kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
         kprintln!(
             "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",
@@ -271,12 +271,37 @@ fn print_m1_banner(
             mm_summary.buddy.metadata_frames,
             mm_summary.registered_vmas
         );
-        kprintln!(
-            "  \x1b[36mPaging\x1b[0m   : PML4={:#018x}  HHDM={:#018x}  IST1_Guard={:#018x}",
-            mm::vmm::active_pml4_phys().as_u64(),
-            info.hhdm_offset,
-            mm_summary.ist1_guard_va.as_u64()
-        );
+        match mm_summary.fb_cache {
+            mm::vmm::FbCacheMode::PatWc {
+                slot,
+                pages_4k,
+                pages_2m,
+            } => {
+                kprintln!(
+                    "  \x1b[36mPaging\x1b[0m   : PML4={:#018x}  HHDM={:#018x}  FB cache: WC (PAT PA{}, 4K={} 2M={})",
+                    mm::vmm::active_pml4_phys().as_u64(),
+                    info.hhdm_offset,
+                    slot,
+                    pages_4k,
+                    pages_2m
+                );
+            }
+            mm::vmm::FbCacheMode::Inherited(reason) => {
+                kprintln!(
+                    "  \x1b[36mPaging\x1b[0m   : PML4={:#018x}  HHDM={:#018x}  FB cache: inherited ({})",
+                    mm::vmm::active_pml4_phys().as_u64(),
+                    info.hhdm_offset,
+                    reason
+                );
+            }
+            mm::vmm::FbCacheMode::NoFramebuffer => {
+                kprintln!(
+                    "  \x1b[36mPaging\x1b[0m   : PML4={:#018x}  HHDM={:#018x}  FB cache: none (serial-only)",
+                    mm::vmm::active_pml4_phys().as_u64(),
+                    info.hhdm_offset
+                );
+            }
+        }
         kprintln!();
     });
 }
@@ -397,7 +422,7 @@ pub fn hlt_loop() -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     arch::cli();
-    serial_println!("[VexelOS] KERNEL PANIC: {}", info);
+    serial::write_diag_raw(core::format_args!("[VexelOS] KERNEL PANIC: {}\n", info));
     #[cfg(feature = "qemu-test")]
     {
         qemu_exit(0x11); // QEMU exit code = (0x11 << 1) | 1 = 35 (failure)

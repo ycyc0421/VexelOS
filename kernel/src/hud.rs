@@ -731,9 +731,9 @@ fn draw_frame_chrome(fb: &mut HudSurface<'_>, hdr: &HeaderSnap) {
     let (brand_str, brand_x, brand_w, mut tab_x, tab_w, tab_gap) = if narrow {
         ("VexelOS HUD", 8usize, 92usize, 104usize, 78usize, 6usize)
     } else if w >= 1100 {
-        ("VexelOS v0.6.0-m4 HUD", 12usize, 176usize, 196usize, 126usize, 8usize)
+        ("VexelOS v0.7.0 HUD", 12usize, 176usize, 196usize, 126usize, 8usize)
     } else {
-        ("VexelOS v0.6.0-m4 HUD", 12usize, 176usize, 196usize, 104usize, 6usize)
+        ("VexelOS v0.7.0 HUD", 12usize, 176usize, 196usize, 104usize, 6usize)
     };
     fb.draw_str_clipped(brand_x, 10, brand_w, brand_str, ACCENT_CYAN, Some(BG_HEADER));
 
@@ -2381,14 +2381,14 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         aud_h,
         "Capsicum Capability FD & Ring 3 Fault Security Audit Ring (64-Entry)",
         Some(format_args!(
-            "Total={} | Derive={} Revoke={} | EACCES={} EREVOKED={} | Faults={} SysretBlk={}",
+            "Tot={} | Drv={} Rev={} | EACCES={} ECAP={} EREV={} | Flt={}",
             f.audit_st.total_events,
             f.audit_st.derives,
             f.audit_st.revokes,
             f.audit_st.cap_denials,
+            f.audit_st.cap_mode_denials,
             f.audit_st.revoked_denials,
             f.audit_st.user_faults,
-            f.audit_st.sysret_blocked,
         )),
     );
 
@@ -2426,8 +2426,10 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         let col = match ev.kind {
             AuditEventKind::CapDerive => ACCENT_GREEN,
             AuditEventKind::CapRevoke => ACCENT_CYAN,
+            AuditEventKind::CapModeEnter => ACCENT_VIOLET,
             AuditEventKind::CapDenied => ACCENT_AMBER,
             AuditEventKind::CapRevokedDenied
+            | AuditEventKind::CapModeDenied
             | AuditEventKind::UserFault
             | AuditEventKind::SysretBlocked => ACCENT_RED,
         };
@@ -2441,6 +2443,20 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                 format_args!(
                     "{:3}   {:5}   {:3}   {:<12}  --   ------   {} (va={:#x} rip={:#x})",
                     ev.seq, ev.tick, ev.pid, ev.kind.label(), ev.detail, ev.fault_va, ev.fault_rip
+                ),
+            );
+        } else if ev.kind == AuditEventKind::CapModeEnter
+            || ev.kind == AuditEventKind::CapModeDenied
+        {
+            fb.draw_fmt_clipped(
+                cx + 12,
+                ry,
+                cw.saturating_sub(24),
+                col,
+                Some(BG_CARD),
+                format_args!(
+                    "{:3}   {:5}   {:3}   {:<12}  --   ------   {}",
+                    ev.seq, ev.tick, ev.pid, ev.kind.label(), ev.detail
                 ),
             );
         } else {

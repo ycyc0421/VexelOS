@@ -527,12 +527,161 @@ pub struct PolicyBenchResult {
     pub steady_switches: u64,
     /// 稳态单次上下文切换平均 RDTSC 周期（`steady_cycles / steady_switches`）。
     pub steady_cycles_per_switch: u64,
-    /// 从 `TRACE_RING` 提取的真实 `Wake -> Dispatch` 唤醒样本数。
+    /// 从 `TRACE_RING` 提取的 IRQ0 定时器唤醒样本数（`sleep_ticks` 在 `IRQ0` 内唤醒）。
     pub wake_samples: u64,
-    /// 真实 runnable-to-dispatch 平均唤醒延迟（RDTSC 周期）。
+    /// IRQ0 定时器唤醒平均派发延迟（RDTSC 周期）。
     pub wake_avg_cycles: u64,
-    /// 真实 runnable-to-dispatch 累计唤醒等待滴答数（PIT ticks）。
+    /// IRQ0 定时器唤醒累计等待滴答数（PIT ticks）。
     pub wake_total_ticks: u64,
+    /// 真实跨任务同步 `Semaphore::up()` 唤醒（非 IRQ0 路径）样本数。
+    pub sem_wake_samples: u64,
+    /// 真实跨任务同步 `Semaphore::up()` 唤醒派发平均延迟（RDTSC 周期，`SemWake2Dispatch`）。
+    pub sem_wake_avg_cycles: u64,
+    /// 真实跨任务同步 `Semaphore::up()` 唤醒累计等待滴答数（PIT ticks）。
+    pub sem_wake_total_ticks: u64,
+}
+
+/// 在指定调度策略下测量真实跨任务同步 `Semaphore::up()` 唤醒派发延迟（`SemWake2Dispatch`，严格在 `IRQ0` 之外触发）。
+///
+/// 场景：后台 CPU 竞争任务（`nice=0, slice=8`）先消耗 10 ticks 使其在 MLFQ 降级至低优先队列并在 EEVDF 中推进 `vruntime`，
+/// 随后每轮在任务态直接调用 `Semaphore::up()` 唤醒阻塞中的交互任务（`nice=-2, slice=2`）并继续占用 CPU 不主动让出：
+/// - `RR`：不抢占，交互任务需等到当前时间片耗尽（数 ticks / 千万级周期）；
+/// - `MLFQ` / `EEVDF`：`should_preempt_for_wakeup` 立即在 `up()` 内同步抢占（微秒级 / 0 ticks）。
+pub fn bench_sem_wakeup_for_policy(policy: SchedPolicy) -> Result<(u64, u64, u64), &'static str> {
+    const SEM_ROUNDS: usize = 5;
+    let orig_policy = sched::current_policy();
+    let _ = sched::set_policy(policy);
+
+    struct SemBenchShared {
+        wake_sem: Semaphore,
+        round_done: AtomicBool,
+        abort: AtomicBool,
+        wake_tsc: AtomicU64,
+        wake_tick: AtomicU64,
+        cycles_sum: AtomicU64,
+        ticks_sum: AtomicU64,
+        samples: AtomicU64,
+    }
+
+    let sh = Arc::new(SemBenchShared {
+        wake_sem: Semaphore::new(0),
+        round_done: AtomicBool::new(false),
+        abort: AtomicBool::new(false),
+        wake_tsc: AtomicU64::new(0),
+        wake_tick: AtomicU64::new(0),
+        cycles_sum: AtomicU64::new(0),
+        ticks_sum: AtomicU64::new(0),
+        samples: AtomicU64::new(0),
+    });
+
+    let sh_inter = Arc::clone(&sh);
+    let inter_tid = match sched::spawn_with_config(
+        "sem-inter",
+        SpawnConfig {
+            base_prio: PRIO_NORMAL,
+            nice: -2,
+            slice_ticks: 2,
+        },
+        move || {
+            for _ in 0..SEM_ROUNDS {
+                sh_inter.wake_sem.down();
+                let c1 = cpu::rdtsc_end();
+                let t1 = pit::ticks();
+                if sh_inter.abort.load(Ordering::Acquire) {
+                    return;
+                }
+                let c0 = sh_inter.wake_tsc.load(Ordering::Acquire);
+                let t0 = sh_inter.wake_tick.load(Ordering::Acquire);
+                sh_inter
+                    .cycles_sum
+                    .fetch_add(c1.saturating_sub(c0), Ordering::Relaxed);
+                sh_inter
+                    .ticks_sum
+                    .fetch_add(t1.saturating_sub(t0), Ordering::Relaxed);
+                sh_inter.samples.fetch_add(1, Ordering::Relaxed);
+                // 极短交互计算（保持低 CPU 占用，MLFQ 留在 Q0、EEVDF 保持正 lag/短截止时间）
+                let mut v = 0u64;
+                for k in 0..256u64 {
+                    v = v.wrapping_add(k);
+                    core::hint::black_box(v);
+                }
+                sh_inter.round_done.store(true, Ordering::Release);
+            }
+        },
+    ) {
+        Ok(tid) => tid,
+        Err(_) => {
+            let _ = sched::set_policy(orig_policy);
+            return Err("bench-sched: failed to spawn sem-inter worker");
+        }
+    };
+
+    let sh_hog = Arc::clone(&sh);
+    let hog_tid = match sched::spawn_with_config(
+        "sem-hog",
+        SpawnConfig {
+            base_prio: PRIO_NORMAL,
+            nice: 0,
+            slice_ticks: 8,
+        },
+        move || {
+            // 先消耗 10 ticks CPU，使后台任务在 MLFQ 降级至 Q2/Q3 且在 EEVDF 积累充足 vruntime
+            let warmup_target = sched::current_ticks_run().saturating_add(10);
+            let mut acc = 0u64;
+            while sched::current_ticks_run() < warmup_target {
+                acc = acc.wrapping_add(1);
+                core::hint::black_box(acc);
+            }
+
+            for _ in 0..SEM_ROUNDS {
+                // 等待交互任务确实阻塞在 wake_sem 上
+                while sh_hog.wake_sem.stats().waiting == 0 {
+                    sched::yield_now();
+                }
+                sh_hog.round_done.store(false, Ordering::Release);
+                // 在当前时间片内先运行 1 tick，确保处于非刚 yield 的真实 CPU 竞争态
+                let mid_target = sched::current_ticks_run().saturating_add(1);
+                while sched::current_ticks_run() < mid_target {
+                    acc = acc.wrapping_add(3);
+                    core::hint::black_box(acc);
+                }
+
+                // 在任务态（非 IRQ0）直接记录起点并调用 Semaphore::up() 唤醒交互任务
+                sh_hog.wake_tick.store(pit::ticks(), Ordering::Release);
+                sh_hog
+                    .wake_tsc
+                    .store(cpu::rdtsc_start(), Ordering::Release);
+                sh_hog.wake_sem.up();
+
+                // 不主动让出 CPU，继续自旋直至交互任务获得调度并置位 round_done
+                while !sh_hog.round_done.load(Ordering::Acquire) {
+                    acc = acc.wrapping_add(5);
+                    core::hint::black_box(acc);
+                }
+            }
+        },
+    ) {
+        Ok(tid) => tid,
+        Err(_) => {
+            sh.abort.store(true, Ordering::Release);
+            sh.wake_sem.up();
+            sched::join(inter_tid);
+            let _ = sched::set_policy(orig_policy);
+            return Err("bench-sched: failed to spawn sem-hog worker");
+        }
+    };
+
+    sched::join(hog_tid);
+    sched::join(inter_tid);
+    let _ = sched::set_policy(orig_policy);
+
+    let samples = sh.samples.load(Ordering::Acquire);
+    if samples == 0 {
+        return Err("bench-sched: zero SemWake2Dispatch samples recorded");
+    }
+    let avg_cyc = sh.cycles_sum.load(Ordering::Acquire) / samples;
+    let total_ticks = sh.ticks_sum.load(Ordering::Acquire);
+    Ok((samples, avg_cyc, total_ticks))
 }
 
 /// 评测单个调度策略的**稳态**上下文切换开销与基于跟踪时间戳的真实 runnable-to-dispatch 唤醒延迟。
@@ -694,6 +843,10 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
     }
     let wake_avg_cycles = wake_cycles_sum / wake_samples;
 
+    // 3. 真实跨任务同步 Semaphore::up() 唤醒派发延迟（非 IRQ0 路径，验证 EEVDF/MLFQ 同步抢占）
+    let (sem_wake_samples, sem_wake_avg_cycles, sem_wake_total_ticks) =
+        bench_sem_wakeup_for_policy(policy)?;
+
     Ok(PolicyBenchResult {
         policy,
         steady_switches,
@@ -701,6 +854,9 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
         wake_samples,
         wake_avg_cycles,
         wake_total_ticks: wake_ticks_sum,
+        sem_wake_samples,
+        sem_wake_avg_cycles,
+        sem_wake_total_ticks,
     })
 }
 
@@ -742,17 +898,18 @@ pub fn cmd_bench_sched() {
     let _ = sched::set_policy(orig);
 
     let results = [rr, mlfq, eevdf];
-    kprintln!("  Policy   SteadySw   Switch(cyc/sw)   WakeSamples   Wake2Dispatch(cyc)   WakeTicks");
+    kprintln!("  Policy   SteadySw   Switch(cyc/sw)   Irq0Wake(cyc)   SemWake2Dispatch(cyc)   SemTicks");
     for r in &results {
         kprintln!(
-            "  \x1b[33m{:<6}\x1b[0m   {:8}   {:14}   {:11}   {:18}   {:9}",
+            "  \x1b[33m{:<6}\x1b[0m   {:8}   {:14}   {:13}   {:21}   {:8}",
             r.policy.short_name(),
             r.steady_switches,
             r.steady_cycles_per_switch,
-            r.wake_samples,
             r.wake_avg_cycles,
-            r.wake_total_ticks,
+            r.sem_wake_avg_cycles,
+            r.sem_wake_total_ticks,
         );
     }
+    kprintln!("  (Irq0Wake = sleep_ticks inside IRQ0; SemWake2Dispatch = sync Semaphore::up outside IRQ0)");
     kprintln!("  (Restored active policy to {})", orig);
 }

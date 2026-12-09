@@ -389,6 +389,20 @@ unsafe fn wait_output_full() -> Result<u8, IoWaitErr> {
     Err(IoWaitErr::Timeout)
 }
 
+/// 有界等待并读取控制器/端口 1 字节，显式过滤 `STATUS_AUX_DATA (0x20)` 丢弃在途鼠标字节。
+unsafe fn read_controller_non_aux_byte() -> Result<u8, IoWaitErr> {
+    for _ in 0..64 {
+        let status = unsafe { wait_output_full()? };
+        let byte = unsafe { inb(PS2_DATA_PORT) };
+        if (status & STATUS_AUX_DATA) != 0 {
+            unsafe { port80_delay() };
+            continue;
+        }
+        return Ok(byte);
+    }
+    Err(IoWaitErr::Timeout)
+}
+
 /// 有界清空 i8042 输出缓冲（包括任何残留的键盘或辅口鼠标字节）。
 unsafe fn drain_output_buffer() -> Result<(), IoWaitErr> {
     for _ in 0..FLUSH_LIMIT {
@@ -471,7 +485,7 @@ pub fn init() -> bool {
             return fail_ps2_init("floating bus during initial flush", true);
         }
 
-        // 3. 读取控制器配置字节 (0x20)
+        // 3. 读取控制器配置字节 (0x20)，严格过滤 STATUS_AUX_DATA (0x20) 防止误吞在途鼠标字节
         if let Err(err) = wait_input_clear() {
             return fail_ps2_init(
                 if err == IoWaitErr::FloatingBus {
@@ -484,8 +498,8 @@ pub fn init() -> bool {
         }
         outb(PS2_STATUS_CMD_PORT, CMD_READ_CONFIG);
 
-        let mut config = match wait_output_full() {
-            Ok(_) => inb(PS2_DATA_PORT),
+        let mut config = match read_controller_non_aux_byte() {
+            Ok(b) => b,
             Err(err) => {
                 return fail_ps2_init(
                     if err == IoWaitErr::FloatingBus {
@@ -539,11 +553,10 @@ pub fn init() -> bool {
             );
         }
 
-        // 6. 回读核验配置字节（确认 bit 0 与 bit 6 置位、bit 1 清零）
+        // 6. 回读核验配置字节（确认 bit 0 与 bit 6 置位、bit 1 清零，过滤在途 AUX 鼠标字节）
         outb(PS2_STATUS_CMD_PORT, CMD_READ_CONFIG);
-        match wait_output_full() {
-            Ok(_) => {
-                let readback = inb(PS2_DATA_PORT);
+        match read_controller_non_aux_byte() {
+            Ok(readback) => {
                 PS2_CONFIG_BYTE.store(readback, Ordering::Release);
                 PS2_CONFIG_VALID.store(true, Ordering::Release);
                 let ok_bits = (readback & CONFIG_ENABLE_PORT1_IRQ) != 0

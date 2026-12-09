@@ -19,6 +19,10 @@ use crate::sync::IrqSpinLock;
 
 /// IA32_EFER MSR 地址。
 const IA32_EFER_MSR: u32 = 0xC000_0080;
+/// IA32_PAT MSR 地址（Page Attribute Table，8 个 8-bit 槽位 PA0..PA7）。
+const IA32_PAT_MSR: u32 = 0x0000_0277;
+/// PAT 内存类型编码：Write-Combining (WC)。
+const PAT_TYPE_WC: u8 = 0x01;
 /// `IA32_EFER.NXE` (bit 11): 启用页表项 NX 位。
 const EFER_NXE: u64 = 1 << 11;
 /// `CR0.MP` (bit 1): 监控协处理器（配合 `CR0.TS=1` 使 `WAIT`/`FWAIT` 也触发 `#NM`）。
@@ -54,6 +58,7 @@ pub struct CpuFeatures {
     pub smep: bool,
     pub smap: bool,
     pub pdpe1gb: bool,
+    pub pat: bool,
     pub apic: bool,
     pub tsc: bool,
     pub invariant_tsc: bool,
@@ -68,6 +73,9 @@ pub struct CpuActiveState {
     pub smep_enabled: bool,
     pub pcide_enabled: bool,
     pub fp_trap_enabled: bool,
+    pub pat_enabled: bool,
+    pub pat_wc_slot: Option<u8>,
+    pub pat_msr: u64,
     pub vendor: [u8; 12],
 }
 
@@ -88,6 +96,7 @@ static CPU_INFO: IrqSpinLock<(CpuFeatures, CpuActiveState)> =
         smep: false,
         smap: false,
         pdpe1gb: false,
+        pat: false,
         apic: false,
         tsc: false,
         invariant_tsc: false,
@@ -98,6 +107,9 @@ static CPU_INFO: IrqSpinLock<(CpuFeatures, CpuActiveState)> =
         smep_enabled: false,
         pcide_enabled: false,
         fp_trap_enabled: false,
+        pat_enabled: false,
+        pat_wc_slot: None,
+        pat_msr: 0,
         vendor: *b"Unknown     ",
     }));
 
@@ -105,6 +117,7 @@ static NXE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SMEP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PCIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FP_TRAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PAT_WC_SLOT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
 
 /// 读取 64-bit 模型特定寄存器 (MSR)。
 #[inline]
@@ -283,6 +296,7 @@ pub fn probe_features() -> (CpuFeatures, [u8; 12]) {
         features.tsc = (leaf1.edx & (1 << 4)) != 0;
         features.apic = (leaf1.edx & (1 << 9)) != 0;
         features.pge = (leaf1.edx & (1 << 13)) != 0;
+        features.pat = (leaf1.edx & (1 << 16)) != 0;
         features.pcid = (leaf1.ecx & (1 << 17)) != 0;
     }
 
@@ -366,12 +380,40 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
         state.fp_trap_enabled = (cr0_final & (CR0_TS | CR0_EM | CR0_MP))
             == (CR0_TS | CR0_EM | CR0_MP)
             && (cr4_final & (CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE)) == 0;
+        // 5. 探测并安全配置 IA32_PAT 的 Write-Combining (WC=0x01) 槽位（绝不破坏 PA0..PA3 的 WB/WT/UC-/UC 语义）
+        if features.pat {
+            let cur_pat = rdmsr(IA32_PAT_MSR);
+            let mut found_slot: Option<u8> = None;
+            for slot in 0..8u8 {
+                let entry = ((cur_pat >> (slot * 8)) & 0xFF) as u8;
+                if entry == PAT_TYPE_WC {
+                    found_slot = Some(slot);
+                    break;
+                }
+            }
+            if let Some(slot) = found_slot {
+                state.pat_enabled = true;
+                state.pat_wc_slot = Some(slot);
+                state.pat_msr = cur_pat;
+            } else {
+                // 使用 PA4 (PAT=1, PCD=0, PWT=0, bits [39:32]) 配置 WC=0x01，保持 PA0..PA3 与 PA5..PA7 不变
+                let new_pat = (cur_pat & !(0xFFu64 << 32)) | ((PAT_TYPE_WC as u64) << 32);
+                wrmsr(IA32_PAT_MSR, new_pat);
+                let verified = rdmsr(IA32_PAT_MSR);
+                state.pat_msr = verified;
+                if (((verified >> 32) & 0xFF) as u8) == PAT_TYPE_WC {
+                    state.pat_enabled = true;
+                    state.pat_wc_slot = Some(4);
+                }
+            }
+        }
     }
 
     NXE_ACTIVE.store(state.nxe_enabled, Ordering::Release);
     SMEP_ACTIVE.store(state.smep_enabled, Ordering::Release);
     PCIDE_ACTIVE.store(state.pcide_enabled, Ordering::Release);
     FP_TRAP_ACTIVE.store(state.fp_trap_enabled, Ordering::Release);
+    PAT_WC_SLOT.store(state.pat_wc_slot.unwrap_or(0xFF), Ordering::Release);
 
     *CPU_INFO.lock() = (features, state);
     (features, state)
@@ -412,6 +454,13 @@ pub fn pcide_enabled() -> bool {
 #[allow(dead_code)]
 pub fn fp_trap_enabled() -> bool {
     FP_TRAP_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 无锁快速查询可用于 GOP 帧缓冲 Write-Combining 的 PAT 槽位号 (`0..=7`)。
+#[inline]
+pub fn pat_wc_slot() -> Option<u8> {
+    let slot = PAT_WC_SLOT.load(Ordering::Acquire);
+    if slot < 8 { Some(slot) } else { None }
 }
 
 /// 实时校验硬件控制寄存器是否仍严格维持 Ring 3 FP/SIMD 陷阱策略（供上下文切换与自检核验）。

@@ -705,6 +705,51 @@ pub fn unpin_wal_blocks(dev_id: u32, blocks: &[u64]) {
     }
 }
 
+/// 清除并丢弃已释放物理块在页缓存中的脏标志与 WAL 钉扎（供 `ext4::free_block` 调用，防止已释放块被写回污染磁盘）。
+pub fn discard_block(dev_id: u32, block_no: u64) {
+    let frame_to_free: Option<PhysAddr> = {
+        let mut pc = PAGE_CACHE.lock();
+        let key = PageKey { dev_id, block_no };
+        if let Some(&slot) = pc.index.get(&key) {
+            pc.entries[slot].dirty = false;
+            pc.entries[slot].wal_pinned = false;
+            if pc.entries[slot].io_pinned == 0 {
+                let frame_pa = pc.entries[slot].frame_pa;
+                pc.index.remove(&key);
+                pc.remove_slot_swap(slot);
+                Some(frame_pa)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(pa) = frame_to_free {
+        buddy::free_frame(pa);
+    }
+}
+
+/// 统计指定设备当前处于 `wal_pinned` 状态的页缓存条目数（供事务早退无泄漏自检使用）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+pub fn wal_pinned_count(dev_id: u32) -> usize {
+    let pc = PAGE_CACHE.lock();
+    pc.entries
+        .iter()
+        .filter(|e| e.key.dev_id == dev_id && e.wal_pinned)
+        .count()
+}
+
+/// 查询指定设备物理块在页缓存中是否仍为脏页（供 `free_block` 清除脏标志自检使用）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+pub fn is_block_dirty(dev_id: u32, block_no: u64) -> bool {
+    let pc = PAGE_CACHE.lock();
+    let key = PageKey { dev_id, block_no };
+    pc.index
+        .get(&key)
+        .is_some_and(|&slot| pc.entries[slot].dirty)
+}
+
 /// 将指定块集合回写至底层设备并执行 `dev.flush()`（用于 WAL data=ordered 刷盘与 checkpoint 主页写回）。
 pub fn writeback_blocks_and_flush(
     dev_id: u32,

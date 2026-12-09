@@ -18,12 +18,17 @@ pub const SYS_GETPID: u64 = 39;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
+pub const SYS_UNLINK: u64 = 87;
 pub const SYS_CAP_DERIVE: u64 = 200;
 pub const SYS_CAP_REVOKE: u64 = 201;
 pub const SYS_CAP_RIGHTS: u64 = 202;
+pub const SYS_CAP_ENTER: u64 = 203;
 
 // 错误码常量
+pub const ENOENT: i64 = -2;
 pub const EACCES: i64 = -13;
+pub const EEXIST: i64 = -17;
+pub const ECAPMODE: i64 = -94;
 pub const EREVOKED: i64 = -128;
 
 // 打开标志
@@ -31,6 +36,7 @@ pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
 pub const O_CREAT: u32 = 0x40;
+pub const O_EXCL: u32 = 0x80;
 pub const O_TRUNC: u32 = 0x200;
 
 // 映射权限
@@ -199,6 +205,17 @@ pub fn sys_cap_revoke(fd: u64) -> i64 {
 #[inline]
 pub fn sys_cap_rights(fd: u64) -> i64 {
     unsafe { syscall1(SYS_CAP_RIGHTS, fd) }
+}
+
+#[inline]
+pub fn sys_cap_enter() -> i64 {
+    unsafe { syscall0(SYS_CAP_ENTER) }
+}
+
+/// 删除路径文件；当 `expected_ino != 0` 时内核在单文件系统锁内校验 inode 绑定后再删除。
+#[inline]
+pub fn sys_unlink(path_nul: &[u8], expected_ino: u64) -> i64 {
+    unsafe { syscall2(SYS_UNLINK, path_nul.as_ptr() as u64, expected_ino) }
 }
 
 /// 在 Ring 3 读取串行化硬件时间戳起始边界 (`lfence; rdtsc; lfence`，无 `nomem`，零 XMM/x87)。

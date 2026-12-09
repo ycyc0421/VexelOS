@@ -14,7 +14,7 @@ pub mod uaccess;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::arch::syscall::UserEntryFrame;
 use crate::fs::vfs;
@@ -123,6 +123,8 @@ static EXIT_TABLE: IrqSpinLock<ExitTable> = IrqSpinLock::new(ExitTable::new());
 pub struct UserProcess {
     pid: AtomicU32,
     parent_pid: AtomicU32,
+    /// FreeBSD Capsicum 不可逆能力模式标志（一旦由 `SYS_CAP_ENTER` 置位则禁止退出，且 `fork()` 强制继承）。
+    cap_mode: AtomicBool,
     pub address_space: IrqSpinLock<AddressSpace>,
     pub cap_table: IrqSpinLock<CapTable>,
     children: IrqSpinLock<Vec<Tid>>,
@@ -130,13 +132,35 @@ pub struct UserProcess {
 
 impl UserProcess {
     pub fn new(parent_pid: Tid, address_space: AddressSpace, cap_table: CapTable) -> Self {
+        Self::new_with_cap_mode(parent_pid, address_space, cap_table, false)
+    }
+
+    pub fn new_with_cap_mode(
+        parent_pid: Tid,
+        address_space: AddressSpace,
+        cap_table: CapTable,
+        cap_mode: bool,
+    ) -> Self {
         Self {
             pid: AtomicU32::new(0),
             parent_pid: AtomicU32::new(parent_pid),
+            cap_mode: AtomicBool::new(cap_mode),
             address_space: IrqSpinLock::new(address_space),
             cap_table: IrqSpinLock::new(cap_table),
             children: IrqSpinLock::new(Vec::new()),
         }
+    }
+
+    /// 不可逆单向进入 Capsicum 能力模式（禁止所有基于全局路径的环境权限访问）。
+    #[inline]
+    pub fn enter_cap_mode(&self) {
+        self.cap_mode.store(true, Ordering::Release);
+    }
+
+    /// 查询当前进程是否已处于 Capsicum 能力模式。
+    #[inline]
+    pub fn in_cap_mode(&self) -> bool {
+        self.cap_mode.load(Ordering::Acquire)
     }
 
     #[inline]

@@ -35,19 +35,27 @@ unsafe extern "C" {
 #[derive(Clone, Copy, Debug)]
 pub struct MmInitSummary {
     pub buddy: BuddyStats,
+    #[allow(dead_code)]
     pub ist1_guard_va: VirtAddr,
     #[allow(dead_code)]
     pub ist1_stack_top: VirtAddr,
     pub registered_vmas: usize,
+    pub fb_cache: vmm::FbCacheMode,
 }
 
-/// 初始化完整 M1 内存管理栈：HHDM -> Buddy -> SLUB 就绪 -> IST1 Guard 栈 -> 内核 VMA 登记。
+/// 初始化完整 M1 内存管理栈：HHDM -> Buddy -> SLUB 就绪 -> GOP PAT WC -> IST1 Guard 栈 -> 内核 VMA 登记。
 pub fn init(info: &BootInfo<'_>, fb_range: Option<(u64, u64)>) -> MmInitSummary {
     addr::set_hhdm_offset(info.hhdm_offset);
     let buddy_stats = buddy::init(info.memory_regions());
 
     // 先登记内核镜像与 Framebuffer VMA，便于 IST1 选址校验避免与既有内核区间冲突
     register_base_kernel_vmas(fb_range);
+
+    // 若存在 GOP 帧缓冲且 CPU 支持 PAT，将帧缓冲页表项安全重设为 Write-Combining (WC)
+    let fb_cache = match fb_range {
+        Some((fb_base, fb_len)) => vmm::configure_framebuffer_pat_wc(fb_base, fb_len),
+        None => vmm::FbCacheMode::NoFramebuffer,
+    };
 
     // 在 VMM 上为 #DF (IST1) 挑选经核验完全未映射的高半核槽位并建立 20 KiB Guard+Stack
     let (ist1_guard_va, ist1_stack_top) = vmm::setup_ist1_guard_stack()
@@ -64,6 +72,7 @@ pub fn init(info: &BootInfo<'_>, fb_range: Option<(u64, u64)>) -> MmInitSummary 
         ist1_guard_va,
         ist1_stack_top,
         registered_vmas: vma::count(),
+        fb_cache,
     }
 }
 

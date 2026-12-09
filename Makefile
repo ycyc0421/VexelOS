@@ -48,10 +48,11 @@ DEFAULT_ISO_DEPS := \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker.ld kernel/src/*.rs kernel/src/*/*.rs) \
 	$(wildcard user/Cargo.toml user/build.rs user/linker.ld user/src/*.rs user/src/bin/*.rs)
 
-.PHONY: help docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot clean
+.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot clean
 
 help:
-	@echo "VexelOS M4 Makefile targets:"
+	@echo "VexelOS v0.7.0 Makefile targets:"
+	@echo "  make all           Build production hybrid ISO (alias for 'make iso')"
 	@echo "  make docker-image  Build reproducible Docker builder & QEMU/OVMF image"
 	@echo "  make build         Alias for 'make iso' (build production hybrid ISO)"
 	@echo "  make iso           Build hybrid UEFI + BIOS ISO (build/vexel-os.iso)"
@@ -70,6 +71,8 @@ docker-image:
 
 $(DEFAULT_ISO): $(DEFAULT_ISO_DEPS)
 	$(DOCKER_RUN) bash scripts/build-iso.sh --mode default
+
+all: iso
 
 build: iso
 

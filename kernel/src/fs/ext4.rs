@@ -1,6 +1,6 @@
 //! 标准 Linux `ext4` 读写文件系统驱动（含 Extent Tree、未写入区间、原地截断与严格 JBD2 WAL/恢复）。
 //!
-//! 严格遵循标准 Linux `ext4` 磁盘格式（与 `mkfs.ext4` 及 `e2fsck -fn` 100% 兼容）：
+//! 遵循 Linux `ext4` 受控特性子集（经宿主机 `mkfs.ext4` 与 `e2fsck -fn` 双向零错误互验）：
 //! - **严格 RW 特性白名单**：4096B 块大小、128/256B Inode、必选 `EXTENTS`+`FILETYPE`；
 //!   拒绝未支持的 incompat 特性（如 `64bit`/`inline_data`/`encrypt`），对 `metadata_csum`/
 //!   `dir_index`(HTree)/未初始化位图拒绝 RW（仅在日志干净时以只读挂载，脏日志则拒绝挂载且绝不修改 `s_start`）；
@@ -350,6 +350,43 @@ struct Ext4Inner {
     tx_data_blocks: Vec<u64>,
 }
 
+/// RAII WAL 事务守卫：离开作用域前若未显式调用 [`Self::commit`]，自动执行 `abort_tx()` 解除全部 `wal_pinned` 页帧。
+struct Ext4TxGuard<'a> {
+    inner: &'a mut Ext4Inner,
+    committed: bool,
+}
+
+impl Ext4TxGuard<'_> {
+    /// 提交事务并标记守卫已收敛，阻止 Drop 重复中止。
+    fn commit(mut self) -> Result<(), VfsError> {
+        self.committed = true;
+        self.inner.commit_tx()
+    }
+}
+
+impl core::ops::Deref for Ext4TxGuard<'_> {
+    type Target = Ext4Inner;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.inner
+    }
+}
+
+impl core::ops::DerefMut for Ext4TxGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
+    }
+}
+
+impl Drop for Ext4TxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.inner.abort_tx();
+        }
+    }
+}
+
 impl Ext4Inner {
     fn read_block(&self, blk: u64, out: &mut [u8]) -> Result<(), VfsError> {
         page_cache::read_block(self.dev_id, &self.dev, blk, out).map_err(VfsError::from)
@@ -389,10 +426,22 @@ impl Ext4Inner {
         Ok(())
     }
 
-    /// 开始一笔 WAL 元数据事务。
+    /// 开始一笔 WAL 元数据事务（防卫性清理残留钉扎，建议经 [`start_tx`] RAII 守卫调用）。
     fn begin_tx(&mut self) {
-        self.tx_meta_blocks.clear();
+        if !self.tx_meta_blocks.is_empty() {
+            page_cache::unpin_wal_blocks(self.dev_id, &self.tx_meta_blocks);
+            self.tx_meta_blocks.clear();
+        }
         self.tx_data_blocks.clear();
+    }
+
+    /// 开启受 RAII 保护的 WAL 事务守卫：任何 `?` 错误早退或作用域退出前未显式 `commit()` 均自动 `abort_tx()` 解钉扎。
+    fn start_tx(&mut self) -> Ext4TxGuard<'_> {
+        self.begin_tx();
+        Ext4TxGuard {
+            inner: self,
+            committed: false,
+        }
     }
 
     /// 中止事务时解除全部 WAL 页钉扎，防止钉扎帧滞留。
@@ -467,19 +516,33 @@ impl Ext4Inner {
             }
             if let Err(e) = page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()) {
                 page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
+                // s_start 可能已到达介质，冻结卷为只读防止后续事务以相同 sequence 覆盖已提交日志
+                self.read_only = true;
                 return Err(VfsError::from(e));
             }
 
             // 5. Checkpoint：解除钉扎并将全部元数据主页写回磁盘 + flush
+            //    一旦日志提交块与 s_start 已持久化，Checkpoint I/O 失败必须将卷切为 read_only=true，
+            //    严禁后续事务以相同 sequence 覆写尚未完成 Checkpoint 的已提交日志！
             page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
-            page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
-                .map_err(VfsError::from)?;
+            if let Err(e) =
+                page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
+            {
+                self.read_only = true;
+                return Err(VfsError::from(e));
+            }
 
             // 6. 全部主页安全落盘后再推进 sequence 并清零 s_start + flush
             self.jbd2.start = 0;
             self.jbd2.sequence = seq.wrapping_add(1);
-            self.write_jbd2_superblock_direct()?;
-            page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
+            if let Err(e) = self.write_jbd2_superblock_direct() {
+                self.read_only = true;
+                return Err(e);
+            }
+            if let Err(e) = page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()) {
+                self.read_only = true;
+                return Err(VfsError::from(e));
+            }
         } else {
             page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
             page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
@@ -939,6 +1002,10 @@ impl Ext4Inner {
             self.flush_group_desc(g)?;
             self.flush_superblock()?;
         }
+        // 同步清除已释放块在当前事务列表与 PageCache 中的脏/钉扎状态，防止后续写回污染磁盘
+        self.tx_data_blocks.retain(|&b| b != phys_blk);
+        self.tx_meta_blocks.retain(|&b| b != phys_blk);
+        page_cache::discard_block(self.dev_id, phys_blk);
         Ok(())
     }
 
@@ -2710,16 +2777,15 @@ impl Ext4Fs {
         if !ino.is_reg() || !ino.uses_extents() {
             return Err(VfsError::Unsupported);
         }
-        g.begin_tx();
+        let mut tx = g.start_tx();
         let mut alloced = Vec::with_capacity(len_blocks as usize);
         for _ in 0..len_blocks {
-            match g.alloc_block(false) {
+            match tx.alloc_block(false) {
                 Ok(p) => alloced.push(p),
                 Err(e) => {
                     for p in alloced {
-                        let _ = g.free_block(p);
+                        let _ = tx.free_block(p);
                     }
-                    g.abort_tx();
                     return Err(e);
                 }
             }
@@ -2727,25 +2793,22 @@ impl Ext4Fs {
         // 故意在未写入区间的物理磁盘块填入非零旧字节，验证读路径绝不泄露
         let poison = vec![stale_poison_byte; BLOCK_SIZE_4K];
         for (idx, &pblk) in alloced.iter().enumerate() {
-            g.write_data_block(pblk, &poison)?;
+            tx.write_data_block(pblk, &poison)?;
             let leaf = ExtentLeaf {
                 ee_block: logical_start + idx as u32,
                 ee_len: 1,
                 unwritten: true,
                 ee_start: pblk,
             };
-            if let Err(e) = g.extent_upsert_leaf(&mut ino, leaf, None) {
-                g.abort_tx();
-                return Err(e);
-            }
+            tx.extent_upsert_leaf(&mut ino, leaf, None)?;
             ino.blocks_512 = ino.blocks_512.checked_add(8).ok_or(VfsError::NoSpace)?;
         }
         let min_size = ((logical_start as u64) + (len_blocks as u64)) * (BLOCK_SIZE_4K as u64);
         if ino.size < min_size {
             ino.size = min_size;
         }
-        g.write_inode(&ino)?;
-        g.commit_tx()
+        tx.write_inode(&ino)?;
+        tx.commit()
     }
 
     /// 执行标准 JBD2 日志崩溃恢复演练（在无损 `OverlayBlockDevice` 沙箱上执行）：
@@ -2962,20 +3025,20 @@ impl Ext4Fs {
             return Err(VfsError::NoSpace);
         }
 
-        g.begin_tx();
+        let mut tx = g.start_tx();
         let mut allocated_new: Vec<u64> = Vec::with_capacity(need_new_data as usize);
         for (_, plan) in &mut plans {
             if let BlockPlan::NewlyAllocated(p) = plan {
-                match g.alloc_block(false) {
+                match tx.alloc_block(false) {
                     Ok(phys) => {
                         *p = phys;
                         allocated_new.push(phys);
                     }
                     Err(e) => {
                         for blk in allocated_new {
-                            let _ = g.free_block(blk);
+                            let _ = tx.free_block(blk);
                         }
-                        let _ = g.commit_tx();
+                        let _ = tx.commit();
                         return Err(e);
                     }
                 }
@@ -2994,35 +3057,35 @@ impl Ext4Fs {
             match *plan {
                 BlockPlan::ExistingInit(pblk) => {
                     if in_blk != 0 || chunk != BLOCK_SIZE_4K {
-                        g.read_block(pblk, &mut blk_buf)?;
+                        tx.read_block(pblk, &mut blk_buf)?;
                     }
                     blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
-                    g.write_data_block(pblk, &blk_buf)?;
+                    tx.write_data_block(pblk, &blk_buf)?;
                 }
                 BlockPlan::ExistingUnwritten(pblk) => {
                     // 未写入区间严格清零未写部分，绝不泄露旧磁盘字节，随后转为已初始化
                     blk_buf.fill(0);
                     blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
-                    g.write_data_block(pblk, &blk_buf)?;
-                    if let Err(e) = g.extent_convert_unwritten(&mut ino, *lblk, pblk) {
+                    tx.write_data_block(pblk, &blk_buf)?;
+                    if let Err(e) = tx.extent_convert_unwritten(&mut ino, *lblk, pblk) {
                         for &unlinked_p in &allocated_new[inserted_count..] {
-                            let _ = g.free_block(unlinked_p);
+                            let _ = tx.free_block(unlinked_p);
                         }
-                        let _ = g.write_inode(&ino);
-                        let _ = g.commit_tx();
+                        let _ = tx.write_inode(&ino);
+                        let _ = tx.commit();
                         return Err(e);
                     }
                 }
                 BlockPlan::NewlyAllocated(pblk) => {
                     blk_buf.fill(0);
                     blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
-                    g.write_data_block(pblk, &blk_buf)?;
-                    if let Err(e) = g.extent_insert_block(&mut ino, *lblk, pblk) {
+                    tx.write_data_block(pblk, &blk_buf)?;
+                    if let Err(e) = tx.extent_insert_block(&mut ino, *lblk, pblk) {
                         for &unlinked_p in &allocated_new[inserted_count..] {
-                            let _ = g.free_block(unlinked_p);
+                            let _ = tx.free_block(unlinked_p);
                         }
-                        let _ = g.write_inode(&ino);
-                        let _ = g.commit_tx();
+                        let _ = tx.write_inode(&ino);
+                        let _ = tx.commit();
                         return Err(e);
                     }
                     inserted_count += 1;
@@ -3035,8 +3098,8 @@ impl Ext4Fs {
         if end > ino.size {
             ino.size = end;
         }
-        g.write_inode(&ino)?;
-        g.commit_tx()?;
+        tx.write_inode(&ino)?;
+        tx.commit()?;
         Ok(done)
     }
 
@@ -3100,8 +3163,8 @@ impl Ext4Fs {
             }
         }
 
-        g.begin_tx();
-        let _ = g.dir_remove_entry(&parent, name)?;
+        let mut tx = g.start_tx();
+        let _ = tx.dir_remove_entry(&parent, name)?;
 
         // 当前尚无 CMOS/RTC 墙钟驱动，暂使用固定合成非零删除时间戳（Unix 纪元秒）；
         // 该常量假设远高于典型实验盘的 `s_inodes_count`（并非对所有理论合法 ext4 几何都必然大于 `s_inodes_count`），
@@ -3110,19 +3173,19 @@ impl Ext4Fs {
 
         if is_dir {
             parent.links_count = parent.links_count.saturating_sub(1);
-            g.write_inode(&parent)?;
-            g.extent_free_all(&mut target)?;
+            tx.write_inode(&parent)?;
+            tx.extent_free_all(&mut target)?;
             target.links_count = 0;
             target.size = 0;
             // 无 CMOS/RTC 前的固定合成非零删除时间戳（详见上方 EXT4_SYNTHETIC_DELETE_DTIME 说明）
             target.dtime = EXT4_SYNTHETIC_DELETE_DTIME;
-            g.write_inode(&target)?;
-            g.free_inode(target_ino_num, true)?;
+            tx.write_inode(&target)?;
+            tx.free_inode(target_ino_num, true)?;
         } else {
             target.links_count = target.links_count.saturating_sub(1);
             if target.links_count == 0 {
                 if !target.is_fast_symlink() {
-                    g.extent_free_all(&mut target)?;
+                    tx.extent_free_all(&mut target)?;
                 } else {
                     target.block.fill(0);
                     target.blocks_512 = 0;
@@ -3130,13 +3193,13 @@ impl Ext4Fs {
                 target.size = 0;
                 // 无 CMOS/RTC 前的固定合成非零删除时间戳（详见上方 EXT4_SYNTHETIC_DELETE_DTIME 说明）
                 target.dtime = EXT4_SYNTHETIC_DELETE_DTIME;
-                g.write_inode(&target)?;
-                g.free_inode(target_ino_num, false)?;
+                tx.write_inode(&target)?;
+                tx.free_inode(target_ino_num, false)?;
             } else {
-                g.write_inode(&target)?;
+                tx.write_inode(&target)?;
             }
         }
-        g.commit_tx()?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -3231,15 +3294,9 @@ impl Filesystem for Ext4Fs {
             return Err(VfsError::AlreadyExists);
         }
 
-        g.begin_tx();
-        let new_ino_num = match g.alloc_inode(false) {
-            Ok(id) => id,
-            Err(e) => {
-                g.abort_tx();
-                return Err(e);
-            }
-        };
-        let extra = if g.sb.inode_size >= 256 { 32 } else { 0 };
+        let mut tx = g.start_tx();
+        let new_ino_num = tx.alloc_inode(false)?;
+        let extra = if tx.sb.inode_size >= 256 { 32 } else { 0 };
         let mut child = RawInode {
             ino: new_ino_num,
             mode: S_IFREG | (mode & 0o7777),
@@ -3254,17 +3311,17 @@ impl Filesystem for Ext4Fs {
             extra_isize: extra,
         };
         Ext4Inner::init_empty_extent_root(&mut child);
-        if let Err(e) = g.write_inode(&child) {
-            let _ = g.free_inode(new_ino_num, false);
-            let _ = g.commit_tx();
+        if let Err(e) = tx.write_inode(&child) {
+            let _ = tx.free_inode(new_ino_num, false);
+            let _ = tx.commit();
             return Err(e);
         }
-        if let Err(e) = g.dir_add_entry(&mut parent, name, new_ino_num, FT_REG_FILE) {
-            let _ = g.free_inode(new_ino_num, false);
-            let _ = g.commit_tx();
+        if let Err(e) = tx.dir_add_entry(&mut parent, name, new_ino_num, FT_REG_FILE) {
+            let _ = tx.free_inode(new_ino_num, false);
+            let _ = tx.commit();
             return Err(e);
         }
-        g.commit_tx()?;
+        tx.commit()?;
         Ok(child.to_metadata())
     }
 
@@ -3285,15 +3342,9 @@ impl Filesystem for Ext4Fs {
             return Err(VfsError::AlreadyExists);
         }
 
-        g.begin_tx();
-        let new_ino_num = match g.alloc_inode(true) {
-            Ok(id) => id,
-            Err(e) => {
-                g.abort_tx();
-                return Err(e);
-            }
-        };
-        let extra = if g.sb.inode_size >= 256 { 32 } else { 0 };
+        let mut tx = g.start_tx();
+        let new_ino_num = tx.alloc_inode(true)?;
+        let extra = if tx.sb.inode_size >= 256 { 32 } else { 0 };
         let mut child = RawInode {
             ino: new_ino_num,
             mode: S_IFDIR | (mode & 0o7777),
@@ -3309,11 +3360,11 @@ impl Filesystem for Ext4Fs {
         };
         Ext4Inner::init_empty_extent_root(&mut child);
 
-        let dir_blk = match g.get_or_alloc_dir_block(&mut child, 0) {
+        let dir_blk = match tx.get_or_alloc_dir_block(&mut child, 0) {
             Ok(b) => b,
             Err(e) => {
-                let _ = g.free_inode(new_ino_num, true);
-                let _ = g.commit_tx();
+                let _ = tx.free_inode(new_ino_num, true);
+                let _ = tx.commit();
                 return Err(e);
             }
         };
@@ -3331,19 +3382,19 @@ impl Filesystem for Ext4Fs {
         buf[19] = FT_DIR;
         buf[20] = b'.';
         buf[21] = b'.';
-        g.write_meta_block(dir_blk, &buf)?;
-        g.write_inode(&child)?;
+        tx.write_meta_block(dir_blk, &buf)?;
+        tx.write_inode(&child)?;
 
-        if let Err(e) = g.dir_add_entry(&mut parent, name, new_ino_num, FT_DIR) {
-            let _ = g.extent_free_all(&mut child);
-            let _ = g.free_inode(new_ino_num, true);
-            let _ = g.commit_tx();
+        if let Err(e) = tx.dir_add_entry(&mut parent, name, new_ino_num, FT_DIR) {
+            let _ = tx.extent_free_all(&mut child);
+            let _ = tx.free_inode(new_ino_num, true);
+            let _ = tx.commit();
             return Err(e);
         }
 
         parent.links_count = parent.links_count.saturating_add(1);
-        g.write_inode(&parent)?;
-        g.commit_tx()?;
+        tx.write_inode(&parent)?;
+        tx.commit()?;
         Ok(child.to_metadata())
     }
 
@@ -3371,12 +3422,12 @@ impl Filesystem for Ext4Fs {
             return Err(VfsError::Unsupported);
         }
 
-        g.begin_tx();
+        let mut tx = g.start_tx();
         if new_size == 0 {
-            g.extent_free_all(&mut ino)?;
+            tx.extent_free_all(&mut ino)?;
             ino.size = 0;
-            g.write_inode(&ino)?;
-            g.commit_tx()?;
+            tx.write_inode(&ino)?;
+            tx.commit()?;
             return Ok(());
         }
 
@@ -3384,34 +3435,36 @@ impl Filesystem for Ext4Fs {
             let new_blocks = u32::try_from(new_size.div_ceil(BLOCK_SIZE_4K as u64))
                 .map_err(|_| VfsError::Unsupported)?;
             // 原地修剪超出 new_blocks 的 Extent 与空树节点，无需缓冲文件前缀
-            g.extent_truncate_from(&mut ino, new_blocks)?;
+            tx.extent_truncate_from(&mut ino, new_blocks)?;
 
             // 若新长度落在块内非对齐位置，清零末块尾字节（未写入区间与空洞本来即为零）
             let tail_off = (new_size % BLOCK_SIZE_4K as u64) as usize;
             if tail_off != 0 {
                 let last_blk = (new_size / BLOCK_SIZE_4K as u64) as u32;
-                if let Some(m) = g.map_logical_block(&ino, last_blk)?
+                if let Some(m) = tx.map_logical_block(&ino, last_blk)?
                     && !m.unwritten
                 {
                     let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
-                    g.read_block(m.phys_blk, &mut blk_buf)?;
+                    tx.read_block(m.phys_blk, &mut blk_buf)?;
                     blk_buf[tail_off..].fill(0);
-                    g.write_data_block(m.phys_blk, &blk_buf)?;
+                    tx.write_data_block(m.phys_blk, &blk_buf)?;
                 }
             }
         }
         ino.size = new_size;
-        g.write_inode(&ino)?;
-        g.commit_tx()?;
+        tx.write_inode(&ino)?;
+        tx.commit()?;
         Ok(())
     }
 
     fn sync(&self) -> Result<(), VfsError> {
         let mut g = self.inner.lock();
         if !g.read_only {
-            g.begin_tx();
-            g.flush_superblock()?;
-            g.commit_tx()?;
+            {
+                let mut tx = g.start_tx();
+                tx.flush_superblock()?;
+                tx.commit()?;
+            }
             let _ = page_cache::sync_device(g.dev_id, g.dev.as_ref())?;
         }
         Ok(())
@@ -3426,4 +3479,121 @@ pub fn format_summary(fs: &Ext4Fs) -> String {
         "label='{}' bs={} blocks={}/{} free jbd2={}(seq={},start={},replayed_txns={})",
         label, bs, free, blocks, j.present, j.sequence, j.start, j.replayed_txns
     )
+}
+
+/// 仅限 `qemu-test`：在隔离叠加层沙箱上验证三项 JBD2 事务安全性：
+/// 1. `Ext4TxGuard` 早退自动 `abort_tx()` 完整解除全部 `wal_pinned` 页帧（0 残留）；
+/// 2. `free_block()` 释放块时同步清除/丢弃 `PageCache` 中的脏标志；
+/// 3. JBD2 提交块与 `s_start` 落盘后若 Checkpoint 回写发生 I/O 错误，卷必须立即切为 `read_only = true`，
+///    阻断后续写操作覆写未完成 Checkpoint 的已提交日志。
+#[cfg(feature = "qemu-test")]
+pub fn verify_tx_guard_and_checkpoint_safety(base: &Ext4Fs) -> Result<(), VfsError> {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use crate::drivers::block::BlockError;
+
+    struct FaultInjectDev {
+        inner: Arc<OverlayBlockDevice>,
+        armed: AtomicBool,
+        flushes_seen: AtomicU32,
+        fail_writes_after_flushes: u32,
+    }
+
+    impl BlockDevice for FaultInjectDev {
+        fn name(&self) -> &str {
+            "ext4-ckp-fault"
+        }
+        fn read_only(&self) -> bool {
+            false
+        }
+        fn sector_count(&self) -> u64 {
+            self.inner.sector_count()
+        }
+        fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+            self.inner.read_sectors(lba, buf)
+        }
+        fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+            if self.armed.load(Ordering::Acquire)
+                && self.flushes_seen.load(Ordering::Acquire) >= self.fail_writes_after_flushes
+            {
+                return Err(BlockError::IoError);
+            }
+            self.inner.write_sectors(lba, buf)
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            if self.armed.load(Ordering::Acquire) {
+                self.flushes_seen.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.flush()
+        }
+    }
+
+    base.sync()?;
+    let lower_dev = {
+        let g = base.inner.lock();
+        Arc::clone(&g.dev)
+    };
+    let overlay = Arc::new(OverlayBlockDevice::new("ext4-tx-guard-ov", lower_dev));
+    let fault_dev = Arc::new(FaultInjectDev {
+        inner: overlay,
+        armed: AtomicBool::new(false),
+        flushes_seen: AtomicU32::new(0),
+        // JBD2 commit_tx 顺序: flush#1(desc+data), flush#2(commit), flush#3(s_start) -> 之后为 Checkpoint 写回
+        fail_writes_after_flushes: 3,
+    });
+    let dev_trait: Arc<dyn BlockDevice> = fault_dev.clone();
+    let dev_id = register_device(dev_trait.clone(), "fault-overlay", "ext4");
+
+    let res = (|| -> Result<(), VfsError> {
+        let sb_fs = Ext4Fs::mount(dev_id, dev_trait)?;
+        if sb_fs.read_only() {
+            return Err(VfsError::ReadOnly);
+        }
+
+        // 1. 验证 Ext4TxGuard 早退自动解钉扎 + free_block 同步清除 PageCache 脏标志
+        {
+            let mut g = sb_fs.inner.lock();
+            let allocated_blk: u64 = {
+                let mut tx = g.start_tx();
+                let blk = tx.alloc_block(false)?;
+                if !page_cache::is_block_dirty(dev_id, blk) {
+                    return Err(VfsError::Corrupt("allocated block should be dirty before free_block"));
+                }
+                if page_cache::wal_pinned_count(dev_id) == 0 {
+                    return Err(VfsError::Corrupt("alloc_block should have wal-pinned metadata"));
+                }
+                tx.free_block(blk)?;
+                if page_cache::is_block_dirty(dev_id, blk) {
+                    return Err(VfsError::Corrupt("free_block left dirty block in PageCache"));
+                }
+                // 故意不调用 tx.commit()，模拟中途 `?` 早退触发 Drop -> abort_tx()
+                blk
+            };
+            let _ = allocated_blk;
+            if page_cache::wal_pinned_count(dev_id) != 0 {
+                return Err(VfsError::Corrupt("Ext4TxGuard drop leaked wal_pinned pages"));
+            }
+        }
+
+        // 2. 注入 Checkpoint 写回 I/O 错误：验证 s_start 持久化后失败将卷安全冻结为 read_only=true
+        fault_dev.flushes_seen.store(0, Ordering::Release);
+        fault_dev.armed.store(true, Ordering::Release);
+        let ckp_res = sb_fs.create("ckp_fail_probe.txt", 0o644);
+        if ckp_res.is_ok() {
+            return Err(VfsError::Corrupt("expected Checkpoint I/O failure on fault-injected create"));
+        }
+        if !sb_fs.read_only() {
+            return Err(VfsError::Corrupt("ext4 failed to freeze read_only after Checkpoint error"));
+        }
+        if !matches!(sb_fs.create("ckp_after_ro.txt", 0o644), Err(VfsError::ReadOnly)) {
+            return Err(VfsError::Corrupt("ext4 allowed write after read_only freeze"));
+        }
+        if page_cache::wal_pinned_count(dev_id) != 0 {
+            return Err(VfsError::Corrupt("Checkpoint failure left wal_pinned pages"));
+        }
+        Ok(())
+    })();
+
+    page_cache::discard_device(dev_id);
+    unregister_device(dev_id);
+    res
 }

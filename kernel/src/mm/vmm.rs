@@ -70,6 +70,156 @@ static KERNEL_PML4_PHYS: AtomicU64 = AtomicU64::new(0);
 /// 累计成功执行的 2 MiB 大页在线分裂次数（供 M4 F2 HUD 遥测展示）。
 static SPLIT_2M_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// GOP 帧缓冲页表缓存属性配置结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FbCacheMode {
+    NoFramebuffer,
+    Inherited(&'static str),
+    PatWc {
+        slot: u8,
+        pages_4k: usize,
+        pages_2m: usize,
+    },
+}
+
+static FB_CACHE_MODE: IrqSpinLock<FbCacheMode> = IrqSpinLock::new(FbCacheMode::NoFramebuffer);
+
+/// 返回启动期探测并应用于 GOP 帧缓冲的缓存属性状态。
+#[inline]
+pub fn fb_cache_mode() -> FbCacheMode {
+    *FB_CACHE_MODE.lock()
+}
+
+/// 为 Limine GOP 帧缓冲虚拟区间安全应用 `PAT WC (Write-Combining)` 页表缓存属性：
+/// - 妥善处理 4 KiB PTE (`PAT=bit 7`) 与 2 MiB PDE (`PAT=bit 12`)；
+/// - 若某个 2 MiB PDE 仅部分覆盖帧缓冲边界，先无损分裂为 512×4 KiB PTE 再精确标记帧缓冲页，绝不波及相邻 MMIO；
+/// - 若遇到未支持的 1 GiB 巨页或 CPU 不支持 PAT，则安全保留固件原有属性返回 [`FbCacheMode::Inherited`]；
+/// - 完成后对每页执行 `invlpg` + `invalidate_all_pcids` + `flush_tlb_current` 保证 TLB 一致性。
+pub fn configure_framebuffer_pat_wc(base_va: u64, len: u64) -> FbCacheMode {
+    if len == 0 {
+        let m = FbCacheMode::NoFramebuffer;
+        *FB_CACHE_MODE.lock() = m;
+        return m;
+    }
+    let Some(slot) = cpu::pat_wc_slot() else {
+        let m = FbCacheMode::Inherited("CPUID.PAT unavailable");
+        *FB_CACHE_MODE.lock() = m;
+        return m;
+    };
+
+    let start = crate::mm::addr::align_down(base_va, PAGE_SIZE_4K);
+    let end = crate::mm::addr::align_up(base_va.saturating_add(len), PAGE_SIZE_4K);
+    if end <= start || !VirtAddr::new(start).is_canonical() || !VirtAddr::new(end - 1).is_canonical() {
+        let m = FbCacheMode::Inherited("invalid fb range");
+        *FB_CACHE_MODE.lock() = m;
+        return m;
+    }
+
+    let pwt_bit = if (slot & 1) != 0 { PageFlags::WRITE_THROUGH.bits() } else { 0 };
+    let pcd_bit = if (slot & 2) != 0 { PageFlags::NO_CACHE.bits() } else { 0 };
+    let pat_on = (slot & 4) != 0;
+    let wc_4k = pwt_bit | pcd_bit | if pat_on { PTE_4K_PAT } else { 0 };
+    let wc_2m = pwt_bit | pcd_bit | if pat_on { PDE_2M_PAT } else { 0 };
+    let clear_4k = PageFlags::WRITE_THROUGH.bits() | PageFlags::NO_CACHE.bits() | PTE_4K_PAT;
+    let clear_2m = PageFlags::WRITE_THROUGH.bits() | PageFlags::NO_CACHE.bits() | PDE_2M_PAT;
+
+    // 1. 预检是否需要拆分部分重叠帧缓冲边界的 2 MiB 大页
+    let mut cur = start;
+    while cur < end {
+        let walk = walk_va(VirtAddr::new(cur));
+        match walk.page_size {
+            Some(PageSize::Size1G) => {
+                let m = FbCacheMode::Inherited("1GiB leaf mapping");
+                *FB_CACHE_MODE.lock() = m;
+                return m;
+            }
+            Some(PageSize::Size2M) => {
+                let pde_base = crate::mm::addr::align_down(cur, PAGE_SIZE_2M);
+                let pde_end = pde_base.saturating_add(PAGE_SIZE_2M);
+                if pde_base < start || pde_end > end {
+                    if split_2m_page(VirtAddr::new(cur)).is_err() {
+                        let m = FbCacheMode::Inherited("2MiB boundary split failed");
+                        *FB_CACHE_MODE.lock() = m;
+                        return m;
+                    }
+                    cur = pde_end.min(end);
+                } else {
+                    cur = pde_end;
+                }
+            }
+            Some(PageSize::Size4K) => {
+                cur = cur.saturating_add(PAGE_SIZE_4K);
+            }
+            None => {
+                let m = FbCacheMode::Inherited("unmapped fb page");
+                *FB_CACHE_MODE.lock() = m;
+                return m;
+            }
+        }
+    }
+
+    // 2. 在 VMM_LOCK 保护下原地重写目标帧缓冲 4K PTE / 2M PDE 的 PAT/PCD/PWT 位并逐页 invlpg
+    let mut pages_4k = 0usize;
+    let mut pages_2m = 0usize;
+    {
+        let _guard = VMM_LOCK.lock();
+        let mut va_u64 = start;
+        while va_u64 < end {
+            let va = VirtAddr::new(va_u64);
+            let step = unsafe {
+                let pml4 = table_at(active_pml4_phys());
+                let pml4e = pml4.entries[va.pml4_index()];
+                if (pml4e & PageFlags::PRESENT.bits()) == 0 {
+                    break;
+                }
+                let pdpt = table_at(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
+                let pdpte = pdpt.entries[va.pdpt_index()];
+                if (pdpte & PageFlags::PRESENT.bits()) == 0
+                    || (pdpte & PageFlags::HUGE_PAGE.bits()) != 0
+                {
+                    break;
+                }
+                let pd = table_at(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
+                let pde = &mut pd.entries[va.pd_index()];
+                if (*pde & PageFlags::PRESENT.bits()) == 0 {
+                    break;
+                }
+                if (*pde & PageFlags::HUGE_PAGE.bits()) != 0 {
+                    *pde = (*pde & !clear_2m) | wc_2m;
+                    invlpg(va);
+                    pages_2m += 1;
+                    PAGE_SIZE_2M
+                } else {
+                    let pt = table_at(PhysAddr::new(*pde & PHYS_ADDR_MASK_4K));
+                    let pte = &mut pt.entries[va.pt_index()];
+                    if (*pte & PageFlags::PRESENT.bits()) != 0 {
+                        *pte = (*pte & !clear_4k) | wc_4k;
+                        invlpg(va);
+                        pages_4k += 1;
+                    }
+                    PAGE_SIZE_4K
+                }
+            };
+            va_u64 = va_u64.saturating_add(step);
+        }
+    }
+
+    invalidate_all_pcids();
+    flush_tlb_current();
+
+    let mode = if pages_4k > 0 || pages_2m > 0 {
+        FbCacheMode::PatWc {
+            slot,
+            pages_4k,
+            pages_2m,
+        }
+    } else {
+        FbCacheMode::Inherited("no mapped pages updated")
+    };
+    *FB_CACHE_MODE.lock() = mode;
+    mode
+}
+
 /// 返回累计 2 MiB -> 512×4 KiB 在线大页分裂次数。
 #[inline]
 pub fn split_2m_count() -> u64 {

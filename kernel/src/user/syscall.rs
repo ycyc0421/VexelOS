@@ -13,9 +13,11 @@
 //! - `57`  `SYS_FORK()`
 //! - `60`  `SYS_EXIT(status)`
 //! - `61`  `SYS_WAITPID(pid, status_ptr)`
+//! - `87`  `SYS_UNLINK(path_ptr, expected_ino)`（支持可选 inode-bound 清理；能力模式下被 `ECAPMODE` 拒绝）
 //! - `200` `SYS_CAP_DERIVE(fd, rights_mask)`
 //! - `201` `SYS_CAP_REVOKE(fd)`
 //! - `202` `SYS_CAP_RIGHTS(fd)`
+//! - `203` `SYS_CAP_ENTER()`（不可逆进入 Capsicum 能力模式，禁止全局路径访问）
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -43,9 +45,11 @@ pub const SYS_GETPID: u64 = 39;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
+pub const SYS_UNLINK: u64 = 87;
 pub const SYS_CAP_DERIVE: u64 = 200;
 pub const SYS_CAP_REVOKE: u64 = 201;
 pub const SYS_CAP_RIGHTS: u64 = 202;
+pub const SYS_CAP_ENTER: u64 = 203;
 
 // 统一负值错误码（与 user/src/lib.rs 严格对齐）
 pub const ENOENT: i64 = -2;
@@ -63,6 +67,8 @@ pub const EMFILE: i64 = -24;
 pub const ENOSPC: i64 = -28;
 pub const EROFS: i64 = -30;
 pub const ENOSYS: i64 = -38;
+/// FreeBSD Capsicum 能力模式拒绝错误码（禁止全局路径环境权限访问）。
+pub const ECAPMODE: i64 = -94;
 pub const EREVOKED: i64 = -128;
 
 // `SYS_OPEN` 打开标志
@@ -71,6 +77,7 @@ const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 1;
 const O_RDWR: u32 = 2;
 const O_CREAT: u32 = 0x40;
+const O_EXCL: u32 = 0x80;
 const O_TRUNC: u32 = 0x200;
 
 // `SYS_MMAP_ANON` 权限位
@@ -172,9 +179,11 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             user::terminate_current_user_task(status);
         }
         SYS_WAITPID => sys_waitpid(&proc, a1 as i64, a2),
+        SYS_UNLINK => sys_unlink(&proc, a1, a2),
         SYS_CAP_DERIVE => sys_cap_derive(&proc, a1, a2 as u32),
         SYS_CAP_REVOKE => sys_cap_revoke(&proc, a1),
         SYS_CAP_RIGHTS => sys_cap_rights(&proc, a1),
+        SYS_CAP_ENTER => sys_cap_enter(&proc),
         _ => ENOSYS,
     };
 
@@ -351,13 +360,28 @@ fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
 }
 
 fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
+    // Capsicum 能力模式下严格禁止通过全局路径重新获取环境权限
+    if proc.in_cap_mode() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapModeDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::EMPTY,
+            "CAPMODE_OPEN",
+        );
+        return ECAPMODE;
+    }
+
     let acc = flags & O_ACCMODE;
-    if acc == 3 || (flags & !(O_ACCMODE | O_CREAT | O_TRUNC)) != 0 {
+    if acc == 3 || (flags & !(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC)) != 0 {
         return EINVAL;
     }
     let want_read = acc == O_RDONLY || acc == O_RDWR;
     let want_write = acc == O_WRONLY || acc == O_RDWR;
     let want_creat = (flags & O_CREAT) != 0;
+    let want_excl = (flags & O_EXCL) != 0;
     let want_trunc = (flags & O_TRUNC) != 0;
 
     let raw_path =
@@ -400,6 +424,11 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
 
     let meta = match resolved.fs.lookup(&resolved.rel_path) {
         Ok(m) => {
+            if want_creat && want_excl {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return EEXIST;
+            }
             if m.file_type == FileType::Dir {
                 cap::release_token(token_id);
                 proc.cap_table.lock().cancel_reserved_fd(fd);
@@ -547,7 +576,12 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     let child_pcid = child_as.pcid();
     let child_caps = parent.cap_table.lock().clone_for_fork();
 
-    let child_proc = Arc::new(UserProcess::new(parent.pid(), child_as, child_caps));
+    let child_proc = Arc::new(UserProcess::new_with_cap_mode(
+        parent.pid(),
+        child_as,
+        child_caps,
+        parent.in_cap_mode(),
+    ));
     let mut child_frame = *parent_frame;
     child_frame.rax = 0; // fork() 在子进程中返回 0
 
@@ -739,5 +773,65 @@ fn sys_cap_rights(proc: &UserProcess, fd_raw: u64) -> i64 {
         Ok(r) => r.bits() as i64,
         Err(CapError::Revoked) => EREVOKED,
         Err(e) => cap_err_to_errno(e),
+    }
+}
+
+/// 不可逆进入 Capsicum 能力模式（关闭所有基于全局路径的环境权限访问，子进程强制继承）。
+fn sys_cap_enter(proc: &UserProcess) -> i64 {
+    let was_entered = proc.in_cap_mode();
+    proc.enter_cap_mode();
+    if !was_entered {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapModeEnter,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::EMPTY,
+            "cap_enter (irreversible)",
+        );
+    }
+    0
+}
+
+/// 删除 VFS 路径文件（当 `expected_ino != 0` 时执行单锁原子 `unlink_bound` 校验 inode 身份）；
+/// 在 Capsicum 能力模式下立即拒绝返回 `ECAPMODE` 并记录安全审计。
+fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -> i64 {
+    if proc.in_cap_mode() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapModeDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::EMPTY,
+            "CAPMODE_UNLINK",
+        );
+        return ECAPMODE;
+    }
+
+    let raw_path =
+        match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+    let resolved = match vfs::resolve_from("/", &raw_path) {
+        Ok(r) => r,
+        Err(e) => return vfs_err_to_errno(e),
+    };
+    if resolved.fs.read_only() {
+        return EROFS;
+    }
+    if resolved.trailing_slash || resolved.leaf_is_dot_or_dotdot || resolved.rel_path.is_empty() {
+        return EINVAL;
+    }
+    let res = if expected_ino != 0 {
+        resolved.fs.unlink_bound(&resolved.rel_path, expected_ino)
+    } else {
+        resolved.fs.unlink(&resolved.rel_path)
+    };
+    match res {
+        Ok(()) => 0,
+        Err(e) => vfs_err_to_errno(e),
     }
 }

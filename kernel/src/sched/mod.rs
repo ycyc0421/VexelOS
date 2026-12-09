@@ -378,6 +378,59 @@ impl Scheduler {
         let cur_prio = self.tasks.get(&cur_tid).map_or(0, |t| t.effective_prio);
         highest_rt > cur_prio
     }
+
+    /// 策略感知的同步/外设唤醒抢占判定（统一覆盖 `RT` / `MLFQ` / `EEVDF`，避免同优先级无意义抖动）：
+    /// - 保留 `RT` 高优先级立即抢占语义；
+    /// - 当前运行 `idle` 时，只要唤醒目标有效即抢占；
+    /// - 当前运行普通任务时：
+    ///   - `MLFQ`：被唤醒任务所在队列优先级严格高于当前运行任务（`woken.mlfq_level < cur.mlfq_level`）；
+    ///   - `EEVDF`：被唤醒任务处于 eligible 状态（`woken.eligible_time <= avg_v`），且当前任务失去资格
+    ///     （`cur.eligible_time > avg_v`）或被唤醒任务虚拟截止时间更早（`woken.vdeadline < cur.vdeadline`）；
+    ///   - `RR`：普通同级任务不抢占，等待时间片轮转。
+    fn should_preempt_for_wakeup(&mut self, woken_tid: Option<Tid>) -> bool {
+        if self.should_preempt_for_rt() {
+            return true;
+        }
+        let cur_tid = self.current_tid;
+        if cur_tid == IDLE_TID {
+            return woken_tid.is_some();
+        }
+        let Some(wtid) = woken_tid else {
+            return false;
+        };
+        if wtid == cur_tid {
+            return false;
+        }
+        let (cur_rt, cur_level, cur_ve, cur_vd) = match self.tasks.get(&cur_tid) {
+            Some(t) => (t.is_rt_band(), t.mlfq_level, t.eligible_time, t.vdeadline),
+            None => return false,
+        };
+        if cur_rt {
+            return false;
+        }
+        let (w_rt, w_ready, w_level, w_ve, w_vd) = match self.tasks.get(&wtid) {
+            Some(t) => (
+                t.is_rt_band(),
+                t.state == TaskState::Ready,
+                t.mlfq_level,
+                t.eligible_time,
+                t.vdeadline,
+            ),
+            None => return false,
+        };
+        if !w_ready || w_rt {
+            return false;
+        }
+        match self.policy {
+            SchedPolicy::Mlfq => w_level < cur_level,
+            SchedPolicy::Eevdf => {
+                let avg_v = self.eevdf.update_avg_vruntime(&self.tasks, Some(cur_tid));
+                let cur_ineligible = cur_ve > avg_v;
+                w_ve <= avg_v && (cur_ineligible || w_vd < cur_vd)
+            }
+            SchedPolicy::Rr => false,
+        }
+    }
 }
 
 /// 调度器运行时汇总统计（供 `sched status` 与顶部状态栏使用）。
@@ -913,7 +966,7 @@ where
         sched.sync_atomic_counters();
         trace::record(sched.current_tid, tid, sched.policy, SchedReason::Wake);
 
-        if sched.should_preempt_for_rt() {
+        if sched.should_preempt_for_wakeup(Some(tid)) {
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake);
         } else {
             SCHED.unlock_raw();
@@ -986,7 +1039,7 @@ pub fn spawn_user_task(
         sched.sync_atomic_counters();
         trace::record(sched.current_tid, tid, sched.policy, SchedReason::Wake);
 
-        if sched.should_preempt_for_rt() {
+        if sched.should_preempt_for_wakeup(Some(tid)) {
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake);
         } else {
             SCHED.unlock_raw();
@@ -1109,7 +1162,7 @@ pub fn on_input_irq() {
         sched.sleepers.retain(|&(tid, _)| tid != waiter);
         let woke = sched.wake_task_for_reason_locked(waiter, WakeTarget::Sleeping);
         sched.sync_atomic_counters();
-        if woke && (sched.current_tid == IDLE_TID || sched.should_preempt_for_rt()) {
+        if woke && sched.should_preempt_for_wakeup(Some(waiter)) {
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake);
         } else {
             SCHED.unlock_raw();
@@ -1165,7 +1218,7 @@ where
             false
         };
         sched.sync_atomic_counters();
-        if woke && sched.should_preempt_for_rt() {
+        if woke && sched.should_preempt_for_wakeup(woken_tid) {
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake);
         } else {
             SCHED.unlock_raw();
@@ -1886,8 +1939,8 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
 
         sched.sync_atomic_counters();
 
-        // 4. 若唤醒的新持锁者或其他 RT 就绪任务优先级高于当前任务，立即抢占或安全延迟重调度
-        if sched.should_preempt_for_rt() {
+        // 4. 若唤醒的新持锁者或其他就绪任务满足策略感知抢占条件（RT/MLFQ/EEVDF），立即抢占或安全延迟重调度
+        if sched.should_preempt_for_wakeup(next_owner) {
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake);
         } else {
             SCHED.unlock_raw();
@@ -1924,7 +1977,7 @@ pub fn wake_parent_for_child_exit(parent_tid: Tid) {
             WakeTarget::Blocked(WaitReason::ChildExit(parent_tid)),
         );
         sched.sync_atomic_counters();
-        if woke && sched.should_preempt_for_rt() {
+        if woke && sched.should_preempt_for_wakeup(Some(parent_tid)) {
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake);
         } else {
             SCHED.unlock_raw();

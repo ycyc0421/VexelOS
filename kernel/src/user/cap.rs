@@ -569,6 +569,8 @@ pub enum AuditEventKind {
     CapRevoke,
     CapDenied,
     CapRevokedDenied,
+    CapModeEnter,
+    CapModeDenied,
     UserFault,
     SysretBlocked,
 }
@@ -580,6 +582,8 @@ impl AuditEventKind {
             Self::CapRevoke => "CAP_REVOKE",
             Self::CapDenied => "CAP_DENIED",
             Self::CapRevokedDenied => "CAP_REVOKED",
+            Self::CapModeEnter => "CAP_ENTER",
+            Self::CapModeDenied => "CAPMODE_DENY",
             Self::UserFault => "USER_FAULT",
             Self::SysretBlocked => "SYSRET_BLK",
         }
@@ -628,6 +632,8 @@ pub struct AuditStats {
     pub revokes: u64,
     pub cap_denials: u64,
     pub revoked_denials: u64,
+    pub cap_mode_enters: u64,
+    pub cap_mode_denials: u64,
     pub user_faults: u64,
     pub sysret_blocked: u64,
 }
@@ -651,6 +657,8 @@ impl AuditRing {
                 revokes: 0,
                 cap_denials: 0,
                 revoked_denials: 0,
+                cap_mode_enters: 0,
+                cap_mode_denials: 0,
                 user_faults: 0,
                 sysret_blocked: 0,
             },
@@ -666,6 +674,8 @@ impl AuditRing {
             AuditEventKind::CapRevoke => self.stats.revokes += 1,
             AuditEventKind::CapDenied => self.stats.cap_denials += 1,
             AuditEventKind::CapRevokedDenied => self.stats.revoked_denials += 1,
+            AuditEventKind::CapModeEnter => self.stats.cap_mode_enters += 1,
+            AuditEventKind::CapModeDenied => self.stats.cap_mode_denials += 1,
             AuditEventKind::UserFault => self.stats.user_faults += 1,
             AuditEventKind::SysretBlocked => self.stats.sysret_blocked += 1,
         }
