@@ -367,6 +367,11 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "sched" => cmd_sched(parts.next()),
         "demo" => {
             match parts.next() {
+                Some("agent") => {
+                    if let Err(e) = crate::agent_bench::run_demo_agent() {
+                        kprintln!("\x1b[31m[DEMO AGENT] Failed:\x1b[0m {}", e);
+                    }
+                }
                 Some("workload") => {
                     if let Err(e) = bench::run_demo_workload() {
                         kprintln!("\x1b[31m[DEMO WORKLOAD] Failed:\x1b[0m {}", e);
@@ -378,7 +383,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
                 Some("cap") => cmd_demo_cap(),
                 Some("fault") => cmd_demo_fault(),
                 _ => {
-                    kprintln!("\x1b[33mUsage:\x1b[0m demo workload | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo agent | demo workload | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
                 }
             }
         }
@@ -397,6 +402,11 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "btrfs" => cmd_btrfs(parts.next(), parts.next()),
         "ext4-journal-demo" => cmd_ext4_journal_demo(),
         "hud" => cmd_hud(parts.next(), hud),
+        "bench-agent" => {
+            if let Err(e) = crate::agent_bench::run_bench_agent() {
+                kprintln!("\x1b[31m[BENCH-AGENT] Failed:\x1b[0m {}", e);
+            }
+        }
         "bench-all" => {
             let _ = bench::run_all_benchmarks();
         }
@@ -412,6 +422,8 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
 fn cmd_help() {
     console::with_batch(|| {
         kprintln!("\x1b[1;36mVexelOS v0.7.0 Kernel Commands:\x1b[0m");
+        kprintln!("  \x1b[33mdemo agent\x1b[0m                M7 AI-Native 6-step closure (Checkout/Fence/Secret/ECONFLICT/Quota/2M->4K/IDLE_GC)");
+        kprintln!("  \x1b[33mbench-agent\x1b[0m               M7 AI-Native quantitative benchmarks (B1 Worktree / B2 2M->4K / B3 Tail / B4 Honest)");
         kprintln!("  \x1b[33mdemo workload\x1b[0m             Flagship end-to-end closure (Btrfs RO -> Capsicum/CoW -> EEVDF/PIP -> ext4 WAL)");
         kprintln!("  \x1b[33mhelp\x1b[0m                      Show this command list");
         kprintln!("  \x1b[33mhud <1|2|3|4|off>\x1b[0m         Open 4-panel GOP Telemetry HUD (or press F1-F4; Esc/F5/q exits)");
@@ -628,7 +640,7 @@ fn cmd_walk(arg: &str) {
                 "  Result    : \x1b[32mMAPPED\x1b[0m  size={}  phys={:#018x}  flags=[{}]",
                 w.page_size.unwrap(),
                 w.phys_addr.unwrap().as_u64(),
-                w.flags
+                w.display_flags()
             );
         } else {
             kprintln!(
@@ -1321,6 +1333,7 @@ fn cmd_audit() {
         for ev in &events[start..] {
             if ev.kind == user::cap::AuditEventKind::UserFault
                 || ev.kind == user::cap::AuditEventKind::SysretBlocked
+                || (ev.kind == user::cap::AuditEventKind::MemQuotaDenied && ev.fault_va != 0)
             {
                 kprintln!(
                     "  {:3}  {:5}  {:3}  {:<12}  -    ------  {} (va={:#x} rip={:#x})",
@@ -1332,9 +1345,15 @@ fn cmd_audit() {
                     ev.fault_va,
                     ev.fault_rip
                 );
-            } else if ev.kind == user::cap::AuditEventKind::CapModeEnter
-                || ev.kind == user::cap::AuditEventKind::CapModeDenied
-            {
+            } else if matches!(
+                ev.kind,
+                user::cap::AuditEventKind::CapModeEnter
+                    | user::cap::AuditEventKind::CapModeDenied
+                    | user::cap::AuditEventKind::SecretDenied
+                    | user::cap::AuditEventKind::MemQuotaDenied
+                    | user::cap::AuditEventKind::RoleEscalationDenied
+                    | user::cap::AuditEventKind::ConflictDenied
+            ) {
                 kprintln!(
                     "  {:3}  {:5}  {:3}  {:<12}  -    ------  {}",
                     ev.seq,

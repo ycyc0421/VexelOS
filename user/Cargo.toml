@@ -33,4 +33,8 @@ path = "src/bin/bench_syscall.rs"
 name = "sandbox_pipeline"
 path = "src/bin/sandbox_pipeline.rs"
 
+[[bin]]
+name = "agent_demo"
+path = "src/bin/agent_demo.rs"
+
 [dependencies]

@@ -21,13 +21,14 @@ cat >"${INITRD_ROOT}/README.txt" <<'EOF'
 VexelOS v0.7.0 - Auditable Mixed-Workload Whitebox Teaching Kernel (x86_64 Rust no_std)
 =======================================================================================
 Mount Layout:
-  /           -> POSIX USTAR InitRD (RO, includes 6 static W^X Ring 3 ELFs in /bin/)
+  /           -> POSIX USTAR InitRD (RO, includes 7 static W^X Ring 3 ELFs in /bin/)
   /proc       -> Dynamic Linux-style kernel telemetry (/proc/meminfo, buddyinfo,
                  slabinfo, schedstat, mounts, cacheinfo)
   /mnt/ext4   -> Linux ext4 controlled RW subset (Extent tree, JBD2 WAL)
   /mnt/btrfs  -> Linux Btrfs controlled RO inspector (CRC32C B-Tree, ROOT_REF subvolumes)
+  /wt         -> M7 Kernel-native AI-Native Checkout engine (PathClasses, Fence, Memory Tier)
 
-Try: demo workload, bench-all, hud 1..4 (or F1-F4), demo cap, demo pip compare, audit
+Try: demo agent, bench-agent, demo workload, bench-all, hud 1..4 (or F1-F4), audit
 EOF
 
 echo "vexel-os" >"${INITRD_ROOT}/etc/hostname"
@@ -37,7 +38,7 @@ EOF
 
 USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
 PACKED_ELFS=0
-for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline; do
+for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline agent_demo; do
     if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
         cp "${USER_BIN_SRC}/${bin}" "${INITRD_ROOT}/bin/${bin}.elf"
         chmod 0755 "${INITRD_ROOT}/bin/${bin}.elf"
@@ -52,6 +53,7 @@ VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
   /bin/fault_demo.elf       - Illegal kernel VA read trapped cleanly with SIGSEGV (-11)
   /bin/bench_syscall.elf    - Ring 3 RDTSC SYS_GETPID (1000x) & CoW fork() latency benchmark
   /bin/sandbox_pipeline.elf - End-to-end Btrfs RO -> Capsicum cap_enter/CoW -> ext4 JBD2 WAL closure
+  /bin/agent_demo.elf       - M7 AI-Native Checkout/Fence/Secret/ECONFLICT/Quota/2M->4K/IDLE_GC closure
 EOF
 
 tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \

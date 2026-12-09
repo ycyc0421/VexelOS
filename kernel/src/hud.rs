@@ -16,6 +16,7 @@ use crate::drivers::ps2::{self, KeyEvent};
 use crate::fb::Color;
 use crate::font::FONT_WIDTH;
 use crate::fs::btrfs::BtrfsSubvolInfo;
+use crate::fs::checkout::{self, CheckoutTelemetry};
 use crate::fs::page_cache::{self, CachePolicy, PageCacheStats};
 use crate::fs::vfs::{self, MountInfo};
 use crate::fs;
@@ -434,9 +435,18 @@ impl HudController {
         match panel {
             HudPanel::Memory => {
                 let slub_snap = slub::snapshot();
+                let (zpages, _) = buddy::zero_on_free_stats();
+                let wt_tel = checkout::telemetry();
+                let ai_mm = AiMemSnap {
+                    active_quotas: address_space::active_quota_sandboxes(),
+                    quota_hits: address_space::sandbox_quota_enforced_count(),
+                    zero_on_free_pages: zpages,
+                    cow_2m_splits: vmm::cow_2m_split_count(),
+                    wt_mem_pages: wt_tel.mem_tier_pages,
+                };
                 console::render_hud(|fb| {
                     draw_frame_chrome(fb, &header);
-                    draw_panel_memory(fb, &buddy_st, &slub_snap);
+                    draw_panel_memory(fb, &buddy_st, &slub_snap, &ai_mm);
                 })
             }
             HudPanel::Vmm => {
@@ -487,6 +497,7 @@ impl HudController {
                 };
                 let audit_st = cap::audit_stats();
                 let audit_events = cap::audit_snapshot();
+                let wt = checkout::telemetry();
                 let fs_snap = FsSecSnap {
                     pc,
                     mounts,
@@ -495,6 +506,7 @@ impl HudController {
                     btrfs_subvols,
                     audit_st,
                     audit_events,
+                    wt,
                 };
                 console::render_hud(|fb| {
                     draw_frame_chrome(fb, &header);
@@ -533,6 +545,14 @@ struct VmmSnap {
     smep_on: bool,
 }
 
+struct AiMemSnap {
+    active_quotas: u64,
+    quota_hits: u64,
+    zero_on_free_pages: u64,
+    cow_2m_splits: u64,
+    wt_mem_pages: usize,
+}
+
 struct FsSecSnap {
     pc: PageCacheStats,
     mounts: Vec<MountInfo>,
@@ -541,6 +561,7 @@ struct FsSecSnap {
     btrfs_subvols: Vec<BtrfsSubvolInfo>,
     audit_st: AuditStats,
     audit_events: Vec<CapAuditEvent>,
+    wt: CheckoutTelemetry,
 }
 
 /// 锁外预采集的调度器统一单调 TSC 甘特图数据（供 `draw_gantt_body` 零堆分配渲染）。
@@ -840,7 +861,12 @@ fn draw_frame_chrome(fb: &mut HudSurface<'_>, hdr: &HeaderSnap) {
 // F1 面板：Linux Buddy Allocator (Order 0..10) + Linux SLUB Kernel Heap
 // ============================================================================
 
-fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) {
+fn draw_panel_memory(
+    fb: &mut HudSurface<'_>,
+    b: &BuddyStats,
+    s: &SlubSnapshot,
+    ai: &AiMemSnap,
+) {
     let w = fb.width();
     let h = fb.height();
     if w < HUD_MIN_WIDTH || h < HUD_MIN_HEIGHT {
@@ -913,11 +939,11 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
         ACCENT_VIOLET,
     );
 
-    // 2. 中部卡片：Linux Buddy Order 0..10 水平柱状图
+    // 2. 中部卡片：Linux Buddy Order 0..10 水平柱状图 + 1 行紧凑 AI-Native 内存摘要
     let y_buddy = content_top + kpi_h + 10;
     let compact = avail_h < 640;
     let buddy_row_h = if compact { 18 } else { 24 };
-    let buddy_h = 34 + NUM_ORDERS * buddy_row_h + 10;
+    let buddy_h = 34 + NUM_ORDERS * buddy_row_h + if compact { 22 } else { 26 };
 
     draw_card(
         fb,
@@ -1007,6 +1033,44 @@ fn draw_panel_memory(fb: &mut HudSurface<'_>, b: &BuddyStats, s: &SlubSnapshot) 
                 if count > 0 { FG_PRIMARY } else { FG_DIM },
                 Some(BG_CARD),
                 format_args!("{:5} blk | {:6} KiB", count, free_kib),
+            );
+        }
+    }
+
+    // M7 紧凑 AI-Native 内存遥测摘要行（兼容 1280x800 与 640x480 窄屏）
+    let ai_y = y_buddy + 32 + NUM_ORDERS * buddy_row_h + 2;
+    if ai_y + 16 <= y_buddy.saturating_add(buddy_h) {
+        if content_w >= 860 {
+            fb.draw_fmt_clipped(
+                content_x + 12,
+                ai_y,
+                content_w.saturating_sub(24),
+                ACCENT_TEAL,
+                Some(BG_CARD),
+                format_args!(
+                    "AI-Native MM: Quota(act={} hits={}) | Zero-on-Free={}p | 2M->4K Splits={} | WT-MemTier={}p",
+                    ai.active_quotas,
+                    ai.quota_hits,
+                    ai.zero_on_free_pages,
+                    ai.cow_2m_splits,
+                    ai.wt_mem_pages
+                ),
+            );
+        } else {
+            fb.draw_fmt_clipped(
+                content_x + 12,
+                ai_y,
+                content_w.saturating_sub(24),
+                ACCENT_TEAL,
+                Some(BG_CARD),
+                format_args!(
+                    "AI-MM: Qta={}/{} | ZFree={}p | 2M->4K={} | WT={}p",
+                    ai.active_quotas,
+                    ai.quota_hits,
+                    ai.zero_on_free_pages,
+                    ai.cow_2m_splits,
+                    ai.wt_mem_pages
+                ),
             );
         }
     }
@@ -1424,7 +1488,7 @@ fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
                     "STATUS: MAPPED | Size={} | PhysAddr={:#018x} | Flags=[{}]",
                     walk.page_size.unwrap(),
                     walk.phys_addr.unwrap().as_u64(),
-                    walk.flags
+                    walk.display_flags()
                 ),
             );
         } else {
@@ -2392,7 +2456,50 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         )),
     );
 
-    let th_y = aud_y + 30;
+    // M7 AI-Native Checkout & 安全拦截紧凑摘要行（严格适配 1280x800 与 640x480 窄屏）
+    let wt_y = aud_y + 29;
+    if cw >= 860 {
+        fb.draw_fmt_clipped(
+            cx + 12,
+            wt_y,
+            cw.saturating_sub(24),
+            ACCENT_TEAL,
+            Some(BG_CARD),
+            format_args!(
+                "Checkouts: active={} snaps={} fence={} trash={} (mem={}p) | Denials: capmode={} secret={} quota={} conflict={}",
+                f.wt.active_checkouts,
+                f.wt.total_snaps,
+                f.wt.fence_masks,
+                f.wt.trash_pending,
+                f.wt.mem_tier_pages,
+                f.audit_st.cap_mode_denials,
+                f.audit_st.secret_denials,
+                f.audit_st.quota_denials,
+                f.audit_st.conflict_denials,
+            ),
+        );
+    } else {
+        fb.draw_fmt_clipped(
+            cx + 12,
+            wt_y,
+            cw.saturating_sub(24),
+            ACCENT_TEAL,
+            Some(BG_CARD),
+            format_args!(
+                "WT: act={} snp={} fnc={} trsh={} | Deny: cap={} sec={} qta={} cnf={}",
+                f.wt.active_checkouts,
+                f.wt.total_snaps,
+                f.wt.fence_masks,
+                f.wt.trash_pending,
+                f.audit_st.cap_mode_denials,
+                f.audit_st.secret_denials,
+                f.audit_st.quota_denials,
+                f.audit_st.conflict_denials,
+            ),
+        );
+    }
+
+    let th_y = aud_y + 47;
     fb.draw_str_clipped(
         cx + 12,
         th_y,
@@ -2408,7 +2515,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             cx + 12,
             th_y + 28,
             cw.saturating_sub(24),
-            "(No security audit events yet — run 'demo cap' or 'demo fault' in shell to populate live Capsicum & fault events)",
+            "(No security audit events yet — run 'demo agent', 'demo cap' or 'demo fault' in shell)",
             FG_MUTED,
             Some(BG_CARD),
         );
@@ -2416,7 +2523,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     }
 
     let row_h = 20usize;
-    let max_rows = aud_h.saturating_sub(58) / row_h;
+    let max_rows = aud_h.saturating_sub(76) / row_h;
     let start = f.audit_events.len().saturating_sub(max_rows);
     for (idx, ev) in f.audit_events[start..].iter().enumerate() {
         let ry = th_y + 22 + idx * row_h;
@@ -2427,13 +2534,19 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             AuditEventKind::CapDerive => ACCENT_GREEN,
             AuditEventKind::CapRevoke => ACCENT_CYAN,
             AuditEventKind::CapModeEnter => ACCENT_VIOLET,
-            AuditEventKind::CapDenied => ACCENT_AMBER,
+            AuditEventKind::CapDenied | AuditEventKind::ConflictDenied => ACCENT_AMBER,
             AuditEventKind::CapRevokedDenied
             | AuditEventKind::CapModeDenied
+            | AuditEventKind::SecretDenied
+            | AuditEventKind::MemQuotaDenied
+            | AuditEventKind::RoleEscalationDenied
             | AuditEventKind::UserFault
             | AuditEventKind::SysretBlocked => ACCENT_RED,
         };
-        if ev.kind == AuditEventKind::UserFault || ev.kind == AuditEventKind::SysretBlocked {
+        if ev.kind == AuditEventKind::UserFault
+            || ev.kind == AuditEventKind::SysretBlocked
+            || (ev.kind == AuditEventKind::MemQuotaDenied && ev.fault_va != 0)
+        {
             fb.draw_fmt_clipped(
                 cx + 12,
                 ry,
@@ -2445,9 +2558,15 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                     ev.seq, ev.tick, ev.pid, ev.kind.label(), ev.detail, ev.fault_va, ev.fault_rip
                 ),
             );
-        } else if ev.kind == AuditEventKind::CapModeEnter
-            || ev.kind == AuditEventKind::CapModeDenied
-        {
+        } else if matches!(
+            ev.kind,
+            AuditEventKind::CapModeEnter
+                | AuditEventKind::CapModeDenied
+                | AuditEventKind::SecretDenied
+                | AuditEventKind::MemQuotaDenied
+                | AuditEventKind::RoleEscalationDenied
+                | AuditEventKind::ConflictDenied
+        ) {
             fb.draw_fmt_clipped(
                 cx + 12,
                 ry,

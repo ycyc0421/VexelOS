@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+mod agent_bench;
 mod arch;
 mod bench;
 mod boot;
