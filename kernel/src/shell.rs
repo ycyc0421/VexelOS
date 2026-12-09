@@ -44,7 +44,12 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
     };
 
     kprintln!();
-    kprintln!("\x1b[1;36mVexelOS M4 Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m' or press \x1b[33mF1-F4\x1b[0m for Telemetry HUD.");
+    kprintln!("\x1b[1;36mVexelOS v0.7.0 Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m', '\x1b[33mdemo workload\x1b[0m' or press \x1b[33mF1-F4\x1b[0m for Telemetry HUD.");
+    if !pit::is_calibrated() {
+        kprintln!(
+            "\x1b[33m[WARN]\x1b[0m PIT IRQ0 inactive (ticks=0); timer-driven preemption/benchmarks degraded, using safe IRQ1/COM1 idle fallback."
+        );
+    }
     print_prompt();
     console::set_cursor_visible(true);
     console::refresh_status_bar();
@@ -115,9 +120,27 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
                 // 休眠期间 TID 0 `idle` 执行原子 `sti; hlt` 节能，同时保留 100 Hz `ps2::poll()` VMware 兜底。
                 sched::sleep_for_input_if(1, ps2::has_pending_event);
             } else {
-                // 生产降级：PIT IRQ0 不可用时不阻塞等待永不到来的 tick，保持协作让出与轮询响应
-                sched::yield_now();
-                core::hint::spin_loop();
+                // 生产降级：PIT IRQ0 不可用时不阻塞等待永不到来的 tick，
+                // 在开中断且 PS/2 可用、无 COM1 轮询需求时通过原子 cli+check+sti;hlt 节能避免 100% 死烤 CPU；
+                // 若 COM1 串口可用（无串口中断），使用有界退避自旋 + 协作让出兼顾串口输入与 CPU 占用。
+                if crate::arch::are_interrupts_enabled()
+                    && ps2::is_ready()
+                    && !serial::is_available()
+                {
+                    crate::arch::cli();
+                    if !ps2::has_pending_event() {
+                        unsafe {
+                            core::arch::asm!("sti; hlt", options(nomem, nostack));
+                        }
+                    } else {
+                        crate::arch::sti();
+                    }
+                } else {
+                    sched::yield_now();
+                    for _ in 0..4096 {
+                        core::hint::spin_loop();
+                    }
+                }
             }
         }
     }
@@ -344,13 +367,18 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "sched" => cmd_sched(parts.next()),
         "demo" => {
             match parts.next() {
+                Some("workload") => {
+                    if let Err(e) = bench::run_demo_workload() {
+                        kprintln!("\x1b[31m[DEMO WORKLOAD] Failed:\x1b[0m {}", e);
+                    }
+                }
                 Some("pip") => console::with_batch(|| demo::cmd_demo_pip(parts.next())),
                 Some("lock") => console::with_batch(demo::cmd_demo_lock),
                 Some("cow") => cmd_demo_cow(),
                 Some("cap") => cmd_demo_cap(),
                 Some("fault") => cmd_demo_fault(),
                 _ => {
-                    kprintln!("\x1b[33mUsage:\x1b[0m demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo workload | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
                 }
             }
         }
@@ -383,10 +411,11 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
 
 fn cmd_help() {
     console::with_batch(|| {
-        kprintln!("\x1b[1;36mVexelOS M4 Kernel Commands:\x1b[0m");
+        kprintln!("\x1b[1;36mVexelOS v0.7.0 Kernel Commands:\x1b[0m");
+        kprintln!("  \x1b[33mdemo workload\x1b[0m             Flagship end-to-end closure (Btrfs RO -> Capsicum/CoW -> EEVDF/PIP -> ext4 WAL)");
         kprintln!("  \x1b[33mhelp\x1b[0m                      Show this command list");
         kprintln!("  \x1b[33mhud <1|2|3|4|off>\x1b[0m         Open 4-panel GOP Telemetry HUD (or press F1-F4; Esc/F5/q exits)");
-        kprintln!("  \x1b[33mbench-all\x1b[0m                 Run full M4 RDTSC quantitative microbenchmark suite (4 suites)");
+        kprintln!("  \x1b[33mbench-all\x1b[0m                 Run full RDTSC microbenchmark suite + end-to-end workload closure");
         kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
         kprintln!("  \x1b[33mbuddyinfo\x1b[0m / \x1b[33mslabinfo\x1b[0m      Buddy physical allocator & SLUB heap cache stats");
         kprintln!("  \x1b[33mvma\x1b[0m / \x1b[33mwalk <hex_va>\x1b[0m       List kernel VMAs or 4-level page table walk");
@@ -411,7 +440,7 @@ fn cmd_sysinfo(ctx: &SysMeta<'_>) {
         let f = cpu::features();
         let s = cpu::active_state();
         let b = buddy::stats();
-        kprintln!("\x1b[1;36m=== VexelOS M4 System Info ===\x1b[0m");
+        kprintln!("\x1b[1;36m=== VexelOS v0.7.0 System Info ===\x1b[0m");
         kprintln!(
             "  Bootloader : {} {}  |  Firmware: {}",
             ctx.bootloader_name, ctx.bootloader_ver, ctx.firmware_name
@@ -432,13 +461,31 @@ fn cmd_sysinfo(ctx: &SysMeta<'_>) {
             b.total_frames
         );
         kprintln!(
-            "  Active Bits: NXE={} WP={} PGE={} SMEP={} PCIDE={}",
-            s.nxe_enabled, s.wp_enabled, s.pge_enabled, s.smep_enabled, s.pcide_enabled
+            "  Active Bits: NXE={} WP={} PGE={} SMEP={} PCIDE={} PAT={}",
+            s.nxe_enabled, s.wp_enabled, s.pge_enabled, s.smep_enabled, s.pcide_enabled, s.pat_enabled
         );
         kprintln!(
-            "  CPUID Caps : nx={} pcid={} invpcid={} smep={} smap={} pdpe1gb={} apic={} tsc={} inv_tsc={}",
-            f.nx, f.pcid, f.invpcid, f.smep, f.smap, f.pdpe1gb, f.apic, f.tsc, f.invariant_tsc
+            "  CPUID Caps : nx={} pcid={} invpcid={} smep={} smap={} pdpe1gb={} pat={} apic={} tsc={} inv_tsc={}",
+            f.nx, f.pcid, f.invpcid, f.smep, f.smap, f.pdpe1gb, f.pat, f.apic, f.tsc, f.invariant_tsc
         );
+        match vmm::fb_cache_mode() {
+            vmm::FbCacheMode::PatWc {
+                slot,
+                pages_4k,
+                pages_2m,
+            } => {
+                kprintln!(
+                    "  FB Cache   : WC (PAT PA{}, IA32_PAT={:#018x}, 4K={} 2M={})",
+                    slot, s.pat_msr, pages_4k, pages_2m
+                );
+            }
+            vmm::FbCacheMode::Inherited(reason) => {
+                kprintln!("  FB Cache   : inherited ({})", reason);
+            }
+            vmm::FbCacheMode::NoFramebuffer => {
+                kprintln!("  FB Cache   : none (serial-only)");
+            }
+        }
         kprintln!(
             "  Addressing : HHDM={:#018x}  KernelVirt={:#018x}  KernelPhys={:#018x}",
             hhdm_offset(),
@@ -633,7 +680,7 @@ fn cmd_sched(arg: Option<&str>) {
     match arg.unwrap_or("status") {
         "status" => console::with_batch(|| {
             let st = sched::status();
-            kprintln!("\x1b[1;36m=== VexelOS M2 Scheduler Status ===\x1b[0m");
+            kprintln!("\x1b[1;36m=== VexelOS v0.7.0 Scheduler Status ===\x1b[0m");
             kprintln!(
                 "  Active Policy : \x1b[33m{}\x1b[0m  |  Current TID: {}  |  Total Tasks: {}",
                 st.policy,
@@ -1227,8 +1274,8 @@ fn cmd_demo_cap() {
                 let _ = vfs::sync_all();
                 let st = user::cap::audit_stats();
                 kprintln!(
-                    "\x1b[32m[DEMO CAP]\x1b[0m pid={} exit={} | audit: derives={} revokes={} EACCES={} EREVOKED={}",
-                    pid, code, st.derives, st.revokes, st.cap_denials, st.revoked_denials
+                    "\x1b[32m[DEMO CAP]\x1b[0m pid={} exit={} | audit: derives={} revokes={} EACCES={} ECAPMODE={} EREVOKED={}",
+                    pid, code, st.derives, st.revokes, st.cap_denials, st.cap_mode_denials, st.revoked_denials
                 );
             }
             Err(e) => kprintln!("\x1b[31m[DEMO CAP] Failed:\x1b[0m {}", e),
@@ -1256,26 +1303,27 @@ fn cmd_audit() {
         let st = user::cap::audit_stats();
         let events = user::cap::audit_snapshot();
         kprintln!(
-            "\x1b[1;36m=== Security Audit Ring Buffer (total={}, derives={}, revokes={}, EACCES={}, EREVOKED={}, faults={}) ===\x1b[0m",
+            "\x1b[1;36m=== Security Audit Ring Buffer (total={}, derives={}, revokes={}, EACCES={}, ECAPMODE={}, EREVOKED={}, faults={}) ===\x1b[0m",
             st.total_events,
             st.derives,
             st.revokes,
             st.cap_denials,
+            st.cap_mode_denials,
             st.revoked_denials,
             st.user_faults
         );
         if events.is_empty() {
-            kprintln!("  (no security audit events recorded yet; try 'demo cap' or 'demo fault')");
+            kprintln!("  (no security audit events recorded yet; try 'demo workload', 'demo cap' or 'demo fault')");
             return;
         }
-        kprintln!("  SEQ  TICK   PID  EVENT        FD   RIGHTS  DETAIL");
+        kprintln!("  SEQ  TICK   PID  EVENT         FD   RIGHTS  DETAIL");
         let start = events.len().saturating_sub(16);
         for ev in &events[start..] {
             if ev.kind == user::cap::AuditEventKind::UserFault
                 || ev.kind == user::cap::AuditEventKind::SysretBlocked
             {
                 kprintln!(
-                    "  {:3}  {:5}  {:3}  {:<11}  -    ------  {} (va={:#x} rip={:#x})",
+                    "  {:3}  {:5}  {:3}  {:<12}  -    ------  {} (va={:#x} rip={:#x})",
                     ev.seq,
                     ev.tick,
                     ev.pid,
@@ -1284,9 +1332,20 @@ fn cmd_audit() {
                     ev.fault_va,
                     ev.fault_rip
                 );
+            } else if ev.kind == user::cap::AuditEventKind::CapModeEnter
+                || ev.kind == user::cap::AuditEventKind::CapModeDenied
+            {
+                kprintln!(
+                    "  {:3}  {:5}  {:3}  {:<12}  -    ------  {}",
+                    ev.seq,
+                    ev.tick,
+                    ev.pid,
+                    ev.kind.label(),
+                    ev.detail
+                );
             } else {
                 kprintln!(
-                    "  {:3}  {:5}  {:3}  {:<11}  {:2}   {}  {} (req={}, tok={})",
+                    "  {:3}  {:5}  {:3}  {:<12}  {:2}   {}  {} (req={}, tok={})",
                     ev.seq,
                     ev.tick,
                     ev.pid,

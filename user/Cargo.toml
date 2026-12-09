@@ -29,4 +29,8 @@ path = "src/bin/fault_demo.rs"
 name = "bench_syscall"
 path = "src/bin/bench_syscall.rs"
 
+[[bin]]
+name = "sandbox_pipeline"
+path = "src/bin/sandbox_pipeline.rs"
+
 [dependencies]

@@ -1756,7 +1756,7 @@ pub fn test_vfs_initrd_and_procfs() {
     // 3. InitRD USTAR 正常文件与 /bin/ 占位校验
     let readme = vfs::read_to_vec("/README.txt").expect("read /README.txt from InitRD");
     let readme_str = core::str::from_utf8(&readme).expect("InitRD README UTF-8");
-    assert!(readme_str.contains("VexelOS M3"), "unexpected InitRD README content");
+    assert!(readme_str.contains("VexelOS v0.7.0"), "unexpected InitRD README content");
 
     let host = vfs::read_to_vec("/proc/../etc/./hostname").expect("read /etc/hostname via normalized path");
     assert_eq!(core::str::from_utf8(&host).unwrap().trim(), "vexel-os");
@@ -2034,6 +2034,13 @@ pub fn test_ext4_rw_extents_and_jbd2() {
         jrep.replayed_blocks,
         jrep.ignored_uncommitted
     );
+
+    // 7. 验证 RAII Ext4TxGuard 早退零 wal_pinned 泄漏、free_block 清脏与 Checkpoint I/O 失败冻结只读
+    crate::fs::ext4::verify_tx_guard_and_checkpoint_safety(&ext4)
+        .expect("ext4 TxGuard & Checkpoint fail-safe verification failed");
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m ext4 TxGuard & Checkpoint Safety: abort_unpin=0, free_block_clean=ok, ckp_fail_ro=true"
+    );
 }
 
 /// M3a-4. 验证原生只读 Linux `Btrfs` 超级块、多级 B-Tree CRC32C、真实 `ROOT_REF` 子卷（RW/RO 标志解码）与只读保护。
@@ -2307,21 +2314,70 @@ pub fn test_m3b_cow_fork_zero_leak() {
     );
 }
 
-/// M3b-4. 运行 `/bin/cap_demo.elf` 验证 FreeBSD Capsicum `CAP_DERIVE` 单调衰减拒绝与 `CAP_REVOKE` 级联吊销。
+/// M3b-4. 运行 `/bin/cap_demo.elf` 验证 FreeBSD Capsicum 独占 scratch (`O_EXCL`)、`CAP_DERIVE` 单调衰减拒绝、
+/// `CAP_ENTER` 不可逆能力模式 (`ECAPMODE` + `fork` 继承)、跨进程 `CAP_REVOKE` 级联吊销与零泄漏清理。
 #[cfg(feature = "qemu-test")]
 pub fn test_m3b_capsicum_capabilities() {
-    use crate::fs::vfs;
+    use crate::fs::{page_cache, vfs};
     use crate::user;
 
+    // 预热 1 轮稳定懒初始化容器与 PageCache/SLUB 缓存，再对实测轮次严格核验 Buddy/SLUB/CapTree 三重零泄漏
+    let (_, warm_rc) =
+        user::run_elf_and_wait("/bin/cap_demo.elf").expect("warmup /bin/cap_demo.elf failed");
+    assert_eq!(warm_rc, 0, "warmup /bin/cap_demo.elf exited non-zero: {}", warm_rc);
+    vfs::sync_all().expect("vfs::sync_all after cap_demo warmup");
+    sched::reap_exited();
+
+    let free_before = buddy::stats().free_frames;
+    let slab_before = buddy::stats().slab_frames;
+    let pc_before = page_cache::stats().cached_pages;
+    let slub_before = slub::snapshot();
     let audit_before = user::cap::audit_stats();
+    let cap_nodes_before = user::cap::active_node_count();
+
     let (pid, exit_code) =
         user::run_elf_and_wait("/bin/cap_demo.elf").expect("failed to execute /bin/cap_demo.elf");
     assert_eq!(exit_code, 0, "/bin/cap_demo.elf exited with non-zero status {}", exit_code);
 
-    // 刷盘同步使 /mnt/ext4/cap_test.txt 在退出后通过 e2fsck -fn 与 debugfs 验证
     vfs::sync_all().expect("vfs::sync_all after cap_demo");
-    let persisted = vfs::read_to_vec("/mnt/ext4/cap_test.txt").expect("read /mnt/ext4/cap_test.txt");
-    assert_eq!(persisted.as_slice(), b"VEXEL-CAPSICUM-OK\n");
+    sched::reap_exited();
+    assert_eq!(
+        user::cap::active_node_count(),
+        cap_nodes_before,
+        "cap_demo leaked CAP_TREE nodes!"
+    );
+
+    // 确认 /mnt/ext4 上无 .cap_demo_* 临时文件残留（必须在采样 SLUB 前释放临时 Vec<DirEntry>！）
+    {
+        let entries = vfs::readdir("/mnt/ext4").expect("readdir /mnt/ext4 after cap_demo");
+        assert!(
+            !entries.iter().any(|e| e.name.starts_with(".cap_demo_")),
+            "cap_demo left residual scratch file on /mnt/ext4!"
+        );
+    }
+
+    let free_after = buddy::stats().free_frames;
+    let slab_after = buddy::stats().slab_frames;
+    let pc_after = page_cache::stats().cached_pages;
+    let slub_after = slub::snapshot();
+    let raw_buddy_delta = (free_before as isize) - (free_after as isize);
+    let pc_delta = (pc_after as isize) - (pc_before as isize);
+    let slab_delta = (slab_after as isize) - (slab_before as isize);
+    let net_buddy_leaked = raw_buddy_delta - pc_delta - slab_delta;
+    assert_eq!(
+        net_buddy_leaked, 0,
+        "cap_demo leaked {} Buddy frames (raw={}, pc_delta={}, slab_delta={})",
+        net_buddy_leaked, raw_buddy_delta, pc_delta, slab_delta
+    );
+    assert_eq!(
+        slub_after.total_active_objects, slub_before.total_active_objects,
+        "cap_demo leaked SLUB active objects (before={}, after={})",
+        slub_before.total_active_objects, slub_after.total_active_objects
+    );
+    assert_eq!(
+        slub_after.large_active_pages, slub_before.large_active_pages,
+        "cap_demo leaked SLUB large pages"
+    );
 
     let audit_after = user::cap::audit_stats();
     assert!(
@@ -2340,13 +2396,22 @@ pub fn test_m3b_capsicum_capabilities() {
         audit_after.revoked_denials > audit_before.revoked_denials,
         "expected EREVOKED CAP_REVOKED audit event"
     );
+    assert!(
+        audit_after.cap_mode_enters > audit_before.cap_mode_enters,
+        "expected CAP_ENTER audit event"
+    );
+    assert!(
+        audit_after.cap_mode_denials >= audit_before.cap_mode_denials + 3,
+        "expected >= 3 ECAPMODE audit events (open + unlink + inherited fork open)"
+    );
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m Capsicum Capability FD (/bin/cap_demo.elf): pid={} exit=0 derives={} revokes={} EACCES={} EREVOKED={}",
+        "\x1b[32m[PASS]\x1b[0m Capsicum Capability FD (/bin/cap_demo.elf): pid={} exit=0 derives={} revokes={} EACCES={} ECAPMODE={} EREVOKED={} leaked_frames=0",
         pid,
         audit_after.derives - audit_before.derives,
         audit_after.revokes - audit_before.revokes,
         audit_after.cap_denials - audit_before.cap_denials,
+        audit_after.cap_mode_denials - audit_before.cap_mode_denials,
         audit_after.revoked_denials - audit_before.revoked_denials
     );
 }
@@ -3067,8 +3132,13 @@ pub fn test_m4_bench_all() {
     assert_eq!(r3.slub_leaked_objs, 0, "Ring 3 bench leaked SLUB objects");
     assert_eq!(r3.slub_leaked_large_pages, 0, "Ring 3 bench leaked SLUB large pages");
 
+    let wl = rep.workload.expect("M6 demo workload closure must succeed");
+    assert!(wl.passed, "M6 demo workload closure gate must pass");
+    assert_eq!(wl.buddy_leaked_frames, 0, "demo workload leaked Buddy frames");
+    assert_eq!(wl.slub_leaked_objs, 0, "demo workload leaked SLUB objects");
+
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m M4 Benchmark Suite (bench-all): 4 suites verified (mem+sched+storage+ring3, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
+        "\x1b[32m[PASS]\x1b[0m M4 Benchmark Suite (bench-all): 4 suites + workload closure verified (mem+sched+storage+ring3+workload, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
     );
 }
 

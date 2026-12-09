@@ -18,26 +18,26 @@ INITRD_ROOT="${WORK_DIR}/initrd"
 mkdir -p "${INITRD_ROOT}/etc" "${INITRD_ROOT}/bin" "${INITRD_ROOT}/proc" "${INITRD_ROOT}/mnt/ext4" "${INITRD_ROOT}/mnt/btrfs"
 
 cat >"${INITRD_ROOT}/README.txt" <<'EOF'
-VexelOS M3b - Ring 3 SYSCALL/SYSRET, Per-Process PML4/PCID/CoW, ELF64 & Capsicum Capability FD
-==============================================================================================
+VexelOS v0.7.0 - Auditable Mixed-Workload Whitebox Teaching Kernel (x86_64 Rust no_std)
+=======================================================================================
 Mount Layout:
-  /           -> POSIX USTAR InitRD (RO, includes /bin/{hello,cow_demo,cap_demo,fault_demo}.elf)
+  /           -> POSIX USTAR InitRD (RO, includes 6 static W^X Ring 3 ELFs in /bin/)
   /proc       -> Dynamic Linux-style kernel telemetry (/proc/meminfo, buddyinfo,
                  slabinfo, schedstat, mounts, cacheinfo)
-  /mnt/ext4   -> Standard Linux ext4 (RW, extent tree, JBD2 journal)
-  /mnt/btrfs  -> Native Linux Btrfs (RO, CRC32C B-Tree, genuine subvolumes & extent inspector)
+  /mnt/ext4   -> Linux ext4 controlled RW subset (Extent tree, JBD2 WAL)
+  /mnt/btrfs  -> Linux Btrfs controlled RO inspector (CRC32C B-Tree, ROOT_REF subvolumes)
 
-Try: exec /bin/hello.elf, demo cow, demo cap, demo fault, audit, ls /bin, btrfs info
+Try: demo workload, bench-all, hud 1..4 (or F1-F4), demo cap, demo pip compare, audit
 EOF
 
 echo "vexel-os" >"${INITRD_ROOT}/etc/hostname"
 cat >"${INITRD_ROOT}/etc/motd" <<'EOF'
-Welcome to VexelOS v0.5.0-m3b (26OS_HDK / Team T2026102699913644)
+Welcome to VexelOS v0.7.0 (26OS_HDK / Team T2026102699913644)
 EOF
 
 USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
 PACKED_ELFS=0
-for bin in hello cow_demo cap_demo fault_demo bench_syscall; do
+for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline; do
     if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
         cp "${USER_BIN_SRC}/${bin}" "${INITRD_ROOT}/bin/${bin}.elf"
         chmod 0755 "${INITRD_ROOT}/bin/${bin}.elf"
@@ -45,12 +45,13 @@ for bin in hello cow_demo cap_demo fault_demo bench_syscall; do
     fi
 done
 cat >"${INITRD_ROOT}/bin/README.txt" <<EOF
-VexelOS M4 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
-  /bin/hello.elf         - Ring 3 getpid + /README.txt & /proc/meminfo syscalls
-  /bin/cow_demo.elf      - Demand Paging (SYS_MMAP_ANON) + Copy-on-Write fork() isolation
-  /bin/cap_demo.elf      - Capsicum CAP_DERIVE attenuation (EACCES) & CAP_REVOKE cascade (EREVOKED)
-  /bin/fault_demo.elf    - Illegal kernel VA read trapped cleanly with SIGSEGV (-11)
-  /bin/bench_syscall.elf - M4 Ring 3 RDTSC SYS_GETPID (1000x) & CoW fork() latency benchmark
+VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
+  /bin/hello.elf            - Ring 3 getpid + /README.txt & /proc/meminfo syscalls
+  /bin/cow_demo.elf         - Demand Paging (SYS_MMAP_ANON) + Copy-on-Write fork() isolation
+  /bin/cap_demo.elf         - Capsicum O_EXCL + CAP_DERIVE + CAP_ENTER (ECAPMODE) + cross-proc CAP_REVOKE
+  /bin/fault_demo.elf       - Illegal kernel VA read trapped cleanly with SIGSEGV (-11)
+  /bin/bench_syscall.elf    - Ring 3 RDTSC SYS_GETPID (1000x) & CoW fork() latency benchmark
+  /bin/sandbox_pipeline.elf - End-to-end Btrfs RO -> Capsicum cap_enter/CoW -> ext4 JBD2 WAL closure
 EOF
 
 tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \

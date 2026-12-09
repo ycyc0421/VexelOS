@@ -80,7 +80,7 @@ QEMU_PID=$!
 # Wait for kernel to reach interactive shell readiness
 READY=0
 for _ in $(seq 1 90); do
-    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "[VexelOS] M4 ready" "${SERIAL_LOG}"; then
+    if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "ready; launching interactive kernel shell" "${SERIAL_LOG}"; then
         READY=1
         break
     fi
@@ -142,15 +142,24 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     except Exception:
         pass
 
-    # 1. Populate real live telemetry (2M split, Demand/CoW #PF, Capsicum & User-Fault audit events)
+    # 1. Populate real live telemetry via flagship `demo workload` + 2M split + Ring 3 fault containment
     send_text(s, "test-hugepage\n")
     time.sleep(0.9)
-    send_text(s, "demo cow\n")
-    time.sleep(1.0)
-    send_text(s, "demo cap\n")
-    time.sleep(1.0)
     send_text(s, "demo fault\n")
     time.sleep(0.9)
+    send_text(s, "demo workload\n")
+    wl_deadline = time.time() + 30.0
+    wl_ok = False
+    while time.time() < wl_deadline:
+        if os.path.exists(serial_log):
+            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
+                if "WORKLOAD PASS" in sf.read():
+                    wl_ok = True
+                    break
+        time.sleep(0.4)
+    if not wl_ok:
+        raise SystemExit("ERROR: Timed out waiting for 'demo workload' WORKLOAD PASS before HUD screenshots!")
+    time.sleep(0.5)
 
     # 2. F1: Memory Panel (Buddy + SLUB)
     send_key(s, "f1", delay=1.0)
