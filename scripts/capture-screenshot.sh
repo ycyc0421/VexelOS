@@ -3,16 +3,17 @@
 # and verify live interactive F1/F2/F3/F4/Esc switching via QEMU PS/2 sendkey.
 #
 # Usage:
-#   scripts/capture-screenshot.sh [ISO_PATH] [OUT_DIR]
+#   scripts/capture-screenshot.sh [ISO_PATH] [OUT_DIR] [IMG_DIR]
 # Outputs:
-#   <OUT_DIR>/m4-hud-mem.png     (F1: Buddy + SLUB)
-#   <OUT_DIR>/m4-hud-vmm.png     (F2: 4-Level/3-Level walk_va + VMA + #PF/2M Split)
-#   <OUT_DIR>/m4-hud-sched.png   (F3: EEVDF/MLFQ/RR Gantt + Live Tasks + Mars Pathfinder PIP)
-#   <OUT_DIR>/m4-hud-fs-sec.png  (F4: Page Cache + VFS/Btrfs Subvols + Capsicum Security Audit)
+#   <OUT_DIR>/m4-hud-mem.png       & <IMG_DIR>/hud-f1-memory.png    (F1: Buddy + SLUB + AI-Native MM)
+#   <OUT_DIR>/m4-hud-vmm.png       & <IMG_DIR>/hud-f2-vmm.png       (F2: 4-Level/3-Level walk_va + VMA + #PF/2M Split)
+#   <OUT_DIR>/m4-hud-sched.png     & <IMG_DIR>/hud-f3-sched-pip.png (F3: EEVDF/MLFQ/RR Gantt + Live Tasks + Mars Pathfinder PIP)
+#   <OUT_DIR>/m4-hud-fs-sec.png    & <IMG_DIR>/hud-f4-fs-audit.png  (F4: Page Cache + VFS/Btrfs /wt + AI-Native Audit)
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
 OUT_DIR="${2:-docs/assets}"
+IMG_DIR="${3:-docs/images}"
 
 if [[ ! -f "${ISO_PATH}" ]]; then
     echo "ERROR: Default ISO not found: ${ISO_PATH}" >&2
@@ -56,7 +57,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "${OUT_DIR}"
+mkdir -p "${OUT_DIR}" "${IMG_DIR}"
 
 KVM_ARGS=()
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
@@ -95,14 +96,15 @@ fi
 
 sleep 0.8
 
-python3 - "${MON_SOCK}" "${TMP_DIR}" "${OUT_DIR}" "${SERIAL_LOG}" <<'PY'
+python3 - "${MON_SOCK}" "${TMP_DIR}" "${OUT_DIR}" "${SERIAL_LOG}" "${IMG_DIR}" <<'PY'
 import os
+import shutil
 import socket
 import sys
 import time
 from PIL import Image
 
-mon_sock, tmp_dir, out_dir, serial_log = sys.argv[1:5]
+mon_sock, tmp_dir, out_dir, serial_log, img_dir = sys.argv[1:6]
 
 KEY_MAP = {
     ' ': 'spc',
@@ -121,7 +123,7 @@ def send_text(sock, text):
     for ch in text:
         send_key(sock, KEY_MAP.get(ch, ch), delay=0.05)
 
-def capture(sock, name, out_png):
+def capture(sock, name, out_png, alt_png=None):
     ppm = os.path.join(tmp_dir, f"{name}.ppm")
     sock.sendall(f"screendump {ppm}\n".encode("ascii"))
     time.sleep(0.8)
@@ -130,6 +132,9 @@ def capture(sock, name, out_png):
     with Image.open(ppm) as img:
         img.save(out_png, format="PNG")
         print(f"==> [screenshot] Saved {out_png} ({img.width}x{img.height})")
+        if alt_png:
+            shutil.copyfile(out_png, alt_png)
+            print(f"==> [screenshot] Synced {alt_png}")
         if img.width != 1280 or img.height != 800:
             print(f"WARN [screenshot]: expected 1280x800, got {img.width}x{img.height}")
 
@@ -159,26 +164,40 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         time.sleep(0.4)
     if not wl_ok:
         raise SystemExit("ERROR: Timed out waiting for 'demo workload' WORKLOAD PASS before HUD screenshots!")
+    time.sleep(0.4)
+
+    # 1b. Run M7 AI-Native 6-step closure (`demo agent`) so F1/F4 show live Quota/Zero-on-Free/2M->4K/Checkout/Denials telemetry
+    send_text(s, "demo agent\n")
+    ag_deadline = time.time() + 30.0
+    ag_ok = False
+    while time.time() < ag_deadline:
+        if os.path.exists(serial_log):
+            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
+                if "AGENT DEMO PASS" in sf.read():
+                    ag_ok = True
+                    break
+        time.sleep(0.4)
+    if not ag_ok:
+        raise SystemExit("ERROR: Timed out waiting for 'demo agent' AGENT DEMO PASS before HUD screenshots!")
     time.sleep(0.5)
 
-    # 2. F1: Memory Panel (Buddy + SLUB)
+    # 2. F1: Memory Panel (Buddy + SLUB + AI-Native MM Quota/Zero-on-Free/2M->4K)
     send_key(s, "f1", delay=1.0)
-    capture(s, "mem", os.path.join(out_dir, "m4-hud-mem.png"))
+    capture(s, "mem", os.path.join(out_dir, "m4-hud-mem.png"), os.path.join(img_dir, "hud-f1-memory.png"))
 
-    # 3. F2: VMM & Page Table Panel (press Space once to display 2 MiB Huge-Page 3-level walk OR keep 4-level?
-    #    Let's verify cycling works: Space -> 2M HugeDemo, then capture 2M HugeDemo showing PS=1 3-level walk!)
+    # 3. F2: VMM & Page Table Panel (Space -> 2M HugeDemo showing PS=1 3-level walk!)
     send_key(s, "f2", delay=0.8)
     send_key(s, "spc", delay=0.8)
-    capture(s, "vmm", os.path.join(out_dir, "m4-hud-vmm.png"))
+    capture(s, "vmm", os.path.join(out_dir, "m4-hud-vmm.png"), os.path.join(img_dir, "hud-f2-vmm.png"))
 
     # 4. F3: Scheduler & Sync Panel (press 'p' to run live Mars Pathfinder PIP comparison & populate Gantt chart!)
     send_key(s, "f3", delay=0.7)
     send_key(s, "p", delay=0.9)
-    capture(s, "sched", os.path.join(out_dir, "m4-hud-sched.png"))
+    capture(s, "sched", os.path.join(out_dir, "m4-hud-sched.png"), os.path.join(img_dir, "hud-f3-sched-pip.png"))
 
-    # 5. F4: Storage & Security Audit Panel (Page Cache + VFS/Btrfs Subvols + Capsicum Security Audit)
+    # 5. F4: Storage & Security Audit Panel (Page Cache + VFS/Btrfs /wt + AI-Native Checkouts/Denials/Audit)
     send_key(s, "f4", delay=0.9)
-    capture(s, "fs-sec", os.path.join(out_dir, "m4-hud-fs-sec.png"))
+    capture(s, "fs-sec", os.path.join(out_dir, "m4-hud-fs-sec.png"), os.path.join(img_dir, "hud-f4-fs-audit.png"))
 
     # 6. Press Esc to exit HUD back to vexel> shell and prove interactive responsiveness
     send_key(s, "esc", delay=0.8)

@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 432" width="920" height="432" role="img" aria-label="VexelOS AI-Native 并发执行闭环与 /wt 原生 Checkout 架构图">
+  <defs>
+    <linearGradient id="aiBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#111c33"/>
+    </linearGradient>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <style>
+      text { font-family: "Source Han Sans SC", "Noto Sans", "DejaVu Sans"; }
+      .mono { font-family: "DejaVu Sans Mono", "Source Han Sans SC", "DejaVu Sans"; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="432" rx="10" fill="url(#aiBg)" stroke="#334155" stroke-width="1.5"/>
+  <text x="460" y="26" text-anchor="middle" fill="#f8fafc" font-size="14.5" font-weight="700">VexelOS AI-Native 并发执行闭环：/wt 原生 Checkout × 统一硬配额 × Capsicum × QoS/PIP</text>
+
+  <!-- Row 1: Concurrent Ring 3 AI Agent Sandboxes & QoS -->
+  <rect x="20" y="38" width="880" height="74" rx="7" fill="#172554" stroke="#60a5fa" stroke-width="1.3"/>
+  <text x="34" y="56" fill="#93c5fd" font-size="11" font-weight="700">1. Ring 3 多 Agent 并发沙箱 · 不可逆 Capsicum cap_enter() + 三级单调 AgentRole QoS + 公平带 PIP</text>
+
+  <rect x="34" y="64" width="204" height="39" rx="5" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="136" y="80" text-anchor="middle" fill="#bae6fd" font-size="10" font-weight="700">Coordinator (prio=12, w=9548)</text>
+  <text x="136" y="94" text-anchor="middle" fill="#94a3b8" font-size="8.6">低尾延迟工具调用 · 锁竞争触发 PIP</text>
+
+  <rect x="248" y="64" width="206" height="39" rx="5" fill="#0f172a" stroke="#34d399"/>
+  <text x="351" y="80" text-anchor="middle" fill="#a7f3d0" font-size="10" font-weight="700">Worker A / B (prio=10, w=1024)</text>
+  <text x="351" y="94" text-anchor="middle" fill="#94a3b8" font-size="8.6">cap_enter 绑定单一 Checkout · 禁提权</text>
+
+  <rect x="464" y="64" width="204" height="39" rx="5" fill="#450a0a" stroke="#f87171"/>
+  <text x="566" y="80" text-anchor="middle" fill="#fecaca" font-size="10" font-weight="700">Runaway Worker (内存失控)</text>
+  <text x="566" y="94" text-anchor="middle" fill="#fca5a5" font-size="8.6">越限即 -12 ENOMEM 熔断 · 零连坐</text>
+
+  <rect x="678" y="64" width="208" height="39" rx="5" fill="#1e293b" stroke="#fbbf24"/>
+  <text x="782" y="80" text-anchor="middle" fill="#fde68a" font-size="10" font-weight="700">wt-trash-gc (IdleGc, prio=8, w=110)</text>
+  <text x="782" y="94" text-anchor="middle" fill="#cbd5e1" font-size="8.6">MLFQ 锁定 Q3 · 异步回收废置分支</text>
+
+  <!-- Vertical flow arrows -->
+  <line x1="230" y1="112" x2="230" y2="132" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrGreen)"/>
+  <line x1="690" y1="112" x2="690" y2="132" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#arrAmber)"/>
+
+  <!-- Row 2 Left: Kernel-Native /wt Checkout Engine -->
+  <rect x="20" y="134" width="446" height="196" rx="7" fill="#0f2922" stroke="#34d399" stroke-width="1.4"/>
+  <text x="34" y="153" fill="#6ee7b7" font-size="11.5" font-weight="700">2. 内核原生 /wt Checkout 文件系统引擎 (fs/checkout.rs)</text>
+
+  <rect x="34" y="162" width="204" height="72" rx="5" fill="#0f172a" stroke="#10b981"/>
+  <text x="44" y="177" fill="#a7f3d0" font-size="9.8" font-weight="700">四类 PathClass 语义分流</text>
+  <text x="44" y="191" fill="#e2e8f0" font-size="8.6">• Source: CoW + Hash + diff/apply</text>
+  <text x="44" y="204" fill="#e2e8f0" font-size="8.6">• Cache: 零拷贝 + Change-Time Fence</text>
+  <text x="44" y="217" fill="#fca5a5" font-size="8.6">• Local/Secret: Copy-Up / 禁外泄</text>
+  <text x="44" y="229" fill="#94a3b8" font-size="8.6">• Hidden: 恒返 ENOENT 不可见</text>
+
+  <rect x="248" y="162" width="204" height="72" rx="5" fill="#0f172a" stroke="#10b981"/>
+  <text x="258" y="177" fill="#a7f3d0" font-size="9.8" font-weight="700">核心元数据与一致性机制</text>
+  <text x="258" y="191" fill="#e2e8f0" font-size="8.6">• 53-bit Slot+Gen file_id (ESTALE)</text>
+  <text x="258" y="204" fill="#e2e8f0" font-size="8.6">• 祖先目录 Epoch 传播防陈旧缓存</text>
+  <text x="258" y="217" fill="#e2e8f0" font-size="8.6">• Whiteout + opaque + O(1) Redirect</text>
+  <text x="258" y="229" fill="#e2e8f0" font-size="8.6">• O(1) Snap/Fork (frozen_layers)</text>
+
+  <rect x="34" y="244" width="418" height="76" rx="5" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="44" y="260" fill="#bae6fd" font-size="9.8" font-weight="700">三路并发合并、乐观丢弃与内存层生命周期</text>
+  <text x="44" y="275" fill="#cbd5e1" font-size="8.8">• wt_apply: APPLY_LOCK 串行校验 3-Way Hash → 冲突返 ECONFLICT (-117)</text>
+  <text x="44" y="289" fill="#cbd5e1" font-size="8.8">  → 失败 before-image 回滚 → 成功经 ext4 JBD2 WAL 原子落盘 + 刷新基线</text>
+  <text x="44" y="303" fill="#cbd5e1" font-size="8.8">• wt_discard(if_touched): 写入期间并发修改返 ECONFLICT；否则入 TRASH_QUEUE</text>
+  <text x="44" y="315" fill="#86efac" font-size="8.6">• Upper/frozen_layers 页直记 SandboxMemAccount 并在释放时 PG_ZERO_ON_FREE</text>
+
+  <!-- Cross-link arrow between Checkout and Memory Account -->
+  <line x1="466" y1="226" x2="482" y2="226" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrCyan)"/>
+  <line x1="482" y1="242" x2="466" y2="242" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#arrAmber)"/>
+
+  <!-- Row 2 Right: Unified Memory Quota, 2M->4K CoW & Zero-on-Free -->
+  <rect x="484" y="134" width="416" height="196" rx="7" fill="#1e1b2e" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="498" y="153" fill="#fde68a" font-size="11.5" font-weight="700">3. 统一硬配额、2M→4K 模板裂变与零残留清零 (mm/)</text>
+
+  <rect x="498" y="162" width="388" height="52" rx="5" fill="#0f172a" stroke="#f59e0b"/>
+  <text x="508" y="177" fill="#fde68a" font-size="9.8" font-weight="700">SandboxMemAccount 统一硬配额围栏 (防 OOM 连坐)</text>
+  <text x="508" y="191" fill="#cbd5e1" font-size="8.8">• 同一原子账本同时记账：用户态 VM (Demand/CoW) + /wt MemTier + frozen_layers</text>
+  <text x="508" y="205" fill="#cbd5e1" font-size="8.8">• fork() 跨子进程共享、单调收紧禁调大 (EPERM)、超额即时拦截 (-12) + 记审计环</text>
+
+  <rect x="498" y="222" width="388" height="46" rx="5" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="508" y="237" fill="#bae6fd" font-size="9.8" font-weight="700">2 MiB 共享只读模板 + 在线 2M→4K CoW 裂变</text>
+  <text x="508" y="251" fill="#cbd5e1" font-size="8.8">• 共享运行时/权重页享受大页 TLB 加速；单页写入仅裂变拷贝 4 KiB (省 512× 物理页)</text>
+  <text x="508" y="263" fill="#94a3b8" font-size="8.5">• B2 实测：4 KiB (1p) vs 整页拷贝 2048 KiB (512p)，Buddy 泄漏恒为 0</text>
+
+  <rect x="498" y="276" width="388" height="44" rx="5" fill="#0f172a" stroke="#a78bfa"/>
+  <text x="508" y="291" fill="#ddd6fe" font-size="9.8" font-weight="700">PG_ZERO_ON_FREE 确定性物理页擦除 (+375 cyc / 4 KiB)</text>
+  <text x="508" y="305" fill="#cbd5e1" font-size="8.8">• 开启时回溯标记已有私有页及 refcount==1 就地晋升页，释放归还 Buddy 前整页清零</text>
+
+  <!-- Vertical arrows to bottom foundation -->
+  <line x1="230" y1="330" x2="230" y2="350" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrGreen)"/>
+  <line x1="690" y1="330" x2="690" y2="350" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrCyan)"/>
+
+  <!-- Row 3: Dual Standard Storage + F1-F4 Whitebox HUD -->
+  <rect x="20" y="352" width="446" height="66" rx="7" fill="#1e293b" stroke="#10b981" stroke-width="1.3"/>
+  <text x="34" y="370" fill="#6ee7b7" font-size="11" font-weight="700">4A. 双标准磁盘持久化底座 (宿主机工具 0 错互验)</text>
+  <text x="34" y="387" fill="#e2e8f0" font-size="9">• ext4 RW + JBD2 WAL + Ext4TxGuard (e2fsck -fn == 0)：仅 Accepted Patch 原子落盘</text>
+  <text x="34" y="403" fill="#e2e8f0" font-size="9">• Btrfs RO + 标量 CRC32C + ROOT_REF 子卷 (btrfs check == 0)：不可变校验基线快照</text>
+
+  <rect x="484" y="352" width="416" height="66" rx="7" fill="#1e293b" stroke="#38bdf8" stroke-width="1.3"/>
+  <text x="498" y="370" fill="#7dd3fc" font-size="11" font-weight="700">4B. F1–F4 开中断 (IF=1) 白盒遥测 HUD 现场观测</text>
+  <text x="498" y="387" fill="#e2e8f0" font-size="9">• F1 Quota/Zero-on-Free/2M→4K · F2 3/4 级页表 walk_va &amp; #PF</text>
+  <text x="498" y="403" fill="#e2e8f0" font-size="9">• F3 EEVDF/PIP 甘特图 + wt-trash-gc · F4 /wt 挂载 + Checkouts/Denials/审计环</text>
+</svg>

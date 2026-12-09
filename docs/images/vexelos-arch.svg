@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 468" width="920" height="468" role="img" aria-label="VexelOS v0.7.0 AI-Native 四层模块化内核总体架构图">
+  <defs>
+    <linearGradient id="archBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111c33"/>
+    </linearGradient>
+    <style>
+      text { font-family: "Source Han Sans SC", "Noto Sans", "DejaVu Sans"; }
+      .mono { font-family: "DejaVu Sans Mono", "Source Han Sans SC", "DejaVu Sans"; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="468" rx="10" fill="url(#archBg)" stroke="#334155" stroke-width="1.5"/>
+  <text x="460" y="29" text-anchor="middle" fill="#f8fafc" font-size="15" font-weight="700">VexelOS v0.7.0 总体架构：面向 AI Agent 并发执行的白盒教学操作系统内核</text>
+  <text x="460" y="46" text-anchor="middle" fill="#94a3b8" font-size="10">x86_64 Higher-Half Rust no_std + alloc · 65 个 .rs 文件 / 45,408 行 · 1 Direct Crate (limine) · 零 XMM/x87/CRC32 指令</text>
+
+  <!-- Layer 4: Userland, AI Agent Sandboxes & Whitebox HUD -->
+  <rect x="20" y="58" width="880" height="86" rx="8" fill="#172554" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="34" y="77" fill="#38bdf8" font-size="11.5" font-weight="700">L4 · AI Agent 并发沙箱、白盒遥测 HUD 与定量评测层 (user/ · hud.rs · shell.rs · bench.rs · agent_bench.rs)</text>
+  <rect x="34" y="86" width="212" height="48" rx="5" fill="#0f172a" stroke="#34d399"/>
+  <text x="140" y="104" text-anchor="middle" fill="#d1fae5" font-size="10.5" font-weight="700">7 个 Ring 3 静态 W^X ELF64</text>
+  <text x="140" y="119" text-anchor="middle" fill="#6ee7b7" font-size="9">agent_demo · sandbox_pipeline · cap</text>
+  <text x="140" y="130" text-anchor="middle" fill="#94a3b8" font-size="8.5">cow · hello · fault · bench_syscall</text>
+
+  <rect x="256" y="86" width="204" height="48" rx="5" fill="#0f172a" stroke="#0ea5e9"/>
+  <text x="358" y="104" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="700">4 面板 IF=1 白盒 HUD (F1–F4)</text>
+  <text x="358" y="119" text-anchor="middle" fill="#94a3b8" font-size="9">F1 配额/Zero-on-Free · F2 walk_va</text>
+  <text x="358" y="130" text-anchor="middle" fill="#94a3b8" font-size="8.5">F3 EEVDF/PIP/GC · F4 /wt 与审计环</text>
+
+  <rect x="470" y="86" width="206" height="48" rx="5" fill="#0f172a" stroke="#0ea5e9"/>
+  <text x="573" y="104" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="700">6 套件 RDTSC 微基准 &amp; 闭环</text>
+  <text x="573" y="119" text-anchor="middle" fill="#94a3b8" font-size="9">demo agent · bench-agent (B1–B4)</text>
+  <text x="573" y="130" text-anchor="middle" fill="#94a3b8" font-size="8.5">demo workload · bench-all (Suite 1–6)</text>
+
+  <rect x="686" y="86" width="200" height="48" rx="5" fill="#0f172a" stroke="#0ea5e9"/>
+  <text x="786" y="104" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="700">交互式内核 Shell (vexel&gt;)</text>
+  <text x="786" y="119" text-anchor="middle" fill="#94a3b8" font-size="9">25+ 诊断命令 · 批处理提交</text>
+  <text x="786" y="130" text-anchor="middle" fill="#94a3b8" font-size="8.5">PS/2 + COM1 熔断 · 640×480 适配</text>
+
+  <!-- Layer 3: Kernel-Native Checkout, Dual Storage & Capability Isolation -->
+  <rect x="20" y="156" width="880" height="92" rx="8" fill="#1e293b" stroke="#34d399" stroke-width="1.4"/>
+  <text x="34" y="175" fill="#34d399" font-size="11.5" font-weight="700">L3 · 内核原生 /wt Checkout 引擎、双标准存储栈与 Capsicum 能力隔离 (fs/ · user/)</text>
+
+  <rect x="34" y="184" width="214" height="54" rx="5" fill="#052e16" stroke="#34d399" stroke-width="1.3"/>
+  <text x="141" y="201" text-anchor="middle" fill="#bbf7d0" font-size="10.5" font-weight="700">/wt 原生 Checkout 引擎</text>
+  <text x="141" y="216" text-anchor="middle" fill="#86efac" font-size="8.8">4 类路径 · Change-Time Fence</text>
+  <text x="141" y="229" text-anchor="middle" fill="#a7f3d0" font-size="8.5">53-bit ID · 3-Way Apply · IDLE_GC</text>
+
+  <rect x="258" y="184" width="144" height="54" rx="5" fill="#0f172a" stroke="#10b981"/>
+  <text x="330" y="201" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="700">统一 VFS &amp; /proc</text>
+  <text x="330" y="216" text-anchor="middle" fill="#94a3b8" font-size="8.8">InitRD · 5 挂载点</text>
+  <text x="330" y="229" text-anchor="middle" fill="#94a3b8" font-size="8.5">宿主机变更 Epoch 钩子</text>
+
+  <rect x="412" y="184" width="142" height="54" rx="5" fill="#0f172a" stroke="#10b981"/>
+  <text x="483" y="201" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="700">4K PageCache</text>
+  <text x="483" y="216" text-anchor="middle" fill="#94a3b8" font-size="8.8">LRU/Clock · WAL Pin</text>
+  <text x="483" y="229" text-anchor="middle" fill="#94a3b8" font-size="8.5">1024 桶开放寻址零堆</text>
+
+  <rect x="564" y="184" width="154" height="54" rx="5" fill="#0f172a" stroke="#10b981"/>
+  <text x="641" y="201" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="700">ext4 RW + Btrfs RO</text>
+  <text x="641" y="216" text-anchor="middle" fill="#94a3b8" font-size="8.8">JBD2 WAL + TxGuard</text>
+  <text x="641" y="229" text-anchor="middle" fill="#94a3b8" font-size="8.5">CRC32C · ROOT_REF 子卷</text>
+
+  <rect x="728" y="184" width="158" height="54" rx="5" fill="#1e1b4b" stroke="#a78bfa" stroke-width="1.3"/>
+  <text x="807" y="201" text-anchor="middle" fill="#ede9fe" font-size="10.5" font-weight="700">Capsicum &amp; 20 Syscall</text>
+  <text x="807" y="216" text-anchor="middle" fill="#c4b5fd" font-size="8.8">cap_enter · ECAPMODE</text>
+  <text x="807" y="229" text-anchor="middle" fill="#c4b5fd" font-size="8.5">血缘绑定 · 64 条审计环</text>
+
+  <!-- Layer 2: AI-Native Memory Safety & QoS Scheduler -->
+  <rect x="20" y="260" width="880" height="92" rx="8" fill="#1e293b" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="34" y="279" fill="#fbbf24" font-size="11.5" font-weight="700">L2 · 统一沙箱内存配额、2M→4K 裂变与三级 QoS 调度同步层 (mm/ · sched/ · sync/)</text>
+
+  <rect x="34" y="288" width="214" height="54" rx="5" fill="#0f172a" stroke="#f59e0b"/>
+  <text x="141" y="305" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">Buddy + SLUB + 零残留清理</text>
+  <text x="141" y="320" text-anchor="middle" fill="#cbd5e1" font-size="8.8">Ord 0..10 · kmalloc-16..2048</text>
+  <text x="141" y="333" text-anchor="middle" fill="#fbbf24" font-size="8.5">PG_ZERO_ON_FREE 回溯/释放清零</text>
+
+  <rect x="258" y="288" width="218" height="54" rx="5" fill="#0f172a" stroke="#f59e0b"/>
+  <text x="367" y="305" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">SandboxMemAccount &amp; VMM</text>
+  <text x="367" y="320" text-anchor="middle" fill="#cbd5e1" font-size="8.8">VM + MemTier 统一硬配额 (-12)</text>
+  <text x="367" y="333" text-anchor="middle" fill="#fbbf24" font-size="8.5">2M 共享模板 → 4K CoW 裂变 (512×)</text>
+
+  <rect x="486" y="288" width="214" height="54" rx="5" fill="#0f172a" stroke="#f59e0b"/>
+  <text x="593" y="305" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">EEVDF / MLFQ / RR &amp; AgentRole</text>
+  <text x="593" y="320" text-anchor="middle" fill="#cbd5e1" font-size="8.8">Coordinator(12) &gt; Worker(10) &gt; GC(8)</text>
+  <text x="593" y="333" text-anchor="middle" fill="#fbbf24" font-size="8.5">同步唤醒抢占 · 单调降权防提权</text>
+
+  <rect x="710" y="288" width="176" height="54" rx="5" fill="#0f172a" stroke="#f59e0b"/>
+  <text x="798" y="305" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">RtMutex (Fair/RT PIP)</text>
+  <text x="798" y="320" text-anchor="middle" fill="#cbd5e1" font-size="8.8">权重/vdeadline/MLFQ 继承</text>
+  <text x="798" y="333" text-anchor="middle" fill="#94a3b8" font-size="8.5">死锁环检测 · Semaphore</text>
+
+  <!-- Layer 1: Boot & Hardware Abstraction -->
+  <rect x="20" y="364" width="880" height="88" rx="8" fill="#1e293b" stroke="#f87171" stroke-width="1.4"/>
+  <text x="34" y="383" fill="#f87171" font-size="11.5" font-weight="700">L1 · 双模引导、架构陷阱与零 VirtIO 硬件抽象层 (boot.rs · arch/ · drivers/ · fb.rs · serial.rs)</text>
+
+  <rect x="34" y="392" width="166" height="48" rx="5" fill="#0f172a" stroke="#ef4444"/>
+  <text x="117" y="410" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">Limine v9.6.7 混合 ISO</text>
+  <text x="117" y="425" text-anchor="middle" fill="#94a3b8" font-size="8.8">UEFI + BIOS · HHDM · /notices</text>
+
+  <rect x="210" y="392" width="168" height="48" rx="5" fill="#0f172a" stroke="#ef4444"/>
+  <text x="294" y="410" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">GDT/TSS · IDT · SYSCALL</text>
+  <text x="294" y="425" text-anchor="middle" fill="#94a3b8" font-size="8.8">IST1-3 · swapgs · sanitize</text>
+
+  <rect x="388" y="392" width="158" height="48" rx="5" fill="#0f172a" stroke="#ef4444"/>
+  <text x="467" y="410" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">CPUID · PAT · 100Hz PIT</text>
+  <text x="467" y="425" text-anchor="middle" fill="#94a3b8" font-size="8.8">NX/SMEP/PCID/CR0.TS · TSC</text>
+
+  <rect x="556" y="392" width="160" height="48" rx="5" fill="#0f172a" stroke="#ef4444"/>
+  <text x="636" y="410" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">GOP PAT WC · COM1</text>
+  <text x="636" y="425" text-anchor="middle" fill="#94a3b8" font-size="8.8">16M 分片双缓冲 · TX 熔断</text>
+
+  <rect x="726" y="392" width="160" height="48" rx="5" fill="#0f172a" stroke="#ef4444"/>
+  <text x="806" y="410" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">i8042 PS/2 · ATA PIO</text>
+  <text x="806" y="425" text-anchor="middle" fill="#94a3b8" font-size="8.8">AUX 过滤 · Buddy RAMDisk</text>
+</svg>
