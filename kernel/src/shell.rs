@@ -388,8 +388,9 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
                 Some("cap") => cmd_demo_cap(),
                 Some("fault") => cmd_demo_fault(),
                 Some("net") => cmd_demo_net(),
+                Some("smp") => cmd_demo_smp(),
                 _ => {
-                    kprintln!("\x1b[33mUsage:\x1b[0m demo agent | demo workload | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo agent | demo workload | demo smp | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
                 }
             }
         }
@@ -439,7 +440,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mhud <1|2|3|4|off>\x1b[0m         Open 4-panel GOP Telemetry HUD (or press F1-F4; Esc/F5/q exits)");
         kprintln!("  \x1b[33mbench-all\x1b[0m                 Run full RDTSC microbenchmark suite + end-to-end workload closure");
         kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
-        kprintln!("  \x1b[33msmp\x1b[0m                       Multi-core SMP topology, xAPIC/IOAPIC & per-CPU IPI/LAPIC counters");
+        kprintln!("  \x1b[33msmp\x1b[0m / \x1b[33mdemo smp\x1b[0m            Multi-core SMP status & live parallel worker + Ring 3 demo");
         kprintln!("  \x1b[33mbuddyinfo\x1b[0m / \x1b[33mslabinfo\x1b[0m      Buddy physical allocator & SLUB heap cache stats");
         kprintln!("  \x1b[33mvma\x1b[0m / \x1b[33mwalk <hex_va>\x1b[0m       List kernel VMAs or 4-level page table walk");
         kprintln!("  \x1b[33mtest-hugepage\x1b[0m / \x1b[33mtest-demand\x1b[0m / \x1b[33mbench-mem\x1b[0m  M1 paging & SLUB tests");
@@ -461,7 +462,7 @@ fn cmd_help() {
 }
 
 fn cmd_smp() {
-    use core::sync::atomic::Ordering;
+    let cpus = sched::cpu_snapshots();
     console::with_batch(|| {
         let online = crate::arch::smp::online_cpu_count();
         let total = crate::arch::smp::total_cpu_count();
@@ -478,23 +479,161 @@ fn cmd_smp() {
             crate::arch::apic::ioapic_phys(),
             crate::arch::smp::tlb_shootdown_total(),
         );
-        kprintln!("  CPU   LAPIC_ID  ONLINE  LAPIC_TICKS   IPI_TLB       IPI_RESCHED");
-        kprintln!("  ---   --------  ------  -----------   -----------   -----------");
-        for cpu_id in 0..total.min(crate::arch::percpu::MAX_CPUS) {
-            if let Some(pcpu) = crate::arch::percpu::get(cpu_id) {
-                let is_on = pcpu.online.load(Ordering::Acquire);
-                kprintln!(
-                    "  {:>3}   {:>8}  {:>6}  {:>11}   {:>11}   {:>11}",
-                    pcpu.cpu_id,
-                    pcpu.lapic_id,
-                    if is_on { "yes" } else { "no" },
-                    pcpu.lapic_ticks.load(Ordering::Relaxed),
-                    pcpu.ipi_tlb_count.load(Ordering::Relaxed),
-                    pcpu.ipi_resched_count.load(Ordering::Relaxed),
-                );
-            }
+        kprintln!(
+            "  CPU  LAPIC_ID  ONLINE  CUR_TID  TASK             BUSY%  SWITCHES    LAPIC_TICKS  IPI_TLB     IPI_RESCHED"
+        );
+        kprintln!(
+            "  ---  --------  ------  -------  ---------------  -----  ----------  -----------  ----------  -----------"
+        );
+        for c in &cpus {
+            kprintln!(
+                "  {:>3}  {:>8}  {:>6}  {:>7}  {:<15.15}  {:>4}%  {:>10}  {:>11}  {:>10}  {:>11}",
+                c.cpu_id,
+                c.lapic_id,
+                if c.online { "yes" } else { "no" },
+                c.running_tid,
+                c.running_name(),
+                c.util_pct(),
+                c.switches,
+                c.lapic_ticks,
+                c.ipi_tlb,
+                c.ipi_resched,
+            );
         }
     });
+}
+
+fn cmd_demo_smp() {
+    use alloc::format;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+    let online = crate::arch::smp::online_cpu_count().max(1);
+    let resched_before = sched::total_ipi_resched();
+    let tlb_before = crate::arch::smp::tlb_shootdown_total();
+
+    kprintln!(
+        "\x1b[1;36m=== VexelOS M10b Multi-Core SMP Parallel Execution Demo (online={} CPUs) ===\x1b[0m",
+        online
+    );
+
+    // 1. Parallel kernel workers synchronized on an atomic start barrier across all online CPUs
+    const ITERS_PER_WORKER: u64 = 50_000;
+    let started = Arc::new(AtomicUsize::new(0));
+    let cpu_bitmap = Arc::new(AtomicU32::new(0));
+    let worker_cpus = Arc::new(crate::sync::IrqSpinLock::new(Vec::with_capacity(online)));
+    let work_sum = Arc::new(crate::sync::IrqSpinLock::new(0u64));
+
+    let mut tids = Vec::with_capacity(online);
+    for idx in 0..online {
+        let st = Arc::clone(&started);
+        let bm = Arc::clone(&cpu_bitmap);
+        let wc = Arc::clone(&worker_cpus);
+        let ws = Arc::clone(&work_sum);
+        let name = format!("smp-demo-{}", idx);
+        match sched::spawn(&name, move || {
+            let c0 = crate::arch::percpu::current_cpu_id();
+            bm.fetch_or(1u32 << (c0 & 31), Ordering::AcqRel);
+            st.fetch_add(1, Ordering::AcqRel);
+            let mut spin = 0u64;
+            while st.load(Ordering::Acquire) < online && spin < 20_000_000 {
+                spin += 1;
+                core::hint::spin_loop();
+            }
+            let c1 = crate::arch::percpu::current_cpu_id();
+            bm.fetch_or(1u32 << (c1 & 31), Ordering::AcqRel);
+            let mut local = 0u64;
+            for k in 1..=ITERS_PER_WORKER {
+                local = local.wrapping_add(k ^ (idx as u64));
+            }
+            *ws.lock() += local;
+            wc.lock().push((idx, c1));
+        }) {
+            Ok(tid) => tids.push(tid),
+            Err(e) => {
+                kprintln!("\x1b[31m[DEMO SMP]\x1b[0m Failed to spawn worker {}: {:?}", idx, e);
+                break;
+            }
+        }
+    }
+    for tid in tids {
+        sched::join(tid);
+    }
+
+    let distinct = cpu_bitmap.load(Ordering::Acquire).count_ones() as usize;
+    let total_work = *work_sum.lock();
+    let placements = worker_cpus.lock().clone();
+    kprintln!(
+        "  Kernel Workers : {}/{} distinct CPUs active | work_sum={:#x}",
+        distinct,
+        online,
+        total_work
+    );
+    for (idx, cpu_id) in placements {
+        kprintln!("    worker #{} executed on CPU {}", idx, cpu_id);
+    }
+
+    // 2. Parallel Ring 3 execution: /bin/cow_demo.elf + /bin/hello.elf concurrently
+    let r3_start = Arc::new(AtomicUsize::new(0));
+    let cow_rc = Arc::new(AtomicI32::new(-1));
+    let cow_cpu = Arc::new(AtomicU64::new(0));
+    let hello_rc = Arc::new(AtomicI32::new(-1));
+    let hello_cpu = Arc::new(AtomicU64::new(0));
+
+    let s1 = Arc::clone(&r3_start);
+    let rc1 = Arc::clone(&cow_rc);
+    let c1 = Arc::clone(&cow_cpu);
+    let t_cow = sched::spawn("smp-r3-cow", move || {
+        s1.fetch_add(1, Ordering::AcqRel);
+        let mut spin = 0u64;
+        while s1.load(Ordering::Acquire) < 2 && spin < 10_000_000 {
+            spin += 1;
+            core::hint::spin_loop();
+        }
+        c1.store(crate::arch::percpu::current_cpu_id() as u64, Ordering::Release);
+        if let Ok((_, code)) = user::run_elf_and_wait("/bin/cow_demo.elf") {
+            rc1.store(code, Ordering::Release);
+        }
+    });
+
+    let s2 = Arc::clone(&r3_start);
+    let rc2 = Arc::clone(&hello_rc);
+    let c2 = Arc::clone(&hello_cpu);
+    let t_hello = sched::spawn("smp-r3-hello", move || {
+        s2.fetch_add(1, Ordering::AcqRel);
+        let mut spin = 0u64;
+        while s2.load(Ordering::Acquire) < 2 && spin < 10_000_000 {
+            spin += 1;
+            core::hint::spin_loop();
+        }
+        c2.store(crate::arch::percpu::current_cpu_id() as u64, Ordering::Release);
+        if let Ok((_, code)) = user::run_elf_and_wait("/bin/hello.elf") {
+            rc2.store(code, Ordering::Release);
+        }
+    });
+
+    if let Ok(t) = t_cow {
+        sched::join(t);
+    }
+    if let Ok(t) = t_hello {
+        sched::join(t);
+    }
+
+    let resched_delta = sched::total_ipi_resched().saturating_sub(resched_before);
+    let tlb_delta = crate::arch::smp::tlb_shootdown_total().saturating_sub(tlb_before);
+    kprintln!(
+        "  Ring 3 Parallel: cow_demo.elf exit={} (CPU {}) | hello.elf exit={} (CPU {})",
+        cow_rc.load(Ordering::Acquire),
+        cow_cpu.load(Ordering::Acquire),
+        hello_rc.load(Ordering::Acquire),
+        hello_cpu.load(Ordering::Acquire),
+    );
+    kprintln!(
+        "  IPI Telemetry  : +{} IPI_RESCHED | +{} TLB shootdowns",
+        resched_delta,
+        tlb_delta
+    );
 }
 
 fn cmd_sysinfo(ctx: &SysMeta<'_>) {
@@ -713,7 +852,7 @@ fn cmd_ps() {
         );
         kprintln!("  TID  NAME            STATE      PRIO(B/E)  POLICY  VRUNTIME     VDEADLINE    TICKS   SWITCHES");
         for t in &snaps {
-            let pol_label = if t.tid == sched::IDLE_TID {
+            let pol_label = if t.is_idle {
                 "IDLE"
             } else if t.effective_prio >= sched::task::PRIO_RT_LOW {
                 if t.effective_prio > t.base_prio {

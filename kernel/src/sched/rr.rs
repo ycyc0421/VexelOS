@@ -3,7 +3,7 @@
 use alloc::collections::VecDeque;
 
 use crate::mm::vmm::VmmError;
-use crate::sched::task::Tid;
+use crate::sched::task::{TaskState, TaskTable, Tid};
 
 /// 轮转调度固定时间片（4 ticks = 40 ms @ 100 Hz）。
 pub const RR_QUANTUM_TICKS: u64 = 4;
@@ -26,6 +26,7 @@ impl RrRunQueue {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
@@ -59,10 +60,37 @@ impl RrRunQueue {
         }
     }
 
-    /// 从队首弹出下一个任务。
+    /// 从队首弹出首个允许运行于 `cpu_id` 的任务。
+    pub fn pick_next_for_cpu(&mut self, tasks: &TaskTable, cpu_id: usize) -> Option<Tid> {
+        let pos = self.queue.iter().position(|&tid| {
+            tasks
+                .get(&tid)
+                .is_some_and(|t| t.state == TaskState::Ready && t.can_run_on_cpu(cpu_id))
+        })?;
+        self.queue.remove(pos)
+    }
+
+    /// 检查 RR 队列中是否存在允许运行于 `cpu_id` 的就绪任务。
     #[inline]
-    pub fn pick_next(&mut self) -> Option<Tid> {
-        self.queue.pop_front()
+    pub fn has_eligible_for_cpu(&self, tasks: &TaskTable, cpu_id: usize) -> bool {
+        self.queue.iter().any(|&tid| {
+            tasks
+                .get(&tid)
+                .is_some_and(|t| t.state == TaskState::Ready && t.can_run_on_cpu(cpu_id))
+        })
+    }
+
+    /// 计算当前 RR 就绪队列中所有任务允许运行的 CPU 亲和性位图并集。
+    pub fn ready_cpu_mask(&self, tasks: &TaskTable) -> u16 {
+        let mut mask = 0u16;
+        for &tid in &self.queue {
+            if let Some(t) = tasks.get(&tid)
+                && t.state == TaskState::Ready
+            {
+                mask |= t.cpu_mask;
+            }
+        }
+        mask
     }
 
     /// 原地 `.drain(..)` 导出并清空全部就绪任务，保留预分配容量（零堆分配策略热切换）。

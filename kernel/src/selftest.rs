@@ -1001,6 +1001,7 @@ pub fn test_m10a_smp_apic_tlb_shootdown(strict_smoke: bool) {
 /// M2-1. 验证 RR / MLFQ / EEVDF 三策略抢占式推进、运行中热切换零任务丢失及调度跟踪环填充。
 #[cfg(feature = "qemu-test")]
 pub fn test_sched_preempt_and_policies() {
+    let _pin_cpu0 = sched::CpuPinGuard::pin_to_cpu(0);
     let orig_policy = sched::current_policy();
     let trace_before = trace::stats();
 
@@ -1019,13 +1020,14 @@ pub fn test_sched_preempt_and_policies() {
                 1 => 0,
                 _ => 2,
             };
-            let tid = sched::spawn_with_config(
+            let tid = sched::spawn_with_config_on_cpu(
                 &name,
                 SpawnConfig {
                     base_prio: PRIO_NORMAL,
                     nice,
                     slice_ticks: 2,
                 },
+                1u16 << 0,
                 move || {
                     // 纯计算循环（不主动 yield），依赖 100 Hz PIT IRQ0 抢占推进
                     let target = sched::current_ticks_run().saturating_add(3);
@@ -1358,7 +1360,14 @@ pub fn test_rt_mutex_deadlock_and_spurious_wake() {
         sched::inject_spurious_wake_for_test(w_sem),
         "Spurious wake injection on Semaphore waiter failed"
     );
-    for _ in 0..4 {
+    for _ in 0..64 {
+        if sched::task_snapshots()
+            .iter()
+            .find(|s| s.tid == w_sem)
+            .is_some_and(|s| matches!(s.state, TaskState::Blocked(WaitReason::Semaphore(_))))
+        {
+            break;
+        }
         sched::yield_now();
     }
     assert!(
@@ -1407,7 +1416,14 @@ pub fn test_rt_mutex_deadlock_and_spurious_wake() {
         sched::inject_spurious_wake_for_test(w_mtx),
         "Spurious wake injection on RtMutex waiter failed"
     );
-    for _ in 0..4 {
+    for _ in 0..64 {
+        if sched::task_snapshots()
+            .iter()
+            .find(|s| s.tid == w_mtx)
+            .is_some_and(|s| matches!(s.state, TaskState::Blocked(WaitReason::RtMutex(_))))
+        {
+            break;
+        }
         sched::yield_now();
     }
     assert!(
@@ -1479,7 +1495,17 @@ pub fn test_dynamic_pip_toggle_and_deferred_resched() {
     )
     .expect("spawn pip-dyn-hi");
 
-    // 确认 waiter 已阻塞且 PIP OFF 时 owner 未被提权
+    // 确认 waiter 已真实阻塞在 RtMutex 上（多核下等待他核入队完成），且 PIP OFF 时 owner 未被提权
+    loop {
+        if sched::task_snapshots()
+            .iter()
+            .find(|s| s.tid == waiter_tid)
+            .is_some_and(|s| matches!(s.state, TaskState::Blocked(WaitReason::RtMutex(_))))
+        {
+            break;
+        }
+        sched::yield_now();
+    }
     let eff_prio_of = |tid: u32| -> u8 {
         sched::task_snapshots()
             .iter()
@@ -1536,6 +1562,18 @@ pub fn test_dynamic_pip_toggle_and_deferred_resched() {
         },
     )
     .expect("spawn defer-rt");
+
+    // 多核下确保 defer-rt 已确实阻塞于 Semaphore 后再在持外层自旋锁状态下唤醒它
+    loop {
+        if sched::task_snapshots()
+            .iter()
+            .find(|s| s.tid == rt_tid)
+            .is_some_and(|s| matches!(s.state, TaskState::Blocked(WaitReason::Semaphore(_))))
+        {
+            break;
+        }
+        sched::yield_now();
+    }
 
     let outer_lock = IrqSpinLock::new(0u64);
     {
@@ -3081,6 +3119,196 @@ pub fn test_m3b_fp_nm_and_return_frame_containment() {
     );
 }
 
+/// M10b: 真多核 SMP 并行调度、跨核 `IPI_RESCHED`、多核并行 Ring 3 CoW 执行与零泄露自检。
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+pub fn test_m10b_smp_parallel_sched() {
+    use core::sync::atomic::{AtomicI32, AtomicU32};
+    use crate::arch::{percpu, smp};
+
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+
+    let buddy_before = buddy::stats();
+    let slub_before = slub::snapshot();
+    let pc_before = crate::fs::page_cache::stats().cached_pages;
+    let rd_before = crate::drivers::block::ramdisk_overlay_frames();
+    let online = smp::online_cpu_count().max(1);
+    let resched_before = sched::total_ipi_resched();
+    let tlb_before = smp::tlb_shootdown_total();
+
+    const ITERS_PER_WORKER: u64 = 50_000;
+    let (distinct_cpus, total_work, expected_work, cow_rc, hello_rc) = {
+        // 1. 全在线核并行内核工作线程（原子起点屏障确保真硬件并行）
+        let started = Arc::new(AtomicUsize::new(0));
+        let cpu_bitmap = Arc::new(AtomicU32::new(0));
+        let work_sum = Arc::new(IrqSpinLock::new(0u64));
+
+        let mut tids = Vec::with_capacity(online);
+        let mut exp_sum = 0u64;
+        for idx in 0..online {
+            for k in 1..=ITERS_PER_WORKER {
+                exp_sum = exp_sum.wrapping_add(k ^ (idx as u64));
+            }
+            let st = Arc::clone(&started);
+            let bm = Arc::clone(&cpu_bitmap);
+            let ws = Arc::clone(&work_sum);
+            let name = format!("m10b-w{}", idx);
+            let tid = sched::spawn(&name, move || {
+                let c0 = percpu::current_cpu_id();
+                bm.fetch_or(1u32 << (c0 & 31), Ordering::AcqRel);
+                st.fetch_add(1, Ordering::AcqRel);
+                let mut spin = 0u64;
+                while st.load(Ordering::Acquire) < online && spin < 20_000_000 {
+                    spin += 1;
+                    core::hint::spin_loop();
+                }
+                let c1 = percpu::current_cpu_id();
+                bm.fetch_or(1u32 << (c1 & 31), Ordering::AcqRel);
+                let mut local = 0u64;
+                for k in 1..=ITERS_PER_WORKER {
+                    local = local.wrapping_add(k ^ (idx as u64));
+                }
+                let mut g = ws.lock();
+                *g = g.wrapping_add(local);
+            })
+            .expect("M10b: spawn parallel kernel worker failed");
+            tids.push(tid);
+        }
+
+        for tid in tids {
+            sched::join(tid);
+        }
+
+        let distinct = cpu_bitmap.load(Ordering::Acquire).count_ones() as usize;
+        let got_sum = *work_sum.lock();
+
+        // 2. 并行 Ring 3 多核执行：并发运行 /bin/cow_demo.elf (mmap+fork+CoW+TLB Shootdown) 与 /bin/hello.elf
+        let r3_started = Arc::new(AtomicUsize::new(0));
+        let cow_exit = Arc::new(AtomicI32::new(-1));
+        let hello_exit = Arc::new(AtomicI32::new(-1));
+
+        let s1 = Arc::clone(&r3_started);
+        let ce = Arc::clone(&cow_exit);
+        let t_cow = sched::spawn("m10b-r3-cow", move || {
+            s1.fetch_add(1, Ordering::AcqRel);
+            let mut spin = 0u64;
+            while s1.load(Ordering::Acquire) < 2 && spin < 10_000_000 {
+                spin += 1;
+                core::hint::spin_loop();
+            }
+            let (_, rc) = crate::user::run_elf_and_wait("/bin/cow_demo.elf")
+                .expect("M10b: parallel /bin/cow_demo.elf failed");
+            ce.store(rc, Ordering::Release);
+        })
+        .expect("M10b: spawn m10b-r3-cow failed");
+
+        let s2 = Arc::clone(&r3_started);
+        let he = Arc::clone(&hello_exit);
+        let t_hello = sched::spawn("m10b-r3-hello", move || {
+            s2.fetch_add(1, Ordering::AcqRel);
+            let mut spin = 0u64;
+            while s2.load(Ordering::Acquire) < 2 && spin < 10_000_000 {
+                spin += 1;
+                core::hint::spin_loop();
+            }
+            let (_, rc) = crate::user::run_elf_and_wait("/bin/hello.elf")
+                .expect("M10b: parallel /bin/hello.elf failed");
+            he.store(rc, Ordering::Release);
+        })
+        .expect("M10b: spawn m10b-r3-hello failed");
+
+        sched::join(t_cow);
+        sched::join(t_hello);
+
+        (
+            distinct,
+            got_sum,
+            exp_sum,
+            cow_exit.load(Ordering::Acquire),
+            hello_exit.load(Ordering::Acquire),
+        )
+    };
+
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+
+    assert_eq!(
+        distinct_cpus, online,
+        "M10b: expected parallel workers on all {} online CPUs, observed {}",
+        online, distinct_cpus
+    );
+    assert_eq!(
+        total_work, expected_work,
+        "M10b: parallel worker accumulation mismatch"
+    );
+    assert_eq!(cow_rc, 0, "M10b: parallel /bin/cow_demo.elf exited {}", cow_rc);
+    assert_eq!(
+        hello_rc, 0,
+        "M10b: parallel /bin/hello.elf exited {}",
+        hello_rc
+    );
+
+    let (exit_res, exit_exited) = crate::user::debug_exit_table_counts();
+    assert_eq!(
+        (exit_res, exit_exited),
+        (0, 0),
+        "M10b: EXIT_TABLE not clean after parallel Ring 3 (reserved={}, exited={})",
+        exit_res,
+        exit_exited
+    );
+
+    let tlb_after = smp::tlb_shootdown_total();
+    assert!(
+        tlb_after > tlb_before,
+        "M10b: expected tlb_shootdown_total to increase during parallel Ring 3 CoW ({} -> {})",
+        tlb_before,
+        tlb_after
+    );
+
+    let resched_delta = sched::total_ipi_resched().saturating_sub(resched_before);
+    if online > 1 {
+        assert!(
+            resched_delta > 0,
+            "M10b: expected IPI_RESCHED > 0 on {}-core SMP",
+            online
+        );
+    }
+
+    let buddy_after = buddy::stats();
+    let slub_after = slub::snapshot();
+    let pc_after = crate::fs::page_cache::stats().cached_pages;
+    let rd_after = crate::drivers::block::ramdisk_overlay_frames();
+
+    let raw_buddy_delta = (buddy_before.free_frames as isize) - (buddy_after.free_frames as isize);
+    let pc_delta = (pc_after as isize) - (pc_before as isize);
+    let slab_delta = (buddy_after.slab_frames as isize) - (buddy_before.slab_frames as isize);
+    let rd_delta = (rd_after as isize) - (rd_before as isize);
+    let net_buddy_leaked = raw_buddy_delta - pc_delta - slab_delta - rd_delta;
+    assert_eq!(
+        net_buddy_leaked, 0,
+        "M10b: Buddy frame leak detected (net={}, raw={}, pc={}, slab={}, rd={})",
+        net_buddy_leaked, raw_buddy_delta, pc_delta, slab_delta, rd_delta
+    );
+    assert_eq!(
+        slub_after.total_active_objects, slub_before.total_active_objects,
+        "M10b: SLUB active object leak ({} -> {})",
+        slub_before.total_active_objects, slub_after.total_active_objects
+    );
+    assert_eq!(
+        slub_after.large_active_pages, slub_before.large_active_pages,
+        "M10b: SLUB large page leak ({} -> {})",
+        slub_before.large_active_pages, slub_after.large_active_pages
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus={} distinct_worker_cpus={} parallel_ring3=ok resched_ipi={} zero_leak=ok",
+        online,
+        distinct_cpus,
+        resched_delta,
+    );
+}
+
 /// 仅限 `qemu-test`：在多任务 TID 1 中执行 M3b Ring 3、CoW fork、ELF64 与 Capsicum 全栈自检套件。
 #[cfg(feature = "qemu-test")]
 pub fn run_all_m3b_selftests(_strict_smoke: bool) {
@@ -3094,6 +3322,7 @@ pub fn run_all_m3b_selftests(_strict_smoke: bool) {
     test_m3b_waitpid_and_syscall_hardening();
     test_m3b_capsicum_quotas();
     test_m3b_fp_nm_and_return_frame_containment();
+    test_m10b_smp_parallel_sched();
 }
 
 /// M4-1. 验证 4 面板 GOP 遥测 HUD (`F1`–`F4`) 在开中断 (`IF=1`) 双缓冲模式下渲染/切换及退出零泄露。

@@ -548,6 +548,8 @@ pub enum UserPfOutcome {
     CowResolved,
     /// 触及沙箱硬内存配额墙（需写入 `MEM_QUOTA` 审计记录并精准熔断越界子沙箱，不牵连兄弟进程）。
     QuotaExceeded(&'static str),
+    /// 多核并发锁竞争（VMM/Buddy/AddressSpace 瞬态被他核持有）：调用方应轮询 TLB Shootdown 后重试。
+    Retry,
     /// 非法用户态内存访问（需终止当前进程 `-11` `SIGSEGV`，绝不停机内核）。
     Denied(&'static str),
 }
@@ -1091,7 +1093,7 @@ impl AddressSpace {
         // 1. Copy-on-Write 写缺页（P=1 && W=1 且 VMA 允许 COW | WRITE，支持 2M->4K 在线裂变与 4K CoW）
         if present && write && area.flags.contains(VmaFlags::COW | VmaFlags::WRITE) {
             let Some(mut walk) = vmm::try_walk_va_in(self.pml4_phys, page_va) else {
-                return Err("VMM lock contended during CoW #PF");
+                return Ok(UserPfOutcome::Retry);
             };
             if !walk.mapped
                 || !walk.flags.contains(PageFlags::USER)
@@ -1120,7 +1122,7 @@ impl AddressSpace {
                     Ok(_) => {}
                     Err(VmmError::LockContended) => {
                         self.mem_account.release_vm(1);
-                        return Err("VMM/Buddy lock contended during 2M->4K CoW split");
+                        return Ok(UserPfOutcome::Retry);
                     }
                     Err(VmmError::OutOfMemory) => {
                         self.mem_account.release_vm(1);
@@ -1133,7 +1135,7 @@ impl AddressSpace {
                 }
                 let Some(w2) = vmm::try_walk_va_in(self.pml4_phys, page_va) else {
                     self.mem_account.release_vm(1);
-                    return Err("VMM lock contended after 2M->4K CoW split");
+                    return Ok(UserPfOutcome::Retry);
                 };
                 walk = w2;
             }
@@ -1156,7 +1158,7 @@ impl AddressSpace {
                     if precharged {
                         self.mem_account.release_vm(1);
                     }
-                    return Err("Buddy lock contended during CoW #PF");
+                    return Ok(UserPfOutcome::Retry);
                 }
             };
             if refcount == 0 {
@@ -1178,14 +1180,14 @@ impl AddressSpace {
                 }
                 // 仅当严格 refcount == 1（唯一独占引用）时就地将 PTE 晋升为可写并 invlpg；敏感沙箱同步补标 PG_ZERO_ON_FREE
                 if self.zero_on_free && buddy::try_mark_zero_on_free(old_pa).is_err() {
-                    return Err("Buddy lock contended during CoW zero_on_free mark");
+                    return Ok(UserPfOutcome::Retry);
                 }
                 match vmm::try_remap_cow_4k_in_from_pf(self.pml4_phys, page_va, None, new_flags) {
                     Ok(_) => {
                         inc_cow_fault_count();
                         return Ok(UserPfOutcome::CowResolved);
                     }
-                    Err(VmmError::LockContended) => return Err("VMM lock contended during CoW promote"),
+                    Err(VmmError::LockContended) => return Ok(UserPfOutcome::Retry),
                     Err(_) => return Ok(UserPfOutcome::Denied("CoW in-place promote failed")),
                 }
             }
@@ -1214,7 +1216,7 @@ impl AddressSpace {
                 }
                 Err(()) => {
                     self.mem_account.release_vm(1);
-                    return Err("Buddy lock contended during CoW #PF alloc");
+                    return Ok(UserPfOutcome::Retry);
                 }
             };
             unsafe {
@@ -1231,7 +1233,7 @@ impl AddressSpace {
                     self.mem_account.release_vm(1);
                 }
                 return match err {
-                    VmmError::LockContended => Err("VMM lock contended during CoW remap"),
+                    VmmError::LockContended => Ok(UserPfOutcome::Retry),
                     _ => Ok(UserPfOutcome::Denied("CoW remap failed")),
                 };
             }
@@ -1281,7 +1283,7 @@ impl AddressSpace {
                 }
                 Err(()) => {
                     self.mem_account.release_vm(1);
-                    return Err("Buddy lock contended during user demand #PF");
+                    return Ok(UserPfOutcome::Retry);
                 }
             };
             let page_flags = vma_to_page_flags(area.flags);
@@ -1292,7 +1294,7 @@ impl AddressSpace {
                     self.mem_account.release_vm(1);
                 }
                 return match err {
-                    VmmError::LockContended => Err("VMM/Buddy lock contended during user demand #PF"),
+                    VmmError::LockContended => Ok(UserPfOutcome::Retry),
                     VmmError::OutOfMemory => Err("OOM allocating user page table during demand #PF"),
                     _ => Ok(UserPfOutcome::Denied("user demand map failed")),
                 };

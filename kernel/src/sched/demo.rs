@@ -33,6 +33,7 @@ pub struct PipTrialResult {
 /// 全程采用确定性原子相位屏障 + 信号量门控（零 `sleep_ticks` 脆弱时序对齐），
 /// 任何任务创建失败均会安全中止并回收已派生子任务、恢复原 PIP 开关后返回 `Err`，绝不 Panic。
 pub fn run_pip_trial(enable_pip: bool) -> Result<PipTrialResult, &'static str> {
+    let _pin_cpu0 = sched::CpuPinGuard::pin_to_cpu(0);
     let prev_pip = pip_enabled();
     set_pip_enabled(enable_pip);
 
@@ -70,13 +71,14 @@ pub fn run_pip_trial(enable_pip: bool) -> Result<PipTrialResult, &'static str> {
 
     // 相位 1：派生低优先级任务 low (prio 25) 获取共享总线互斥锁并在 `low_release_gate` 处等待竞争者就位
     let s_low = Arc::clone(&shared);
-    let low_tid = match sched::spawn_with_config(
+    let low_tid = match sched::spawn_with_config_on_cpu(
         "mpf-low",
         SpawnConfig {
             base_prio: PRIO_RT_LOW,
             nice: 0,
             slice_ticks: 4,
         },
+        1u16 << 0,
         move || {
             let Ok(mut guard) = s_low.bus_mutex.lock() else {
                 s_low.low_locked.store(true, Ordering::Release);
@@ -123,13 +125,14 @@ pub fn run_pip_trial(enable_pip: bool) -> Result<PipTrialResult, &'static str> {
 
     // 相位 2：派生高优先级任务 high (prio 60) 尝试获取同一互斥锁并阻塞于 RtMutex（若 PIP ON 则立即提权 low->60）
     let s_high = Arc::clone(&shared);
-    let high_tid = match sched::spawn_with_config(
+    let high_tid = match sched::spawn_with_config_on_cpu(
         "mpf-high",
         SpawnConfig {
             base_prio: PRIO_RT_HIGH,
             nice: -10,
             slice_ticks: 2,
         },
+        1u16 << 0,
         move || {
             s_high.high_waiting.store(true, Ordering::Release);
             let Ok(mut guard) = s_high.bus_mutex.lock() else {
@@ -173,13 +176,14 @@ pub fn run_pip_trial(enable_pip: bool) -> Result<PipTrialResult, &'static str> {
     // - PIP ON : low 有效优先级已提升为 60 > mid (40)，up() 即刻触发 low 抢占 mid，~2 ticks 完成并移交 high！
     // - PIP OFF: low 有效优先级仍为 25 < mid (40)，mid 独占 20 ticks CPU 饿死 low，high 被迫等待 ~22 ticks！
     let s_mid = Arc::clone(&shared);
-    let mid_tid = match sched::spawn_with_config(
+    let mid_tid = match sched::spawn_with_config_on_cpu(
         "mpf-mid",
         SpawnConfig {
             base_prio: PRIO_RT_MID,
             nice: 0,
             slice_ticks: 4,
         },
+        1u16 << 0,
         move || {
             s_mid.contenders_ready.store(true, Ordering::Release);
             s_mid.race_start_tick.store(pit::ticks(), Ordering::Release);
@@ -549,6 +553,7 @@ pub struct PolicyBenchResult {
 /// - `MLFQ` / `EEVDF`：`should_preempt_for_wakeup` 立即在 `up()` 内同步抢占（微秒级 / 0 ticks）。
 pub fn bench_sem_wakeup_for_policy(policy: SchedPolicy) -> Result<(u64, u64, u64), &'static str> {
     const SEM_ROUNDS: usize = 5;
+    let _pin_cpu0 = sched::CpuPinGuard::pin_to_cpu(0);
     let orig_policy = sched::current_policy();
     let _ = sched::set_policy(policy);
 
@@ -575,13 +580,14 @@ pub fn bench_sem_wakeup_for_policy(policy: SchedPolicy) -> Result<(u64, u64, u64
     });
 
     let sh_inter = Arc::clone(&sh);
-    let inter_tid = match sched::spawn_with_config(
+    let inter_tid = match sched::spawn_with_config_on_cpu(
         "sem-inter",
         SpawnConfig {
             base_prio: PRIO_NORMAL,
             nice: -2,
             slice_ticks: 2,
         },
+        1u16 << 0,
         move || {
             for _ in 0..SEM_ROUNDS {
                 sh_inter.wake_sem.down();
@@ -617,13 +623,14 @@ pub fn bench_sem_wakeup_for_policy(policy: SchedPolicy) -> Result<(u64, u64, u64
     };
 
     let sh_hog = Arc::clone(&sh);
-    let hog_tid = match sched::spawn_with_config(
+    let hog_tid = match sched::spawn_with_config_on_cpu(
         "sem-hog",
         SpawnConfig {
             base_prio: PRIO_NORMAL,
             nice: 0,
             slice_ticks: 8,
         },
+        1u16 << 0,
         move || {
             // 先消耗 10 ticks CPU，使后台任务在 MLFQ 降级至 Q2/Q3 且在 EEVDF 积累充足 vruntime
             let warmup_target = sched::current_ticks_run().saturating_add(10);
@@ -688,6 +695,7 @@ pub fn bench_sem_wakeup_for_policy(policy: SchedPolicy) -> Result<(u64, u64, u64
 ///
 /// 任何任务创建失败都会安全回收已派生子任务并恢复原始调度策略后返回 `Err`，绝不 Panic。
 pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'static str> {
+    let _pin_cpu0 = sched::CpuPinGuard::pin_to_cpu(0);
     let orig_policy = sched::current_policy();
     let _ = sched::set_policy(policy);
 
@@ -699,7 +707,7 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
 
     let pr = Arc::clone(&partner_ready);
     let sp = Arc::clone(&stop_partner);
-    let partner = match sched::spawn("bench-pp", move || {
+    let partner = match sched::spawn_on_cpu("bench-pp", 0, move || {
         pr.store(true, Ordering::Release);
         while !sp.load(Ordering::Acquire) {
             sched::yield_now();
@@ -746,13 +754,14 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
     for i in 0..2usize {
         let stop = Arc::clone(&stop_bg);
         let name = format!("bg-cpu-{}", i);
-        let tid = match sched::spawn_with_config(
+        let tid = match sched::spawn_with_config_on_cpu(
             &name,
             SpawnConfig {
                 base_prio: PRIO_NORMAL,
                 nice: 0,
                 slice_ticks: 8,
             },
+            1u16 << 0,
             move || {
                 let mut acc = 0u64;
                 while !stop.load(Ordering::Acquire) {
@@ -776,13 +785,14 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
 
     let measure_start_tsc = Arc::new(AtomicU64::new(0));
     let ms = Arc::clone(&measure_start_tsc);
-    let interactive_tid = match sched::spawn_with_config(
+    let interactive_tid = match sched::spawn_with_config_on_cpu(
         "interactive",
         SpawnConfig {
             base_prio: PRIO_NORMAL,
             nice: -2,
             slice_ticks: 2,
         },
+        1u16 << 0,
         move || {
             // 记录进入首轮 sleep 前的基准 TSC，确保只统计真实 sleep->wake->dispatch 窗口
             ms.store(cpu::rdtsc_start(), Ordering::Release);

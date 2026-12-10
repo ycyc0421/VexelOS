@@ -11,7 +11,7 @@
 use core::arch::asm;
 use core::mem::offset_of;
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::cpu;
 
@@ -59,6 +59,23 @@ pub struct PerCpu {
     pub tlb_ack_seq: AtomicU64,
     /// `0x58`: 本 CPU 当前激活的 PML4 物理基址缓存。
     pub active_pml4_phys: AtomicU64,
+    /// `0x60`: 本 CPU 当前运行任务的 `Arc<UserProcess>` 裸指针镜像（`0` 表示内核线程；供 `#PF` 零锁读取）。
+    pub current_user_proc_ptr: AtomicUsize,
+    /// `0x68`: 本 CPU 专属空闲任务 TID（BSP = 0，AP = 动态分配的 `idle-N`）。
+    pub idle_tid: AtomicU32,
+    /// `0x6c`: 两阶段上下文切换待提交的前任任务 TID（`u32::MAX` 表示无待提交任务）。
+    pub pending_prev_tid: AtomicU32,
+    /// `0x70`: 两阶段上下文切换待提交动作（`0=None, 1=RequeueReady, 2=MarkExited, 3=MarkIdleReady`）。
+    pub pending_prev_action: AtomicU8,
+    /// `0x71`: 本 CPU 是否已完成多核调度器就绪注册并进入调度循环。
+    pub sched_ready: AtomicBool,
+    _pad2: [u8; 6],
+    /// `0x78`: 本 CPU 累计非空闲运行滴答数（用于 F3 HUD / `smp` 利用率计算）。
+    pub busy_ticks: AtomicU64,
+    /// `0x80`: 本 CPU 累计空闲滴答数。
+    pub idle_ticks: AtomicU64,
+    /// `0x88`: 本 CPU 累计上下文切换次数。
+    pub switches: AtomicU64,
 }
 
 const _: () = {
@@ -78,6 +95,14 @@ const _: () = {
     assert!(offset_of!(PerCpu, ipi_resched_count) == 0x48);
     assert!(offset_of!(PerCpu, tlb_ack_seq) == 0x50);
     assert!(offset_of!(PerCpu, active_pml4_phys) == 0x58);
+    assert!(offset_of!(PerCpu, current_user_proc_ptr) == 0x60);
+    assert!(offset_of!(PerCpu, idle_tid) == 0x68);
+    assert!(offset_of!(PerCpu, pending_prev_tid) == 0x6c);
+    assert!(offset_of!(PerCpu, pending_prev_action) == 0x70);
+    assert!(offset_of!(PerCpu, sched_ready) == 0x71);
+    assert!(offset_of!(PerCpu, busy_ticks) == 0x78);
+    assert!(offset_of!(PerCpu, idle_ticks) == 0x80);
+    assert!(offset_of!(PerCpu, switches) == 0x88);
 };
 
 impl PerCpu {
@@ -101,6 +126,15 @@ impl PerCpu {
             ipi_resched_count: AtomicU64::new(0),
             tlb_ack_seq: AtomicU64::new(0),
             active_pml4_phys: AtomicU64::new(0),
+            current_user_proc_ptr: AtomicUsize::new(0),
+            idle_tid: AtomicU32::new(0),
+            pending_prev_tid: AtomicU32::new(u32::MAX),
+            pending_prev_action: AtomicU8::new(0),
+            sched_ready: AtomicBool::new(false),
+            _pad2: [0; 6],
+            busy_ticks: AtomicU64::new(0),
+            idle_ticks: AtomicU64::new(0),
+            switches: AtomicU64::new(0),
         }
     }
 }
@@ -127,6 +161,14 @@ pub fn init_bsp(lapic_id: u32) {
         addr_of_mut!((*slot).cpu_id).write(0);
         addr_of_mut!((*slot).lapic_id).write(lapic_id);
         (*slot).active_pml4_phys.store(cr3_pml4, Ordering::Relaxed);
+        (*slot).current_user_proc_ptr.store(0, Ordering::Relaxed);
+        (*slot).idle_tid.store(0, Ordering::Relaxed);
+        (*slot).pending_prev_tid.store(u32::MAX, Ordering::Relaxed);
+        (*slot).pending_prev_action.store(0, Ordering::Relaxed);
+        (*slot).sched_ready.store(false, Ordering::Relaxed);
+        (*slot).busy_ticks.store(0, Ordering::Relaxed);
+        (*slot).idle_ticks.store(0, Ordering::Relaxed);
+        (*slot).switches.store(0, Ordering::Relaxed);
         (*slot).online.store(true, Ordering::Release);
 
         cpu::wrmsr(IA32_GS_BASE_MSR, base);
@@ -163,6 +205,14 @@ pub unsafe fn init_ap(cpu_id: usize, lapic_id: u32, kernel_rsp0: u64, active_pml
         (*slot)
             .active_pml4_phys
             .store(active_pml4_phys, Ordering::Relaxed);
+        (*slot).current_user_proc_ptr.store(0, Ordering::Relaxed);
+        (*slot).idle_tid.store(0, Ordering::Relaxed);
+        (*slot).pending_prev_tid.store(u32::MAX, Ordering::Relaxed);
+        (*slot).pending_prev_action.store(0, Ordering::Relaxed);
+        (*slot).sched_ready.store(false, Ordering::Relaxed);
+        (*slot).busy_ticks.store(0, Ordering::Relaxed);
+        (*slot).idle_ticks.store(0, Ordering::Relaxed);
+        (*slot).switches.store(0, Ordering::Relaxed);
 
         cpu::wrmsr(IA32_GS_BASE_MSR, base);
         cpu::wrmsr(IA32_KERNEL_GS_BASE_MSR, 0);
@@ -253,4 +303,38 @@ pub fn update_bsp_lapic_id(lapic_id: u32) {
     unsafe {
         addr_of_mut!(PER_CPU[0].lapic_id).write(lapic_id);
     }
+}
+
+/// 单指令无锁读取当前执行 CPU 正在运行的任务 TID（从 `gs:[0x30]` 读取，天然免疫跨核迁移撕裂）。
+#[inline]
+pub fn current_tid() -> u32 {
+    if !PERCPU_READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let tid: u32;
+    unsafe {
+        asm!(
+            "mov {:e}, gs:[0x30]",
+            out(reg) tid,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    tid
+}
+
+/// 单指令无锁读取当前执行 CPU 的 `Arc<UserProcess>` 裸指针镜像（从 `gs:[0x60]` 读取，供 `#PF` 使用）。
+#[inline]
+pub fn current_user_proc_ptr() -> usize {
+    if !PERCPU_READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let ptr: usize;
+    unsafe {
+        asm!(
+            "mov {}, gs:[0x60]",
+            out(reg) ptr,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    ptr
 }

@@ -73,6 +73,8 @@ impl fmt::Display for WaitReason {
 pub enum TaskState {
     Ready,
     Running,
+    /// SMP 两阶段上下文切换中（已选出下一任务但尚未离开本任务栈，对其他 CPU 不可见）。
+    Switching,
     Blocked(WaitReason),
     Sleeping { wake_tick: u64 },
     Exited,
@@ -83,6 +85,7 @@ impl TaskState {
         match self {
             Self::Ready => "Ready",
             Self::Running => "Running",
+            Self::Switching => "Switch",
             Self::Blocked(_) => "Blocked",
             Self::Sleeping { .. } => "Sleeping",
             Self::Exited => "Exited",
@@ -458,9 +461,18 @@ pub struct Task {
     /// 公平带 PIP 临时提升至 Q0 前保存的原 MLFQ 队列级数（解锁恢复时精确还原，杜绝非 IdleGc 任务提升泄漏）。
     pub saved_mlfq_level: Option<u8>,
     pub quantum_remaining: u64,
-    // 统计计数器
+    // 统计计数器与 SMP 亲和性
     pub ticks_run: u64,
     pub switches: u64,
+    /// 允许运行的逻辑 CPU 位图（默认 `u16::MAX` 表示可在任意在线核自由运行与迁移）。
+    pub cpu_mask: u16,
+    /// 是否为每核专属空闲任务（`idle` / `idle-N`，永不进入就绪队列或公平时钟计算）。
+    pub is_idle: bool,
+    /// 最近一次被调度运行的逻辑 CPU 编号。
+    pub last_cpu: u8,
+    /// AP 专属空闲任务的静态受保护栈顶/Guard 页虚拟地址（`stack == None` 时使用）。
+    static_stack_top: u64,
+    static_guard_va: u64,
     // RT-Mutex PIP 追踪
     pub owned_mutexes: Vec<u64>,
     pub waiting_on: Option<u64>,
@@ -543,6 +555,11 @@ impl Task {
             quantum_remaining: init_quantum.max(1),
             ticks_run: 0,
             switches: 0,
+            cpu_mask: u16::MAX,
+            is_idle: false,
+            last_cpu: 0,
+            static_stack_top: 0,
+            static_guard_va: 0,
             owned_mutexes: Vec::new(),
             waiting_on: None,
             pi_saved_prio: cfg.base_prio,
@@ -622,6 +639,11 @@ impl Task {
             quantum_remaining: init_quantum.max(1),
             ticks_run: 0,
             switches: 0,
+            cpu_mask: u16::MAX,
+            is_idle: false,
+            last_cpu: 0,
+            static_stack_top: 0,
+            static_guard_va: 0,
             owned_mutexes: Vec::new(),
             waiting_on: None,
             pi_saved_prio: cfg.base_prio,
@@ -633,6 +655,79 @@ impl Task {
             stack: Some(stack),
             entry: None,
         }
+    }
+
+    /// 构造 AP 核专属空闲任务（复用 `smp.rs` 已分配的永久受保护核栈，永不退出、永不入就绪队列）。
+    pub fn new_ap_idle(tid: Tid, cpu_id: usize, stack_top: u64, guard_va: u64) -> Self {
+        let mut name_buf = [0u8; TASK_NAME_CAP];
+        // 手动格式化 "idle-<cpu_id>"（零堆分配）
+        let prefix = b"idle-";
+        name_buf[..prefix.len()].copy_from_slice(prefix);
+        let mut pos = prefix.len();
+        if cpu_id >= 10 {
+            name_buf[pos] = b'0' + ((cpu_id / 10) % 10) as u8;
+            pos += 1;
+        }
+        name_buf[pos] = b'0' + (cpu_id % 10) as u8;
+        pos += 1;
+
+        Self {
+            tid,
+            name_buf,
+            name_len: pos,
+            state: TaskState::Running,
+            base_prio: PRIO_IDLE,
+            effective_prio: PRIO_IDLE,
+            agent_role: AgentRole::IdleGc,
+            nice: 19,
+            base_weight: 15,
+            weight: 15,
+            slice_ticks: 1,
+            vruntime: 0,
+            eligible_time: 0,
+            vdeadline: 0,
+            vtime_rem: 0,
+            vlag: 0,
+            mlfq_level: 3,
+            saved_mlfq_level: None,
+            quantum_remaining: 1,
+            ticks_run: 0,
+            switches: 0,
+            cpu_mask: 1u16 << (cpu_id.min(15)),
+            is_idle: true,
+            last_cpu: cpu_id as u8,
+            static_stack_top: stack_top,
+            static_guard_va: guard_va,
+            owned_mutexes: Vec::new(),
+            waiting_on: None,
+            pi_saved_prio: PRIO_IDLE,
+            pml4_phys: vmm::kernel_pml4_phys(),
+            pcid: 0,
+            user_proc: None,
+            initial_user_frame: None,
+            ctx: CpuContext::default(),
+            stack: None,
+            entry: None,
+        }
+    }
+
+    #[inline]
+    pub fn kernel_stack_top(&self) -> u64 {
+        self.stack
+            .as_ref()
+            .map_or(self.static_stack_top, |s| s.stack_top_va().as_u64())
+    }
+
+    #[inline]
+    pub fn guard_page_va(&self) -> u64 {
+        self.stack
+            .as_ref()
+            .map_or(self.static_guard_va, |s| s.guard_va().as_u64())
+    }
+
+    #[inline]
+    pub fn can_run_on_cpu(&self, cpu_id: usize) -> bool {
+        cpu_id < 16 && (self.cpu_mask & (1u16 << cpu_id)) != 0
     }
 
     #[inline]
@@ -672,6 +767,12 @@ pub struct TaskSnapshot {
     pub is_user: bool,
     #[allow(dead_code)]
     pub agent_role: AgentRole,
+    #[allow(dead_code)]
+    pub last_cpu: u8,
+    #[allow(dead_code)]
+    pub cpu_mask: u16,
+    #[allow(dead_code)]
+    pub is_idle: bool,
 }
 
 impl TaskSnapshot {
@@ -689,11 +790,14 @@ impl TaskSnapshot {
             vdeadline: t.vdeadline,
             ticks_run: t.ticks_run,
             switches: t.switches,
-            guard_va: t.stack.as_ref().map_or(0, |s| s.guard_va().as_u64()),
-            stack_top_va: t.stack.as_ref().map_or(0, |s| s.stack_top_va().as_u64()),
+            guard_va: t.guard_page_va(),
+            stack_top_va: t.kernel_stack_top(),
             pcid: t.pcid,
             is_user: t.user_proc.is_some(),
             agent_role: t.agent_role,
+            last_cpu: t.last_cpu,
+            cpu_mask: t.cpu_mask,
+            is_idle: t.is_idle,
         }
     }
 

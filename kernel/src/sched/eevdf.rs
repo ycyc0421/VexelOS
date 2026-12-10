@@ -86,16 +86,16 @@ pub const fn calc_vslice(slice_ticks: u64, weight: u64) -> u64 {
 /// 判断任务是否为合法的公平（非 RT/PIP、非 idle、可运行）EEVDF 实体。
 #[inline]
 fn is_fair_runnable(t: &Task) -> bool {
-    t.tid != 0
+    !t.is_idle
         && !t.is_rt_band()
         && matches!(t.state, TaskState::Ready | TaskState::Running)
 }
 
-/// 严格仅由公平（非 RT/PIP）可运行实体计算加权平均虚拟时钟 `avg_vruntime` ($V$)。
-pub fn compute_avg_vruntime(
+/// 严格仅由公平（非 RT/PIP）可运行实体计算加权平均虚拟时钟 `avg_vruntime` ($V$)（支持多核多个同时运行的公平任务）。
+pub fn compute_avg_vruntime_multi(
     tasks: &TaskTable,
     ready_tids: &[Tid],
-    extra_running: Option<Tid>,
+    extra_running: &[Tid],
     fallback_v: u64,
 ) -> u64 {
     let mut min_v = u64::MAX;
@@ -109,13 +109,14 @@ pub fn compute_avg_vruntime(
             any = true;
         }
     }
-    if let Some(cur) = extra_running
-        && !ready_tids.contains(&cur)
-        && let Some(t) = tasks.get(&cur)
-        && is_fair_runnable(t)
-    {
-        min_v = min_v.min(t.vruntime);
-        any = true;
+    for &cur in extra_running {
+        if !ready_tids.contains(&cur)
+            && let Some(t) = tasks.get(&cur)
+            && is_fair_runnable(t)
+        {
+            min_v = min_v.min(t.vruntime);
+            any = true;
+        }
     }
 
     if !any {
@@ -135,15 +136,16 @@ pub fn compute_avg_vruntime(
             total_weight = total_weight.saturating_add(w);
         }
     }
-    if let Some(cur) = extra_running
-        && !ready_tids.contains(&cur)
-        && let Some(t) = tasks.get(&cur)
-        && is_fair_runnable(t)
-    {
-        let w = t.weight.max(1) as u128;
-        let dv = (t.vruntime.saturating_sub(min_v)) as u128;
-        weighted_delta = weighted_delta.saturating_add(w.saturating_mul(dv));
-        total_weight = total_weight.saturating_add(w);
+    for &cur in extra_running {
+        if !ready_tids.contains(&cur)
+            && let Some(t) = tasks.get(&cur)
+            && is_fair_runnable(t)
+        {
+            let w = t.weight.max(1) as u128;
+            let dv = (t.vruntime.saturating_sub(min_v)) as u128;
+            weighted_delta = weighted_delta.saturating_add(w.saturating_mul(dv));
+            total_weight = total_weight.saturating_add(w);
+        }
     }
 
     if total_weight == 0 {
@@ -152,6 +154,20 @@ pub fn compute_avg_vruntime(
 
     let avg_delta = (weighted_delta / total_weight).min(u64::MAX as u128) as u64;
     min_v.saturating_add(avg_delta)
+}
+
+/// 严格仅由公平（非 RT/PIP）可运行实体计算加权平均虚拟时钟 `avg_vruntime` ($V$)。
+#[allow(dead_code)]
+pub fn compute_avg_vruntime(
+    tasks: &TaskTable,
+    ready_tids: &[Tid],
+    extra_running: Option<Tid>,
+    fallback_v: u64,
+) -> u64 {
+    match extra_running {
+        Some(tid) => compute_avg_vruntime_multi(tasks, ready_tids, &[tid], fallback_v),
+        None => compute_avg_vruntime_multi(tasks, ready_tids, &[], fallback_v),
+    }
 }
 
 /// EEVDF 就绪队列。
@@ -174,6 +190,7 @@ impl EevdfRunQueue {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.ready.is_empty()
     }
@@ -226,7 +243,41 @@ impl EevdfRunQueue {
         count
     }
 
+    /// 计算当前 EEVDF 就绪队列中所有任务允许运行的 CPU 亲和性位图并集。
+    pub fn ready_cpu_mask(&self, tasks: &TaskTable) -> u16 {
+        let mut mask = 0u16;
+        for &tid in &self.ready {
+            if let Some(t) = tasks.get(&tid)
+                && t.state == TaskState::Ready
+            {
+                mask |= t.cpu_mask;
+            }
+        }
+        mask
+    }
+
+    /// 检查 EEVDF 就绪队列是否存在允许运行在 `cpu_id` 上的任务。
+    pub fn has_eligible_for_cpu(&self, tasks: &TaskTable, cpu_id: usize) -> bool {
+        self.ready.iter().any(|&tid| {
+            tasks
+                .get(&tid)
+                .is_some_and(|t| is_fair_runnable(t) && t.can_run_on_cpu(cpu_id))
+        })
+    }
+
+    /// 刷新加权虚拟时钟并返回最新 `avg_vruntime`（严格仅纳入公平可运行实体，支持多核多运行任务）。
+    pub fn update_avg_vruntime_multi(
+        &mut self,
+        tasks: &TaskTable,
+        running_fair: &[Tid],
+    ) -> u64 {
+        let v = compute_avg_vruntime_multi(tasks, &self.ready, running_fair, self.avg_vruntime);
+        self.avg_vruntime = v;
+        v
+    }
+
     /// 刷新加权虚拟时钟并返回最新 `avg_vruntime`（严格仅纳入公平可运行实体）。
+    #[allow(dead_code)]
     pub fn update_avg_vruntime(
         &mut self,
         tasks: &TaskTable,
@@ -237,25 +288,24 @@ impl EevdfRunQueue {
         v
     }
 
-    /// 判定当前公平任务是否应被 EEVDF 抢占：
-    /// 1. 若当前任务已失去资格（`cur_eligible_time > avg_v`），只要就绪队列中存在任意具备资格
-    ///    （`t.eligible_time <= avg_v`）的公平任务，立即触发抢占（即使后者 `vdeadline` 更晚）；
-    /// 2. 若当前任务仍具备资格，则仅当存在具备资格且 `vdeadline < cur_vdeadline` 的公平任务时抢占。
-    pub fn should_preempt_current(
+    /// 判定当前公平任务是否应被 EEVDF 抢占（仅考虑允许运行于 `cpu_id` 的就绪任务）。
+    pub fn should_preempt_current_for_cpu(
         &mut self,
         tasks: &TaskTable,
-        running_tid: Tid,
+        running_fair: &[Tid],
         cur_eligible_time: u64,
         cur_vdeadline: u64,
+        cpu_id: usize,
     ) -> bool {
         if self.ready.is_empty() {
             return false;
         }
-        let avg_v = self.update_avg_vruntime(tasks, Some(running_tid));
+        let avg_v = self.update_avg_vruntime_multi(tasks, running_fair);
         let cur_ineligible = cur_eligible_time > avg_v;
         for &tid in &self.ready {
             if let Some(t) = tasks.get(&tid)
                 && is_fair_runnable(t)
+                && t.can_run_on_cpu(cpu_id)
                 && t.eligible_time <= avg_v
                 && (cur_ineligible || t.vdeadline < cur_vdeadline)
             {
@@ -265,16 +315,36 @@ impl EevdfRunQueue {
         false
     }
 
-    /// 按 EEVDF 规则挑选下一个运行任务：
-    /// 1. 严格基于公平可运行实体计算加权虚拟时钟 `avg_v` ($V$)；
-    /// 2. 在满足 `eligible_time <= avg_v` 的公平任务中选择最小 `vdeadline`（平局按最小 `vruntime`、最小 `tid`）；
-    /// 3. 若因整数舍入无任务满足资格条件，安全回退为最小 `eligible_time` 任务。
-    pub fn pick_next(&mut self, tasks: &TaskTable) -> Option<Tid> {
+    /// 判定当前公平任务是否应被 EEVDF 抢占（兼容单核自检入口）。
+    #[allow(dead_code)]
+    pub fn should_preempt_current(
+        &mut self,
+        tasks: &TaskTable,
+        running_tid: Tid,
+        cur_eligible_time: u64,
+        cur_vdeadline: u64,
+    ) -> bool {
+        self.should_preempt_current_for_cpu(
+            tasks,
+            &[running_tid],
+            cur_eligible_time,
+            cur_vdeadline,
+            0,
+        )
+    }
+
+    /// 按 EEVDF 规则为指定 `cpu_id` 挑选下一个允许在该核运行的任务。
+    pub fn pick_next_for_cpu(
+        &mut self,
+        tasks: &TaskTable,
+        cpu_id: usize,
+        running_fair: &[Tid],
+    ) -> Option<Tid> {
         if self.ready.is_empty() {
             return None;
         }
 
-        let avg_v = self.update_avg_vruntime(tasks, None);
+        let avg_v = self.update_avg_vruntime_multi(tasks, running_fair);
 
         let mut best_eligible: Option<(usize, u64, u64, Tid)> = None;
         let mut best_fallback: Option<(usize, u64, u64, Tid)> = None;
@@ -283,7 +353,7 @@ impl EevdfRunQueue {
             let Some(t) = tasks.get(&tid) else {
                 continue;
             };
-            if !is_fair_runnable(t) {
+            if !is_fair_runnable(t) || !t.can_run_on_cpu(cpu_id) {
                 continue;
             }
 

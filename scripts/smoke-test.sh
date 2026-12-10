@@ -182,6 +182,7 @@ run_case() {
         "[PASS] waitpid & Syscall Hardening:"
         "[PASS] Capsicum Quotas:"
         "[PASS] Ring 3 FP/SIMD Trap & Return-Frame Containment:"
+        "[PASS] M10b Multi-Core SMP Scheduler & Parallel Ring 3:"
         "[SMOKE] PASS: M3b assertions verified"
         "[PASS] M4 Telemetry HUD (F1-F4):"
         "[BENCH][BEGIN]"
@@ -245,15 +246,25 @@ run_case() {
             "[VexelOS] SMP: online=4/4 cpus"
             "[PASS] M10a SMP + xAPIC/IOAPIC + IPI TLB Shootdown: cpus=4 apic=on ioapic=on"
             "ticket_sum=40000"
+            "[PASS] M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus=4 distinct_worker_cpus=4 parallel_ring3=ok"
             "zero_leak=ok"
         )
         for marker in "${smp4_markers[@]}"; do
             if ! grep -Fq "${marker}" "${log_file}"; then
-                echo "FAIL [${mode}]: missing required M10a SMP4 marker '${marker}'" >&2
+                echo "FAIL [${mode}]: missing required M10a/M10b SMP4 marker '${marker}'" >&2
                 return 1
             fi
         done
+        if ! grep -Eq 'M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus=4 distinct_worker_cpus=4 parallel_ring3=ok resched_ipi=[1-9][0-9]* zero_leak=ok' "${log_file}"; then
+            echo "FAIL [${mode}]: M10b SMP4 marker missing non-zero resched_ipi or zero_leak=ok" >&2
+            return 1
+        fi
         btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
+    else
+        if ! grep -Fq "[PASS] M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus=1 distinct_worker_cpus=1 parallel_ring3=ok" "${log_file}"; then
+            echo "FAIL [${mode}]: missing required M10b -smp 1 marker" >&2
+            return 1
+        fi
     fi
 
     echo "PASS [${mode^^}]: exit code ${rc}, all ${#required_markers[@]} serial markers verified."
@@ -329,6 +340,7 @@ sys.exit(1)
     local net_markers=(
         "[VexelOS] NET: Intel e1000"
         "[VexelOS] NET: DHCP ok ip=10.0.2.15"
+        "[PASS] M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus=1 distinct_worker_cpus=1 parallel_ring3=ok"
         "[PASS] M8a Syscall ABI & CAP_NET Policy:"
         "[net_demo.elf] CHECK1 ok: DNS resolve('evil.example') blocked with ECAPMODE (-94)"
         "[net_demo.elf] CHECK2 ok: connect(1.1.1.1:80) blocked with ECAPMODE (-94)"
@@ -421,5 +433,5 @@ run_case "uefi-smp4" "UEFI" "ata" -smp 4 -drive "if=pflash,unit=0,format=raw,fil
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL 7 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode + 1 M10a UEFI+ATA -smp 4 multi-core SMP mode (online=4/4, xAPIC+IOAPIC, 4-core LAPIC timer, cross-core IPI TLB Shootdown, 4-core Ticket Spinlock sum=40000, e2fsck=0, btrfs check=0, zero-leak)"
+echo "==> ALL 7 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode (online=4/4, 4-core parallel sched, IPI_RESCHED, parallel Ring 3 CoW, e2fsck=0, btrfs check=0, zero-leak)"
 echo "============================================================"

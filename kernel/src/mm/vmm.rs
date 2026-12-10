@@ -15,7 +15,7 @@
 use core::arch::asm;
 use core::fmt;
 use core::ops::{BitAnd, BitOr, BitOrAssign};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::arch::{cpu, gdt};
 use crate::mm::addr::{
@@ -60,6 +60,8 @@ const PCID_COUNT: usize = 4096;
 static PCID_OWNER_PML4: [AtomicU64; PCID_COUNT] = [const { AtomicU64::new(0) }; PCID_COUNT];
 /// 每个 PCID 最近一次完成非-NOFLUSH 刷新时的全局代际号（0 表示已失效，需强制刷新）。
 static PCID_GEN: [AtomicU64; PCID_COUNT] = [const { AtomicU64::new(0) }; PCID_COUNT];
+/// 每个 PCID 已在本地完成当前代际刷新（可安全使用 `NOFLUSH=1`）的 CPU 位图（防止多核迁移复用陈旧 PCID TLB）。
+static PCID_CPU_VALID_MASK: [AtomicU16; PCID_COUNT] = [const { AtomicU16::new(0) }; PCID_COUNT];
 /// 全局单调递增的 TLB 失效代际号（永不为 0）。
 static GLOBAL_TLB_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -530,6 +532,7 @@ pub fn invalidate_all_pcids() {
 #[allow(dead_code)]
 pub fn invalidate_pcid(pcid: u16) {
     let idx = (pcid & 0x0FFF) as usize;
+    PCID_CPU_VALID_MASK[idx].store(0, Ordering::Release);
     PCID_GEN[idx].store(0, Ordering::Release);
 }
 
@@ -593,11 +596,15 @@ pub fn switch_cr3(pml4_phys: PhysAddr, pcid: u16, noflush: bool) {
     irq_disable_push();
     if cpu::pcide_enabled() {
         let idx = (pcid & 0x0FFF) as usize;
+        let cpu_id = crate::arch::percpu::current_cpu_id();
+        let cpu_bit: u16 = if cpu_id < 16 { 1u16 << cpu_id } else { 0 };
         let cur_gen = GLOBAL_TLB_GEN.load(Ordering::Acquire);
         let prev_owner = PCID_OWNER_PML4[idx].load(Ordering::Acquire);
         let prev_gen = PCID_GEN[idx].load(Ordering::Acquire);
+        let cpu_valid = (PCID_CPU_VALID_MASK[idx].load(Ordering::Acquire) & cpu_bit) != 0;
 
-        let can_noflush = noflush && prev_owner == base && prev_gen == cur_gen && prev_gen != 0;
+        let same_owner_gen = prev_owner == base && prev_gen == cur_gen && prev_gen != 0;
+        let can_noflush = noflush && same_owner_gen && cpu_valid;
         let mut cr3_val = base | (idx as u64);
         if can_noflush {
             cr3_val |= 1u64 << 63;
@@ -606,8 +613,12 @@ pub fn switch_cr3(pml4_phys: PhysAddr, pcid: u16, noflush: bool) {
             cpu::write_cr3(cr3_val);
         }
         if !can_noflush {
-            PCID_OWNER_PML4[idx].store(base, Ordering::Release);
-            PCID_GEN[idx].store(cur_gen, Ordering::Release);
+            if !same_owner_gen {
+                PCID_CPU_VALID_MASK[idx].store(0, Ordering::Release);
+                PCID_OWNER_PML4[idx].store(base, Ordering::Release);
+                PCID_GEN[idx].store(cur_gen, Ordering::Release);
+            }
+            PCID_CPU_VALID_MASK[idx].fetch_or(cpu_bit, Ordering::AcqRel);
         }
     } else {
         unsafe {

@@ -58,6 +58,7 @@ impl MlfqRunQueue {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.queues.iter().all(|q| q.is_empty())
     }
@@ -100,26 +101,61 @@ impl MlfqRunQueue {
         false
     }
 
-    /// 从最高优先级非空队列队首弹出下一个任务。
-    pub fn pick_next(&mut self) -> Option<Tid> {
+    /// 从最高优先级非空队列弹出首个允许运行于 `cpu_id` 的任务。
+    pub fn pick_next_for_cpu(&mut self, tasks: &TaskTable, cpu_id: usize) -> Option<Tid> {
         for q in &mut self.queues {
-            if let Some(tid) = q.pop_front() {
-                return Some(tid);
+            if let Some(pos) = q.iter().position(|&tid| {
+                tasks
+                    .get(&tid)
+                    .is_some_and(|t| t.state == crate::sched::task::TaskState::Ready && t.can_run_on_cpu(cpu_id))
+            }) {
+                return q.remove(pos);
             }
         }
         None
     }
 
-    /// 检查是否存在严格高于 `cur_level` 的非空队列（用于新任务唤醒时抢占低级队列任务）。
+    /// 检查是否存在严格高于 `cur_level` 且允许运行于 `cpu_id` 的就绪任务。
     #[inline]
-    pub fn has_higher_than(&self, cur_level: u8) -> bool {
+    pub fn has_higher_than_for_cpu(&self, tasks: &TaskTable, cur_level: u8, cpu_id: usize) -> bool {
         let limit = (cur_level as usize).min(MLFQ_LEVELS);
         for q in &self.queues[..limit] {
-            if !q.is_empty() {
+            if q.iter().any(|&tid| {
+                tasks
+                    .get(&tid)
+                    .is_some_and(|t| t.state == crate::sched::task::TaskState::Ready && t.can_run_on_cpu(cpu_id))
+            }) {
                 return true;
             }
         }
         false
+    }
+
+    /// 检查 MLFQ 队列中是否存在允许运行于 `cpu_id` 的就绪任务。
+    #[inline]
+    pub fn has_eligible_for_cpu(&self, tasks: &TaskTable, cpu_id: usize) -> bool {
+        self.queues.iter().any(|q| {
+            q.iter().any(|&tid| {
+                tasks
+                    .get(&tid)
+                    .is_some_and(|t| t.state == crate::sched::task::TaskState::Ready && t.can_run_on_cpu(cpu_id))
+            })
+        })
+    }
+
+    /// 计算当前 MLFQ 全部就绪任务允许运行的 CPU 亲和性位图并集。
+    pub fn ready_cpu_mask(&self, tasks: &TaskTable) -> u16 {
+        let mut mask = 0u16;
+        for q in &self.queues {
+            for &tid in q {
+                if let Some(t) = tasks.get(&tid)
+                    && t.state == crate::sched::task::TaskState::Ready
+                {
+                    mask |= t.cpu_mask;
+                }
+            }
+        }
+        mask
     }
 
     /// 原地 `.drain(..)` 导出并清空全部队列中的就绪任务（按 Q0->Q3 顺序），
@@ -142,7 +178,7 @@ impl MlfqRunQueue {
     pub fn tick_and_maybe_boost(
         &mut self,
         tasks: &mut TaskTable,
-        running_normal: Option<Tid>,
+        running_normals: &[Tid],
     ) -> bool {
         self.ticks_since_boost = self.ticks_since_boost.saturating_add(1);
         if self.ticks_since_boost < MLFQ_BOOST_INTERVAL {
@@ -176,7 +212,7 @@ impl MlfqRunQueue {
         }
         // 同步提升所有处于 Blocked/Sleeping 状态的常规任务（确保阻塞/休眠期间触发的全局 Boost 不遗漏）
         for task in tasks.values_mut() {
-            if task.tid == 0
+            if task.is_idle
                 || task.is_rt_band()
                 || !matches!(
                     task.state,
@@ -197,18 +233,18 @@ impl MlfqRunQueue {
                 *saved = if task.agent_role == AgentRole::IdleGc { 3 } else { 0 };
             }
         }
-        if let Some(cur) = running_normal
-            && let Some(t) = tasks.get_mut(&cur)
-        {
-            if t.agent_role == AgentRole::IdleGc && t.effective_prio <= t.base_prio {
-                t.mlfq_level = 3;
-                t.quantum_remaining = MLFQ_QUANTA[3];
-            } else {
-                t.mlfq_level = 0;
-                t.quantum_remaining = MLFQ_QUANTA[0];
-            }
-            if let Some(ref mut saved) = t.saved_mlfq_level {
-                *saved = if t.agent_role == AgentRole::IdleGc { 3 } else { 0 };
+        for &cur in running_normals {
+            if let Some(t) = tasks.get_mut(&cur) {
+                if t.agent_role == AgentRole::IdleGc && t.effective_prio <= t.base_prio {
+                    t.mlfq_level = 3;
+                    t.quantum_remaining = MLFQ_QUANTA[3];
+                } else {
+                    t.mlfq_level = 0;
+                    t.quantum_remaining = MLFQ_QUANTA[0];
+                }
+                if let Some(ref mut saved) = t.saved_mlfq_level {
+                    *saved = if t.agent_role == AgentRole::IdleGc { 3 } else { 0 };
+                }
             }
         }
         true

@@ -674,12 +674,21 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 }
             }
         }
-        // 0x40: 每核周期性 LAPIC 定时器（不重复递增全局 PIT 100Hz 滴答）
+        // 0x40: 每核周期性 LAPIC 定时器（BSP 由 PIT IRQ0 驱动 100Hz 记账；AP 由本向量驱动 100Hz 记账与抢占）
         0x40 => {
-            percpu::current()
-                .lapic_ticks
-                .fetch_add(1, Ordering::Relaxed);
+            let cur = percpu::current();
+            cur.lapic_ticks.fetch_add(1, Ordering::Relaxed);
+            let cpu_id = cur.cpu_id as usize;
             apic::eoi();
+            if crate::sched::is_active() && cur.sched_ready.load(Ordering::Acquire) {
+                if cpu_id != 0 {
+                    crate::sched::on_apic_timer_tick(cpu_id);
+                } else if cur.need_resched.load(Ordering::Acquire)
+                    && crate::sync::spinlock::irq_disable_depth() == 0
+                {
+                    crate::sched::preempt_from_irq();
+                }
+            }
         }
         // 0xF0: 跨核 TLB Shootdown IPI
         0xF0 => {
@@ -691,6 +700,12 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
             cur.ipi_resched_count.fetch_add(1, Ordering::Relaxed);
             cur.need_resched.store(true, Ordering::Release);
             apic::eoi();
+            if crate::sched::is_active()
+                && cur.sched_ready.load(Ordering::Acquire)
+                && crate::sync::spinlock::irq_disable_depth() == 0
+            {
+                crate::sched::preempt_from_irq();
+            }
         }
         // 0xF2: 跨核 SMP 自检函数 IPI
         0xF2 => {
@@ -770,42 +785,56 @@ fn handle_page_fault(frame: &TrapFrame) {
 
     if from_user {
         use crate::mm::address_space::UserPfOutcome;
-        match crate::sched::try_handle_current_user_pf(cr2, err) {
-            Ok(UserPfOutcome::DemandPaged) => {
-                DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
-                return;
-            }
-            Ok(UserPfOutcome::CowResolved) => {
-                return;
-            }
-            Ok(UserPfOutcome::QuotaExceeded(reason)) => {
-                let pid = crate::sched::current_tid_lockfree();
-                serial_println!(
-                    "[USER #PF] Trapped MEM_QUOTA breach (pid={}, cr2={:#018x}, err={:#x}, rip={:#018x}, reason={}); terminating runaway sandbox with -12 (ENOMEM)",
-                    pid,
-                    cr2,
-                    err,
-                    frame.rip,
-                    reason
-                );
-                crate::user::cap::try_record_quota_fault(pid, cr2, frame.rip, reason);
-                drop(pf_guard);
-                crate::user::terminate_current_user_task(-12);
-            }
-            Ok(UserPfOutcome::Denied(reason)) | Err(reason) => {
-                let pid = crate::sched::current_tid_lockfree();
-                serial_println!(
-                    "[USER #PF] Trapped illegal Ring 3 fault (pid={}, cr2={:#018x}, err={:#x}, rip={:#018x}, reason={}); terminating with -11 (SIGSEGV)",
-                    pid,
-                    cr2,
-                    err,
-                    frame.rip,
-                    reason
-                );
-                crate::user::cap::try_record_user_fault(pid, cr2, frame.rip, reason);
-                // 必须在永不返回的 `terminate_current_user_task` 之前显式释放 PF 递归守卫！
-                drop(pf_guard);
-                crate::user::terminate_current_user_task(-11);
+        let mut retries = 0u32;
+        loop {
+            match crate::sched::try_handle_current_user_pf(cr2, err) {
+                Ok(UserPfOutcome::DemandPaged) => {
+                    DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
+                    return;
+                }
+                Ok(UserPfOutcome::CowResolved) => {
+                    return;
+                }
+                Ok(UserPfOutcome::Retry) if retries < 5_000_000 => {
+                    retries += 1;
+                    smp::poll_pending_tlb_shootdown();
+                    core::hint::spin_loop();
+                    continue;
+                }
+                Ok(UserPfOutcome::QuotaExceeded(reason)) => {
+                    let pid = crate::sched::current_tid_lockfree();
+                    serial_println!(
+                        "[USER #PF] Trapped MEM_QUOTA breach (pid={}, cr2={:#018x}, err={:#x}, rip={:#018x}, reason={}); terminating runaway sandbox with -12 (ENOMEM)",
+                        pid,
+                        cr2,
+                        err,
+                        frame.rip,
+                        reason
+                    );
+                    crate::user::cap::try_record_quota_fault(pid, cr2, frame.rip, reason);
+                    drop(pf_guard);
+                    crate::user::terminate_current_user_task(-12);
+                }
+                outcome => {
+                    let reason = match outcome {
+                        Ok(UserPfOutcome::Denied(r)) | Err(r) => r,
+                        Ok(UserPfOutcome::Retry) => "lock contention timeout during user #PF",
+                        _ => "illegal user page fault",
+                    };
+                    let pid = crate::sched::current_tid_lockfree();
+                    serial_println!(
+                        "[USER #PF] Trapped illegal Ring 3 fault (pid={}, cr2={:#018x}, err={:#x}, rip={:#018x}, reason={}); terminating with -11 (SIGSEGV)",
+                        pid,
+                        cr2,
+                        err,
+                        frame.rip,
+                        reason
+                    );
+                    crate::user::cap::try_record_user_fault(pid, cr2, frame.rip, reason);
+                    // 必须在永不返回的 `terminate_current_user_task` 之前显式释放 PF 递归守卫！
+                    drop(pf_guard);
+                    crate::user::terminate_current_user_task(-11);
+                }
             }
         }
     }

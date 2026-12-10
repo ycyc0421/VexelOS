@@ -932,6 +932,7 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         pip_on: bool,
         sync_trash: bool,
     ) -> Result<(u64, u64, u64, u64, u64), &'static str> {
+        let _pin_cpu0 = sched::CpuPinGuard::pin_to_cpu(0);
         let _ = sched::set_policy(policy);
         crate::sync::set_pip_enabled(pip_on);
 
@@ -962,7 +963,7 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
             let cfg = SpawnConfig::for_role(AgentRole::Worker);
             let stop_c = Arc::clone(&stop);
             let lock_c = Arc::clone(&shared_lock);
-            let tid = sched::spawn_with_config("b3-worker-0", cfg, move || {
+            let tid = sched::spawn_with_config_on_cpu("b3-worker-0", cfg, 1u16 << 0, move || {
                 let mut acc = 0u64;
                 while !stop_c.load(Ordering::Acquire) {
                     {
@@ -993,7 +994,7 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         {
             let cfg = SpawnConfig::for_role(AgentRole::Worker);
             let stop_c = Arc::clone(&stop);
-            let tid = sched::spawn_with_config("b3-worker-1", cfg, move || {
+            let tid = sched::spawn_with_config_on_cpu("b3-worker-1", cfg, 1u16 << 0, move || {
                 let mut acc = 0u64;
                 while !stop_c.load(Ordering::Acquire) {
                     for _ in 0..4000 {
@@ -1011,7 +1012,7 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         {
             let trash_cfg = SpawnConfig::for_role(AgentRole::Worker);
             let stop_t = Arc::clone(&stop);
-            let trash_tid = sched::spawn_with_config("b3-trash-load", trash_cfg, move || {
+            let trash_tid = sched::spawn_with_config_on_cpu("b3-trash-load", trash_cfg, 1u16 << 0, move || {
                 static TRASH_PAYLOAD: [u8; 4096] = [0xA5u8; 4096];
                 let mut seq = 0u64;
                 while !stop_t.load(Ordering::Acquire) {
@@ -1041,7 +1042,7 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
         let ops_c = Arc::clone(&tool_ops);
         let lock_coord = Arc::clone(&shared_lock);
         let lat_c = Arc::clone(&lat_samples);
-        let coord_tid = sched::spawn_with_config("b3-coord", coord_cfg, move || {
+        let coord_tid = sched::spawn_with_config_on_cpu("b3-coord", coord_cfg, 1u16 << 0, move || {
             for s in 0..SAMPLES {
                 sem_c.down();
                 {

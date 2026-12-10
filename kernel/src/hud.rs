@@ -30,9 +30,9 @@ use crate::mm::vma::{self, VmaArea};
 use crate::mm::vmm::{self, PageFlags, PageSize, PageWalkResult};
 use crate::sched;
 use crate::sched::demo::{self, PipTrialResult};
-use crate::sched::task::{TaskSnapshot, Tid};
+use crate::sched::task::{TaskSnapshot, TaskState, Tid};
 use crate::sched::trace::{self, SchedEvent, SchedPolicy, SchedReason};
-use crate::sched::SchedStatus;
+use crate::sched::{CpuSchedSnapshot, SchedStatus};
 use crate::user::cap::{self, AuditEventKind, AuditStats, CapAuditEvent};
 
 // ============================================================================
@@ -481,6 +481,7 @@ impl HudController {
             HudPanel::Sched => {
                 let st = sched::status();
                 let tasks = sched::task_snapshots();
+                let cpus = sched::cpu_snapshots();
                 let events = trace::snapshot_recent(512);
                 // 全部开关切片过滤、泳道归并与时间轴范围均在 CONSOLE 锁外预采集完成（锁内零堆分配）
                 let gantt = GanttPrep::from_events(&events);
@@ -488,7 +489,7 @@ impl HudController {
                 let pip_err = self.last_pip_err;
                 console::render_hud(|fb| {
                     draw_frame_chrome(fb, &header);
-                    draw_panel_sched(fb, &st, &tasks, &gantt, pip, pip_err);
+                    draw_panel_sched(fb, &st, &tasks, &cpus, &gantt, pip, pip_err);
                 })
             }
             HudPanel::FsSec => {
@@ -1798,6 +1799,7 @@ fn draw_panel_sched(
     fb: &mut HudSurface<'_>,
     st: &SchedStatus,
     tasks: &[TaskSnapshot],
+    cpus: &[CpuSchedSnapshot],
     gantt: &GanttPrep,
     pip: Option<PipCompareRecord>,
     pip_err: Option<&'static str>,
@@ -1959,9 +1961,130 @@ fn draw_panel_sched(
         );
     }
 
+    // 1.5 多核 SMP 每 CPU 实时状态条（兼容 1280x800 4 核卡片与 640x480 紧凑视图，零重叠）
+    let smp_y = top + top_h + 8;
+    let narrow_smp = cw < 840;
+    let smp_h = if narrow_smp { 38usize } else { 48usize };
+    fb.fill_rect(cx, smp_y, cw, smp_h, BG_CARD);
+    fb.draw_rect_outline(cx, smp_y, cw, smp_h, BORDER_CARD);
+    fb.fill_rect(cx, smp_y, 3, smp_h, ACCENT_TEAL);
+
+    let shown_cpus = cpus.len().min(4).max(1);
+    if narrow_smp {
+        let cell_w = cw.saturating_sub(14) / shown_cpus;
+        for (i, c) in cpus.iter().take(shown_cpus).enumerate() {
+            let sx = cx + 8 + i * cell_w;
+            let sw = cell_w.saturating_sub(4);
+            let fg = if !c.online {
+                FG_DIM
+            } else if !c.running_is_idle {
+                ACCENT_GREEN
+            } else {
+                FG_MUTED
+            };
+            fb.draw_fmt_clipped(
+                sx,
+                smp_y + 4,
+                sw,
+                fg,
+                Some(BG_CARD),
+                format_args!("C{}:T{} {}%", c.cpu_id, c.running_tid, c.util_pct()),
+            );
+            fb.draw_fmt_clipped(
+                sx,
+                smp_y + 20,
+                sw,
+                FG_DIM,
+                Some(BG_CARD),
+                format_args!("sw:{} r:{}", c.switches, c.ipi_resched),
+            );
+        }
+    } else {
+        let hdr_w = 112usize;
+        let online_n = cpus.iter().filter(|c| c.online).count();
+        fb.draw_fmt_clipped(
+            cx + 10,
+            smp_y + 6,
+            hdr_w.saturating_sub(10),
+            ACCENT_TEAL,
+            Some(BG_CARD),
+            format_args!("SMP {}/{} CPUs", online_n, cpus.len()),
+        );
+        fb.draw_fmt_clipped(
+            cx + 10,
+            smp_y + 26,
+            hdr_w.saturating_sub(10),
+            FG_DIM,
+            Some(BG_CARD),
+            format_args!(
+                "IPI r:{}",
+                cpus.iter().map(|c| c.ipi_resched).sum::<u64>()
+            ),
+        );
+        let strip_x = cx + hdr_w + 4;
+        let strip_w = cw.saturating_sub(hdr_w + 12);
+        let gap = 6usize;
+        let cell_w = strip_w.saturating_sub(gap * shown_cpus.saturating_sub(1)) / shown_cpus;
+        for (i, c) in cpus.iter().take(shown_cpus).enumerate() {
+            let sx = strip_x + i * (cell_w + gap);
+            let bg = if !c.online {
+                BG_BADGE_OFF
+            } else if !c.running_is_idle {
+                BG_HEADER
+            } else {
+                BG_TRACK
+            };
+            let bdr = if !c.online {
+                BORDER_CARD
+            } else if !c.running_is_idle {
+                ACCENT_GREEN
+            } else {
+                BORDER_CARD
+            };
+            let title_fg = if !c.online {
+                FG_DIM
+            } else if !c.running_is_idle {
+                ACCENT_GREEN
+            } else {
+                FG_PRIMARY
+            };
+            fb.fill_rect(sx, smp_y + 4, cell_w, smp_h.saturating_sub(8), bg);
+            fb.draw_rect_outline(sx, smp_y + 4, cell_w, smp_h.saturating_sub(8), bdr);
+            fb.draw_fmt_clipped(
+                sx + 6,
+                smp_y + 7,
+                cell_w.saturating_sub(10),
+                title_fg,
+                Some(bg),
+                format_args!(
+                    "CPU{} T{}:{:<9.9} {:>3}%",
+                    c.cpu_id,
+                    c.running_tid,
+                    c.running_name(),
+                    c.util_pct()
+                ),
+            );
+            fb.draw_fmt_clipped(
+                sx + 6,
+                smp_y + 24,
+                cell_w.saturating_sub(10),
+                FG_MUTED,
+                Some(bg),
+                format_args!(
+                    "sw:{} tlb:{} rsch:{}",
+                    c.switches, c.ipi_tlb, c.ipi_resched
+                ),
+            );
+        }
+    }
+
     // 2. 中部卡片：直接消费锁外预采集的跟踪环数据，在统一单调 TSC 坐标轴上绘制 CPU 切片与 PIP/Boost 事件
-    let gantt_y = top + top_h + 10;
-    let gantt_h = if bottom.saturating_sub(gantt_y) >= 460 { 268 } else { 196 };
+    let gantt_y = smp_y + smp_h + 8;
+    let gantt_h = if bottom.saturating_sub(gantt_y) >= 420 {
+        228
+    } else {
+        150
+    };
     draw_card(
         fb,
         cx,
@@ -2044,7 +2167,7 @@ fn draw_panel_sched(
         if ry + 16 > tbl_y.saturating_add(tbl_h).saturating_sub(6) {
             break;
         }
-        let col = if t.tid == st.current_tid {
+        let col = if t.state == TaskState::Running || t.tid == st.current_tid {
             ACCENT_GREEN
         } else if t.effective_prio > t.base_prio {
             ACCENT_AMBER

@@ -109,6 +109,20 @@ pub fn tlb_shootdown_total() -> u64 {
     TLB_SHOOTDOWN_TOTAL.load(Ordering::Acquire)
 }
 
+/// 返回指定 AP (`cpu_id in 1..MAX_CPUS`) 已分配受保护核栈的 `(kstack_top, guard_va)`。
+#[inline]
+pub fn ap_stack_info(cpu_id: usize) -> Option<(u64, u64)> {
+    if cpu_id == 0 || cpu_id >= MAX_CPUS {
+        return None;
+    }
+    let top = unsafe { addr_of!(AP_BOOT_SLOTS[cpu_id]).read().kstack_top };
+    if top == 0 {
+        return None;
+    }
+    let guard_va = top.saturating_sub(TASK_STACK_TOTAL_PAGES * PAGE_SIZE_4K);
+    Some((top, guard_va))
+}
+
 /// 在当前 CPU 上执行本地 TLB 失效动作（绝不再入 `tlb_shootdown_*`）。
 #[inline]
 fn execute_local_tlb_flush(
@@ -204,6 +218,11 @@ fn do_tlb_shootdown(
     {
         poll_pending_tlb_shootdown();
         core::hint::spin_loop();
+    }
+
+    // 多核 PCID 安全：推进全局 PCID 代际号，防止未处于 target_pml4 的远端核稍后以 NOFLUSH=1 复用陈旧 PCID TLB
+    if cpu::pcide_enabled() {
+        vmm::invalidate_all_pcids();
     }
 
     // 写入请求载荷并通过 AcqRel 递增序列号发布给所有远端 CPU
@@ -432,21 +451,27 @@ extern "C" fn ap_rust_main(cpu_id: usize, lapic_id_u64: u64) -> ! {
     // 4. 启用本 AP 的 xAPIC 与周期性 LAPIC 定时器 (0x40, ~100Hz)
     apic::init_ap(cpu_id);
 
-    // 5. 同步当前 TLB Shootdown 序列号，宣告本 AP 上线并进入无丢唤醒服务循环
+    // 5. 同步当前 TLB Shootdown 序列号，宣告本 AP 上线；等待 BSP 启动多核调度器后进入每核调度循环
     let cur_seq = SHOOTDOWN_SEQ.load(Ordering::Acquire);
     let me = percpu::current();
     me.tlb_ack_seq.store(cur_seq, Ordering::Release);
     me.online.store(true, Ordering::Release);
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
 
-    loop {
+    while !crate::sched::is_active() {
         arch::cli();
         poll_pending_tlb_shootdown();
+        if crate::sched::is_active() {
+            arch::sti();
+            break;
+        }
         compiler_fence(Ordering::SeqCst);
         unsafe {
             core::arch::asm!("sti; hlt", options(nostack));
         }
     }
+
+    crate::sched::init_ap(cpu_id);
 }
 
 /// 枚举 Limine `MpRequest` 并启动全部 AP 核（兼容 `-smp 1` 与 `-smp N`）。
