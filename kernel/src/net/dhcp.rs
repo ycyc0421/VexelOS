@@ -29,7 +29,6 @@ const OPT_END: u8 = 255;
 struct DhcpReply {
     msg_type: u8,
     yiaddr: u32,
-    siaddr: u32,
     netmask: u32,
     gateway: u32,
     dns: u32,
@@ -56,7 +55,6 @@ fn parse_dhcp_reply(pkt: &[u8], expected_xid: u32, my_mac: [u8; 6]) -> Option<Dh
 
     let mut reply = DhcpReply {
         yiaddr: u32::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]),
-        siaddr: u32::from_be_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]),
         ..DhcpReply::default()
     };
 
@@ -208,15 +206,15 @@ pub fn acquire(total_timeout_ms: u64) -> Result<NetConfig, &'static str> {
 
         send_dhcp_discover(xid, mac)?;
 
-        // 等待来自服务端 67 端口的 DHCPOFFER
+        // 等待来自服务端 67 端口且携带非零 Option 54 (Server Identifier) 的 DHCPOFFER
         let mut offer_deadline = NetDeadline::new(phase_ms);
-        let mut offer: Option<(u32, DhcpReply)> = None;
+        let mut offer: Option<DhcpReply> = None;
         while !offer_deadline.expired() && !total_deadline.expired() {
             let wait_ms = offer_deadline
                 .remaining_ms()
                 .min(total_deadline.remaining_ms())
                 .clamp(10, 200);
-            if let Some((src_ip, src_port, n)) =
+            if let Some((_src_ip, src_port, n)) =
                 udp::recv_for_port(DHCP_CLIENT_PORT, &mut rx_buf, wait_ms)
             {
                 if src_port != DHCP_SERVER_PORT {
@@ -224,34 +222,29 @@ pub fn acquire(total_timeout_ms: u64) -> Result<NetConfig, &'static str> {
                 }
                 if let Some(r) = parse_dhcp_reply(&rx_buf[..n], xid, mac)
                     && r.msg_type == DHCP_MSG_OFFER
+                    && r.server_id != 0
                 {
-                    offer = Some((src_ip, r));
+                    offer = Some(r);
                     break;
                 }
             }
         }
 
-        let Some((offer_src_ip, off)) = offer else {
+        let Some(off) = offer else {
             continue;
         };
 
-        let server_id = if off.server_id != 0 {
-            off.server_id
-        } else if off.siaddr != 0 {
-            off.siaddr
-        } else {
-            offer_src_ip
-        };
-        send_dhcp_request(xid, mac, off.yiaddr, server_id)?;
+        let selected_server_id = off.server_id;
+        send_dhcp_request(xid, mac, off.yiaddr, selected_server_id)?;
 
-        // 等待来自选定服务端 67 端口的 DHCPACK（严格核验 yiaddr 与 server_id 一致）
+        // 等待来自选定服务端 67 端口的 DHCPACK（强制校验 yiaddr 一致且 Option 54 非零并与 OFFER 严格匹配）
         let mut ack_deadline = NetDeadline::new(phase_ms.min(total_deadline.remaining_ms().max(100)));
         while !ack_deadline.expired() && !total_deadline.expired() {
             let wait_ms = ack_deadline
                 .remaining_ms()
                 .min(total_deadline.remaining_ms())
                 .clamp(10, 200);
-            if let Some((src_ip, src_port, n)) =
+            if let Some((_src_ip, src_port, n)) =
                 udp::recv_for_port(DHCP_CLIENT_PORT, &mut rx_buf, wait_ms)
             {
                 if src_port != DHCP_SERVER_PORT {
@@ -263,14 +256,7 @@ pub fn acquire(total_timeout_ms: u64) -> Result<NetConfig, &'static str> {
                     if ack.yiaddr != off.yiaddr {
                         continue;
                     }
-                    let ack_server = if ack.server_id != 0 {
-                        ack.server_id
-                    } else if ack.siaddr != 0 {
-                        ack.siaddr
-                    } else {
-                        src_ip
-                    };
-                    if server_id != 0 && ack_server != 0 && ack_server != server_id {
+                    if ack.server_id == 0 || ack.server_id != selected_server_id {
                         continue;
                     }
                     let cfg = NetConfig {

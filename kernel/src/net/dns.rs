@@ -1,4 +1,6 @@
-//! UDP DNS A-Record 解析器（RFC 1035，支持压缩指针安全跳数上限与 IPv4 字面量直通）。
+//! UDP DNS A-Record 解析器（RFC 1035，支持压缩指针安全跳数上限、逐 Wire Label 比较与 IPv4 字面量直通）。
+
+use alloc::vec::Vec;
 
 use crate::arch::{cpu, pit};
 use crate::drivers::e1000;
@@ -13,13 +15,18 @@ const DNS_CLASS_IN: u16 = 1;
 const MAX_NAME_JUMPS: usize = 16;
 /// CNAME 链最大追踪跳数上限。
 const MAX_CNAME_HOPS: usize = 8;
+/// RFC 1035 域名最大线格式字节长度（含标签长度字节与结尾 0 根标签）。
+const MAX_WIRE_NAME_LEN: usize = 255;
+/// RFC 1035 单个域名最多包含 127 个非空标签。
+const MAX_DNS_LABELS: usize = 127;
 
-/// 将 DNS 报文中编码的域名解码为小写点分 ASCII 字符串写入 `out`，返回 `(next_offset, decoded_len)`。
-/// 严格校验边界、`0xC0` 压缩指针跳转上限与自环防御。
-fn decode_dns_name(pkt: &[u8], mut offset: usize, out: &mut [u8; 256]) -> Option<(usize, usize)> {
+/// 将 DNS 报文中编码的域名按原始 Wire Label 序列解码为 `Vec<Vec<u8>>`（绝不拼接 `.` 破坏标签边界）。
+/// 严格校验边界、`0xC0` 压缩指针跳转上限、总长度与标签数上限并使用 `try_reserve`。
+fn decode_dns_name_labels(pkt: &[u8], mut offset: usize) -> Option<(usize, Vec<Vec<u8>>)> {
     let mut jumps = 0usize;
     let mut end_offset: Option<usize> = None;
-    let mut out_len = 0usize;
+    let mut total_wire_bytes = 0usize;
+    let mut labels: Vec<Vec<u8>> = Vec::new();
 
     loop {
         if offset >= pkt.len() {
@@ -27,7 +34,10 @@ fn decode_dns_name(pkt: &[u8], mut offset: usize, out: &mut [u8; 256]) -> Option
         }
         let len = pkt[offset];
         if len == 0 {
-            return Some((end_offset.unwrap_or(offset + 1), out_len));
+            if total_wire_bytes + 1 > MAX_WIRE_NAME_LEN {
+                return None;
+            }
+            return Some((end_offset.unwrap_or(offset + 1), labels));
         }
         if (len & 0xC0) == 0xC0 {
             if offset + 1 >= pkt.len() {
@@ -55,20 +65,18 @@ fn decode_dns_name(pkt: &[u8], mut offset: usize, out: &mut [u8; 256]) -> Option
             if next > pkt.len() {
                 return None;
             }
-            if out_len > 0 {
-                if out_len >= 253 {
-                    return None;
-                }
-                out[out_len] = b'.';
-                out_len += 1;
-            }
-            if out_len + label_len > 253 {
+            // 为结尾根标签预留 1 字节，且限制标签总数
+            if total_wire_bytes + 1 + label_len >= MAX_WIRE_NAME_LEN
+                || labels.len() >= MAX_DNS_LABELS
+            {
                 return None;
             }
-            for &b in &pkt[start..next] {
-                out[out_len] = b.to_ascii_lowercase();
-                out_len += 1;
-            }
+            let mut label = Vec::new();
+            label.try_reserve(label_len).ok()?;
+            label.extend_from_slice(&pkt[start..next]);
+            labels.try_reserve(1).ok()?;
+            labels.push(label);
+            total_wire_bytes += 1 + label_len;
             offset = next;
         }
     }
@@ -115,29 +123,17 @@ fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
-/// 将域名规范化为小写无尾点 ASCII 字节写入 `out`，返回长度。
-fn normalize_host_lower(host: &str, out: &mut [u8; 256]) -> Option<usize> {
-    let trimmed = host.trim().trim_end_matches('.');
-    let bytes = trimmed.as_bytes();
-    if bytes.is_empty() || bytes.len() > 253 {
-        return None;
-    }
-    for (i, &b) in bytes.iter().enumerate() {
-        out[i] = b.to_ascii_lowercase();
-    }
-    Some(bytes.len())
-}
-
-/// 将域名编码为 DNS QNAME 格式写入 `out`，返回写入字节数。
-fn encode_qname(host: &str, out: &mut [u8]) -> Option<usize> {
-    let trimmed = host.trim_end_matches('.');
+/// 将查询主机名按 `.` 拆分为原始 Wire Label 列表（严格拒绝空标签、超长标签及非法字符）。
+fn parse_host_labels(host: &str) -> Option<Vec<Vec<u8>>> {
+    let trimmed = host.trim();
+    let trimmed = trimmed.strip_suffix('.').unwrap_or(trimmed);
     if trimmed.is_empty() || trimmed.len() > 253 {
         return None;
     }
-    let mut pos = 0usize;
-    for label in trimmed.split('.') {
-        let bytes = label.as_bytes();
-        if bytes.is_empty() || bytes.len() > 63 {
+    let mut labels: Vec<Vec<u8>> = Vec::new();
+    for raw_label in trimmed.split('.') {
+        let bytes = raw_label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 || labels.len() >= MAX_DNS_LABELS {
             return None;
         }
         for &b in bytes {
@@ -145,21 +141,47 @@ fn encode_qname(host: &str, out: &mut [u8]) -> Option<usize> {
                 return None;
             }
         }
-        if pos + 1 + bytes.len() + 1 > out.len() {
+        let mut label = Vec::new();
+        label.try_reserve(bytes.len()).ok()?;
+        label.extend_from_slice(bytes);
+        labels.try_reserve(1).ok()?;
+        labels.push(label);
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    Some(labels)
+}
+
+/// 逐标签比较两个 DNS Wire 名称（标签数相等且对应标签按 ASCII 忽略大小写相等；含字面 `.` 的单标签永不匹配拆分标签）。
+#[inline]
+fn dns_labels_eq(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(la, lb)| la.eq_ignore_ascii_case(lb))
+}
+
+/// 将域名编码为 DNS QNAME 格式写入 `out`，返回写入字节数。
+fn encode_qname(host: &str, out: &mut [u8]) -> Option<usize> {
+    let labels = parse_host_labels(host)?;
+    let mut pos = 0usize;
+    for label in &labels {
+        if pos + 1 + label.len() + 1 > out.len() {
             return None;
         }
-        out[pos] = bytes.len() as u8;
+        out[pos] = label.len() as u8;
         pos += 1;
-        out[pos..pos + bytes.len()].copy_from_slice(bytes);
-        pos += bytes.len();
+        out[pos..pos + label.len()].copy_from_slice(label);
+        pos += label.len();
     }
     out[pos] = 0;
     pos += 1;
     Some(pos)
 }
 
-/// 解析 DNS 响应报文：严格校验 `ID`、`QR=1`、`TC=0`、`RCODE=0`、Question QNAME/QTYPE/QCLASS 匹配，
-/// 并按 `expected_name`（含最多 8 跳 CNAME 链）匹配有效 `IN A` 记录。
+/// 解析 DNS 响应报文：严格校验 `ID`、`QR=1`、`TC=0`、`RCODE=0`、Question QNAME/QTYPE/QCLASS 逐标签匹配，
+/// 并按 `expected_labels`（含最多 8 跳 CNAME 链逐标签追踪）匹配有效 `IN A` 记录。
 #[inline(never)]
 fn parse_dns_response(pkt: &[u8], expected_id: u16, expected_host: &str) -> Option<u32> {
     if pkt.len() < DNS_HDR_LEN {
@@ -180,14 +202,12 @@ fn parse_dns_response(pkt: &[u8], expected_id: u16, expected_host: &str) -> Opti
         return None;
     }
 
-    let mut expected_name = [0u8; 256];
-    let mut expected_len = normalize_host_lower(expected_host, &mut expected_name)?;
+    let mut expected_labels = parse_host_labels(expected_host)?;
 
-    let mut name_buf = [0u8; 256];
     let mut pos = DNS_HDR_LEN;
     for q_idx in 0..qdcount {
         if q_idx == 0 {
-            let (next_pos, qlen) = decode_dns_name(pkt, pos, &mut name_buf)?;
+            let (next_pos, q_labels) = decode_dns_name_labels(pkt, pos)?;
             pos = next_pos;
             if pos + 4 > pkt.len() {
                 return None;
@@ -197,8 +217,7 @@ fn parse_dns_response(pkt: &[u8], expected_id: u16, expected_host: &str) -> Opti
             pos += 4;
             if qtype != DNS_TYPE_A
                 || qclass != DNS_CLASS_IN
-                || qlen != expected_len
-                || name_buf[..qlen] != expected_name[..expected_len]
+                || !dns_labels_eq(&q_labels, &expected_labels)
             {
                 return None;
             }
@@ -212,9 +231,8 @@ fn parse_dns_response(pkt: &[u8], expected_id: u16, expected_host: &str) -> Opti
     }
 
     let mut cname_hops = 0usize;
-    let mut cname_target = [0u8; 256];
     for _ in 0..ancount {
-        let (next_pos, owner_len) = decode_dns_name(pkt, pos, &mut name_buf)?;
+        let (next_pos, owner_labels) = decode_dns_name_labels(pkt, pos)?;
         pos = next_pos;
         if pos + 10 > pkt.len() {
             return None;
@@ -228,8 +246,7 @@ fn parse_dns_response(pkt: &[u8], expected_id: u16, expected_host: &str) -> Opti
             return None;
         }
 
-        let owner_matches =
-            owner_len == expected_len && name_buf[..owner_len] == expected_name[..expected_len];
+        let owner_matches = dns_labels_eq(&owner_labels, &expected_labels);
         if rclass == DNS_CLASS_IN && owner_matches {
             if rtype == DNS_TYPE_A && rdlength == 4 {
                 return Some(u32::from_be_bytes([
@@ -240,10 +257,9 @@ fn parse_dns_response(pkt: &[u8], expected_id: u16, expected_host: &str) -> Opti
                 ]));
             }
             if rtype == DNS_TYPE_CNAME && cname_hops < MAX_CNAME_HOPS {
-                let (cname_end, target_len) = decode_dns_name(pkt, pos, &mut cname_target)?;
-                if cname_end <= rdata_end && target_len > 0 {
-                    expected_name[..target_len].copy_from_slice(&cname_target[..target_len]);
-                    expected_len = target_len;
+                let (cname_end, target_labels) = decode_dns_name_labels(pkt, pos)?;
+                if cname_end == rdata_end && !target_labels.is_empty() {
+                    expected_labels = target_labels;
                     cname_hops += 1;
                 }
             }
@@ -322,4 +338,28 @@ pub fn resolve(hostname: &str, timeout_ms: u64) -> Result<u32, NetError> {
 
     udp::clear_port(local_port);
     Err(NetError::TimedOut)
+}
+
+/// 仅限 `qemu-test`：校验 DNS 逐 Wire Label 比较防字面 `.` 注入伪造与正常大小写不敏感匹配。
+#[cfg(feature = "qemu-test")]
+pub fn test_wire_label_matching() {
+    // 1. 合法响应：Question = "EXAMPLE.com" (2 labels)，Answer = "example.com" -> 10.0.2.99
+    let mut valid = Vec::new();
+    valid.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0]);
+    valid.extend_from_slice(&[7, b'E', b'X', b'A', b'M', b'P', b'L', b'E', 3, b'c', b'o', b'm', 0]);
+    valid.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    valid.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 10, 0, 2, 99]);
+    assert_eq!(parse_dns_response(&valid, 0x1234, "example.com"), Some(0x0A00_0263));
+
+    // 2. 伪造单标签含字面 '.'："example.com" 作为单个长度 11 的 Wire Label 绝不能匹配两段标签 ["example", "com"]
+    let mut spoof_dot = Vec::new();
+    spoof_dot.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0]);
+    spoof_dot.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0]);
+    spoof_dot.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    // Answer owner 使用单标签 [11, "example.com", 0]
+    spoof_dot.push(11);
+    spoof_dot.extend_from_slice(b"example.com");
+    spoof_dot.push(0);
+    spoof_dot.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+    assert_eq!(parse_dns_response(&spoof_dot, 0x1234, "example.com"), None);
 }

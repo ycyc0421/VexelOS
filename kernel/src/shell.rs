@@ -1543,18 +1543,31 @@ fn cmd_pi(cmdline: &str) {
                     return;
                 };
                 match checkout::diff_checkout(wt_id) {
-                    Ok(entries) => {
+                    Ok((entries, truncated)) => {
+                        let trunc_note = if truncated {
+                            " (truncated at 512)"
+                        } else {
+                            ""
+                        };
                         kprintln!(
-                            "\x1b[1;36m=== Checkout Diff (/wt/{}, wt_id={:#x}, {} Source changes) ===\x1b[0m",
+                            "\x1b[1;36m=== Checkout Diff (/wt/{}, wt_id={:#x}, {} Source changes{}) ===\x1b[0m",
                             name,
                             wt_id,
-                            entries.len()
+                            entries.len(),
+                            trunc_note
                         );
                         if entries.is_empty() {
                             kprintln!("  (no staged Source changes)");
                         } else {
                             for (tag, rel) in &entries {
                                 kprintln!("  {} {}", tag, rel);
+                            }
+                            if truncated {
+                                kprintln!(
+                                    "  \x1b[33m... (truncated at {}; >{} Source changes — 'pi apply' will refuse with TooManyChanges)\x1b[0m",
+                                    checkout::MAX_REVIEWABLE_DIFFS,
+                                    checkout::MAX_REVIEWABLE_DIFFS
+                                );
                             }
                         }
                     }
@@ -1610,6 +1623,18 @@ fn cmd_pi(cmdline: &str) {
                             );
                         }
                     }
+                }
+                Err(CheckoutError::TooManyChanges) => {
+                    kprintln!(
+                        "\x1b[31m[PI APPLY] Refused (TooManyChanges):\x1b[0m Checkout '{}' exceeds MAX_REVIEWABLE_DIFFS ({}) — unreviewed changes beyond {} cannot be committed.",
+                        name,
+                        checkout::MAX_REVIEWABLE_DIFFS,
+                        checkout::MAX_REVIEWABLE_DIFFS
+                    );
+                    kprintln!(
+                        "  Checkout '{}' was preserved (NOT discarded). Reduce staged changes or 'pi discard' to roll back.",
+                        name
+                    );
                 }
                 Err(CheckoutError::Conflict) => {
                     kprintln!(

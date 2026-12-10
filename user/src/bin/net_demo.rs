@@ -14,7 +14,7 @@
 #![no_main]
 
 use vexel_user::{
-    ECAPMODE, EREVOKED, UserNetInfo, UserStat, print, print_i64, print_u64, sys_cap_enter,
+    EBADF, ECAPMODE, EREVOKED, UserNetInfo, UserStat, print, print_i64, print_u64, sys_cap_enter,
     sys_cap_revoke, sys_close, sys_exit, sys_fork, sys_net_connect, sys_net_info, sys_net_resolve,
     sys_read, sys_sandbox_allow_net_endpoint, sys_stat, sys_waitpid, sys_write,
 };
@@ -201,11 +201,39 @@ pub extern "C" fn _start() -> ! {
         let _ = sys_close(sock_fd as u64);
         sys_exit(13);
     }
-    let _ = sys_close(sock_fd as u64);
+    let rc_close1 = sys_close(sock_fd as u64);
+    let rc_close1_dup = sys_close(sock_fd as u64);
+    if rc_close1 != 0 || rc_close1_dup != EBADF {
+        print("[net_demo.elf] FAIL post-revoke sys_close rc1=");
+        print_i64(rc_close1);
+        print(" dup=");
+        print_i64(rc_close1_dup);
+        print("\n");
+        sys_exit(13);
+    }
 
     print("[net_demo.elf] CHECK5 ok: CAP_REVOKE(sock_fd) -> write/read EREVOKED (-128)\n");
 
-    // 5. 演示 fork() 继承已打开授权 TCP 套接字后子进程触发 SIGSEGV (-11) 的安全回收闭环（零 TCP 槽与内存泄漏）
+    // 5. 演示真实 Ring 3 SYS_CLOSE 直接关闭活跃 ESTABLISHED TCP 套接字（静默对端未发请求）+ 二次 close 返回 EBADF
+    let sock_fd_live = sys_net_connect(target_ip, target_port, 5000);
+    if sock_fd_live < 0 {
+        print("[net_demo.elf] FAIL live connect for SYS_CLOSE test rc=");
+        print_i64(sock_fd_live);
+        print("\n");
+        sys_exit(17);
+    }
+    let rc_live_close = sys_close(sock_fd_live as u64);
+    let rc_live_dup = sys_close(sock_fd_live as u64);
+    if rc_live_close != 0 || rc_live_dup != EBADF {
+        print("[net_demo.elf] FAIL live active socket SYS_CLOSE rc=");
+        print_i64(rc_live_close);
+        print(" dup=");
+        print_i64(rc_live_dup);
+        print("\n");
+        sys_exit(18);
+    }
+
+    // 6. 演示 fork() 继承已打开授权 TCP 套接字后子进程触发 SIGSEGV (-11) 的安全回收闭环（零 TCP 槽与内存泄漏）
     let sock_fd2 = sys_net_connect(target_ip, target_port, 5000);
     if sock_fd2 < 0 {
         print("[net_demo.elf] FAIL second authorized connect for fork+SIGSEGV test rc=");
@@ -239,13 +267,16 @@ pub extern "C" fn _start() -> ! {
     let mut child_status: i32 = 0;
     let waited = sys_waitpid(child_pid, &mut child_status);
     let close_rc = sys_close(sock_fd2 as u64);
-    if waited != child_pid || child_status != -11 || close_rc != 0 {
+    let close_dup = sys_close(sock_fd2 as u64);
+    if waited != child_pid || child_status != -11 || close_rc != 0 || close_dup != EBADF {
         print("[net_demo.elf] FAIL fork+SIGSEGV socket cleanup waited=");
         print_i64(waited);
         print(" status=");
         print_i64(child_status as i64);
         print(" close=");
         print_i64(close_rc);
+        print(" dup=");
+        print_i64(close_dup);
         print("\n");
         sys_exit(16);
     }

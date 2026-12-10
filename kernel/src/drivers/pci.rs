@@ -121,14 +121,38 @@ pub fn write_u16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
     }
 }
 
-/// 在关闭地址解码期间严格探测并校验 BAR0（仅接受合法 32/64-bit MMIO BAR，校验 2 的幂大小、自然对齐、48-bit 范围与不重叠可用 RAM）。
+#[inline]
+unsafe fn disable_mem_and_bus_master_unlocked(bus: u8, dev: u8, func: u8) {
+    unsafe {
+        let cmd = read_u16_unlocked(bus, dev, func, 0x04);
+        write_u16_unlocked(
+            bus,
+            dev,
+            func,
+            0x04,
+            cmd & !(PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER),
+        );
+    }
+}
+
+/// 显式关闭指定 PCI 设备的 Memory Space 解码与 Bus Master DMA（纯 16-bit Command 写，绝不触碰 Status W1C 位）。
+pub fn disable_mem_and_bus_master(dev: &PciDevice) {
+    let _g = PCI_LOCK.lock();
+    unsafe {
+        disable_mem_and_bus_master_unlocked(dev.bus, dev.dev, dev.func);
+    }
+}
+
+/// 在关闭地址解码期间严格探测并校验 BAR0（仅接受合法 32/64-bit MMIO BAR，校验 2 的幂大小、自然对齐、48-bit 范围与不重叠 RAM/系统内存图）。
+/// 任一校验失败均通过 16-bit Command 写显式清零 `MEM_SPACE | BUS_MASTER`，绝不恢复或遗留开启态。
 fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
     let (base_phys, size) = {
         let _g = PCI_LOCK.lock();
         unsafe {
             let bar0 = read_u32_unlocked(bus, dev, func, 0x10);
-            // Bit 0 == 1 表示 I/O BAR，严格拒绝
+            // Bit 0 == 1 表示 I/O BAR，严格拒绝并显式关闭 MEM_SPACE + BUS_MASTER
             if (bar0 & 0x1) != 0 {
+                disable_mem_and_bus_master_unlocked(bus, dev, func);
                 return None;
             }
             // Bits 2:1 为 MMIO 类型：仅允许 0x0 (32-bit) 或 0x2 (64-bit)，拒绝保留类型 0x1 / 0x3
@@ -136,7 +160,10 @@ fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
             let is_64bit = match bar_type {
                 0x0 => false,
                 0x2 => true,
-                _ => return None,
+                _ => {
+                    disable_mem_and_bus_master_unlocked(bus, dev, func);
+                    return None;
+                }
             };
             let bar1 = if is_64bit {
                 read_u32_unlocked(bus, dev, func, 0x14)
@@ -152,13 +179,15 @@ fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
             };
             // 拒绝 0 基址与低 1 MiB 常规内存/BIOS 区间
             if base_phys < 0x10_0000 {
+                disable_mem_and_bus_master_unlocked(bus, dev, func);
                 return None;
             }
 
-            // 仅通过 16-bit 写 Command 暂关 IO/MEM 解码（绝不破坏 Status W1C 位）
+            // 仅通过 16-bit 写 Command 暂关 IO/MEM 解码与 BUS_MASTER（绝不破坏 Status W1C 位）
             let cmd_orig = read_u16_unlocked(bus, dev, func, 0x04);
-            let cmd_disabled = cmd_orig & !(PCI_CMD_IO_SPACE | PCI_CMD_MEM_SPACE);
-            write_u16_unlocked(bus, dev, func, 0x04, cmd_disabled);
+            let cmd_probe_disabled =
+                cmd_orig & !(PCI_CMD_IO_SPACE | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
+            write_u16_unlocked(bus, dev, func, 0x04, cmd_probe_disabled);
 
             write_u32_unlocked(bus, dev, func, 0x10, 0xFFFF_FFFF);
             let mask_lo = read_u32_unlocked(bus, dev, func, 0x10);
@@ -193,15 +222,22 @@ fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
                 }
             };
 
-            // 立即恢复原始 16-bit Command 寄存器
-            write_u16_unlocked(bus, dev, func, 0x04, cmd_orig);
+            // 校验未完全通过前绝不恢复 MEM_SPACE 或 BUS_MASTER（仅保留其他 Command 控制位）
+            write_u16_unlocked(
+                bus,
+                dev,
+                func,
+                0x04,
+                cmd_orig & !(PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER),
+            );
 
             let size = size_opt?;
             (base_phys, size)
         }
     };
 
-    // 严格校验 BAR0 大小、对齐、48-bit 物理上限与禁止重叠常规 RAM
+    // 严格校验 BAR0 大小、对齐、48-bit 物理上限与禁止重叠任意 Limine 物理 RAM/系统保留区间
+    // （此时 MEM_SPACE 与 BUS_MASTER 已显式保持关闭状态，任一失败返回 None 均处于安全禁用态）
     if !(E1000_MIN_BAR0_SIZE..=E1000_MAX_BAR0_SIZE).contains(&size) {
         return None;
     }
@@ -212,7 +248,7 @@ fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
     if end_phys > MAX_PHYS_ADDR_48B {
         return None;
     }
-    if buddy::overlaps_usable_ram(base_phys, size) {
+    if buddy::overlaps_ram_or_reserved(base_phys, size) {
         return None;
     }
 

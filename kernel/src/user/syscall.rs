@@ -100,6 +100,7 @@ pub const WT_OP_LIST: u64 = 12;
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
 pub const EIO: i64 = -5;
+pub const E2BIG: i64 = -7;
 pub const EBADF: i64 = -9;
 pub const ECHILD: i64 = -10;
 pub const EAGAIN: i64 = -11;
@@ -242,6 +243,7 @@ fn checkout_err_to_errno(e: CheckoutError) -> i64 {
         CheckoutError::IsDir => EISDIR,
         CheckoutError::AccessDenied => EACCES,
         CheckoutError::QuotaExceeded | CheckoutError::SlotsFull => ENOMEM,
+        CheckoutError::TooManyChanges => E2BIG,
         CheckoutError::Stale => ESTALE,
         CheckoutError::Conflict => ECONFLICT,
         CheckoutError::ReadOnly => EROFS,
@@ -384,6 +386,8 @@ fn sys_tcp_read(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usize
         return e;
     }
     let mut kbuf = [0u8; NET_BOUNCE_SIZE];
+    // 串行化跨 fork() 共享套接字并发 sys_read（IF=1 礼让守卫，绝不在 copy_to_user 期间持有 IrqSpinLock）
+    let _rd_guard = sock.lock_read();
     // 先窥视再拷贝到用户态，仅在 copy_to_user 成功后推进 TCP RX 游标，杜绝 EFAULT 丢字节
     match tcp::peek_recv(sock.handle, &mut kbuf[..chunk], 15_000) {
         Ok(0) => 0,
@@ -1417,6 +1421,10 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
             }
         }
         WT_OP_DIFF => {
+            // 仅 arg1 == 0 && arg2 == 0 为纯计数查询；arg1 == 0 && arg2 > 0 立即返回 EFAULT
+            if arg1 == 0 && arg2 > 0 {
+                return EFAULT;
+            }
             // 即使差异为空也无条件预校验非空用户缓冲区指针（防绕过地址检查）
             let out_cap = if arg1 != 0 && arg2 > 0 {
                 let cap = (arg2 as usize).min(MAX_IO_CHUNK);
@@ -1427,7 +1435,10 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
             } else {
                 0
             };
-            let diffs = match checkout::compute_diff_summary_by_id(wt_id, 512) {
+            let (diffs, truncated) = match checkout::compute_diff_summary_by_id(
+                wt_id,
+                checkout::MAX_REVIEWABLE_DIFFS,
+            ) {
                 Ok(d) => d,
                 Err(e) => return checkout_err_to_errno(e),
             };
@@ -1459,6 +1470,17 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
                     }
                     if pushed < need {
                         text.push(b'\n');
+                    }
+                }
+                if truncated {
+                    const TRUNC_NOTE: &[u8] = b"... (truncated at 512)\n";
+                    let rem = fmt_cap.saturating_sub(text.len());
+                    if rem > 0 {
+                        let need = TRUNC_NOTE.len().min(rem);
+                        if text.try_reserve(need).is_err() {
+                            return ENOMEM;
+                        }
+                        text.extend_from_slice(&TRUNC_NOTE[..need]);
                     }
                 }
                 if !text.is_empty()

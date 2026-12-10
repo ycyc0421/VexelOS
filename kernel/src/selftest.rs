@@ -3729,7 +3729,8 @@ pub fn test_m7a_review_regressions() {
                 .is_empty()
         );
         // diff 必须精确包含 ('D', "src/a.rs") 与 ('A', "src_moved/a.rs")
-        let diffs = checkout::diff_checkout(wt).expect("diff renamed dir");
+        let (diffs, truncated) = checkout::diff_checkout(wt).expect("diff renamed dir");
+        assert!(!truncated, "2-entry diff must not be truncated");
         assert!(
             diffs.iter().any(|(t, p)| *t == 'D' && p == "src/a.rs"),
             "diff must include deleted old path src/a.rs"
@@ -3980,6 +3981,17 @@ fn m8a_test_cross_checkout_and_diff_ptr(wt_id: u64, wt_id_b: u64) {
             EFAULT,
             "WT_OP_DIFF with invalid non-zero user ptr must return EFAULT even when diff is empty"
         );
+        // arg1 == 0 && arg2 > 0 必须立即返回 EFAULT；仅 arg1 == 0 && arg2 == 0 为计数查询
+        assert_eq!(
+            syscall::test_wt_ctl(&proc_diff_ptr, wt_id_b, WT_OP_DIFF, 0, 64, 0),
+            EFAULT,
+            "WT_OP_DIFF with null ptr and positive len must return EFAULT"
+        );
+        assert_eq!(
+            syscall::test_wt_ctl(&proc_diff_ptr, wt_id_b, WT_OP_DIFF, 0, 0, 0),
+            0,
+            "WT_OP_DIFF count-only query (0, 0) on clean checkout must return 0"
+        );
     }
 }
 
@@ -4034,6 +4046,26 @@ pub fn run_all_m8a_selftests() {
         assert_eq!(root_empty[1].file_type, FileType::Dir);
         drop(root_empty);
         drop(root_dot);
+
+        // 验证前置有界 readdir_bounded_by_id 与 compute_diff_summary_by_id 的精确截断语义 + DNS Wire Label 校验
+        let (bounded_1, trunc_1) =
+            checkout::readdir_bounded_by_id(wt_id, "", true, 1).expect("bounded readdir 1");
+        assert_eq!(bounded_1.len(), 1);
+        assert!(trunc_1, "2-entry dir bounded to 1 must report truncated=true");
+        drop(bounded_1);
+        let (bounded_2, trunc_2) =
+            checkout::readdir_bounded_by_id(wt_id, "", true, 2).expect("bounded readdir 2");
+        assert_eq!(bounded_2.len(), 2);
+        assert!(!trunc_2, "2-entry dir bounded to 2 must report truncated=false");
+        drop(bounded_2);
+
+        let (diff_0, diff_trunc_0) =
+            checkout::compute_diff_summary_by_id(wt_id, 0).expect("bounded diff 0");
+        assert!(diff_0.is_empty());
+        assert!(diff_trunc_0, "1-change checkout bounded to 0 must report truncated=true");
+        drop(diff_0);
+
+        net::dns::test_wire_label_matching();
 
         m8a_test_cross_checkout_and_diff_ptr(wt_id, wt_id_b);
 

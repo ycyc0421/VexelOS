@@ -314,8 +314,8 @@ sys.exit(1)
         "[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE+FORK_SIGSEGV verified"
         "[PASS] M8a Intel e1000 + TCP/IP + CAP_NET (/bin/net_demo.elf):"
         "[mini-pi] Sandbox locked:"
-        "[mini-pi] Stats: turns=4"
-        "MINI_PI PASS turns=4"
+        "[mini-pi] Stats: turns="
+        "MINI_PI PASS"
         "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
         "[SMOKE] PASS: M4 assertions verified"
@@ -327,6 +327,12 @@ sys.exit(1)
             return 1
         fi
     done
+
+    if ! grep -Eq '\[mini-pi\] Stats: turns=[1-9][0-9]*' "${log_file}" \
+        || ! grep -Eq 'MINI_PI PASS turns=[1-9][0-9]*' "${log_file}"; then
+        echo "FAIL [${mode}]: missing dynamic '[mini-pi] Stats: turns=<n>' / 'MINI_PI PASS turns=<n>' marker" >&2
+        return 1
+    fi
 
     echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M8c patch verification on disposable ATA ext4 (${mode})..."
     e2fsck -fn "${ext4_work}"

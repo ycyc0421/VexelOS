@@ -275,6 +275,7 @@ pub fn init() -> bool {
     let mmio_base = match map_mmio_window(pci_dev.bar0_phys, pci_dev.bar0_size) {
         Ok(base) => base,
         Err(reason) => {
+            pci::disable_mem_and_bus_master(&pci_dev);
             serial_println!("[VexelOS] NET: e1000 init skipped ({})", reason);
             return false;
         }
@@ -282,21 +283,25 @@ pub fn init() -> bool {
 
     // 分配 RX/TX 描述符环与数据包缓冲（全部物理连续、零碎片、启动期一次分配）
     let Some(rx_desc_pa) = buddy::alloc_frame_zeroed() else {
+        pci::disable_mem_and_bus_master(&pci_dev);
         unmap_mmio_window(pci_dev.bar0_size);
         return false;
     };
     let Some(tx_desc_pa) = buddy::alloc_frame_zeroed() else {
+        pci::disable_mem_and_bus_master(&pci_dev);
         buddy::free_frame(rx_desc_pa);
         unmap_mmio_window(pci_dev.bar0_size);
         return false;
     };
     let Some(rx_bufs_pa) = buddy::alloc_order(DMA_BUF_ORDER) else {
+        pci::disable_mem_and_bus_master(&pci_dev);
         buddy::free_frame(tx_desc_pa);
         buddy::free_frame(rx_desc_pa);
         unmap_mmio_window(pci_dev.bar0_size);
         return false;
     };
     let Some(tx_bufs_pa) = buddy::alloc_order(DMA_BUF_ORDER) else {
+        pci::disable_mem_and_bus_master(&pci_dev);
         buddy::free_order(rx_bufs_pa, DMA_BUF_ORDER);
         buddy::free_frame(tx_desc_pa);
         buddy::free_frame(rx_desc_pa);
@@ -331,6 +336,8 @@ pub fn init() -> bool {
         }
         if !reset_done {
             serial_println!("[VexelOS] NET: e1000 CTRL.RST timed out; aborting init (safe fallback)");
+            // 释放 DMA 帧前必须先显式清除 PCI MEM_SPACE 与 BUS_MASTER，彻底杜绝残留 DMA 写入已释放帧
+            pci::disable_mem_and_bus_master(&pci_dev);
             buddy::free_order(tx_bufs_pa, DMA_BUF_ORDER);
             buddy::free_order(rx_bufs_pa, DMA_BUF_ORDER);
             buddy::free_frame(tx_desc_pa);

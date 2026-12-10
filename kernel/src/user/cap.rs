@@ -16,6 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{BitAnd, BitOr, BitOrAssign};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::pit;
 use crate::fs::vfs::{FileType, Filesystem};
@@ -418,11 +419,42 @@ pub type OpenFile = Arc<TaskMutex<OpenFileInner>>;
 /// 跨 `fork()` / `SYS_CAP_DERIVE` 安全共享的 TCP 套接字句柄（最后引用释放时确定性发 FIN 并归还槽位）。
 pub struct TcpSocketFd {
     pub handle: TcpHandle,
+    /// 串行化共享套接字跨 `fork()` 并发 `sys_read`（`peek_recv` -> `copy_to_user` -> `consume_recv`），
+    /// 仅在 `IF=1` 下通过 `sched::yield_now()` 礼让自旋，绝不在 `copy_to_user` 期间持有 `IrqSpinLock`。
+    read_busy: AtomicBool,
+}
+
+/// 共享 TCP 套接字读路径 RAII 独占守卫（析构时自动释放 `read_busy`）。
+pub struct TcpReadGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for TcpReadGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 impl TcpSocketFd {
     pub const fn new(handle: TcpHandle) -> Self {
-        Self { handle }
+        Self {
+            handle,
+            read_busy: AtomicBool::new(false),
+        }
+    }
+
+    /// 获取共享套接字读路径独占守卫（在 `IF=1` 协同抢占上下文中竞争让出，绝不阻塞中断）。
+    pub fn lock_read(&self) -> TcpReadGuard<'_> {
+        while self
+            .read_busy
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            crate::sched::yield_now();
+        }
+        TcpReadGuard {
+            flag: &self.read_busy,
+        }
     }
 }
 

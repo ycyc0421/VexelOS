@@ -12,7 +12,7 @@ use core::mem::size_of;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::boot::{MemoryRegion, MemoryRegionKind};
+use crate::boot::{MAX_MEMORY_REGIONS, MemoryRegion, MemoryRegionKind};
 use crate::mm::addr::{PAGE_SHIFT_4K, PAGE_SIZE_4K, PhysAddr, align_down, align_up};
 use crate::sync::IrqSpinLock;
 
@@ -177,6 +177,10 @@ struct BuddyAllocator {
     coalesce_count: u64,
     alloc_count: u64,
     free_count: u64,
+    /// 启动期记录的全部非 PCI-MMIO 物理内存区间（含 Usable/Kernel/Bootloader/ACPI/Framebuffer/BadMemory 及超 Buddy 上界 RAM）。
+    memmap_occupied: [(u64, u64); MAX_MEMORY_REGIONS],
+    memmap_occupied_count: usize,
+    memmap_overflow: bool,
 }
 
 // SAFETY: `BuddyAllocator` 仅经由全局 `IrqSpinLock` 互斥访问，内部指针指向永久有效的 HHDM 物理内存。
@@ -198,6 +202,9 @@ impl BuddyAllocator {
             coalesce_count: 0,
             alloc_count: 0,
             free_count: 0,
+            memmap_occupied: [(0, 0); MAX_MEMORY_REGIONS],
+            memmap_occupied_count: 0,
+            memmap_overflow: false,
         }
     }
 
@@ -448,6 +455,39 @@ impl BuddyAllocator {
         self.meta_ptr = NonNull::new(meta_virt);
         self.total_pfn_slots = total_pfn_slots;
         self.metadata_frames = meta_pages;
+
+        // 2b. 记录完整 Limine 非 PCI-MMIO 物理区间（覆盖 Usable 含超 Buddy 托管上界 RAM 与 PageMeta、
+        //     BootloaderReclaimable、ExecutableAndModules、ACPI、Framebuffer 与 BadMemory），供 PCI BAR 重叠校验。
+        self.memmap_occupied_count = 0;
+        self.memmap_overflow = false;
+        for region in regions {
+            if region.length == 0 {
+                continue;
+            }
+            let is_non_mmio_span = matches!(
+                region.kind,
+                MemoryRegionKind::Usable
+                    | MemoryRegionKind::BootloaderReclaimable
+                    | MemoryRegionKind::ExecutableAndModules
+                    | MemoryRegionKind::AcpiReclaimable
+                    | MemoryRegionKind::AcpiNvs
+                    | MemoryRegionKind::Framebuffer
+                    | MemoryRegionKind::BadMemory
+            );
+            if !is_non_mmio_span {
+                continue;
+            }
+            let span_end = region.base.saturating_add(region.length);
+            if span_end <= region.base {
+                continue;
+            }
+            if self.memmap_occupied_count < MAX_MEMORY_REGIONS {
+                self.memmap_occupied[self.memmap_occupied_count] = (region.base, span_end);
+                self.memmap_occupied_count += 1;
+            } else {
+                self.memmap_overflow = true;
+            }
+        }
 
         // 3. 标记所有位于 `[PAGE_SIZE_4K, managed_end)` 内的 Usable 帧（排除 PFN 0 与超界帧）
         for region in regions {
@@ -1307,8 +1347,9 @@ pub fn dec_2m_subframes_refcount_and_free(base_pa: PhysAddr) {
     }
 }
 
-/// 检查物理地址区间 `[phys_start, phys_start + len)` 是否与 Buddy 管理的常规可用 RAM 重叠（供 PCI MMIO BAR 校验）。
-pub fn overlaps_usable_ram(phys_start: u64, len: u64) -> bool {
+/// 检查物理地址区间 `[phys_start, phys_start + len)` 是否与 Limine 物理内存图中的任意非 PCI-MMIO 区间重叠
+///（覆盖全部 Usable RAM 含 PageMeta 与超 Buddy 托管上界 RAM、内核/模块、引导器可回收区、ACPI、Framebuffer 及 BadMemory）。
+pub fn overlaps_ram_or_reserved(phys_start: u64, len: u64) -> bool {
     let Some(phys_end) = phys_start.checked_add(len) else {
         return true;
     };
@@ -1316,17 +1357,11 @@ pub fn overlaps_usable_ram(phys_start: u64, len: u64) -> bool {
         return false;
     }
     let guard = BUDDY.lock();
-    if !guard.initialized || guard.total_pfn_slots == 0 {
-        return false;
+    if !guard.initialized || guard.memmap_overflow {
+        return true;
     }
-    let start_pfn = (phys_start >> PAGE_SHIFT_4K) as usize;
-    let end_pfn = (phys_end.saturating_sub(1) >> PAGE_SHIFT_4K) as usize;
-    if start_pfn >= guard.total_pfn_slots {
-        return false;
-    }
-    let last_pfn = end_pfn.min(guard.total_pfn_slots - 1);
-    for pfn in start_pfn..=last_pfn {
-        if (guard.meta(pfn).flags & PG_USABLE) != 0 {
+    for &(span_start, span_end) in &guard.memmap_occupied[..guard.memmap_occupied_count] {
+        if phys_start < span_end && span_start < phys_end {
             return true;
         }
     }
