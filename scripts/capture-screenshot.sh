@@ -47,11 +47,16 @@ TMP_DIR="$(mktemp -d /tmp/vexel-shot-m4.XXXXXX)"
 MON_SOCK="${TMP_DIR}/monitor.sock"
 SERIAL_LOG="${TMP_DIR}/serial.log"
 QEMU_PID=""
+BRIDGE_PID=""
 
 cleanup() {
     if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
         kill "${QEMU_PID}" 2>/dev/null || true
         wait "${QEMU_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${BRIDGE_PID}" ]] && kill -0 "${BRIDGE_PID}" 2>/dev/null; then
+        kill "${BRIDGE_PID}" 2>/dev/null || true
+        wait "${BRIDGE_PID}" 2>/dev/null || true
     fi
     rm -rf "${TMP_DIR}"
 }
@@ -64,12 +69,34 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     KVM_ARGS=(-enable-kvm -cpu host)
 fi
 
+# Start local zero-dependency mock LLM bridge for live M8 `demo net` & `pi` telemetry
+if [[ -f "third_party/mini-pi/bridge/llm_bridge.py" ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 third_party/mini-pi/bridge/llm_bridge.py \
+        --mode mock --host 127.0.0.1 --port 18080 --quiet >/dev/null 2>&1 &
+    BRIDGE_PID=$!
+    python3 -c '
+import socket, sys, time
+for _ in range(50):
+    try:
+        with socket.create_connection(("127.0.0.1", 18080), timeout=0.1):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.05)
+sys.exit(1)
+' || {
+        echo "ERROR: llm_bridge.py --mode mock failed to bind 127.0.0.1:18080" >&2
+        exit 1
+    }
+fi
+
 qemu-system-x86_64 \
     -M q35 \
     -m 256M \
     -vga std \
     -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on" \
     -cdrom "${ISO_PATH}" \
+    -netdev user,id=n0 \
+    -device e1000,netdev=n0 \
     -display none \
     -serial "file:${SERIAL_LOG}" \
     -monitor "unix:${MON_SOCK},server,nowait" \
@@ -181,7 +208,52 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         raise SystemExit("ERROR: Timed out waiting for 'demo agent' AGENT DEMO PASS before HUD screenshots!")
     time.sleep(0.5)
 
-    # 2. F1: Memory Panel (Buddy + SLUB + AI-Native MM Quota/Zero-on-Free/2M->4K)
+    # 1c. Run live M8 network + CAP_NET + Mini-Pi Coding Agent commands so F1/F4 showcase
+    #     real e1000 SLIRP link/IP, NET_DENY, SECRET_DENY, and active /wt/pi-agent telemetry
+    send_text(s, "net info\n")
+    ni_deadline = time.time() + 15.0
+    ni_ok = False
+    while time.time() < ni_deadline:
+        if os.path.exists(serial_log):
+            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
+                if "10.0.2.15" in sf.read():
+                    ni_ok = True
+                    break
+        time.sleep(0.3)
+    if not ni_ok:
+        raise SystemExit("ERROR: Timed out waiting for 'net info' DHCP 10.0.2.15 output before HUD screenshots!")
+    time.sleep(0.3)
+
+    send_text(s, "demo net\n")
+    dn_deadline = time.time() + 30.0
+    dn_ok = False
+    while time.time() < dn_deadline:
+        if os.path.exists(serial_log):
+            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
+                if "[DEMO NET]" in sf.read():
+                    dn_ok = True
+                    break
+        time.sleep(0.4)
+    if not dn_ok:
+        raise SystemExit("ERROR: Timed out waiting for 'demo net' completion before HUD screenshots!")
+    time.sleep(0.4)
+
+    send_text(s, "pi\n")
+    pi_deadline = time.time() + 30.0
+    pi_ok = False
+    while time.time() < pi_deadline:
+        if os.path.exists(serial_log):
+            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
+                content = sf.read()
+                if "[PI]" in content and "exit=0" in content and "MINI_PI PASS" in content:
+                    pi_ok = True
+                    break
+        time.sleep(0.4)
+    if not pi_ok:
+        raise SystemExit("ERROR: Timed out waiting for 'pi' MINI_PI PASS before HUD screenshots!")
+    time.sleep(0.5)
+
+    # 2. F1: Memory Panel (Buddy + SLUB + AI-Native MM Quota/Zero-on-Free/2M->4K/WT-MemTier)
     send_key(s, "f1", delay=1.0)
     capture(s, "mem", os.path.join(out_dir, "m4-hud-mem.png"), os.path.join(img_dir, "hud-f1-memory.png"))
 
@@ -195,12 +267,14 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     send_key(s, "p", delay=0.9)
     capture(s, "sched", os.path.join(out_dir, "m4-hud-sched.png"), os.path.join(img_dir, "hud-f3-sched-pip.png"))
 
-    # 5. F4: Storage & Security Audit Panel (Page Cache + VFS/Btrfs /wt + AI-Native Checkouts/Denials/Audit)
+    # 5. F4: Storage & Security Audit Panel (Page Cache + VFS/Btrfs /wt + AI-Native Checkouts/NET_DENY/SECRET_DENY)
     send_key(s, "f4", delay=0.9)
     capture(s, "fs-sec", os.path.join(out_dir, "m4-hud-fs-sec.png"), os.path.join(img_dir, "hud-f4-fs-audit.png"))
 
-    # 6. Press Esc to exit HUD back to vexel> shell and prove interactive responsiveness
+    # 6. Press Esc to exit HUD back to vexel> shell and prove interactive responsiveness + staged pi diff
     send_key(s, "esc", delay=0.8)
+    send_text(s, "pi diff\n")
+    time.sleep(0.6)
     send_text(s, "sysinfo\n")
     time.sleep(0.8)
 
@@ -212,7 +286,9 @@ with open(serial_log, "r", encoding="utf-8", errors="replace") as f:
 
 if "=== VexelOS" not in log_text or "Timer/Traps:" not in log_text:
     raise SystemExit("ERROR: Post-Esc interactive 'sysinfo' response missing in serial log!")
-print("==> [screenshot] Verified live UEFI F1/F2/F3/F4/Esc HUD switching + interactive shell return!")
+if "=== Checkout Diff (/wt/pi-agent" not in log_text:
+    raise SystemExit("ERROR: Post-Esc 'pi diff' staged /wt/pi-agent output missing in serial log!")
+print("==> [screenshot] Verified live UEFI F1/F2/F3/F4/Esc HUD switching + M8 e1000/CAP_NET/Mini-Pi + interactive shell return!")
 PY
 
 wait "${QEMU_PID}" 2>/dev/null || true
