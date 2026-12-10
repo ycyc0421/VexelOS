@@ -2165,6 +2165,49 @@ impl Ext4Inner {
         Ok(true)
     }
 
+    /// 流式单目录项查找：按块扫描目录项并在命中 `name` 时立即返回其 inode 号（零 `Vec<DirEntry>` 分配）。
+    fn lookup_entry_in_dir(&self, dir: &RawInode, name: &str) -> Result<Option<u32>, VfsError> {
+        if !dir.is_dir() {
+            return Err(VfsError::NotDir);
+        }
+        let target = name.as_bytes();
+        let num_blocks_u64 = dir.size.div_ceil(BLOCK_SIZE_4K as u64);
+        let num_blocks = u32::try_from(num_blocks_u64)
+            .map_err(|_| VfsError::Corrupt("ext4 directory size overflow"))?;
+        let mut buf = vec![0u8; BLOCK_SIZE_4K];
+        for lblk in 0..num_blocks {
+            let Some(m) = self.map_logical_block(dir, lblk)? else {
+                return Err(VfsError::Corrupt("ext4 hole in directory"));
+            };
+            if m.unwritten {
+                return Err(VfsError::Corrupt("ext4 unwritten block in directory"));
+            }
+            self.read_block(m.phys_blk, &mut buf)?;
+            let mut off = 0usize;
+            while off < BLOCK_SIZE_4K {
+                if off + 8 > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 truncated dir entry header"));
+                }
+                let ino = le32(&buf, off);
+                let rec_len = le16(&buf, off + 4) as usize;
+                let name_len = buf[off + 6] as usize;
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE_4K {
+                    return Err(VfsError::Corrupt("ext4 invalid dir entry rec_len"));
+                }
+                if ino != 0 {
+                    if name_len == 0 || 8 + name_len > rec_len {
+                        return Err(VfsError::Corrupt("ext4 invalid dir entry name_len"));
+                    }
+                    if &buf[off + 8..off + 8 + name_len] == target {
+                        return Ok(Some(ino));
+                    }
+                }
+                off += rec_len;
+            }
+        }
+        Ok(None)
+    }
+
     fn resolve_path(&self, rel_path: &str) -> Result<RawInode, VfsError> {
         let mut cur = self.read_inode(EXT4_ROOT_INO)?;
         let trimmed = rel_path.trim_matches('/');
@@ -2178,12 +2221,10 @@ impl Ext4Inner {
             if !cur.is_dir() {
                 return Err(VfsError::NotDir);
             }
-            let entries = self.dir_entries(&cur)?;
-            let found = entries
-                .iter()
-                .find(|e| e.name == seg)
+            let child_ino = self
+                .lookup_entry_in_dir(&cur, seg)?
                 .ok_or(VfsError::NotFound)?;
-            cur = self.read_inode(found.ino as u32)?;
+            cur = self.read_inode(child_ino)?;
         }
         Ok(cur)
     }
@@ -3163,10 +3204,7 @@ impl Ext4Fs {
             return Err(VfsError::Unsupported);
         }
         let target_ino_num = g
-            .dir_entries(&parent)?
-            .iter()
-            .find(|e| e.name == name)
-            .map(|e| e.ino as u32)
+            .lookup_entry_in_dir(&parent, name)?
             .ok_or(VfsError::NotFound)?;
         let mut target = g.read_inode(target_ino_num)?;
 
@@ -3349,7 +3387,7 @@ impl Filesystem for Ext4Fs {
         if parent.is_htree_dir() {
             return Err(VfsError::Unsupported);
         }
-        if g.dir_entries(&parent)?.iter().any(|e| e.name == name) {
+        if g.lookup_entry_in_dir(&parent, name)?.is_some() {
             return Err(VfsError::AlreadyExists);
         }
 
@@ -3390,7 +3428,7 @@ impl Filesystem for Ext4Fs {
         if parent.is_htree_dir() {
             return Err(VfsError::Unsupported);
         }
-        if g.dir_entries(&parent)?.iter().any(|e| e.name == name) {
+        if g.lookup_entry_in_dir(&parent, name)?.is_some() {
             return Err(VfsError::AlreadyExists);
         }
 

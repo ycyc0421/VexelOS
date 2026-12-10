@@ -3739,20 +3739,101 @@ pub fn test_m7a_review_regressions() {
             diffs.iter().any(|(t, p)| *t == 'A' && p == "src_moved/a.rs"),
             "diff must include renamed new path src_moved/a.rs"
         );
-        // apply 落盘 2 项变更（新增 src_moved/a.rs + 删除 src/a.rs），且二次 apply 返回 0（不误报 ECONFLICT）
+        // apply 落盘 2 项变更（新增 src_moved/a.rs + 删除 src/a.rs），随后清空已提交层并刷新基线；
+        // 即使在 1 页紧配额且已 snap 冻结下，二次 apply 也必须严格幂等返回 Ok(0)、0 diffs、目标文件完好且零 MemTier/Buddy 泄漏！
+        let mem_tier_0 = checkout::telemetry().mem_tier_pages;
+        let tight_apply_acc = Arc::new(SandboxMemAccount::new_unlimited());
+        let _ = tight_apply_acc.tighten_quota(1);
+        checkout::bind_account(wt, Arc::clone(&tight_apply_acc))
+            .expect("bind 1-page account before apply");
+        let _snap = checkout::snap_checkout(wt).expect("snap renamed dir before apply");
         let applied = checkout::apply_checkout(wt).expect("apply renamed dir");
         assert_eq!(applied, 2);
-        assert!(vfs::stat(&format!("{}/src_moved/a.rs", base)).is_ok());
+        assert_eq!(
+            vfs::read_to_vec(&format!("{}/src_moved/a.rs", base)).expect("read committed src_moved/a.rs"),
+            b"pub const V: u32 = 1;\n"
+        );
         assert_eq!(
             vfs::stat(&format!("{}/src/a.rs", base)),
             Err(VfsError::NotFound)
         );
+        let (post_diffs, post_trunc) = checkout::diff_checkout(wt).expect("post-apply diff");
+        assert!(!post_trunc && post_diffs.is_empty(), "post-apply diff must be empty");
+        let post_stat = checkout::stat_checkout(wt).expect("post-apply stat");
+        assert_eq!(post_stat.mem_pages, 0, "post-apply mem_pages must be cleared to 0");
+        assert_eq!(post_stat.snap_count, 0, "post-apply frozen_layers must be cleared to 0");
+        assert_eq!(tight_apply_acc.wt_mem_pages(), 0, "post-apply account wt_mem_pages must be 0");
+        assert_eq!(
+            checkout::telemetry().mem_tier_pages,
+            mem_tier_0,
+            "post-apply global mem_tier_pages must return to baseline"
+        );
+        let b_2nd0 = buddy::stats();
+        let s_2nd0 = slub::snapshot();
         assert_eq!(
             checkout::apply_checkout(wt),
             Ok(0),
-            "second apply on unchanged checkout must return Ok(0), not false ECONFLICT"
+            "second apply on unchanged checkout must return Ok(0), not false ECONFLICT or destination delete"
         );
+        let b_2nd1 = buddy::stats();
+        let s_2nd1 = slub::snapshot();
+        assert_eq!(
+            b_2nd1.free_frames, b_2nd0.free_frames,
+            "second idempotent apply must not leak Buddy frames"
+        );
+        assert_eq!(
+            s_2nd1.large_active_pages, s_2nd0.large_active_pages,
+            "second idempotent apply must not leak SLUB large pages"
+        );
+        assert_eq!(
+            vfs::read_to_vec(&format!("{}/src_moved/a.rs", base)).expect("src_moved/a.rs intact after 2nd apply"),
+            b"pub const V: u32 = 1;\n",
+            "second apply must leave renamed destination intact on base"
+        );
+        assert_eq!(
+            vfs::read_to_vec("/wt/m7r_dir/src_moved/a.rs").expect("read src_moved/a.rs from checkout after apply"),
+            b"pub const V: u32 = 1;\n"
+        );
+
+        // 同字节不同权限 mode 的覆盖重命名绝不可被去重吞掉，必须提交源 mode（0o755）且提交后零配额/零页泄漏
+        vfs::write_all_with_mode(
+            "/wt/m7r_dir/src_moved/mode_src.rs",
+            b"pub const V: u32 = 1;\n",
+            0o755,
+        )
+        .expect("write identical-bytes 0o755 file");
+        assert_eq!(tight_apply_acc.wt_mem_pages(), 1);
+        checkout::rename_in_checkout(wt, "src_moved/mode_src.rs", "src_moved/a.rs", false)
+            .expect("overwrite-rename identical bytes with 0o755 mode");
+        let (mode_diffs, mode_trunc) = checkout::diff_checkout(wt).expect("diff mode-only overwrite");
+        assert!(!mode_trunc);
+        assert!(
+            mode_diffs.iter().any(|(t, p)| *t == 'M' && p == "src_moved/a.rs"),
+            "identical-bytes overwrite-rename with different mode must report 'M'"
+        );
+        assert_eq!(
+            checkout::apply_checkout(wt),
+            Ok(1),
+            "mode-only overwrite-rename must apply 1 change"
+        );
+        assert_eq!(
+            vfs::stat(&format!("{}/src_moved/a.rs", base))
+                .expect("stat mode-updated base file")
+                .mode
+                & 0o7777,
+            0o755,
+            "apply_checkout must commit source mode 0o755 on identical-bytes overwrite-rename"
+        );
+        assert_eq!(
+            checkout::apply_checkout(wt),
+            Ok(0),
+            "second apply after mode commit must return Ok(0)"
+        );
+        assert_eq!(tight_apply_acc.wt_mem_pages(), 0);
+        assert_eq!(checkout::telemetry().mem_tier_pages, mem_tier_0);
         checkout::discard_checkout(wt, None, true).expect("discard m7r_dir");
+        checkout::gc_drain();
+        assert_eq!(checkout::telemetry().mem_tier_pages, mem_tier_0);
     }
 
     checkout::clear_host_change_log_prefix(base);

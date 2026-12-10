@@ -742,6 +742,7 @@ impl BtrfsFs {
         root_level: u8,
         min_key: BtrfsKey,
         max_key: BtrfsKey,
+        trace: &mut Option<&mut Vec<BtrfsTraceNode>>,
         on_item: &mut dyn FnMut(&[u8]) -> Result<bool, VfsError>,
     ) -> Result<bool, VfsError> {
         let mut visited = Vec::new();
@@ -753,6 +754,7 @@ impl BtrfsFs {
             max_key,
             &mut visited,
             &mut budget,
+            trace,
             on_item,
         )
     }
@@ -766,9 +768,22 @@ impl BtrfsFs {
         max_key: BtrfsKey,
         visited: &mut Vec<u64>,
         budget: &mut usize,
+        trace: &mut Option<&mut Vec<BtrfsTraceNode>>,
         on_item: &mut dyn FnMut(&[u8]) -> Result<bool, VfsError>,
     ) -> Result<bool, VfsError> {
         let node = self.read_tree_node(logical, Some(expected_level), visited, budget)?;
+        if let Some(t) = trace.as_deref_mut()
+            && !t.iter().any(|n| n.logical == node.bytenr)
+        {
+            t.push(BtrfsTraceNode {
+                level: node.level,
+                logical: node.bytenr,
+                physical: node.physical,
+                nritems: node.nritems,
+                crc32c: node.crc,
+                crc_ok: true,
+            });
+        }
         if node.level == 0 {
             for i in 0..node.nritems as usize {
                 let hdr_off = BTRFS_HEADER_SIZE + i * BTRFS_ITEM_SIZE;
@@ -809,6 +824,7 @@ impl BtrfsFs {
                     max_key,
                     visited,
                     budget,
+                    trace,
                     on_item,
                 )? {
                     return Ok(false);
@@ -816,6 +832,86 @@ impl BtrfsFs {
             }
         }
         Ok(true)
+    }
+
+    /// 流式单目录项查找：直接通过 `visit_range` 扫描 `DIR_INDEX`（若无则回退 `DIR_ITEM`），
+    /// 命中 `target_name` 立即返回目标 `BtrfsKey`，绝不收集全量兄弟目录项 `Vec`。
+    fn lookup_entry_in_dir(
+        &self,
+        tree_root: u64,
+        tree_level: u8,
+        dir_ino: u64,
+        target_name: &str,
+        trace: &mut Option<&mut Vec<BtrfsTraceNode>>,
+    ) -> Result<Option<BtrfsKey>, VfsError> {
+        let target = target_name.as_bytes();
+        let mut found: Option<BtrfsKey> = None;
+        let mut saw_index_item = false;
+
+        let scan_payload =
+            |payload: &[u8], found: &mut Option<BtrfsKey>| -> Result<bool, VfsError> {
+                let mut off = 0usize;
+                while off < payload.len() {
+                    if off + 30 > payload.len() {
+                        return Err(VfsError::Corrupt("btrfs DIR_ITEM truncated header"));
+                    }
+                    let loc = BtrfsKey::parse(payload, off);
+                    let data_len = le16(payload, off + 25) as usize;
+                    let name_len = le16(payload, off + 27) as usize;
+                    let entry_end = off
+                        .checked_add(30)
+                        .and_then(|v| v.checked_add(name_len))
+                        .and_then(|v| v.checked_add(data_len))
+                        .ok_or(VfsError::Corrupt("btrfs DIR_ITEM length overflow"))?;
+                    if entry_end > payload.len() {
+                        return Err(VfsError::Corrupt("btrfs DIR_ITEM payload out of bounds"));
+                    }
+                    if &payload[off + 30..off + 30 + name_len] == target {
+                        *found = Some(loc);
+                        return Ok(false);
+                    }
+                    off = entry_end;
+                }
+                Ok(true)
+            };
+
+        let min_k = BtrfsKey {
+            objectid: dir_ino,
+            ty: KEY_DIR_INDEX,
+            offset: 0,
+        };
+        let max_k = BtrfsKey {
+            objectid: dir_ino,
+            ty: KEY_DIR_INDEX,
+            offset: u64::MAX,
+        };
+        let _ = self.visit_range(tree_root, tree_level, min_k, max_k, trace, &mut |payload| {
+            saw_index_item = true;
+            scan_payload(payload, &mut found)
+        })?;
+        if found.is_some() || saw_index_item {
+            return Ok(found);
+        }
+
+        let min_di = BtrfsKey {
+            objectid: dir_ino,
+            ty: KEY_DIR_ITEM,
+            offset: 0,
+        };
+        let max_di = BtrfsKey {
+            objectid: dir_ino,
+            ty: KEY_DIR_ITEM,
+            offset: u64::MAX,
+        };
+        let _ = self.visit_range(
+            tree_root,
+            tree_level,
+            min_di,
+            max_di,
+            trace,
+            &mut |payload| scan_payload(payload, &mut found),
+        )?;
+        Ok(found)
     }
 
     fn visit_dir_raw(
@@ -872,10 +968,17 @@ impl BtrfsFs {
             ty: KEY_DIR_INDEX,
             offset: u64::MAX,
         };
-        let cont = self.visit_range(tree_root, tree_level, min_k, max_k, &mut |payload| {
-            saw_index_item = true;
-            parse_payload(payload, visitor)
-        })?;
+        let cont = self.visit_range(
+            tree_root,
+            tree_level,
+            min_k,
+            max_k,
+            &mut None,
+            &mut |payload| {
+                saw_index_item = true;
+                parse_payload(payload, visitor)
+            },
+        )?;
         if !cont || saw_index_item {
             return Ok(());
         }
@@ -889,9 +992,14 @@ impl BtrfsFs {
             ty: KEY_DIR_ITEM,
             offset: u64::MAX,
         };
-        let _ = self.visit_range(tree_root, tree_level, min_di, max_di, &mut |payload| {
-            parse_payload(payload, visitor)
-        })?;
+        let _ = self.visit_range(
+            tree_root,
+            tree_level,
+            min_di,
+            max_di,
+            &mut None,
+            &mut |payload| parse_payload(payload, visitor),
+        )?;
         Ok(())
     }
 
@@ -1035,10 +1143,8 @@ impl BtrfsFs {
                 return Err(VfsError::NotDir);
             }
 
-            let entries = self.list_dir_raw(cur_tree_root, cur_tree_level, cur_ino, trace)?;
-            let (_, loc, _) = entries
-                .into_iter()
-                .find(|(name, _, _)| name == seg)
+            let loc = self
+                .lookup_entry_in_dir(cur_tree_root, cur_tree_level, cur_ino, seg, trace)?
                 .ok_or(VfsError::NotFound)?;
 
             if loc.ty == KEY_ROOT_ITEM {

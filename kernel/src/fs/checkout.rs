@@ -17,7 +17,7 @@
 //! 4. **Buddy 页帧承载的有界 `Memory Tier`**（直接记入所属沙箱 `SandboxMemAccount` 硬配额并打 `PG_ZERO_ON_FREE` 敏感清零标记）；
 //! 5. **$O(1)$ `snap`/`fork` + 三路哈希冲突检测 `apply`（冲突返回 `ECONFLICT`，无冲突经 `ext4` JBD2 WAL 原子落盘）+ 乐观并发 `discard(if_touched)` + `IDLE_GC` 异步 `trash` 回收**。
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -776,8 +776,8 @@ impl FrozenLayer {
 struct CapturedSourceEntry {
     #[allow(dead_code)]
     base_ino: u64,
-    #[allow(dead_code)]
     size: u64,
+    mode: u16,
     fnv64: u64,
     crc32c: u32,
 }
@@ -1788,11 +1788,13 @@ impl Checkout {
         match self.resolve_view(rel) {
             ResolvedEntry::UpperFile(f) | ResolvedEntry::FrozenFile(f) => {
                 let (fnv, crc) = f.fingerprint_streaming();
-                let unchanged = self
-                    .base
-                    .sources
-                    .get(rel)
-                    .is_some_and(|b| b.fnv64 == fnv && b.crc32c == crc);
+                let src_mode = f.mode & 0o7777;
+                let unchanged = self.base.sources.get(rel).is_some_and(|b| {
+                    b.size == f.size as u64
+                        && b.mode == src_mode
+                        && b.fnv64 == fnv
+                        && b.crc32c == crc
+                });
                 if unchanged {
                     Ok(None)
                 } else if self.base.sources.contains_key(rel) {
@@ -1808,11 +1810,13 @@ impl Checkout {
                         Ok(meta) => {
                             if meta.file_type == FileType::File {
                                 let (fnv, crc) = vfs_file_fingerprint_streaming(&abs)?;
-                                let unchanged = self
-                                    .base
-                                    .sources
-                                    .get(rel)
-                                    .is_some_and(|b| b.fnv64 == fnv && b.crc32c == crc);
+                                let src_mode = meta.mode & 0o7777;
+                                let unchanged = self.base.sources.get(rel).is_some_and(|b| {
+                                    b.size == meta.size
+                                        && b.mode == src_mode
+                                        && b.fnv64 == fnv
+                                        && b.crc32c == crc
+                                });
                                 if !unchanged {
                                     return Ok(Some(if self.base.sources.contains_key(rel) {
                                         'M'
@@ -2090,7 +2094,6 @@ impl Checkout {
                             mode: f.mode,
                             fnv64: fnv,
                             crc32c: crc,
-                            redirected_from: None,
                         },
                     });
                 }
@@ -2108,7 +2111,6 @@ impl Checkout {
                                         mode: meta.mode,
                                         fnv64: fnv,
                                         crc32c: crc,
-                                        redirected_from: Some(base_rel),
                                     },
                                 });
                             }
@@ -2171,7 +2173,6 @@ enum SourceChangeKind {
         mode: u16,
         fnv64: u64,
         crc32c: u32,
-        redirected_from: Option<String>,
     },
     Delete,
 }
@@ -2493,12 +2494,14 @@ fn capture_base_sources(base_root: &str) -> Result<BaseCapture, CheckoutError> {
                 }
                 FileType::File => {
                     if let Ok(bytes) = vfs::read_to_vec(&child_abs) {
+                        let mode = vfs::stat(&child_abs).map_or(0o644, |m| m.mode & 0o7777);
                         let (fnv64, crc) = content_fingerprint(&bytes);
                         sources.insert(
                             child_rel,
                             CapturedSourceEntry {
                                 base_ino: e.ino,
                                 size: bytes.len() as u64,
+                                mode,
                                 fnv64,
                                 crc32c: crc,
                             },
@@ -2877,7 +2880,9 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
         let live_fp = live_bytes.as_deref().map(content_fingerprint);
 
         let conflict = match (base_cap, live_fp) {
-            (Some(b), Some((l_fnv, l_crc))) => b.fnv64 != l_fnv || b.crc32c != l_crc,
+            (Some(b), Some((l_fnv, l_crc))) => {
+                b.fnv64 != l_fnv || b.crc32c != l_crc || b.mode != (live_mode & 0o7777)
+            }
             (Some(_), None) => true,  // 主树已删除该文件
             (None, Some(_)) => true,  // 主树已并发创建同名文件
             (None, None) => false,    // 双方均无，新建安全
@@ -3008,14 +3013,9 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
         return Err(err);
     }
 
-    // 落盘成功后同步推进本 Checkout 的 base 指纹映射（不影响其他 Checkout 持有的旧 Arc<BaseCapture>）
-    let mut deleted_set: BTreeSet<String> = BTreeSet::new();
-    for ch in &changes {
-        if matches!(ch.kind, SourceChangeKind::Delete) {
-            deleted_set.insert(ch.rel_path.clone());
-        }
-    }
-
+    // 落盘成功后同步推进本 Checkout 的 base 指纹映射（不影响其他 Checkout 持有的旧 Arc<BaseCapture>），
+    // 并清空已提交的 upper（含 entries/redirects/whiteout/opaque）与 frozen_layers，
+    // 确定性归还全部 Memory Tier 与共享冻结层配额记账，使二次 apply 严格幂等返回 Ok(0) 且绝不因旧 redirect 误删目标。
     let mut new_base = (*wt.base).clone();
     for (idx, ch) in changes.iter().enumerate() {
         match &ch.kind {
@@ -3024,32 +3024,22 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
                 mode,
                 fnv64,
                 crc32c,
-                redirected_from,
             } => {
-                let base_ino = vfs::stat(&before_images[idx].abs).map_or(0, |m| m.ino);
+                let base_meta = vfs::stat(&before_images[idx].abs).ok();
+                let base_ino = base_meta.as_ref().map_or(0, |m| m.ino);
+                let base_mode = base_meta
+                    .as_ref()
+                    .map_or(*mode & 0o7777, |m| m.mode & 0o7777);
                 new_base.sources.insert(
                     ch.rel_path.clone(),
                     CapturedSourceEntry {
                         base_ino,
                         size: bytes.len() as u64,
+                        mode: base_mode,
                         fnv64: *fnv64,
                         crc32c: *crc32c,
                     },
                 );
-                // 若该文件由目录重命名 redirect 投影且源路径已从主树删除，则在 Upper 物化一份副本以保持同 Checkout 后续读取一致
-                if let Some(orig_rel) = redirected_from
-                    && deleted_set.contains(orig_rel)
-                    && !matches!(wt.upper.entries.get(&ch.rel_path), Some(LayerEntry::File(_)))
-                {
-                    let stable_ino =
-                        encode_file_id(wt.slot, wt.generation, IdSpace::Base, base_ino);
-                    let mut mf = MemTierFile::new(*mode, stable_ino, wt.owner_account.clone());
-                    if mf.write_at(0, bytes).is_ok() {
-                        wt.upper
-                            .entries
-                            .insert(ch.rel_path.clone(), LayerEntry::File(mf));
-                    }
-                }
             }
             SourceChangeKind::Delete => {
                 new_base.sources.remove(&ch.rel_path);
@@ -3057,8 +3047,14 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
         }
     }
     wt.base = Arc::new(new_base);
+    let old_upper = core::mem::replace(&mut wt.upper, UpperLayer::new());
+    let old_frozen = core::mem::take(&mut wt.frozen_layers);
+    wt.shared_frozen_charge.release_and_clear();
 
     STAT_TOTAL_APPLIES.fetch_add(1, Ordering::AcqRel);
+    drop(reg);
+    drop(old_upper);
+    drop(old_frozen);
     Ok(applied)
 }
 
