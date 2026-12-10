@@ -90,7 +90,7 @@
   <text x="508" y="263" fill="#94a3b8" font-size="8.5">• B2 实测：4 KiB (1p) vs 整页拷贝 2048 KiB (512p)，Buddy 泄漏恒为 0</text>
 
   <rect x="498" y="276" width="388" height="44" rx="5" fill="#0f172a" stroke="#a78bfa"/>
-  <text x="508" y="291" fill="#ddd6fe" font-size="9.8" font-weight="700">PG_ZERO_ON_FREE 确定性物理页擦除 (+375 cyc / 4 KiB)</text>
+  <text x="508" y="291" fill="#ddd6fe" font-size="9.8" font-weight="700">PG_ZERO_ON_FREE 确定性物理页擦除 (+400 cyc / 4 KiB)</text>
   <text x="508" y="305" fill="#cbd5e1" font-size="8.8">• 开启时回溯标记已有私有页及 refcount==1 就地晋升页，释放归还 Buddy 前整页清零</text>
 
   <!-- Vertical arrows to bottom foundation -->

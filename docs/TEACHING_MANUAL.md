@@ -18,7 +18,7 @@
    make run           # UEFI/OVMF 模式启动（推荐）；或 make run-bios 使用 Legacy BIOS
    ```
    > **图形显示与 HUD 前提说明**：`make run` / `make run-bios` 在宿主机已安装图形版 QEMU（及 OVMF）时会以 `-vga std` 弹出宿主机图形窗口；若经由 Docker 回退至 `-display none -serial stdio` 无头模式，虽然虚机内仍保留 `-vga std` 后台帧缓冲（`scripts/capture-screenshot.sh` 即从该后台帧缓冲读出 HUD 截图），但**没有宿主机图形交互窗口供学生实时按键观察 HUD**，仅可通过 COM1 串口操作 `vexel>` 文本 Shell（若显式以 `-vga none` 禁用显卡，内核则会直接拒绝进入 HUD）。如需实时按 `F1`–`F4` / `[P]` 上机交互体验 4 面板 GOP HUD，请使用带图形显示窗口的宿主机 QEMU（`-vga std`）或 VMware 虚拟机控制台。
-2. **VMware Workstation / Intel x86_64 宿主 Fusion 实机启动**：直接新建 64 位虚拟机挂载 `build/vexel-os.iso`（注：Apple Silicon / ARM 宿主 VMware Fusion 不适用 x86_64 客户机；详细参数与 8 项实机点验见 [VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)）。
+2. **VMware Workstation / Intel x86_64 宿主 Fusion 实机启动**：直接新建 64 位虚拟机挂载 `build/vexel-os.iso`（注：Apple Silicon / ARM 宿主 VMware Fusion 不适用 x86_64 客户机；详细参数与 10 项实机点验见 [VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)）。
 3. **全局交互快捷键速查**：
    - 在 `vexel>` Shell 中随时按 **`F1` / `F2` / `F3` / `F4`**（或输入 `hud 1` ~ `hud 4`）进入 4 面板实时遥测 HUD；
    - 按 **`Esc` / `F5` / `q`** 瞬时退出 HUD 返回 `vexel>` 提示符；
@@ -101,18 +101,18 @@
    ```text
    bench-mem
    ```
-3. **运行完整 M4 硬件序列化微基准套件**：
+3. **运行完整硬件序列化微基准套件（Suite 1–6）**：
    ```text
    bench-all
    ```
-   等待全部 4 个 Suite 运行完成（在 KVM 下约数秒，纯 TCG 下需约 15–30 秒），重点记录 `[BENCH][MEM]` 行。
+   等待全部 6 个 Suite 运行完成（在 KVM 下约数秒，纯 TCG 下需约 15–30 秒），重点记录 `[BENCH][MEM]` 行。
 
 ### 2.4 预期观察现象
 - `bench-mem` 输出 4 KiB 与 2 MiB 访存周期及 SLUB 64B/512B 分配释放周期；
-- `bench-all` 的 `[BENCH][MEM]` 在 KVM 宿主机（如 `AuthenticAMD ~2495 MHz`）下呈现稳定可复现数值范围：
-  - **4 KiB 指针追逐（16 × 512 页）**：中位数约 `17,900 ~ 21,000 TSC ticks`（约 `35 ~ 40 cyc/op`，IQR 约 `0 ~ 25`）；
-  - **2 MiB 大页指针追逐（16 × 512 页）**：中位数约 `15,400 ~ 18,000 TSC ticks`（约 `30 ~ 35 cyc/op`，IQR 约 `0 ~ 25`），稳定加速 **`1.14x ~ 1.16x`**；
-  - **Buddy Order 0 / Order 9**：约 `55 ~ 90 cyc/op`；**SLUB 64B / 512B**：约 `115 ~ 135 cyc/op`；
+- `bench-all` 的 `[BENCH][MEM]` 在冻结镜像 KVM 宿主机（`AuthenticAMD 2494 MHz`，对齐 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) Suite 1）下呈现稳定可复现参考值：
+  - **4 KiB 指针追逐（16 × 512 页）**：中位数 `38,250 TSC ticks`（`74 cyc/op`，IQR `25`）；
+  - **2 MiB 大页指针追逐（16 × 512 页）**：中位数 `33,125 TSC ticks`（`64 cyc/op`，IQR `25`），稳定加速 **`1.15x`**；
+  - **Buddy Order 0 / Order 9**：`218 cyc/op` / `108 cyc/op`；**SLUB `kmalloc-64` / `kmalloc-512`**：`223 cyc/op` / `221 cyc/op`；
   - 结尾必须出现 `buddy_leaked=0` 与 `[BENCH][END] status=ok`。
 
 ### 2.5 思考题
@@ -164,10 +164,10 @@
 
 ### 3.4 预期观察现象
 - `demo lock` 完成 128 项有界缓冲生产者-消费者同步且总和与异或校验和完全匹配；
-- `bench-sched` 呈现极显著的唤醒派发延迟分化（参考 KVM 实测）：
-  - **RR**：`3` 次唤醒样本合计 `wake_ticks = 18 ticks`（单次均值 **`6 ticks`**，平均约 `149.7M cycles`）；
-  - **MLFQ**：`3` 次唤醒样本合计 `wake_ticks = 0 ticks`（单次均值约 `600 ~ 2,100 cycles`）；
-  - **EEVDF**：`3` 次唤醒样本合计 `wake_ticks = 0 ticks`（单次均值约 `1,200 ~ 19,000 cycles`）；
+- `bench-sched` 呈现极显著的唤醒派发延迟分化（冻结镜像 KVM 参考实测，对齐 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) Suite 2）：
+  - **RR**：`3` 次 `IRQ0 Wake` 样本合计 `wake_ticks = 18 ticks`（均值 `149,672,307 cyc`）；非 `IRQ0` 同步 `SemWake2Dispatch` `64,846,619 cyc`（`13 ticks`）；
+  - **MLFQ**：`IRQ0 Wake` `wake_ticks = 0 ticks`（均值 `525 cyc`）；非 `IRQ0` 同步 `SemWake2Dispatch` **`1,510 cyc`**（`0 ticks`）；
+  - **EEVDF**：`IRQ0 Wake` `wake_ticks = 0 ticks`（均值 `1,258 cyc`）；非 `IRQ0` 同步 `SemWake2Dispatch` **`4,990,465 cyc`**（`1 tick`）；
 - `demo pip compare` 与 F3 HUD `[P]` 稳定复现：
   - **PIP OFF**：`mpf-high` 等待 **`22 ticks (220 ms)`**，`PipInherit=0 / PipRestore=0`；
   - **PIP ON**：`mpf-high` 等待 **`2 ticks (20 ms)`**，`PipInherit=1 / PipRestore=1`，延迟缩短约 **`11.0x`**。
@@ -228,7 +228,7 @@
 ## 实验五：标准 `ext4` 日志文件系统与原生只读 `Btrfs` 磁盘结构及宿主机互操作
 
 ### 5.1 实验目的
-1. 掌握统一 VFS 挂载树（`/` InitRD、`/proc`、`/mnt/ext4`、`/mnt/btrfs`）与遵循 Linux 磁盘格式受控子集的文件读写互操作流程。
+1. 掌握统一 VFS 5 大挂载树（`/` InitRD、`/proc`、`/mnt/ext4`、`/mnt/btrfs`、`/wt` Checkout）与遵循 Linux 磁盘格式受控子集的文件读写互操作流程。
 2. 深入理解 `ext4` 的 **Extent Tree** 与 **JBD2 预写日志（WAL）** 崩溃恢复机制（已提交事务重放 vs 撕裂未提交事务回滚）。
 3. 掌握现代 CoW 文件系统 **Btrfs** 的 Superblock 校验、Chunk 逻辑-物理地址映射、Root Tree 子卷枚举（`ROOT_REF` + `RDONLY`）与多级 B-Tree CRC32C 逐节点验证。
 4. 验证 VexelOS 写入的真实 `ext4` 磁盘镜像可被宿主机标准 `e2fsck -fn` 零错误校验。
@@ -273,7 +273,7 @@
    ```
 
 ### 5.4 预期观察现象
-- `mount` 明确显示 `/` (`initrd`, `ro`)、`/proc` (`procfs`, `ro`)、`/mnt/ext4` (`ext4`, `rw`) 与 `/mnt/btrfs` (`btrfs`, `ro`)；
+- `mount` 明确显示 5 个挂载点：`/` (`initrd`, `ro`)、`/proc` (`procfs`, `ro`)、`/mnt/ext4` (`ext4`, `rw`)、`/mnt/btrfs` (`btrfs`, `ro`) 与 `/wt` (`checkout`, `rw`)；
 - `ext4-journal-demo` 在隔离 `OverlayBlockDevice` 上输出：`Committed Txn: replayed=1 txn ... data verified=true`、`Uncommitted/Torn Txn: ignored=1 txn -> rolled_back=true`、`journal_clean (s_start==0) = true`；
 - `btrfs info` 显示 `Superblock CRC32C: ... [MATCH]`；`btrfs subvols` 列出 3 项真实树/子卷（`5 FS_TREE [rw]`、`256 subvol_rw [rw]`、`257 snap_ro [ro]`）；`btrfs inspect /docs/large-extent.txt` 清晰打印 `B-Tree Depth=2`（`lvl=1 -> lvl=0`）每个经过 CRC32C 校验的节点及 `REG` 物理 Extent 映射；
 - `make test-smoke` 后置 `e2fsck -fn` 与 `btrfs check --readonly` 均以退出码 **`0`** 通过。
@@ -333,7 +333,7 @@
 - `demo cap` 使用唯一 `O_CREAT | O_EXCL` scratch 文件，完整验证 `CAP_DERIVE(READ|STAT)` 写拒绝 (`EACCES=-13`)、子进程 `SYS_CAP_ENTER()` 后 `open("/etc/hostname") == ECAPMODE (-94)` 及孙进程 `fork()` 继承、父进程跨进程 `CAP_REVOKE` 使子进程观测到 `EREVOKED=-128`，并在退出前通过 inode-bound `SYS_UNLINK` 彻底清理临时文件（`ls /mnt/ext4` 确认无 `.cap_demo_*` 残留）；
 - `demo fault` 精确在 `rip=0x400020` 触发非法访存，内核将其安全终止为 `-11 (SIGSEGV)` 且立即返回健康的 `vexel>` 提示符；
 - `audit` 完整列出 64 条安全审计环内的保留记录；`F4` 面板底部按当前视口空间动态展示最近**最多 `20` 条**（`1280×800`）或**最多 `6` 条**（`640×480`）审计记录；
-- `exec /bin/bench_syscall.elf` 实测 `1000` 次 `SYS_GETPID` 平均约 `103 ~ 110 cyc/call`（KVM 下），4 页 CoW `#PF` 约 `1,250 ~ 1,800 cyc/page`。
+- `exec /bin/bench_syscall.elf` 在冻结镜像 KVM（`AuthenticAMD 2494 MHz`，对齐 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) Suite 4）下参考实测：`1000` 次 `SYS_GETPID` 平均 **`235 cyc/call`**，`fork()` 地址空间克隆 `102,375 cyc`，4 页 CoW `#PF` 平均 **`2,406 cyc/page`**。
 
 ### 6.5 思考题
 1. 在 `demo cap` 中，为什么仅凭 `CAP_DERIVE` 降权仍不足以构成完整的最小权限沙箱，必须配合不可逆的 `SYS_CAP_ENTER` 关闭 `SYS_OPEN` / `SYS_UNLINK` 全局路径环境权限？
@@ -379,8 +379,8 @@
 
 ### 7.4 预期输出对照基线（QEMU + UEFI/OVMF + KVM 参考实测）
 - **调度与锁反转对照**：
-  - `RR + PIP OFF` 基线：`SemWake2Dispatch` 约 **`64.87M cyc (13 ticks)`**，`PIP_Wait` **`22 ticks (~548.9M cyc)`**；
-  - `EEVDF + PIP ON` 优化组：`SemWake2Dispatch` 降至 **`~4.99M cyc (1 tick)`**（降低约 **13×**；在 `bench-sched` 中 `MLFQ` 更可达 **`~2,485 cyc / 0 ticks`**），`PIP_Wait` 降至 **`2 ticks (~49.9M cyc)`**（降低 **11.0×**）；
+  - `RR + PIP OFF` 基线：`SemWake2Dispatch` **`64,864,353 cyc (13 ticks)`**，`PIP_Wait` **`22 ticks (548,889,429 cyc)`**；
+  - `EEVDF + PIP ON` 优化组：`SemWake2Dispatch` 降至 **`4,992,140 cyc (1 tick)`**（降低约 **13.0×**；在 `bench-sched` 中 `MLFQ` 更可达 **`1,510 cyc / 0 ticks`**），`PIP_Wait` 降至 **`2 ticks (49,873,450 cyc)`**（降低 **11.0×**）；
 - **隔离与安全审计闭环**：
   - `/bin/sandbox_pipeline.elf` 正常退出（`exit=0`），记录 `cow_pf=+4`、`cap_enter=+1`、`ECAPMODE=+1`、`EACCES=+1`、`revokes=+2`；
 - **存储、缓存与零泄漏收口**：

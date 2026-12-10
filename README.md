@@ -113,4 +113,4 @@ bash scripts/build-docs-pdf.sh  # 离线生成纯开源字体设计文档 PDF ->
 
 - **源代码与构建工程**：[MIT License](./LICENSE)（覆盖 `kernel/`、`user/`、`boot/`、`scripts/`、`Makefile`、`Dockerfile`、`Cargo.toml` 等）
 - **文档与配图**：[CC BY-SA 4.0](./docs/LICENSE-DOCS.md)（覆盖 `docs/` 全部 Markdown、SVG、PNG、PDF 及 `README.md` 正文）
-- **AI 辅助开发合规披露**：全过程记录于 [docs/AI_USAGE.md](./docs/AI_USAGE.md)，配合 [`.gitmessage`](./.gitmessage) 提交模板与逐提交 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三项标准 Trailer 核验。
+- **AI 辅助开发合规披露**：全过程记录于 [docs/AI_USAGE.md](./docs/AI_USAGE.md)，主要特性与审查提交遵循 [`.gitmessage`](./.gitmessage) 模板携带 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三项标准 Trailer，少量历史单行微修提交（`43e160d`、`a60935c`、`c710406`）均已在 `docs/AI_USAGE.md` 完整交叉登记。

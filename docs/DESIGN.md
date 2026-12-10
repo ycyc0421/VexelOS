@@ -152,7 +152,7 @@ VexelOS 自底向上划分为严格无循环依赖的四层结构，全系统坚
   <rect x="452" y="58" width="444" height="72" rx="6" fill="#1e293b" stroke="#f59e0b"/>
   <text x="464" y="75" fill="#fde68a" font-size="10.8" font-weight="700">1. Linux Buddy + PG_ZERO_ON_FREE (mm/buddy.rs)</text>
   <text x="464" y="91" fill="#cbd5e1" font-size="9.4">• Order 0..10 (4 KiB..4 MiB) O(1) 侵入式双向链 + 20B PageMeta (refcount)</text>
-  <text x="464" y="105" fill="#cbd5e1" font-size="9.4">• PG_ZERO_ON_FREE 位：释放归还 Buddy 前整页擦除 4096B (+375 cyc)</text>
+  <text x="464" y="105" fill="#cbd5e1" font-size="9.4">• PG_ZERO_ON_FREE 位：释放归还 Buddy 前整页擦除 4096B (+400 cyc)</text>
   <text x="464" y="119" fill="#94a3b8" font-size="9.2">• KERNEL_BUDDY_HEADROOM_FRAMES = 256 帧保护内核余量</text>
   <rect x="452" y="140" width="444" height="62" rx="6" fill="#1e293b" stroke="#34d399"/>
   <text x="464" y="157" fill="#a7f3d0" font-size="10.8" font-weight="700">2. Linux SLUB #[global_allocator] (mm/slub.rs)</text>
@@ -212,7 +212,7 @@ VexelOS 多任务内核（`kernel/src/sched/`）为每个任务在高半虚拟�
   进程角色由 `SYS_SANDBOX_CTL(SANDBOX_OP_SET_ROLE)` 配置，严格遵循**单调降权**安全法则（仅允许保持或降低角色，严禁 Worker 自行提权为 Coordinator，越权立即返回 `EPERM` 并写入 `ROLE_DENY` 审计项）；发生角色降级时立即复核 `NEED_RESCHED`；内核后台垃圾回收线程 `wt-trash-gc` 以 `AgentRole::IdleGc` 运行，在 EEVDF 下仅分配极低权重（`110`）、在 MLFQ 下永久钳位 `Q3`，确保回收绝不冲击控制面。
 - **公平带 + 实时带统一传递性 `PIP`（`sync/rt_mutex.rs`、`sched/mod.rs`）**：
   - `RtMutex::lock()` 先执行有界环路检测（防自锁与 AB-BA 死锁，遇环返回 `Deadlock`），发生阻塞时沿等待链传递性捐赠有效优先级；
-  - 当较高优先级的 `Coordinator (12)` 阻塞在 `Worker (10)` 持有的元数据锁（如 `/wt` Checkout 注册表锁）上时，除提升有效优先级外，调度器同步向持锁 `Worker` 传播**临时 EEVDF 权重（`9548`）/ 紧迫 `vdeadline` 与 MLFQ 队列提升**，并在解锁瞬间完整恢复原始权重与队列——在 B3 严苛四组单因子消融中，该单一机制将 P95 尾延迟从 `24,986,608 cyc` 直线压平至 **`61,225 cyc`（408× 降延，`pip=16`）**。
+  - 当较高优先级的 `Coordinator (12)` 阻塞在 `Worker (10)` 持有的元数据锁（如 `/wt` Checkout 注册表锁）上时，除提升有效优先级外，调度器同步向持锁 `Worker` 传播**临时 EEVDF 权重（`9548`）/ 紧迫 `vdeadline` 与 MLFQ 队列提升**，并在解锁瞬间完整恢复原始权重与队列——在 B3 严苛四组单因子消融中，该单一机制将 P95 尾延迟从 `24,979,425 cyc` 直线压平至 **`55,775 cyc`（448× 降延，`pip=16`）**。
 
 <div class="diagram-box">
 <svg viewBox="0 0 920 265" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="有界 20-Tick 火星探路者优先级反转与 PIP 优先级继承时序对比图">
@@ -436,7 +436,7 @@ VexelOS 的 4 面板 GOP HUD（`kernel/src/hud.rs`、`kernel/src/console.rs`）�
 ![F2 VMM/PT HUD：3 级 2 MiB 大页 walk_va 流水图与 pci.e1000.mmio VMA 表 QEMU 实测截图](./images/hud-f2-vmm.png)
 
 - 顶栏实时反映 `Demand #PF: 22 | CoW #PF: 14 | 2M->4K Splits: 3 | CR3 PML4: 0x00000e533000 | NX:ON PCID:OFF SMEP:ON`；中部流水图呈现 `2M HugeDemo` 3 级遍历（`PML4[480] -> PDPT[0] -> PD[24] PS=1 (2 MiB LEAF) -> PT BYPASSED (HUGE)`）。
-- 底部 13 条 VMA 清晰标识 `gop.framebuffer`、`ist1.guard`、受保护任务栈，以及 M8 裸机网卡驱动映射的 **`0xfffff00200000000 .. 0xfffff00200200000 (128 KiB) mmio pci.e1000.mmio`**。
+- 底部 13 条 VMA 清晰标识 `gop.framebuffer`、`ist1.guard`、受保护任务栈，以及 M8 裸机网卡驱动映射的 **`0xfffff00020000000 .. 0xfffff00020020000 (128 KiB) mmio pci.e1000.mmio`**。
 
 #### 面板三：`F3:Sched/PIP` — 统一 TSC 甘特图、20t PIP 对照与 `wt-trash-gc`
 
@@ -588,7 +588,7 @@ make run                        # 7. UEFI/OVMF + Intel e1000 SLIRP 启动（NET=
 | :--- | :--- |
 | **1. 工具与模型清单** | 主实现与文档协作：**`Antigravity Agent (Gemini)`**；独立只读对抗审查：**`Carbon`**（M6/M7/M8 架构定位、安全与基准严谨性多轮深度复审）与 **`Astra`**（M0–M8 全周期多轮独立只读代码、内存、并发、网络、文件系统与合规审计）。全仓 Markdown、SVG、PDF 与 commit trailer 严格使用干净名称，**零代理/网关前缀**。 |
 | **2. 使用场景** | 合规工程脚手架、Rust `no_std` 内核/用户态/网络栈/伴生 Agent 模块编码辅助、跨模型独立只读缺陷排查与边界对抗评审、自动化构建/冒烟/微基准脚本编写、以及系统设计与教学实验文档排版整理。 |
-| **3. 产出范围** | 覆盖 M0–M8 全周期核心源码、独立伴生仓 `mini-pi`、6 模式自动化回归、基准脚本与 `docs/` 体系文档；所有提交均配合仓库 [`.gitmessage`](../.gitmessage) 模板规范并经人工/脚本核验携带 `AI-Assisted`、`AI-Tool`、`AI-Scope` 三项标准 Trailer。 |
+| **3. 产出范围** | 覆盖 M0–M8 全周期核心源码、独立伴生仓 `mini-pi`、6 模式自动化回归、基准脚本与 `docs/` 体系文档；主要特性开发与审查提交均遵循仓库 [`.gitmessage`](../.gitmessage) 模板规范并携带 `AI-Assisted`、`AI-Tool`、`AI-Scope` 三项标准 Trailer，少量单行微修提交（`43e160d`、`a60935c`、`c710406`）为保留冻结提交历史未改写，均已在 [docs/AI_USAGE.md](./AI_USAGE.md) 完整交叉登记。 |
 | **4. 人工主导决策与实机验收** | 参赛团队全程主导核心命题演进（从白盒教学底座 → AI-Native 并发执行内核 → M8 裸机联网 `mini-pi` 闭环）、选型收敛边界、依赖红线（1 个直接 Crate、伴生仓 0 外部 Crate、零 FP/SIMD 门禁）、多轮交叉审查裁决，并亲自负责 **VMware 实机验证（已实机确认 `35d529f` 修复版，并负责 `7c3f3e7` 终版含 `e1000` NAT 在内的实机点验）** 与最终交付封板把关。 |
 | **5. 独立对抗审查缺陷闭环** | M0–M8 累计经 Carbon 与 Astra 独立对抗审查闭环数十项缺陷，**M8 五轮双审**代表性高危闭环：<br>• **`SYS_CLOSE` `IF=0` 死锁 / `net::poll()` 16 KiB 栈递归**：`CapTable::close` 锁外 `IF=1` 析构触发有界 `tcp::close`；`IN_NET_POLL` 守卫 + 非阻塞 `try_send_parts` 根除重入爆栈；<br>• **`mini-pi` `chunked` `end+2` 回绕 & `llm_bridge.py` 加固**：`http.rs` `checked_add(2)` 防溢出；零体读取 `NoRedirectHandler` 禁 3xx + 线程前 `MAX_CONCURRENT_REQUESTS=16` 限流；<br>• **PCI BAR 全图校验与 `memmap_truncated` 强拒绝**：登记 Limine 全部非 MMIO 区间，截断时 fail-closed 拒映 BAR，失败先 16-bit 写清零 `MEM\|BME`；<br>• **DNS 逐 Wire Label & `fork()` 共享套接字读互斥**：逐标签解码阻断 `'.'` 注入；`TcpSocketFd::read_busy` 串行化 `peek→copy_to_user→consume`；<br>• **`apply` 清层与 `b.size` 冲突校验**：补齐 `b.size != live_len` 冲突比对、512 项上限与 `sync_all` 失败回滚。 |
 | **6. 第三方来源与独立性核验** | 根仓仅 1 直接 Crate（`limine 0.5.0`）；独立仓 [`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi)（`@1be4f3c`，MIT，0 外部 Crate）镜像至 `third_party/mini-pi/` 并登记于 `docs/THIRD_PARTY.md`；`/wt` 理念致谢 `stencil-hq/ovnfs`（MIT），100% 原生 `no_std` Rust 原创。 |

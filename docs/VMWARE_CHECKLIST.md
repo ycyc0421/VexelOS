@@ -69,7 +69,7 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
   - **Project name** 统一展示为：**`VexelOS`**；
   - **Project description** 按赛事要求填写规范格式（包含赛道、队伍 ID `T2026102699913644`、项目简介及主要技术栈）；
   - **`Advanced -> Change path (URL slug)`**：**严禁修改**系统自动生成的原始 URL slug，以免导致赛事评测平台索引断链。
-- [ ] 默认分支为 `main`，包含完整提交历史（含各里程碑 Commit 与 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三个标准合规 Trailer）。
+- [ ] 默认分支为 `main`，包含完整提交历史（主要特性与审查提交均遵循 `.gitmessage` 携带 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三项标准合规 Trailer，少量历史单行微修提交 `43e160d`、`a60935c`、`c710406` 已在 `docs/AI_USAGE.md` 完整交叉登记）。
 
 ### 4.2 仓库文件与合规交付核查
 - [ ] 根目录文件完整：`README.md`、`LICENSE`（MIT）、`Makefile`、`Dockerfile`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`.gitmessage`；
@@ -92,7 +92,7 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
 git status
 git branch --show-current
 
-# 2. 确认所有近期提交均携带 3 个标准 AI 合规 Trailer
+# 2. 复核近期主要特性与审查提交均携带 3 个标准 AI 合规 Trailer（少量历史单行微修提交 43e160d / a60935c / c710406 已在 docs/AI_USAGE.md 完整交叉登记）
 git log -n 10 --format="%h %s%n%(trailers:only)"
 
 # 3. 检查工作区与追踪文件不含大体积构建产物或敏感凭据字样
