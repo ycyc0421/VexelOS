@@ -408,6 +408,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "btrfs" => cmd_btrfs(parts.next(), parts.next()),
         "ext4-journal-demo" => cmd_ext4_journal_demo(),
         "hud" => cmd_hud(parts.next(), hud),
+        "smp" => cmd_smp(),
         "net" => cmd_net(&mut parts),
         "ping" => cmd_ping(parts.next()),
         "pi" => cmd_pi(cmdline),
@@ -438,6 +439,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mhud <1|2|3|4|off>\x1b[0m         Open 4-panel GOP Telemetry HUD (or press F1-F4; Esc/F5/q exits)");
         kprintln!("  \x1b[33mbench-all\x1b[0m                 Run full RDTSC microbenchmark suite + end-to-end workload closure");
         kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
+        kprintln!("  \x1b[33msmp\x1b[0m                       Multi-core SMP topology, xAPIC/IOAPIC & per-CPU IPI/LAPIC counters");
         kprintln!("  \x1b[33mbuddyinfo\x1b[0m / \x1b[33mslabinfo\x1b[0m      Buddy physical allocator & SLUB heap cache stats");
         kprintln!("  \x1b[33mvma\x1b[0m / \x1b[33mwalk <hex_va>\x1b[0m       List kernel VMAs or 4-level page table walk");
         kprintln!("  \x1b[33mtest-hugepage\x1b[0m / \x1b[33mtest-demand\x1b[0m / \x1b[33mbench-mem\x1b[0m  M1 paging & SLUB tests");
@@ -455,6 +457,43 @@ fn cmd_help() {
         kprintln!("  \x1b[33mpi [prompt]\x1b[0m / \x1b[33mpi diff\x1b[0m / \x1b[33mpi apply\x1b[0m / \x1b[33mpi discard\x1b[0m  M8c Mini-Pi Ring 3 Coding Agent & Checkout review");
         kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
         kprintln!("  \x1b[33mclear\x1b[0m                     Clear console output viewport");
+    });
+}
+
+fn cmd_smp() {
+    use core::sync::atomic::Ordering;
+    console::with_batch(|| {
+        let online = crate::arch::smp::online_cpu_count();
+        let total = crate::arch::smp::total_cpu_count();
+        let apic_on = crate::arch::apic::is_enabled();
+        let ioapic_on = crate::arch::apic::ioapic_is_enabled();
+        kprintln!("\x1b[1;36m=== VexelOS SMP & xAPIC/IOAPIC Status ===\x1b[0m");
+        kprintln!(
+            "  CPUs: online={}/{}  |  xAPIC={} ({:#x})  |  IOAPIC={} ({:#x})  |  TLB Shootdowns={}",
+            online,
+            total,
+            if apic_on { "on" } else { "off" },
+            crate::arch::apic::lapic_phys(),
+            if ioapic_on { "on" } else { "off" },
+            crate::arch::apic::ioapic_phys(),
+            crate::arch::smp::tlb_shootdown_total(),
+        );
+        kprintln!("  CPU   LAPIC_ID  ONLINE  LAPIC_TICKS   IPI_TLB       IPI_RESCHED");
+        kprintln!("  ---   --------  ------  -----------   -----------   -----------");
+        for cpu_id in 0..total.min(crate::arch::percpu::MAX_CPUS) {
+            if let Some(pcpu) = crate::arch::percpu::get(cpu_id) {
+                let is_on = pcpu.online.load(Ordering::Acquire);
+                kprintln!(
+                    "  {:>3}   {:>8}  {:>6}  {:>11}   {:>11}   {:>11}",
+                    pcpu.cpu_id,
+                    pcpu.lapic_id,
+                    if is_on { "yes" } else { "no" },
+                    pcpu.lapic_ticks.load(Ordering::Relaxed),
+                    pcpu.ipi_tlb_count.load(Ordering::Relaxed),
+                    pcpu.ipi_resched_count.load(Ordering::Relaxed),
+                );
+            }
+        }
     });
 }
 

@@ -17,8 +17,8 @@ use limine::framebuffer::Framebuffer;
 use limine::memory_map::{Entry, EntryType};
 use limine::request::{
     BootloaderInfoRequest, ExecutableAddressRequest, FirmwareTypeRequest, FramebufferRequest,
-    HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker,
-    StackSizeRequest,
+    HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker,
+    RequestsStartMarker, RsdpRequest, StackSizeRequest,
 };
 
 /// Limine v9 与 `limine` 0.5 crate 将原 `KernelAddressRequest` 重命名为 `ExecutableAddressRequest`。
@@ -81,6 +81,14 @@ static KERNEL_ADDRESS_REQUEST: KernelAddressRequest = KernelAddressRequest::new(
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MP_REQUEST: MpRequest = MpRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
 /// Limine 物理内存区域类型分类（完整覆盖全部协议条目类型）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -281,6 +289,29 @@ impl BootInfo<'_> {
     }
 }
 
+/// 返回 Limine `MpRequest` 多核引导响应（若引导器未提供则返回 `None`）。
+#[inline]
+pub fn mp_response() -> Option<&'static limine::response::MpResponse> {
+    MP_REQUEST.get_response()
+}
+
+/// 返回 ACPI RSDP 物理地址（自动兼容 Limine Rev 3 物理地址与早期 Rev HHDM 虚拟地址）。
+#[inline]
+pub fn rsdp_phys() -> Option<u64> {
+    let resp = RSDP_REQUEST.get_response()?;
+    let raw = resp.address() as u64;
+    if raw == 0 {
+        return None;
+    }
+    if let Some(hhdm) = HHDM_REQUEST.get_response().map(|r| r.offset())
+        && hhdm != 0
+        && raw >= hhdm
+    {
+        return Some(raw - hhdm);
+    }
+    Some(raw)
+}
+
 /// 校验 Limine 基础协议版本并解析全部启动响应。
 ///
 /// # Panics
@@ -291,6 +322,8 @@ pub fn init() -> BootInfo<'static> {
     let _ = core::hint::black_box(&REQUESTS_START_MARKER);
     let _ = core::hint::black_box(&REQUESTS_END_MARKER);
     let _ = core::hint::black_box(&STACK_SIZE_REQUEST);
+    let _ = core::hint::black_box(&MP_REQUEST);
+    let _ = core::hint::black_box(&RSDP_REQUEST);
 
     assert!(
         BASE_REVISION.is_supported(),

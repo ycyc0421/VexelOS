@@ -818,6 +818,184 @@ pub fn run_all_boot_selftests(strict_smoke: bool) {
     }
 
     test_ps2_and_console(strict_smoke);
+    test_m10a_smp_apic_tlb_shootdown(strict_smoke);
+}
+
+static M10A_TICKET_COUNTER: crate::sync::IrqSpinLock<u64> = crate::sync::IrqSpinLock::new(0);
+
+fn m10a_ticket_stress_worker() {
+    for _ in 0..10_000u64 {
+        let mut guard = M10A_TICKET_COUNTER.lock();
+        *guard += 1;
+    }
+}
+
+/// M10a: 验证 xAPIC/IOAPIC、每核周期性 LAPIC 定时器、4K/2M 分裂跨核 IPI TLB Shootdown（零泄露）
+/// 与多核公平 Ticket `IrqSpinLock` 并发计数一致性。
+pub fn test_m10a_smp_apic_tlb_shootdown(strict_smoke: bool) {
+    use core::sync::atomic::Ordering;
+    use crate::arch::{apic, percpu, pit, smp};
+    use crate::mm::addr::{SMP_SELFTEST_2M_VA, SMP_SELFTEST_4K_VA};
+
+    let online_cpus = smp::online_cpu_count();
+    let total_cpus = smp::total_cpu_count().min(percpu::MAX_CPUS);
+    assert!(online_cpus >= 1, "M10a: at least BSP must be online");
+    if strict_smoke {
+        assert!(apic::is_enabled(), "M10a: xAPIC must be enabled");
+        assert!(apic::ioapic_is_enabled(), "M10a: IOAPIC must be enabled");
+    }
+
+    // 1. 等待并断言每一个在线 CPU 均已收到周期性 LAPIC 定时器滴答 (向量 0x40)
+    if apic::is_enabled() {
+        for _ in 0..25u32 {
+            let mut all_ticking = true;
+            for cpu_id in 0..total_cpus {
+                if let Some(pcpu) = percpu::get(cpu_id)
+                    && pcpu.online.load(Ordering::Acquire)
+                    && pcpu.lapic_ticks.load(Ordering::Acquire) == 0
+                {
+                    all_ticking = false;
+                    break;
+                }
+            }
+            if all_ticking {
+                break;
+            }
+            let _ = pit::wait_ticks(1);
+        }
+
+        for cpu_id in 0..total_cpus {
+            if let Some(pcpu) = percpu::get(cpu_id)
+                && pcpu.online.load(Ordering::Acquire)
+            {
+                let ticks = pcpu.lapic_ticks.load(Ordering::Acquire);
+                assert!(
+                    ticks > 0,
+                    "M10a: online CPU {} has 0 LAPIC timer ticks",
+                    cpu_id
+                );
+            }
+        }
+    }
+
+    // 2. 在永久钉扎的 PML4[480] 中执行 4K map/unmap + 2M map/split/unmap 跨核 TLB Shootdown 与零泄露验证
+    let buddy_before_stats = buddy::stats();
+    let buddy_before = buddy_before_stats.free_frames;
+    let slab_before = buddy_before_stats.slab_frames;
+    let slub_before = slub::snapshot().total_active_objects;
+    let shootdowns_before = smp::tlb_shootdown_total();
+
+    let mut ap_ipi_before = [0u64; percpu::MAX_CPUS];
+    for (cpu_id, slot) in ap_ipi_before.iter_mut().enumerate().take(total_cpus) {
+        if let Some(pcpu) = percpu::get(cpu_id) {
+            *slot = pcpu.ipi_tlb_count.load(Ordering::Acquire);
+        }
+    }
+
+    let rw_nx = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    let frame_4k = buddy::alloc_frame_zeroed().expect("M10a: alloc 4K frame failed");
+    let va_4k = VirtAddr::new(SMP_SELFTEST_4K_VA);
+    vmm::map_4k(va_4k, frame_4k, rw_nx).expect("M10a: map_4k failed");
+    unsafe {
+        (SMP_SELFTEST_4K_VA as *mut u64).write_volatile(0xA10A_5A5A_CAFE_BABE);
+        assert_eq!(
+            (SMP_SELFTEST_4K_VA as *const u64).read_volatile(),
+            0xA10A_5A5A_CAFE_BABE
+        );
+    }
+    let unmapped_4k = vmm::unmap_4k(va_4k).expect("M10a: unmap_4k failed");
+    assert_eq!(unmapped_4k, frame_4k);
+    buddy::free_frame(frame_4k);
+
+    if let Some(huge_pa) = buddy::alloc_order(ORDER_2M) {
+        let va_2m = VirtAddr::new(SMP_SELFTEST_2M_VA);
+        vmm::map_2m(va_2m, huge_pa, rw_nx).expect("M10a: map_2m failed");
+        unsafe {
+            (SMP_SELFTEST_2M_VA as *mut u64).write_volatile(0x2200_1100_DEAD_BEEF);
+            assert_eq!(
+                (SMP_SELFTEST_2M_VA as *const u64).read_volatile(),
+                0x2200_1100_DEAD_BEEF
+            );
+        }
+        let _pt = vmm::split_2m_page(va_2m).expect("M10a: split_2m_page failed");
+        for i in 0..512u64 {
+            let pva = VirtAddr::new(SMP_SELFTEST_2M_VA + i * PAGE_SIZE_4K);
+            let pa = vmm::unmap_4k(pva).expect("M10a: unmap_4k split page failed");
+            assert_eq!(pa.as_u64(), huge_pa.as_u64() + i * PAGE_SIZE_4K);
+        }
+        buddy::free_order(huge_pa, ORDER_2M);
+    } else if strict_smoke {
+        panic!("M10a: failed to allocate Order 9 (2 MiB) block for TLB shootdown test");
+    }
+
+    let shootdowns_after = smp::tlb_shootdown_total();
+    assert!(
+        shootdowns_after > shootdowns_before,
+        "M10a: smp::tlb_shootdown_total did not increase ({} -> {})",
+        shootdowns_before,
+        shootdowns_after
+    );
+
+    let mut tlb_ipi_delta: u64 = 0;
+    if online_cpus > 1 {
+        for (cpu_id, &before) in ap_ipi_before.iter().enumerate().take(total_cpus).skip(1) {
+            if let Some(pcpu) = percpu::get(cpu_id)
+                && pcpu.online.load(Ordering::Acquire)
+            {
+                let after = pcpu.ipi_tlb_count.load(Ordering::Acquire);
+                assert!(
+                    after > before,
+                    "M10a: AP {} ipi_tlb_count did not increase ({} -> {})",
+                    cpu_id,
+                    before,
+                    after
+                );
+                tlb_ipi_delta = tlb_ipi_delta.saturating_add(after - before);
+            }
+        }
+    }
+
+    let buddy_after_stats = buddy::stats();
+    let raw_buddy_delta = (buddy_before as isize) - (buddy_after_stats.free_frames as isize);
+    let slab_delta = (buddy_after_stats.slab_frames as isize) - (slab_before as isize);
+    let slub_after = slub::snapshot().total_active_objects;
+    assert!(
+        raw_buddy_delta - slab_delta <= 0,
+        "M10a: Buddy frame leak detected (before={}, after={}, slab_delta={})",
+        buddy_before,
+        buddy_after_stats.free_frames,
+        slab_delta
+    );
+    assert_eq!(
+        slub_after, slub_before,
+        "M10a: SLUB object leak detected (before={}, after={})",
+        slub_before, slub_after
+    );
+
+    // 3. 多核公平 Ticket IrqSpinLock 并发压力测试（每在线核并发执行 10_000 次加锁自增）
+    *M10A_TICKET_COUNTER.lock() = 0;
+    let ran_cpus = smp::run_on_all_aps_and_bsp(m10a_ticket_stress_worker);
+    let ticket_sum = *M10A_TICKET_COUNTER.lock();
+    let expected_sum = (online_cpus as u64) * 10_000;
+    assert_eq!(
+        ran_cpus, online_cpus,
+        "M10a: IPI_FUNC_TEST executed on {} CPUs, expected {}",
+        ran_cpus, online_cpus
+    );
+    assert_eq!(
+        ticket_sum, expected_sum,
+        "M10a: Ticket IrqSpinLock lost updates (got={}, expected={})",
+        ticket_sum, expected_sum
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M10a SMP + xAPIC/IOAPIC + IPI TLB Shootdown: cpus={} apic={} ioapic={} tlb_ipi={} ticket_sum={} zero_leak=ok",
+        online_cpus,
+        if apic::is_enabled() { "on" } else { "off" },
+        if apic::ioapic_is_enabled() { "on" } else { "off" },
+        tlb_ipi_delta,
+        ticket_sum,
+    );
 }
 
 /// M2-1. 验证 RR / MLFQ / EEVDF 三策略抢占式推进、运行中热切换零任务丢失及调度跟踪环填充。

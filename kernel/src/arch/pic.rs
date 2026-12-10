@@ -68,6 +68,16 @@ pub fn init() {
     }
 }
 
+/// 屏蔽双 8259A PIC 全部 16 条外部 IRQ 中断线（向主/从片 IMR 写入 `0xFF`），用于切换至 xAPIC + IOAPIC 模式。
+pub fn disable_all() {
+    unsafe {
+        outb(PIC1_DATA, 0xFF);
+        io_wait();
+        outb(PIC2_DATA, 0xFF);
+        io_wait();
+    }
+}
+
 /// 读取主片当前 In-Service Register (ISR)。
 #[inline]
 fn read_master_isr() -> u8 {

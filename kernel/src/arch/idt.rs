@@ -14,8 +14,21 @@ use core::mem::size_of;
 use core::ptr::addr_of;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::arch::{cpu, gdt, pic, pit};
+use crate::arch::{apic, cpu, gdt, percpu, pic, pit, smp};
 use crate::{drivers, mm, serial_println};
+
+/// APIC 周期定时器向量 (`0x40`)。
+pub const VEC_LAPIC_TIMER: u8 = 0x40;
+/// 跨核 TLB Shootdown IPI 向量 (`0xF0`)。
+pub const VEC_IPI_TLB_SHOOTDOWN: u8 = 0xF0;
+/// 跨核重调度 IPI 向量 (`0xF1`)。
+pub const VEC_IPI_RESCHED: u8 = 0xF1;
+/// 跨核自检函数调用 IPI 向量 (`0xF2`)。
+pub const VEC_IPI_FUNC_TEST: u8 = 0xF2;
+/// 致命异常/Panic 冻结兄弟核 IPI 向量 (`0xFE`)。
+pub const VEC_IPI_HALT: u8 = 0xFE;
+/// xAPIC 伪中断向量 (`0xFF`，严禁发送 EOI)。
+pub const VEC_APIC_SPURIOUS: u8 = 0xFF;
 
 /// 64-bit 中断门类型属性字节：`P=1, DPL=0, S=0, Type=0xE (64-bit Interrupt Gate)`。
 const IDT_ATTR_INTERRUPT_GATE: u8 = 0x8E;
@@ -105,26 +118,30 @@ static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
 static DEMAND_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Ring 3 `#NM` (vector 7) 浮点/SIMD 硬件陷阱拦截计数。
 static NM_TRAP_COUNT: AtomicU64 = AtomicU64::new(0);
-/// `#NMI` (IST2) 与 `#MC` (IST3) 独立诊断计数。
+/// `#NMI` (IST2)、`#MC` (IST3) 与 xAPIC 伪中断 (`0xFF`) 独立诊断计数。
 static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
 static MC_COUNT: AtomicU64 = AtomicU64::new(0);
-/// `#PF` 异常重入/递归深度守卫，防止缺页处理或诊断路径自身触发嵌套 `#PF` 导致无限递归或死锁。
-static PF_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static APIC_SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 每 CPU `#PF` 异常重入/递归深度守卫，防止缺页处理或诊断路径自身触发嵌套 `#PF` 导致无限递归或死锁。
+static PF_DEPTH: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
 
-struct PfDepthGuard;
+struct PfDepthGuard {
+    cpu_id: usize,
+}
 
 impl PfDepthGuard {
     #[inline]
     fn enter() -> (usize, Self) {
-        let depth = PF_DEPTH.fetch_add(1, Ordering::AcqRel) + 1;
-        (depth, Self)
+        let cpu_id = percpu::current_cpu_id();
+        let depth = PF_DEPTH[cpu_id].fetch_add(1, Ordering::AcqRel) + 1;
+        (depth, Self { cpu_id })
     }
 }
 
 impl Drop for PfDepthGuard {
     #[inline]
     fn drop(&mut self) {
-        PF_DEPTH.fetch_sub(1, Ordering::AcqRel);
+        PF_DEPTH[self.cpu_id].fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -345,8 +362,16 @@ define_isr_no_err!(isr_45, 45);
 define_isr_no_err!(isr_46, 46);
 define_isr_no_err!(isr_47, 47);
 
-// 48..255: 保留/未分配软件及 APIC 向量公共兜底桩
-define_isr_no_err!(isr_unhandled, 255);
+// M10a SMP / xAPIC 专用中断与 IPI 向量
+define_isr_no_err!(isr_lapic_timer, 0x40);
+define_isr_no_err!(isr_ipi_tlb_shootdown, 0xF0);
+define_isr_no_err!(isr_ipi_resched, 0xF1);
+define_isr_no_err!(isr_ipi_func_test, 0xF2);
+define_isr_no_err!(isr_ipi_halt, 0xFE);
+define_isr_no_err!(isr_apic_spurious, 0xFF);
+
+// 48..255: 保留/未分配软件及 APIC 向量公共兜底桩（使用未占用标记号 0xFD，避免与 0xFF 伪中断混淆）
+define_isr_no_err!(isr_unhandled, 0xFD);
 
 /// 全部 0..=47 号中断桩函数地址表。
 const ISR_STUBS_0_47: [extern "C" fn(); 48] = [
@@ -386,6 +411,31 @@ pub fn init() {
             );
         }
 
+        // 注册 M10a SMP / xAPIC 专用向量（统一经 trap_common_stub 保持 Ring 3 swapgs 对称性）
+        let smp_gates: [(u8, extern "C" fn()); 6] = [
+            (VEC_LAPIC_TIMER, isr_lapic_timer),
+            (VEC_IPI_TLB_SHOOTDOWN, isr_ipi_tlb_shootdown),
+            (VEC_IPI_RESCHED, isr_ipi_resched),
+            (VEC_IPI_FUNC_TEST, isr_ipi_func_test),
+            (VEC_IPI_HALT, isr_ipi_halt),
+            (VEC_APIC_SPURIOUS, isr_apic_spurious),
+        ];
+        for (vec, stub) in smp_gates {
+            IDT.0[vec as usize] = IdtEntry::new(
+                stub as *const () as usize as u64,
+                gdt::KERNEL_CS,
+                0,
+                IDT_ATTR_INTERRUPT_GATE,
+            );
+        }
+    }
+
+    load_idt();
+}
+
+/// 在当前 CPU 上加载共享的 256 项 64-bit `IDT`（供 BSP 与所有 AP 共用）。
+pub fn load_idt() {
+    unsafe {
         let idtr = IdtPointer {
             limit: (size_of::<IdtTable>() - 1) as u16,
             base: addr_of!(IDT) as u64,
@@ -589,27 +639,71 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
             );
             fatal_exception_halt();
         }
-        // 32..47: 8259A PIC 硬件 IRQ0..IRQ15
+        // 32..47: 外部硬件 IRQ0..IRQ15（IOAPIC + xAPIC 优先，缺失时自动回退双 8259A PIC）
         32..=47 => {
             let irq = (frame.vector - pic::PIC1_OFFSET as u64) as u8;
-            if !pic::handle_spurious(irq) {
+            let use_apic = apic::is_enabled();
+            if use_apic || !pic::handle_spurious(irq) {
                 match irq {
                     0 => {
                         pit::on_tick();
-                        // 严格在可能触发抢占式上下文切换之前发送 8259A EOI，防止切入新任务后 IRQ0 永久屏蔽
-                        pic::send_eoi(0);
+                        // 严格在可能触发抢占式上下文切换之前发送 EOI，防止切入新任务后 IRQ0 永久屏蔽
+                        if use_apic {
+                            apic::eoi();
+                        } else {
+                            pic::send_eoi(0);
+                        }
                         crate::sched::on_timer_tick();
                     }
                     1 => {
                         drivers::ps2::on_irq1();
-                        pic::send_eoi(1);
+                        if use_apic {
+                            apic::eoi();
+                        } else {
+                            pic::send_eoi(1);
+                        }
                         crate::sched::on_input_irq();
                     }
                     _ => {
-                        pic::send_eoi(irq);
+                        if use_apic {
+                            apic::eoi();
+                        } else {
+                            pic::send_eoi(irq);
+                        }
                     }
                 }
             }
+        }
+        // 0x40: 每核周期性 LAPIC 定时器（不重复递增全局 PIT 100Hz 滴答）
+        0x40 => {
+            percpu::current()
+                .lapic_ticks
+                .fetch_add(1, Ordering::Relaxed);
+            apic::eoi();
+        }
+        // 0xF0: 跨核 TLB Shootdown IPI
+        0xF0 => {
+            smp::handle_tlb_shootdown_ipi();
+        }
+        // 0xF1: 跨核重调度 IPI
+        0xF1 => {
+            let cur = percpu::current();
+            cur.ipi_resched_count.fetch_add(1, Ordering::Relaxed);
+            cur.need_resched.store(true, Ordering::Release);
+            apic::eoi();
+        }
+        // 0xF2: 跨核 SMP 自检函数 IPI
+        0xF2 => {
+            smp::handle_func_test_ipi();
+        }
+        // 0xFE: 致命 Panic 冻结兄弟 CPU IPI
+        0xFE => {
+            apic::eoi();
+            crate::hlt_loop();
+        }
+        // 0xFF: xAPIC 伪中断（严禁发送 EOI）
+        0xFF => {
+            APIC_SPURIOUS_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         // 其余未注册向量
         _ => {
@@ -813,8 +907,11 @@ fn dump_page_fault_diagnostics(frame: &TrapFrame, cr2: u64, reason: &str) {
     serial_println!("============================================================");
 }
 
-/// 不可恢复异常的安全停机处理（`qemu-test` 下立即返回失败码 35，避免冒烟测试超时）。
+/// 不可恢复异常的安全停机处理（多核时先向兄弟核广播 `IPI_HALT`；`qemu-test` 下立即返回失败码 35）。
 fn fatal_exception_halt() -> ! {
+    if smp::online_cpu_count() > 1 && apic::is_enabled() {
+        apic::send_ipi_all_excluding_self(VEC_IPI_HALT);
+    }
     #[cfg(feature = "qemu-test")]
     {
         crate::qemu_exit(0x11);

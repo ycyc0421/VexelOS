@@ -7,11 +7,15 @@
 //! - [`pic`]：双 8259A PIC 重映射（`0x20..0x2F`）及伪中断（IRQ7/IRQ15）处理；
 //! - [`pit`]：100 Hz PIT Channel 0 系统时钟与 RDTSC 频率标定。
 
+pub mod acpi;
+pub mod apic;
 pub mod cpu;
 pub mod gdt;
 pub mod idt;
+pub mod percpu;
 pub mod pic;
 pub mod pit;
+pub mod smp;
 pub mod syscall;
 
 use core::arch::asm;

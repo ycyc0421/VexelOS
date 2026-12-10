@@ -546,10 +546,10 @@ pub fn flush_tlb_current() {
     switch_cr3(pml4, pcid, false);
 }
 
-/// 刷新全量本地 TLB（含所有 `GLOBAL` 页与所有 2M->4K 拆分层级项，并推进全局 PCID 代际）。
+/// 仅在当前本地 CPU 上刷新全量 TLB（含 `GLOBAL` 页，不触发跨核 IPI，供本地与 SMP Shootdown 回调调用）。
 ///
 /// 遵循 Intel SDM Vol. 3A 4.10.4.1：在关中断下短暂翻转 `CR4.PGE` (`1 -> 0 -> 1`) 强制清空全局与非全局 TLB。
-pub fn flush_tlb_global() {
+pub fn flush_tlb_global_local() {
     irq_disable_push();
     invalidate_all_pcids();
     let cr4 = cpu::read_cr4();
@@ -562,6 +562,17 @@ pub fn flush_tlb_global() {
         flush_tlb_current();
     }
     irq_disable_pop();
+}
+
+/// 刷新全量 TLB（含所有 `GLOBAL` 页与所有 2M->4K 拆分层级项，推进全局 PCID 代际并同步跨核 Shootdown）。
+pub fn flush_tlb_global() {
+    if crate::arch::smp::online_cpu_count() > 1 {
+        invalidate_all_pcids();
+        crate::arch::smp::tlb_shootdown_all(true);
+    } else {
+        flush_tlb_global_local();
+        crate::arch::smp::tlb_shootdown_all(true);
+    }
 }
 
 /// 代际感知的 PCID `CR3` 地址空间切换。
@@ -603,6 +614,7 @@ pub fn switch_cr3(pml4_phys: PhysAddr, pcid: u16, noflush: bool) {
             cpu::write_cr3(base);
         }
     }
+    crate::arch::percpu::set_active_pml4_phys(base);
     irq_disable_pop();
 }
 
@@ -878,6 +890,7 @@ fn remap_cow_4k_in_locked(
         } else {
             invalidate_all_pcids();
         }
+        crate::arch::smp::tlb_shootdown_range(pml4_phys.as_u64(), va.as_u64(), 1);
         Ok(old_pa)
     }
 }
@@ -1028,11 +1041,12 @@ pub fn clone_user_pages_cow(src_pml4_phys: PhysAddr, dst_pml4_phys: PhysAddr) ->
         return Err(err);
     }
 
-    // 父进程可写 PTE 已改为只读：必须立即刷新 TLB 防止父进程沿用旧可写 TLB 条目破坏 CoW 隔离
+    // 父进程可写 PTE 已改为只读：必须立即刷新本地与跨核 TLB 防止父进程沿用旧可写 TLB 条目破坏 CoW 隔离
     invalidate_all_pcids();
     if src_pml4_phys == active_pml4_phys() {
         flush_tlb_current();
     }
+    crate::arch::smp::tlb_shootdown_all(false);
     Ok(())
 }
 
@@ -1255,10 +1269,16 @@ pub fn unmap_4k_in(pml4_phys: PhysAddr, va: VirtAddr) -> Result<PhysAddr, VmmErr
         (old_phys, r_pt, r_pd, r_pdpt)
     };
 
-    // 严格在归还任何已摘除的 PT/PD/PDPT 物理帧给 Buddy 之前刷新 TLB 及页表结构缓存
+    // 严格在归还任何已摘除的 PT/PD/PDPT 物理帧给 Buddy 之前刷新本地与跨核 TLB 及页表结构缓存
+    let target_pml4 = if va.is_higher_half() {
+        0
+    } else {
+        pml4_phys.as_u64()
+    };
     if reclaim_pt.is_some() || reclaim_pd.is_some() || reclaim_pdpt.is_some() {
         invalidate_all_pcids();
         flush_tlb_current();
+        crate::arch::smp::tlb_shootdown_all(false);
         if let Some(pt_pa) = reclaim_pt {
             buddy::free_frame(pt_pa);
         }
@@ -1268,6 +1288,8 @@ pub fn unmap_4k_in(pml4_phys: PhysAddr, va: VirtAddr) -> Result<PhysAddr, VmmErr
         if let Some(pdpt_pa) = reclaim_pdpt {
             buddy::free_frame(pdpt_pa);
         }
+    } else {
+        crate::arch::smp::tlb_shootdown_range(target_pml4, va.as_u64(), 1);
     }
 
     Ok(old_phys)
@@ -1338,6 +1360,7 @@ pub fn unmap_user_2m_in(pml4_phys: PhysAddr, va: VirtAddr) -> Result<PhysAddr, V
     if pml4_phys == active_pml4_phys() || reclaim_pd.is_some() || reclaim_pdpt.is_some() {
         flush_tlb_current();
     }
+    crate::arch::smp::tlb_shootdown_range(pml4_phys.as_u64(), va.as_u64(), 512);
     if let Some(pd_pa) = reclaim_pd {
         buddy::free_frame(pd_pa);
     }
@@ -1481,6 +1504,12 @@ pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
 
     invlpg(va);
     invalidate_all_pcids();
+    let target_pml4 = if va.is_higher_half() {
+        0
+    } else {
+        active_pml4_phys().as_u64()
+    };
+    crate::arch::smp::tlb_shootdown_range(target_pml4, va.as_u64(), 1);
     Ok(())
 }
 
@@ -1608,13 +1637,19 @@ pub fn unmap_2m(va: VirtAddr) -> Result<PhysAddr, VmmError> {
         (old_phys, was_global, r_pd, r_pdpt)
     };
 
-    // 先完成 TLB 失效与全局 PCID 代际推进，再归还空页表帧给 Buddy（GLOBAL 2M 页必须翻转 CR4.PGE 清全量 TLB）
+    // 先完成本地与跨核 TLB 失效与全局 PCID 代际推进，再归还空页表帧给 Buddy（GLOBAL 2M 页必须翻转 CR4.PGE 清全量 TLB）
     if was_global {
         flush_tlb_global();
     } else {
         invlpg(va);
         invalidate_all_pcids();
         flush_tlb_current();
+        let target_pml4 = if va.is_higher_half() {
+            0
+        } else {
+            active_pml4_phys().as_u64()
+        };
+        crate::arch::smp::tlb_shootdown_range(target_pml4, va.as_u64(), 512);
     }
 
     if let Some(pd_pa) = reclaim_pd {
@@ -1710,13 +1745,19 @@ pub fn split_2m_page(va: VirtAddr) -> Result<PhysAddr, VmmError> {
         (new_pt_phys, was_global)
     };
 
-    // GLOBAL 2M 页分裂必须翻转 CR4.PGE 刷清全部潜在 512×4K 拆分层级 TLB 项；非 GLOBAL 页执行 invlpg + PCID + CR3 刷新
+    // GLOBAL 2M 页分裂必须翻转 CR4.PGE 刷清全部潜在 512×4K 拆分层级 TLB 项；非 GLOBAL 页执行 invlpg + PCID + CR3 + 跨核 Shootdown
     if was_global {
         flush_tlb_global();
     } else {
         invlpg(base_va);
         invalidate_all_pcids();
         flush_tlb_current();
+        let target_pml4 = if base_va.is_higher_half() {
+            0
+        } else {
+            active_pml4_phys().as_u64()
+        };
+        crate::arch::smp::tlb_shootdown_range(target_pml4, base_va.as_u64(), 512);
     }
     SPLIT_2M_COUNT.fetch_add(1, Ordering::AcqRel);
     Ok(pt_phys)
@@ -1885,6 +1926,7 @@ fn split_user_2m_in_locked(
         invlpg(base_va);
         flush_tlb_current();
     }
+    crate::arch::smp::tlb_shootdown_range(pml4_phys.as_u64(), base_va.as_u64(), 512);
     SPLIT_2M_COUNT.fetch_add(1, Ordering::AcqRel);
     COW_2M_SPLIT_COUNT.fetch_add(1, Ordering::AcqRel);
     Ok(pt_phys)

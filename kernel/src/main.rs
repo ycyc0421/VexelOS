@@ -93,11 +93,15 @@ pub extern "C" fn _start() -> ! {
         None
     };
 
-    // 1. 架构基础：64-bit GDT/TSS -> CPU 特性加固 -> 256 项 IDT -> SYSCALL/SYSRET + swapgs MSR
+    // 1. 架构基础：64-bit GDT/TSS -> Per-CPU GS_BASE -> CPU 特性加固 -> 256 项 IDT -> SYSCALL/SYSRET + swapgs MSR
     arch::gdt::init();
+    let initial_bsp_lapic_id = boot::mp_response()
+        .map(|r| r.bsp_lapic_id())
+        .unwrap_or_else(arch::cpu::initial_apic_id);
+    arch::percpu::init_bsp(initial_bsp_lapic_id);
     let (_cpu_feat, cpu_state) = arch::cpu::init();
     arch::idt::init();
-    arch::syscall::init();
+    arch::syscall::init_bsp();
 
     // 2. 内存管理全栈：HHDM -> Buddy -> SLUB -> VMM (含 IST1 Guard Page 栈) -> VMA
     let mm_summary = mm::init(&info, fb_range);
@@ -108,15 +112,23 @@ pub extern "C" fn _start() -> ! {
     // 打印结构化 M1 启动横幅与子系统摘要
     print_m1_banner(&info, &mm_summary, &cpu_state);
 
-    // 4. 外部中断控制器、100 Hz PIT 时钟、PS/2 键盘驱动初始化（含 PIC 解屏蔽后最终排空防边沿锁死）并开启中断
+    // 4. 外部中断控制器（ACPI MADT + xAPIC/IOAPIC 优先，缺失自动回退双 8259A PIC）、
+    //    100 Hz PIT 时钟、PS/2 键盘驱动初始化并开启中断，随后标定 LAPIC 周期时钟并拉起全部 SMP AP 核
     arch::pic::init();
     arch::pit::init();
+    let apic_ok = arch::apic::init_bsp(info.memory_regions());
     let ps2_ok = drivers::ps2::init();
     drivers::ps2::drain_after_pic_unmask();
     arch::sti();
 
+    if apic_ok {
+        arch::apic::calibrate_and_start_bsp_timer();
+    }
+    arch::smp::init();
+
     serial_println!(
-        "[VexelOS] Interrupts enabled (PIC 0x20..0x2F, PIT 100Hz, PS/2 ready={}, cfg={:?})",
+        "[VexelOS] Interrupts enabled (ctrl={}, PIT 100Hz, PS/2 ready={}, cfg={:?})",
+        if apic_ok { "xAPIC+IOAPIC" } else { "8259A PIC 0x20..0x2F" },
         ps2_ok,
         drivers::ps2::controller_config()
     );
@@ -436,10 +448,13 @@ pub fn hlt_loop() -> ! {
     }
 }
 
-/// `no_std` 全局 Panic 处理器：向串口与控制台输出诊断信息后停机（冒烟模式下返回错误码 35）。
+/// `no_std` 全局 Panic 处理器：向兄弟核广播 `IPI_HALT` 并向串口输出诊断信息后停机（冒烟模式下返回错误码 35）。
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     arch::cli();
+    if arch::smp::online_cpu_count() > 1 && arch::apic::is_enabled() {
+        arch::apic::send_ipi_all_excluding_self(arch::idt::VEC_IPI_HALT);
+    }
     serial::write_diag_raw(core::format_args!("[VexelOS] KERNEL PANIC: {}\n", info));
     #[cfg(feature = "qemu-test")]
     {

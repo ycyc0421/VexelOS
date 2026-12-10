@@ -15,10 +15,9 @@
 
 use core::arch::naked_asm;
 use core::mem::offset_of;
-use core::ptr::addr_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::arch::{cpu, gdt};
+use crate::arch::{cpu, gdt, percpu};
 use crate::mm::addr::USER_LIMIT;
 use crate::serial_println;
 
@@ -63,31 +62,8 @@ const IA32_STAR_MSR: u32 = 0xC000_0081;
 const IA32_LSTAR_MSR: u32 = 0xC000_0082;
 const IA32_FMASK_MSR: u32 = 0xC000_0084;
 
-/// `IA32_GS_BASE` / `IA32_KERNEL_GS_BASE` MSR 地址。
-const IA32_GS_BASE_MSR: u32 = 0xC000_0101;
-const IA32_KERNEL_GS_BASE_MSR: u32 = 0xC000_0102;
-
 /// `IA32_FMASK`：`SYSCALL` 进入内核时由硬件原子清零 `TF | IF | DF | NT | AC`。
 const SYSCALL_FMASK: u64 = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18);
-
-/// 每 CPU `swapgs` 暂存结构（单核 BSP 实例，M5 SMP 可扩展为每核数组）。
-#[repr(C, align(64))]
-pub struct PerCpuScratch {
-    /// 偏移 `0x00`：当前活跃任务的受保护内核栈顶（与 `TSS.RSP0` 同步更新）。
-    pub kernel_rsp0: u64,
-    /// 偏移 `0x08`：`SYSCALL` 入口暂存用户态 `RSP` 的临时槽位。
-    pub user_rsp_tmp: u64,
-}
-
-const _: () = {
-    assert!(offset_of!(PerCpuScratch, kernel_rsp0) == 0x00);
-    assert!(offset_of!(PerCpuScratch, user_rsp_tmp) == 0x08);
-};
-
-static mut PER_CPU: PerCpuScratch = PerCpuScratch {
-    kernel_rsp0: 0,
-    user_rsp_tmp: 0,
-};
 
 static SYSCALL_READY: AtomicBool = AtomicBool::new(false);
 
@@ -133,14 +109,14 @@ const _: () = {
     assert!(offset_of!(SyscallFrame, user_rsp) == 0x78);
 };
 
-/// 初始化 `SYSCALL` / `SYSRET` MSR 与每 CPU `GS_BASE` / `KERNEL_GS_BASE` 状态。
-pub fn init() {
-    // 匹配 M1 GDT 布局：
+/// 为当前 CPU 编程 `EFER.SCE`、`IA32_STAR`、`IA32_LSTAR`、`IA32_FMASK` 并保持 `PerCpu` `GS_BASE` 不变式。
+fn program_syscall_msrs(cpu_id: usize) {
+    // 匹配 M1/M10a GDT 布局：
     // STAR[47:32] = 0x0008 -> SYSCALL: CS=0x08, SS=0x10
     // STAR[63:48] = 0x0010 -> SYSRETQ: CS=(0x10+16)|3 = 0x23 (USER_CS), SS=(0x10+8)|3 = 0x1B (USER_DS)
     let star: u64 = ((0x0010u64) << 48) | ((gdt::KERNEL_CS as u64) << 32);
     let lstar: u64 = syscall_entry as *const () as usize as u64;
-    let per_cpu_addr = addr_of!(PER_CPU) as u64;
+    let per_cpu_addr = percpu::percpu_addr(cpu_id);
 
     unsafe {
         let mut efer = cpu::rdmsr(IA32_EFER_MSR);
@@ -151,12 +127,35 @@ pub fn init() {
         cpu::wrmsr(IA32_LSTAR_MSR, lstar);
         cpu::wrmsr(IA32_FMASK_MSR, SYSCALL_FMASK);
 
-        // Ring 0 初始不变式：GS_BASE = &PER_CPU，KERNEL_GS_BASE = 0 (用户态 GS)
-        cpu::wrmsr(IA32_GS_BASE_MSR, per_cpu_addr);
-        cpu::wrmsr(IA32_KERNEL_GS_BASE_MSR, 0);
+        // Ring 0 初始不变式：GS_BASE = &PER_CPU[cpu_id]，KERNEL_GS_BASE = 0 (用户态 GS)
+        cpu::wrmsr(percpu::IA32_GS_BASE_MSR, per_cpu_addr);
+        cpu::wrmsr(percpu::IA32_KERNEL_GS_BASE_MSR, 0);
     }
+}
 
+/// 初始化 BSP (`cpu_id = 0`) 的 `SYSCALL` / `SYSRET` MSR（与 `arch::percpu` 共享 `PerCpu` 布局）。
+pub fn init_bsp() {
+    assert!(
+        percpu::is_ready(),
+        "syscall::init_bsp must run after percpu::init_bsp"
+    );
+    program_syscall_msrs(0);
     SYSCALL_READY.store(true, Ordering::Release);
+}
+
+/// 初始化 AP (`cpu_id > 0`) 的 `SYSCALL` / `SYSRET` MSR（与 `arch::percpu` 共享 `PerCpu` 布局）。
+pub fn init_ap(cpu_id: usize) {
+    assert!(
+        cpu_id > 0 && cpu_id < percpu::MAX_CPUS,
+        "syscall::init_ap: invalid cpu_id"
+    );
+    program_syscall_msrs(cpu_id);
+}
+
+/// 兼容入口：等价于 [`init_bsp`]。
+#[allow(dead_code)]
+pub fn init() {
+    init_bsp();
 }
 
 /// 查询 `SYSCALL/SYSRET` 硬件入口是否已初始化完成。
@@ -166,15 +165,14 @@ pub fn is_ready() -> bool {
     SYSCALL_READY.load(Ordering::Acquire)
 }
 
-/// 同步更新每 CPU `SYSCALL` 内核栈顶（与 `gdt::set_kernel_stack` 同步在每次任务切换时调用）。
+/// 同步更新当前 CPU 的 `SYSCALL` 内核栈顶（与 `gdt::set_kernel_rsp0` 同步在每次任务切换时调用）。
 ///
 /// # Safety
 /// 调用方必须保证 `stack_top` 为 16 字节对齐的合法已映射内核栈顶，且当前处于关中断临界区。
 #[inline]
 pub unsafe fn set_kernel_stack(stack_top: u64) {
-    debug_assert!(stack_top.is_multiple_of(16));
     unsafe {
-        core::ptr::addr_of_mut!(PER_CPU.kernel_rsp0).write_volatile(stack_top);
+        percpu::set_kernel_rsp0(stack_top);
     }
 }
 

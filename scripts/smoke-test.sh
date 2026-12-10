@@ -147,6 +147,7 @@ run_case() {
         "[PASS] Demand Paging #PF:"
         "[PASS] Bench-Mem RDTSC:"
         "[PASS] Input & Console: PS/2=ready"
+        "[PASS] M10a SMP + xAPIC/IOAPIC + IPI TLB Shootdown:"
         "[PASS] Scheduler Preempt (RR/MLFQ/EEVDF):"
         "[PASS] Sync Producer-Consumer:"
         "[PASS] Mars Pathfinder PIP:"
@@ -237,6 +238,22 @@ run_case() {
             return 1
         fi
         echo "PASS [${mode^^}]: post-QEMU e2fsck -fn exited 0 & persisted ext4 extents verified (zero scratch residue)!"
+    fi
+
+    if [[ "${mode}" == "uefi-smp4" ]]; then
+        local smp4_markers=(
+            "[VexelOS] SMP: online=4/4 cpus"
+            "[PASS] M10a SMP + xAPIC/IOAPIC + IPI TLB Shootdown: cpus=4 apic=on ioapic=on"
+            "ticket_sum=40000"
+            "zero_leak=ok"
+        )
+        for marker in "${smp4_markers[@]}"; do
+            if ! grep -Fq "${marker}" "${log_file}"; then
+                echo "FAIL [${mode}]: missing required M10a SMP4 marker '${marker}'" >&2
+                return 1
+            fi
+        done
+        btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
     fi
 
     echo "PASS [${mode^^}]: exit code ${rc}, all ${#required_markers[@]} serial markers verified."
@@ -398,10 +415,11 @@ run_case "uefi-iso-only" "UEFI" "iso-only" -drive "if=pflash,unit=0,format=raw,f
 run_serial_none_case "bios" -boot d
 run_serial_none_case "uefi" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
 run_net_case
+run_case "uefi-smp4" "UEFI" "ata" -smp 4 -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
 
 # Confirm clean baseline ext4 fixture remained untouched
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL SMOKE TESTS PASSED: 3 no-NIC serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 80/80 markers + exit 33) + 2 -serial none modes (BIOS, UEFI: exit 33) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode (DHCP+ping+HTTP200+CAP_NET+Mini-Pi 4-turn+wt_apply+debugfs+zero-leak + e2fsck=0 + RO btrfs check=0)"
+echo "==> ALL 7 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode + 1 M10a UEFI+ATA -smp 4 multi-core SMP mode (online=4/4, xAPIC+IOAPIC, 4-core LAPIC timer, cross-core IPI TLB Shootdown, 4-core Ticket Spinlock sum=40000, e2fsck=0, btrfs check=0, zero-leak)"
 echo "============================================================"

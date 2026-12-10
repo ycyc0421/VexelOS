@@ -58,6 +58,20 @@ pub const E1000_MMIO_VA: u64 = 0xffff_f000_2000_0000;
 /// Intel `e1000` MMIO 寄存器空间固定映射长度（128 KiB）。
 pub const E1000_MMIO_SIZE: u64 = 128 * 1024;
 
+/// M10a xAPIC (Local APIC) MMIO 专用高半核虚拟地址槽（PML4[480]，4 KiB，强 UC/WT/NX）。
+pub const LAPIC_MMIO_VA: u64 = 0xffff_f000_2010_0000;
+/// M10a IOAPIC MMIO 专用高半核虚拟地址槽（PML4[480]，4 KiB，强 UC/WT/NX）。
+pub const IOAPIC_MMIO_VA: u64 = 0xffff_f000_2011_0000;
+/// M10a ACPI 只读临时映射窗口（PML4[480]，最高 256 KiB = 64 页，兼容 BIOS ROM `0xE0000..0xFFFFF` 等未在 HHDM 中映射的物理页）。
+pub const ACPI_TEMP_VA: u64 = 0xffff_f000_2012_0000;
+
+/// M10a AP 核受保护内核栈与 IST1/IST2/IST3 异常栈专用高半核虚拟窗口（PML4[480]，每核 4 槽 × 32 KiB）。
+pub const SMP_AP_STACK_REGION_BASE: u64 = 0xffff_f000_2100_0000;
+/// M10a SMP TLB Shootdown 4 KiB 自检专用虚拟地址槽（PML4[480]）。
+pub const SMP_SELFTEST_4K_VA: u64 = 0xffff_f000_2200_0000;
+/// M10a SMP TLB Shootdown 2 MiB 大页分裂自检专用虚拟地址槽（PML4[480]，2 MiB 对齐）。
+pub const SMP_SELFTEST_2M_VA: u64 = 0xffff_f000_2220_0000;
+
 /// M3b Ring 3 规范用户虚拟地址空间上界（非包含，`0x0000_0000_0000_0000..0x0000_8000_0000_0000`）。
 pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// 用户虚拟地址最低合法页地址（0 号页永久未映射作为 NULL 解引用保护页）。

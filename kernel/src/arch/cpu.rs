@@ -114,10 +114,13 @@ static CPU_INFO: IrqSpinLock<(CpuFeatures, CpuActiveState)> =
     }));
 
 static NXE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SMEP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PCIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FP_TRAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PAT_ENABLED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAT_WC_SLOT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+static BSP_PAT_MSR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// 读取 64-bit 模型特定寄存器 (MSR)。
 #[inline]
@@ -416,13 +419,83 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
     }
 
     NXE_ACTIVE.store(state.nxe_enabled, Ordering::Release);
+    PGE_ACTIVE.store(state.pge_enabled, Ordering::Release);
     SMEP_ACTIVE.store(state.smep_enabled, Ordering::Release);
     PCIDE_ACTIVE.store(state.pcide_enabled, Ordering::Release);
     FP_TRAP_ACTIVE.store(state.fp_trap_enabled, Ordering::Release);
+    PAT_ENABLED_ACTIVE.store(state.pat_enabled, Ordering::Release);
     PAT_WC_SLOT.store(state.pat_wc_slot.unwrap_or(0xFF), Ordering::Release);
+    BSP_PAT_MSR.store(state.pat_msr, Ordering::Release);
 
     *CPU_INFO.lock() = (features, state);
     (features, state)
+}
+
+/// 通过 CPUID Leaf 1 读取当前逻辑核的初始 8-bit Local APIC ID（用于早期回退）。
+#[inline]
+pub fn initial_apic_id() -> u32 {
+    let leaf0 = __cpuid_count(0, 0);
+    if leaf0.eax >= 1 {
+        let leaf1 = __cpuid_count(1, 0);
+        (leaf1.ebx >> 24) & 0xFF
+    } else {
+        0
+    }
+}
+
+/// 在 AP 启动早期同步与 BSP 完全一致的控制寄存器与 MSR 配置，并切换至主内核 `CR3`：
+/// 1. 启用 `EFER.NXE`（先于加载带 `NX` 位的内核 `CR3`，避免保留位 `#PF`）；
+/// 2. 配置 `CR0` (`WP | MP | EM | TS`)；
+/// 3. 配置 `CR4`（清零 `OSFXSR/OSXMMEXCPT/OSXSAVE`，同步 `PGE`/`SMEP`）；
+/// 4. 切换 `CR3 = kernel_pml4_phys`（低 12 位为 0），随后同步启用 `CR4.PCIDE`；
+/// 5. 同步 `IA32_PAT` 与 BSP 一致并刷新本地全量 TLB。
+pub unsafe fn init_ap(kernel_pml4_phys: u64) {
+    let pml4_aligned = kernel_pml4_phys & 0x000F_FFFF_FFFF_F000;
+    unsafe {
+        if NXE_ACTIVE.load(Ordering::Acquire) {
+            let mut efer = rdmsr(IA32_EFER_MSR);
+            efer |= EFER_NXE;
+            wrmsr(IA32_EFER_MSR, efer);
+        }
+
+        let mut cr0 = read_cr0();
+        cr0 |= CR0_WP | CR0_MP | CR0_EM | CR0_TS;
+        write_cr0(cr0);
+
+        let mut cr4 = read_cr4();
+        cr4 &= !(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE | CR4_PCIDE);
+        if PGE_ACTIVE.load(Ordering::Acquire) {
+            cr4 |= CR4_PGE;
+        }
+        if SMEP_ACTIVE.load(Ordering::Acquire) {
+            cr4 |= CR4_SMEP;
+        }
+        write_cr4(cr4);
+
+        // 先加载主内核 PML4（确保 CR3[11:0] == 0），再启用 CR4.PCIDE
+        write_cr3(pml4_aligned);
+
+        if PCIDE_ACTIVE.load(Ordering::Acquire) {
+            let cr4_now = (read_cr4() & !(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE)) | CR4_PCIDE;
+            write_cr4(cr4_now);
+        }
+
+        if PAT_ENABLED_ACTIVE.load(Ordering::Acquire) {
+            let pat_val = BSP_PAT_MSR.load(Ordering::Acquire);
+            if pat_val != 0 {
+                wrmsr(IA32_PAT_MSR, pat_val);
+            }
+        }
+
+        // 刷新 AP 本地全量 TLB（含全局页），确保 PAT 与新 CR3 生效
+        let cr4_cur = read_cr4();
+        if (cr4_cur & CR4_PGE) != 0 {
+            write_cr4(cr4_cur & !CR4_PGE);
+            write_cr4(cr4_cur);
+        } else {
+            write_cr3(pml4_aligned);
+        }
+    }
 }
 
 /// 返回已缓存的 CPU 特性探测结果。
