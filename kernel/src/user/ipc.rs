@@ -155,6 +155,16 @@ impl PipeCore {
         self.ring.lock().len
     }
 
+    /// 供 `EventPoll` 检查被监视的管道端是否仍有打开句柄（读端 `readers > 0`，写端 `writers > 0`）。
+    pub fn has_open_end(&self, is_write: bool) -> bool {
+        let g = self.ring.lock();
+        if is_write {
+            g.writers > 0
+        } else {
+            g.readers > 0
+        }
+    }
+
     /// 供 `EventPoll` 计算管道实时就绪事件掩码（绝不修改 `readers`/`writers`）。
     pub fn epoll_readiness(&self, is_write: bool) -> u32 {
         let g = self.ring.lock();
@@ -271,11 +281,18 @@ pub fn pipe_read(
         return e;
     }
 
-    let _rd_guard = pipe.core.lock_read();
     let mut kbuf = [0u8; PIPE_BOUNCE_SIZE];
 
     loop {
         if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::READ) {
+            return EREVOKED;
+        }
+
+        // M12 P2-3: 仅在 `peek -> copy_to_user -> consume` 窗口内持有 `read_busy`，
+        // 管道为空准备休眠前必须释放，杜绝并发 `fork()` 读端相互饥饿阻塞。
+        let rd_guard = pipe.core.lock_read();
+        if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::READ) {
+            drop(rd_guard);
             return EREVOKED;
         }
         let seq_before = pipe.core.event_seq.load(Ordering::SeqCst);
@@ -286,17 +303,21 @@ pub fn pipe_read(
 
         if peeked > 0 {
             if let Err(e) = uaccess::copy_to_user(&proc.address_space, buf_ptr, &kbuf[..peeked]) {
+                drop(rd_guard);
                 return e;
             }
             {
                 let mut g = pipe.core.ring.lock();
                 g.consume(peeked);
             }
+            drop(rd_guard);
             pipe.core.event_seq.fetch_add(1, Ordering::SeqCst);
             pipe.core.wake_writers();
             epoll::notify_event();
             return peeked as i64;
         }
+
+        drop(rd_guard);
 
         if writers == 0 {
             return 0; // EOF
@@ -460,6 +481,11 @@ impl IpcChannelCore {
     /// 供 `SYS_STAT` 查询本端待收消息队列长度。
     pub fn queued_count(&self, side: usize) -> usize {
         self.state.lock().queues[side].len()
+    }
+
+    /// 供 `EventPoll` 检查被监视的 IPC 通道本端是否仍有打开句柄。
+    pub fn has_open_side(&self, side: usize) -> bool {
+        self.state.lock().open_ends[side] > 0
     }
 
     /// 供 `EventPoll` 计算通道实时就绪事件掩码。

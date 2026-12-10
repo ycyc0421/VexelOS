@@ -212,6 +212,7 @@ run_case() {
         "[PASS] M9b Audit Regressions:"
         "[PASS] M5 VMware Console/Scanline/Serial:"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
+        "[PASS] M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish:"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -357,6 +358,7 @@ sys.exit(1)
         "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
+        "[PASS] M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish:"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -507,6 +509,7 @@ sys.exit(1)
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
         "[PASS] M11 DMA & Hardware IRQ I/O: storage=ahci-dma"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
+        "[PASS] M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish:"
         "[SMOKE] PASS: M4 assertions verified"
     )
 

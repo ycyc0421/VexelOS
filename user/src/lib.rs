@@ -33,6 +33,7 @@ pub const SYS_WT_CTL: u64 = 211;
 pub const SYS_NET_CONNECT: u64 = 220;
 pub const SYS_NET_RESOLVE: u64 = 221;
 pub const SYS_NET_INFO: u64 = 222;
+pub const SYS_GETRANDOM: u64 = 223;
 pub const SYS_IPC_PAIR: u64 = 230;
 pub const SYS_IPC_SEND: u64 = 231;
 pub const SYS_IPC_RECV: u64 = 232;
@@ -81,6 +82,7 @@ pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
+pub const EFAULT: i64 = -14;
 pub const EEXIST: i64 = -17;
 pub const EINVAL: i64 = -22;
 pub const EPIPE: i64 = -32;
@@ -393,6 +395,12 @@ pub fn sys_cap_rights(fd: u64) -> i64 {
 #[inline]
 pub fn sys_cap_enter() -> i64 {
     unsafe { syscall0(SYS_CAP_ENTER) }
+}
+
+/// 从内核密码学 CSPRNG 获取随机字节（支持在 Capsicum `cap_mode` 内调用，`flags` 必须为 0，单次上限 4096 字节）。
+#[inline]
+pub fn sys_getrandom(buf: &mut [u8], flags: u64) -> i64 {
+    unsafe { syscall3(SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, flags) }
 }
 
 /// 删除路径文件；当 `expected_ino != 0` 时内核在单文件系统锁内校验 inode 绑定后再删除。

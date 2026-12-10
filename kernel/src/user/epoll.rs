@@ -8,7 +8,7 @@
 //! - 真正事件驱动休眠唤醒：维护全局单调 `EPOLL_WAKE_SEQ` 与 8 槽 Dekker `SeqCst` 等待器数组，
 //!   每当 Pipe 读写/关闭、IPC 收发/关闭、`e1000` RX IRQ 到达或 `CAP_REVOKE` 执行时立即推进序号并唤醒休眠任务（零忙等）。
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -18,7 +18,7 @@ use crate::sched;
 use crate::sync::{IrqSpinLock, spinlock};
 use crate::user::cap::{self, CapError, CapRights, CapTokenId, FdTarget};
 use crate::user::ipc::{IpcChannelCore, PipeCore};
-use crate::user::syscall::{EEXIST, EINVAL, ENOENT, ENOMEM, EREVOKED};
+use crate::user::syscall::{EEXIST, EINVAL, ENOENT, ENOSPC, EREVOKED};
 use crate::user::{UserProcess, uaccess};
 
 /// `SYS_EPOLL_CTL` 操作码。
@@ -77,11 +77,11 @@ pub fn notify_event() {
 
 enum EpollTarget {
     Pipe {
-        core: Arc<PipeCore>,
+        core: Weak<PipeCore>,
         is_write: bool,
     },
     Ipc {
-        core: Arc<IpcChannelCore>,
+        core: Weak<IpcChannelCore>,
         side: usize,
     },
     Tcp {
@@ -98,6 +98,24 @@ struct EpollEntry {
 }
 
 impl EpollEntry {
+    /// 判断该监视条目对应的 FD/目标是否已关闭或弱引用失效（已吊销但仍打开的 FD 不视为陈旧，以便继续上报 `EPOLLERR|EPOLLHUP`）。
+    fn is_stale(&self) -> bool {
+        if matches!(cap::query_rights(self.token_id), Err(CapError::BadFd)) {
+            return true;
+        }
+        match &self.target {
+            EpollTarget::Pipe { core, is_write } => match core.upgrade() {
+                None => true,
+                Some(c) => !c.has_open_end(*is_write),
+            },
+            EpollTarget::Ipc { core, side } => match core.upgrade() {
+                None => true,
+                Some(c) => !c.has_open_side(*side),
+            },
+            EpollTarget::Tcp { handle } => !tcp::is_handle_alive(*handle),
+        }
+    }
+
     fn compute_readiness(&self) -> u32 {
         match cap::query_rights(self.token_id) {
             Ok(_) => {}
@@ -106,8 +124,14 @@ impl EpollEntry {
         }
 
         let raw = match &self.target {
-            EpollTarget::Pipe { core, is_write } => core.epoll_readiness(*is_write),
-            EpollTarget::Ipc { core, side } => core.epoll_readiness(*side),
+            EpollTarget::Pipe { core, is_write } => match core.upgrade() {
+                Some(c) => c.epoll_readiness(*is_write),
+                None => EPOLLHUP,
+            },
+            EpollTarget::Ipc { core, side } => match core.upgrade() {
+                Some(c) => c.epoll_readiness(*side),
+                None => EPOLLHUP,
+            },
             EpollTarget::Tcp { handle } => tcp::epoll_readiness(*handle),
         };
         raw & (self.interest | EPOLLERR | EPOLLHUP)
@@ -153,11 +177,11 @@ impl EventPoll {
                 };
                 let target = match fd_target {
                     FdTarget::Pipe(p) => EpollTarget::Pipe {
-                        core: p.core_handle(),
+                        core: Arc::downgrade(&p.core_handle()),
                         is_write: p.is_write(),
                     },
                     FdTarget::IpcChannel(ch) => EpollTarget::Ipc {
-                        core: ch.core_handle(),
+                        core: Arc::downgrade(&ch.core_handle()),
                         side: ch.side(),
                     },
                     FdTarget::TcpSocket(sock) => EpollTarget::Tcp {
@@ -171,11 +195,13 @@ impl EventPoll {
                     | FdTarget::ConsoleStderr => return EINVAL,
                 };
                 let mut g = self.entries.lock();
+                // M12 P2-2: 清理所有已关闭/弱引用失效的陈旧监视槽，避免未调用 EPOLL_CTL_DEL 的 FD 阻塞复用或误报 EEXIST/ENOSPC
+                g.retain(|e| !e.is_stale());
                 if g.iter().any(|e| e.fd == target_fd) {
                     return EEXIST;
                 }
                 if g.len() >= MAX_EPOLL_TARGETS {
-                    return ENOMEM;
+                    return ENOSPC;
                 }
                 g.push(EpollEntry {
                     fd: target_fd,

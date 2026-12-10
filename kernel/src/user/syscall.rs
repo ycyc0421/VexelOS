@@ -79,6 +79,7 @@ pub const SYS_WT_CTL: u64 = 211;
 pub const SYS_NET_CONNECT: u64 = 220;
 pub const SYS_NET_RESOLVE: u64 = 221;
 pub const SYS_NET_INFO: u64 = 222;
+pub const SYS_GETRANDOM: u64 = 223;
 pub const SYS_IPC_PAIR: u64 = 230;
 pub const SYS_IPC_SEND: u64 = 231;
 pub const SYS_IPC_RECV: u64 = 232;
@@ -173,6 +174,9 @@ const PROT_ALLOWED: u64 = PROT_READ | PROT_WRITE | PROT_EXEC;
 const MAX_IO_CHUNK: usize = 64 * 1024;
 /// `SYS_READ`/`SYS_WRITE` 固定 4 KiB 分块中转缓冲大小。
 const IO_BOUNCE_SIZE: usize = 4096;
+/// M13b `SYS_GETRANDOM` 单次调用返回字节上限（4 KiB）及栈上中转分块大小（512 B，返回前强制清零）。
+const MAX_GETRANDOM_BYTES: usize = 4096;
+const GETRANDOM_SCRATCH_SIZE: usize = 512;
 
 /// 暴露给用户态 `SYS_STAT` 的固定 `#[repr(C)]` 元数据结构（24 字节）。
 #[repr(C)]
@@ -388,6 +392,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_NET_CONNECT => sys_net_connect(&proc, a1, a2, a3),
         SYS_NET_RESOLVE => sys_net_resolve(&proc, a1, a2, a3),
         SYS_NET_INFO => sys_net_info(&proc, a1),
+        SYS_GETRANDOM => sys_getrandom(&proc, a1, a2, a3),
         SYS_IPC_PAIR => sys_ipc_pair(&proc, a1),
         SYS_IPC_SEND => sys_ipc_send(&proc, a1, a2, a3, a4 as i64, a5),
         SYS_IPC_RECV => sys_ipc_recv(&proc, a1, a2, a3, a4, a5),
@@ -2293,7 +2298,7 @@ fn sys_execve(
         Ok(m) => m,
         Err(e) => return vfs_err_to_errno(e),
     };
-    if meta.file_type != FileType::File {
+    if meta.file_type != FileType::File || (meta.mode & 0o111) == 0 {
         return EACCES;
     }
     let raw_bytes = match read_elf_from_bound_fs(&resolved.fs, &resolved.rel_path, meta.ino) {
@@ -2641,4 +2646,40 @@ fn sys_epoll_wait(
     };
     let max_ev = usize::try_from(max_events).unwrap_or(epoll::MAX_EPOLL_TARGETS);
     ep.wait(proc, ep_token_id, events_out_ptr, max_ev, timeout_ms)
+}
+
+/// M13b `SYS_GETRANDOM(buf_ptr, buf_len, flags) -> bytes_written | -errno`（允许在 `cap_mode` 下调用）。
+///
+/// 严格校验 `flags == 0`、`buf_len == 0 -> 0`、单次上限 `MAX_GETRANDOM_BYTES = 4096`、用户地址合法性，
+/// 并通过 `uaccess::copy_to_user` 分块写回，退出前强制以 `write_volatile` 清零内核栈中转缓冲。
+#[inline(never)]
+fn sys_getrandom(proc: &UserProcess, buf_ptr: u64, buf_len: u64, flags: u64) -> i64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    if buf_len == 0 {
+        return 0;
+    }
+    let chunk = (buf_len.min(MAX_GETRANDOM_BYTES as u64)) as usize;
+    if let Err(e) = uaccess::validate_user_range(buf_ptr, chunk) {
+        return e;
+    }
+
+    let mut kbuf = [0u8; GETRANDOM_SCRATCH_SIZE];
+    let mut written = 0usize;
+    while written < chunk {
+        let step = (chunk - written).min(GETRANDOM_SCRATCH_SIZE);
+        let Some(dst_va) = buf_ptr.checked_add(written as u64) else {
+            crate::arch::random::zeroize_bytes(&mut kbuf);
+            return if written > 0 { written as i64 } else { EFAULT };
+        };
+        crate::arch::random::fill_bytes(&mut kbuf[..step]);
+        if let Err(e) = uaccess::copy_to_user(&proc.address_space, dst_va, &kbuf[..step]) {
+            crate::arch::random::zeroize_bytes(&mut kbuf);
+            return if written > 0 { written as i64 } else { e };
+        }
+        written += step;
+    }
+    crate::arch::random::zeroize_bytes(&mut kbuf);
+    written as i64
 }

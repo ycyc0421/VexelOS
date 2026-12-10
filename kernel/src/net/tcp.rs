@@ -952,6 +952,11 @@ pub fn epoll_readiness(handle: TcpHandle) -> u32 {
     mask
 }
 
+/// 供 `EventPoll` 检查被监视的 TCP 连接句柄是否仍然存活（未关闭/未复用槽位）。
+pub fn is_handle_alive(handle: TcpHandle) -> bool {
+    TCP_TABLE.lock().get(handle).is_some()
+}
+
 /// 关闭 TCP 连接（IRQ 安全、非阻塞发送 FIN、有界等待对端挥手确认，并确定性释放槽位保证零泄漏与永不挂死）。
 pub fn close(handle: TcpHandle) {
     let can_wait = arch::are_interrupts_enabled()

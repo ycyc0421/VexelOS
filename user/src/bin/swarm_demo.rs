@@ -514,9 +514,30 @@ fn run_coordinator() -> ! {
     sys_exit(0);
 }
 
+/// M12 P2-4: 严格遵循 System V AMD64 16 字节栈对齐规范的裸汇编 `_start` CRT 桩：
+/// 从初始用户栈顶读取 `argc = [rsp]` 与 `argv = rsp + 8`，强制 `rsp &= -16` 后 `call rust_main`
+/// （确保 `rust_main` 入口严格满足 `rsp % 16 == 8`）。
+#[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
+pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!(
+        "mov rdi, [rsp]",
+        "lea rsi, [rsp + 8]",
+        "and rsp, -16",
+        "xor rbp, rbp",
+        "call {main}",
+        "ud2",
+        main = sym rust_main,
+    );
+}
+
+extern "C" fn rust_main(argc: usize, argv: *const *const u8) -> ! {
+    let envp = if argv.is_null() {
+        core::ptr::null()
+    } else {
+        unsafe { argv.add(argc + 1) }
+    };
     if argc >= 3 {
         if let Some(flag) = unsafe { get_arg(argc, argv, 1) } {
             if bytes_eq(flag, b"--worker") {

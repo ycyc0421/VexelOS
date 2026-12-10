@@ -62,6 +62,8 @@ pub struct CpuFeatures {
     pub apic: bool,
     pub tsc: bool,
     pub invariant_tsc: bool,
+    pub rdrand: bool,
+    pub rdseed: bool,
 }
 
 /// 实际已在当前 CPU 上激活的控制位状态快照。
@@ -100,6 +102,8 @@ static CPU_INFO: IrqSpinLock<(CpuFeatures, CpuActiveState)> =
         apic: false,
         tsc: false,
         invariant_tsc: false,
+        rdrand: false,
+        rdseed: false,
     }, CpuActiveState {
         nxe_enabled: false,
         wp_enabled: false,
@@ -121,6 +125,8 @@ static FP_TRAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAT_ENABLED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAT_WC_SLOT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
 static BSP_PAT_MSR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RDRAND_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static RDSEED_SUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// 读取 64-bit 模型特定寄存器 (MSR)。
 #[inline]
@@ -305,12 +311,14 @@ pub fn probe_features() -> (CpuFeatures, [u8; 12]) {
         features.pge = (leaf1.edx & (1 << 13)) != 0;
         features.pat = (leaf1.edx & (1 << 16)) != 0;
         features.pcid = (leaf1.ecx & (1 << 17)) != 0;
+        features.rdrand = (leaf1.ecx & (1 << 30)) != 0;
     }
 
     if max_std_leaf >= 7 {
         let leaf7 = __cpuid_count(7, 0);
         features.smep = (leaf7.ebx & (1 << 7)) != 0;
         features.invpcid = (leaf7.ebx & (1 << 10)) != 0;
+        features.rdseed = (leaf7.ebx & (1 << 18)) != 0;
         features.smap = (leaf7.ebx & (1 << 20)) != 0;
     }
 
@@ -426,6 +434,8 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
     PAT_ENABLED_ACTIVE.store(state.pat_enabled, Ordering::Release);
     PAT_WC_SLOT.store(state.pat_wc_slot.unwrap_or(0xFF), Ordering::Release);
     BSP_PAT_MSR.store(state.pat_msr, Ordering::Release);
+    RDRAND_SUPPORTED.store(features.rdrand, Ordering::Release);
+    RDSEED_SUPPORTED.store(features.rdseed, Ordering::Release);
 
     *CPU_INFO.lock() = (features, state);
     (features, state)
@@ -540,6 +550,18 @@ pub fn fp_trap_enabled() -> bool {
 pub fn pat_wc_slot() -> Option<u8> {
     let slot = PAT_WC_SLOT.load(Ordering::Acquire);
     if slot < 8 { Some(slot) } else { None }
+}
+
+/// 无锁快速查询 CPUID 是否支持硬件 `RDRAND` (`CPUID.01H:ECX[30]`)。
+#[inline]
+pub fn has_rdrand() -> bool {
+    RDRAND_SUPPORTED.load(Ordering::Acquire)
+}
+
+/// 无锁快速查询 CPUID 是否支持硬件 `RDSEED` (`CPUID.07H:EBX[18]`)。
+#[inline]
+pub fn has_rdseed() -> bool {
+    RDSEED_SUPPORTED.load(Ordering::Acquire)
 }
 
 /// 实时校验硬件控制寄存器是否仍严格维持 Ring 3 FP/SIMD 陷阱策略（供上下文切换与自检核验）。

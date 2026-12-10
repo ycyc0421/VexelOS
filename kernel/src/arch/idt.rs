@@ -662,6 +662,7 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 match irq {
                     0 => {
                         pit::on_tick();
+                        crate::arch::random::mix_entropy(pit::ticks());
                         // 严格在可能触发抢占式上下文切换之前发送 EOI，防止切入新任务后 IRQ0 永久屏蔽
                         if use_apic {
                             apic::eoi();
@@ -672,6 +673,7 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                     }
                     1 => {
                         drivers::ps2::on_irq1();
+                        crate::arch::random::mix_entropy(0x5053_3200_0000_0000 ^ frame.rip);
                         if use_apic {
                             apic::eoi();
                         } else {
@@ -692,8 +694,9 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         // 0x40: 每核周期性 LAPIC 定时器（BSP 由 PIT IRQ0 驱动 100Hz 记账；AP 由本向量驱动 100Hz 记账与抢占）
         0x40 => {
             let cur = percpu::current();
-            cur.lapic_ticks.fetch_add(1, Ordering::Relaxed);
+            let lapic_ticks = cur.lapic_ticks.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             let cpu_id = cur.cpu_id as usize;
+            crate::arch::random::mix_entropy(((cpu_id as u64) << 48) ^ lapic_ticks);
             apic::eoi();
             if crate::sched::is_active() && cur.sched_ready.load(Ordering::Acquire) {
                 if cpu_id != 0 {
@@ -708,6 +711,9 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         // 0x44: M11 PCI AHCI SATA DMA 硬件中断（先清设备 PxIS/IS，再发 EOI，最后唤醒等待任务）
         0x44 => {
             let serviced = drivers::ahci::on_irq();
+            if serviced != 0 {
+                crate::arch::random::mix_entropy(0x4148_4349_0000_0000 | (serviced as u64));
+            }
             apic::eoi();
             if serviced != 0 {
                 drivers::ahci::wake_waiters(serviced);
@@ -716,6 +722,11 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         // 0x45: M11 Intel e1000 硬件中断（先读 ICR 清电平中断源，再发 EOI，最后唤醒等待任务）
         0x45 => {
             let wake = drivers::e1000::on_irq();
+            if wake {
+                crate::arch::random::mix_entropy(
+                    0xE100_0000_0000_0000 | drivers::e1000::irq_count(),
+                );
+            }
             apic::eoi();
             if wake {
                 crate::net::wake_rx_waiters();

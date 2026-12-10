@@ -100,6 +100,7 @@ pub extern "C" fn _start() -> ! {
         .unwrap_or_else(arch::cpu::initial_apic_id);
     arch::percpu::init_bsp(initial_bsp_lapic_id);
     let (_cpu_feat, cpu_state) = arch::cpu::init();
+    arch::random::init(&info, initial_bsp_lapic_id);
     arch::idt::init();
     arch::syscall::init_bsp();
 
@@ -125,6 +126,7 @@ pub extern "C" fn _start() -> ! {
         arch::apic::calibrate_and_start_bsp_timer();
     }
     arch::smp::init();
+    arch::random::reseed_from_hw();
 
     serial_println!(
         "[VexelOS] Interrupts enabled (ctrl={}, PIT 100Hz, PS/2 ready={}, cfg={:?})",
@@ -175,6 +177,7 @@ pub extern "C" fn _start() -> ! {
     if drivers::e1000::is_present() {
         let cfg = net::config();
         let mac = drivers::e1000::mac_addr();
+        arch::random::mix_mac(&mac);
         kprintln!(
             "  \x1b[36mNetwork\x1b[0m  : Intel e1000 ({:#06x}) mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} ip={} gw={} dns={}",
             drivers::e1000::device_id(),
@@ -208,6 +211,7 @@ pub extern "C" fn _start() -> ! {
             selftest::run_all_m8a_selftests();
             selftest::test_m11_ahci_dma_and_e1000_irq();
             selftest::test_m12_exec_ipc_epoll();
+            selftest::test_m13b_getrandom_and_m12_p2();
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });

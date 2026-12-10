@@ -442,8 +442,9 @@ extern "C" fn ap_rust_main(cpu_id: usize, lapic_id_u64: u64) -> ! {
     }
     syscall::init_ap(cpu_id);
 
-    // 4. 启用本 AP 的 xAPIC 与周期性 LAPIC 定时器 (0x40, ~100Hz)
+    // 4. 启用本 AP 的 xAPIC 与周期性 LAPIC 定时器 (0x40, ~100Hz)，并注入 AP LAPIC ID 启动熵
     apic::init_ap(cpu_id);
+    crate::arch::random::mix_entropy(((lapic_id as u64) << 32) | (cpu_id as u64));
 
     // 5. 同步当前 TLB Shootdown 序列号，宣告本 AP 上线；等待 BSP 启动多核调度器后进入每核调度循环
     let cur_seq = SHOOTDOWN_SEQ.load(Ordering::Acquire);

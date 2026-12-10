@@ -15,6 +15,7 @@ pub mod idt;
 pub mod percpu;
 pub mod pic;
 pub mod pit;
+pub mod random;
 pub mod smp;
 pub mod syscall;
 

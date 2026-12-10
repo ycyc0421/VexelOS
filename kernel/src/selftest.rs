@@ -130,7 +130,7 @@ pub fn test_cpu_features_and_pcid() {
     );
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m CPU Features ({}): NXE={} WP={} PGE={} SMEP={} PCID={} (hw_pcid={} invpcid={} 1G={} inv_tsc={})",
+        "\x1b[32m[PASS]\x1b[0m CPU Features ({}): NXE={} WP={} PGE={} SMEP={} PCID={} (hw_pcid={} invpcid={} 1G={} inv_tsc={} rdrand={} rdseed={})",
         st.vendor_str().trim(),
         st.nxe_enabled,
         st.wp_enabled,
@@ -141,6 +141,8 @@ pub fn test_cpu_features_and_pcid() {
         feat.invpcid,
         feat.pdpe1gb,
         feat.invariant_tsc,
+        feat.rdrand,
+        feat.rdseed,
     );
 }
 
@@ -5703,5 +5705,336 @@ pub fn test_m12_exec_ipc_epoll() {
 
     kprintln!(
         "\x1b[32m[PASS]\x1b[0m M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf): workers=2 execve=ok fexecve=ok ipc_cap=ok epoll=ok zero_leak=ok"
+    );
+}
+
+/// M13b 内核密码学熵池 (`RDRAND` + ChaCha20 CSPRNG)、`SYS_GETRANDOM (223)` 与 M12 P2 4 项防御性加固自检。
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+pub fn test_m13b_getrandom_and_m12_p2() {
+    use crate::arch::random;
+    use crate::user;
+    use crate::user::cap::{self, CapRights, FdTarget};
+    use crate::user::epoll::{EPOLL_CTL_ADD, EPOLLIN, EventPoll, MAX_EPOLL_TARGETS};
+    use crate::user::ipc::PipeEnd;
+    use crate::user::syscall::ENOSPC;
+
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+
+    let b_before = buddy::stats();
+    let s_before = slub::snapshot();
+    let cap_before = cap::active_node_count();
+    let exit_before = user::debug_exit_table_counts();
+
+    // 1. 内核 CSPRNG 质量校验：两次 32B 输出均非零、互异、具备健康字节多样性，且 bytes_generated 精确递增
+    let distinct_byte_count = |buf: &[u8]| -> usize {
+        let mut seen = [false; 256];
+        let mut cnt = 0usize;
+        for &b in buf {
+            if !seen[b as usize] {
+                seen[b as usize] = true;
+                cnt += 1;
+            }
+        }
+        cnt
+    };
+
+    let gen_before = random::bytes_generated();
+    random::fill_bytes(&mut []);
+    assert_eq!(random::bytes_generated(), gen_before);
+
+    let mut r1 = [0u8; 32];
+    let mut r2 = [0u8; 32];
+    let mut r256 = [0u8; 256];
+    random::fill_bytes(&mut r1);
+    random::mix_entropy(0xDEAD_BEEF_CAFE_BABEu64);
+    random::fill_bytes(&mut r2);
+    random::fill_bytes(&mut r256);
+
+    assert_ne!(r1, [0u8; 32], "M13b random::fill_bytes #1 must be non-zero");
+    assert_ne!(r2, [0u8; 32], "M13b random::fill_bytes #2 must be non-zero");
+    assert_ne!(r1, r2, "M13b consecutive 32B CSPRNG outputs must be distinct");
+    let d1 = distinct_byte_count(&r1);
+    let d2 = distinct_byte_count(&r2);
+    let d256 = distinct_byte_count(&r256);
+    assert!(
+        d1 >= 16 && d2 >= 16 && d256 >= 100,
+        "M13b CSPRNG byte diversity too low: d1={}, d2={}, d256={}",
+        d1,
+        d2,
+        d256
+    );
+    assert!(
+        random::bytes_generated() >= gen_before + 32 + 32 + 256,
+        "M13b bytes_generated did not advance accurately"
+    );
+
+    // 2. Ring 3 端到端探针：
+    //    - M12 P2-1: SYS_EXECVE("/README.txt") 无 0o111 执行位必须返回 EACCES (-13)
+    //    - SYS_CAP_ENTER() 进入不可逆 cap_mode 后：
+    //      - SYS_GETRANDOM(buf, 32, 1) -> EINVAL (-22)
+    //      - SYS_GETRANDOM(0x10, 32, 0) -> EFAULT (-14)
+    //      - SYS_GETRANDOM(0xFFFF800000000000, 32, 0) -> EFAULT (-14)
+    //      - SYS_GETRANDOM(buf, 0, 0) -> 0
+    //      - SYS_GETRANDOM(buf1, 32, 0) == 32 & SYS_GETRANDOM(buf2, 32, 0) == 32 (均非零且互异)
+    //      - SYS_GETRANDOM(mmap_8k, 8192, 0) == 4096 (单次上限 4 KiB)
+    let mut probe = Vec::new();
+    let emit_fail_if_ne = |buf: &mut Vec<u8>, err_code: u8| {
+        buf.extend_from_slice(&[0x74, 0x0C]);               // je +12
+        buf.extend_from_slice(&[0xBF, err_code, 0, 0, 0]);  // mov edi, err_code
+        buf.extend_from_slice(&[0xB8, 60, 0, 0, 0]);        // mov eax, 60 (SYS_EXIT)
+        buf.extend_from_slice(&[0x0F, 0x05]);               // syscall
+    };
+    let emit_fail_if_eq = |buf: &mut Vec<u8>, err_code: u8| {
+        buf.extend_from_slice(&[0x75, 0x0C]);               // jne +12
+        buf.extend_from_slice(&[0xBF, err_code, 0, 0, 0]);  // mov edi, err_code
+        buf.extend_from_slice(&[0xB8, 60, 0, 0, 0]);        // mov eax, 60 (SYS_EXIT)
+        buf.extend_from_slice(&[0x0F, 0x05]);               // syscall
+    };
+
+    // sub rsp, 128
+    probe.extend_from_slice(&[0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]);
+
+    // Step 1 (M12 P2-1): SYS_EXECVE("/README.txt", &NULL, &NULL) == EACCES (-13 = 0xF3)
+    probe.extend_from_slice(&[0x48, 0xB8]);
+    probe.extend_from_slice(b"/README.");
+    probe.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp+0x40], rax
+    probe.extend_from_slice(&[0xC7, 0x44, 0x24, 0x48]);
+    probe.extend_from_slice(b"txt\0");                        // mov dword [rsp+0x48], "txt\0"
+    probe.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x50, 0, 0, 0, 0]); // mov qword [rsp+0x50], 0
+    probe.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x40]); // lea rdi, [rsp+0x40]
+    probe.extend_from_slice(&[0x48, 0x8D, 0x74, 0x24, 0x50]); // lea rsi, [rsp+0x50]
+    probe.extend_from_slice(&[0x48, 0x8D, 0x54, 0x24, 0x50]); // lea rdx, [rsp+0x50]
+    probe.extend_from_slice(&[0xB8, 59, 0, 0, 0, 0x0F, 0x05]); // SYS_EXECVE
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF3]);       // cmp rax, -13 (EACCES)
+    emit_fail_if_ne(&mut probe, 1);
+
+    // Step 2: SYS_CAP_ENTER (203) == 0
+    probe.extend_from_slice(&[0xB8, 203, 0, 0, 0, 0x0F, 0x05]);
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);
+    emit_fail_if_ne(&mut probe, 2);
+
+    // Step 3: SYS_GETRANDOM(rsp, 32, 1) == EINVAL (-22 = 0xEA)
+    probe.extend_from_slice(&[0x48, 0x89, 0xE7]);             // mov rdi, rsp
+    probe.extend_from_slice(&[0xBE, 32, 0, 0, 0]);            // mov esi, 32
+    probe.extend_from_slice(&[0xBA, 1, 0, 0, 0]);             // mov edx, 1
+    probe.extend_from_slice(&[0xB8, 223, 0, 0, 0, 0x0F, 0x05]);
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xEA]);       // cmp rax, -22
+    emit_fail_if_ne(&mut probe, 3);
+
+    // Step 4: SYS_GETRANDOM(0x10, 32, 0) == EFAULT (-14 = 0xF2)
+    probe.extend_from_slice(&[0xBF, 0x10, 0, 0, 0]);          // mov edi, 0x10
+    probe.extend_from_slice(&[0xBE, 32, 0, 0, 0]);            // mov esi, 32
+    probe.extend_from_slice(&[0x31, 0xD2]);                   // xor edx, edx
+    probe.extend_from_slice(&[0xB8, 223, 0, 0, 0, 0x0F, 0x05]);
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF2]);       // cmp rax, -14
+    emit_fail_if_ne(&mut probe, 4);
+
+    // Step 5: SYS_GETRANDOM(0xFFFF800000000000, 32, 0) == EFAULT (-14 = 0xF2)
+    probe.extend_from_slice(&[0x48, 0xBF, 0, 0, 0, 0, 0, 0x80, 0xFF, 0xFF]);
+    probe.extend_from_slice(&[0xBE, 32, 0, 0, 0]);
+    probe.extend_from_slice(&[0x31, 0xD2]);
+    probe.extend_from_slice(&[0xB8, 223, 0, 0, 0, 0x0F, 0x05]);
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF2]);
+    emit_fail_if_ne(&mut probe, 5);
+
+    // Step 6: SYS_GETRANDOM(rsp, 0, 0) == 0
+    probe.extend_from_slice(&[0x48, 0x89, 0xE7]);
+    probe.extend_from_slice(&[0x31, 0xF6]);                   // xor esi, esi
+    probe.extend_from_slice(&[0x31, 0xD2]);                   // xor edx, edx
+    probe.extend_from_slice(&[0xB8, 223, 0, 0, 0, 0x0F, 0x05]);
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);
+    emit_fail_if_ne(&mut probe, 6);
+
+    // Zero [rsp..rsp+64]
+    probe.extend_from_slice(&[0x48, 0x31, 0xC0]);             // xor rax, rax
+    for off in (0u8..64u8).step_by(8) {
+        probe.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, off]);
+    }
+
+    // Step 7: SYS_GETRANDOM(rsp, 32, 0) == 32 (inside cap_mode)
+    probe.extend_from_slice(&[0x48, 0x89, 0xE7]);
+    probe.extend_from_slice(&[0xBE, 32, 0, 0, 0]);
+    probe.extend_from_slice(&[0x31, 0xD2]);
+    probe.extend_from_slice(&[0xB8, 223, 0, 0, 0, 0x0F, 0x05]);
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 32]);
+    emit_fail_if_ne(&mut probe, 7);
+
+    // Step 8: SYS_GETRANDOM(rsp + 32, 32, 0) == 32 (inside cap_mode)
+    probe.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x20]); // lea rdi, [rsp+0x20]
+    probe.extend_from_slice(&[0xBE, 32, 0, 0, 0]);
+    probe.extend_from_slice(&[0x31, 0xD2]);
+    probe.extend_from_slice(&[0xB8, 223, 0, 0, 0, 0x0F, 0x05]);
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 32]);
+    emit_fail_if_ne(&mut probe, 8);
+
+    // Step 9: buf1 != 0
+    probe.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x00]); // mov rax, [rsp+0]
+    probe.extend_from_slice(&[0x48, 0x0B, 0x44, 0x24, 0x08]); // or rax, [rsp+8]
+    probe.extend_from_slice(&[0x48, 0x0B, 0x44, 0x24, 0x10]); // or rax, [rsp+16]
+    probe.extend_from_slice(&[0x48, 0x0B, 0x44, 0x24, 0x18]); // or rax, [rsp+24]
+    probe.extend_from_slice(&[0x48, 0x85, 0xC0]);             // test rax, rax
+    emit_fail_if_eq(&mut probe, 9);
+
+    // Step 10: buf2 != 0
+    probe.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32]
+    probe.extend_from_slice(&[0x48, 0x0B, 0x44, 0x24, 0x28]); // or rax, [rsp+40]
+    probe.extend_from_slice(&[0x48, 0x0B, 0x44, 0x24, 0x30]); // or rax, [rsp+48]
+    probe.extend_from_slice(&[0x48, 0x0B, 0x44, 0x24, 0x38]); // or rax, [rsp+56]
+    probe.extend_from_slice(&[0x48, 0x85, 0xC0]);             // test rax, rax
+    emit_fail_if_eq(&mut probe, 10);
+
+    // Step 11: buf1 != buf2
+    probe.extend_from_slice(&[0x48, 0x31, 0xD2]);             // xor rdx, rdx
+    for off in (0u8..32u8).step_by(8) {
+        probe.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, off]);
+        probe.extend_from_slice(&[0x48, 0x33, 0x44, 0x24, off + 32]);
+        probe.extend_from_slice(&[0x48, 0x09, 0xC2]);         // or rdx, rax
+    }
+    probe.extend_from_slice(&[0x48, 0x85, 0xD2]);             // test rdx, rdx
+    emit_fail_if_eq(&mut probe, 11);
+
+    // Step 12: SYS_MMAP_ANON(0, 8192, RW) -> SYS_GETRANDOM(ptr, 8192, 0) == 4096 (chunk cap)
+    probe.extend_from_slice(&[0x31, 0xFF]);                   // xor edi, edi
+    probe.extend_from_slice(&[0xBE, 0x00, 0x20, 0x00, 0x00]); // mov esi, 8192
+    probe.extend_from_slice(&[0xBA, 3, 0, 0, 0]);             // mov edx, PROT_READ|PROT_WRITE
+    probe.extend_from_slice(&[0xB8, 9, 0, 0, 0, 0x0F, 0x05]); // SYS_MMAP_ANON
+    probe.extend_from_slice(&[0x48, 0x89, 0xC7]);             // mov rdi, rax
+    probe.extend_from_slice(&[0xBE, 0x00, 0x20, 0x00, 0x00]); // mov esi, 8192
+    probe.extend_from_slice(&[0x31, 0xD2]);                   // xor edx, edx
+    probe.extend_from_slice(&[0xB8, 223, 0, 0, 0, 0x0F, 0x05]);
+    probe.extend_from_slice(&[0x48, 0x3D, 0x00, 0x10, 0x00, 0x00]); // cmp rax, 4096
+    emit_fail_if_ne(&mut probe, 12);
+
+    // exit(0)
+    probe.extend_from_slice(&[0xBF, 0, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+
+    let probe_elf = build_synthetic_elf64(&probe);
+    let (_, probe_rc) = user::run_elf_bytes_and_wait("m13b-rng-probe", &probe_elf)
+        .expect("M13b failed to run Ring 3 getrandom/execve probe");
+    assert_eq!(
+        probe_rc, 0,
+        "M13b Ring 3 SYS_GETRANDOM / execve-0o111 probe failed at step {}",
+        probe_rc
+    );
+    drop(probe_elf);
+    drop(probe);
+
+    // 3. M12 P2-2: EventPoll 在 32 槽满时自动清理已关闭/弱引用失效的陈旧监视槽，并仅在 32 个活跃目标满槽时返回 ENOSPC
+    {
+        let ep = EventPoll::new();
+        let mut stale_pipes = Vec::with_capacity(MAX_EPOLL_TARGETS);
+        let mut stale_tokens = Vec::with_capacity(MAX_EPOLL_TARGETS);
+        for i in 0..MAX_EPOLL_TARGETS {
+            let (r, w) = PipeEnd::new_pair();
+            let tok = cap::create_root_token(CapRights::READ | CapRights::STAT)
+                .expect("M13b epoll stale pipe token");
+            let rc = ep.ctl(
+                EPOLL_CTL_ADD,
+                10 + i,
+                Some((tok, FdTarget::Pipe(r.clone()))),
+                EPOLLIN as u64,
+                i as u64,
+            );
+            assert_eq!(rc, 0, "M13b epoll add stale slot {} failed: {}", i, rc);
+            stale_pipes.push((r, w));
+            stale_tokens.push(tok);
+        }
+        assert_eq!(ep.watch_count(), MAX_EPOLL_TARGETS);
+        // 模拟全部 32 个 FD 被 close() 但未调用 EPOLL_CTL_DEL：释放全部两端与能力令牌
+        drop(stale_pipes);
+        for tok in stale_tokens {
+            cap::release_token(tok);
+        }
+        assert_eq!(ep.watch_count(), MAX_EPOLL_TARGETS);
+
+        // 此时 32 个旧槽位全部陈旧；新增 32 个活跃目标（含复用原 fd=10）必须全部自动回收并成功
+        let mut live_pipes = Vec::with_capacity(MAX_EPOLL_TARGETS);
+        let mut live_tokens = Vec::with_capacity(MAX_EPOLL_TARGETS);
+        for i in 0..MAX_EPOLL_TARGETS {
+            let (r, w) = PipeEnd::new_pair();
+            let tok = cap::create_root_token(CapRights::READ | CapRights::STAT)
+                .expect("M13b epoll live pipe token");
+            let rc = ep.ctl(
+                EPOLL_CTL_ADD,
+                10 + i,
+                Some((tok, FdTarget::Pipe(r.clone()))),
+                EPOLLIN as u64,
+                (100 + i) as u64,
+            );
+            assert_eq!(
+                rc, 0,
+                "M13b epoll must prune stale closed slots and accept live slot {} (rc={})",
+                i, rc
+            );
+            live_pipes.push((r, w));
+            live_tokens.push(tok);
+        }
+
+        // 第 33 个活跃目标必须返回 ENOSPC
+        let (r_extra, w_extra) = PipeEnd::new_pair();
+        let tok_extra = cap::create_root_token(CapRights::READ | CapRights::STAT)
+            .expect("M13b epoll extra token");
+        assert_eq!(
+            ep.ctl(
+                EPOLL_CTL_ADD,
+                99,
+                Some((tok_extra, FdTarget::Pipe(r_extra))),
+                EPOLLIN as u64,
+                999,
+            ),
+            ENOSPC,
+            "M13b epoll with 32 live targets must return ENOSPC"
+        );
+        drop(w_extra);
+        cap::release_token(tok_extra);
+        drop(live_pipes);
+        for tok in live_tokens {
+            cap::release_token(tok);
+        }
+        drop(ep);
+    }
+
+    // 4. 严格零泄漏校验
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_after = buddy::stats();
+    let s_after = slub::snapshot();
+    let cap_after = cap::active_node_count();
+    let exit_after = user::debug_exit_table_counts();
+
+    let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+        - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize));
+    let slub_leaked =
+        (s_after.total_active_objects as isize) - (s_before.total_active_objects as isize);
+    let slub_large_leaked =
+        (s_after.large_active_pages as isize) - (s_before.large_active_pages as isize);
+
+    assert_eq!(buddy_leaked, 0, "M13b selftest leaked Buddy frames ({})", buddy_leaked);
+    assert_eq!(slub_leaked, 0, "M13b selftest leaked SLUB objects ({})", slub_leaked);
+    assert_eq!(
+        slub_large_leaked, 0,
+        "M13b selftest leaked SLUB large pages ({})",
+        slub_large_leaked
+    );
+    assert_eq!(
+        cap_after, cap_before,
+        "M13b selftest leaked CapTree nodes ({} -> {})",
+        cap_before, cap_after
+    );
+    assert_eq!(
+        exit_after, exit_before,
+        "M13b selftest leaked EXIT_TABLE slots ({:?} -> {:?})",
+        exit_before, exit_after
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish: rdrand={} rdseed={} div={}/{}/{} cap_mode=ok flags_einval=ok efault=ok exec_0111=ok epoll_prune=ok zero_leak=ok",
+        random::has_rdrand(),
+        random::has_rdseed(),
+        d1,
+        d2,
+        d256,
     );
 }
