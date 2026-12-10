@@ -73,7 +73,7 @@ This produces `target/vexel/x86_64-unknown-none/release/mini_pi` and automatical
 
 ### 3. Run the LLM Bridge / Deterministic Mock Server
 
-The bridge binds to **`127.0.0.1`** by default (loopback-only) with a 16-request concurrency cap, 15s inbound socket timeout, 2 MiB upstream response cap, and minimal `/health` output (`{"status": "ok", "mode": "..."}`).
+The bridge binds to **`127.0.0.1`** by default (loopback-only) with a pre-thread 16-request concurrency cap, 15s inbound socket timeout, 2 MiB upstream response cap, and minimal `/health` output (`{"status": "ok", "mode": "..."}`).
 
 Self-test `/health`, the 4-turn deterministic mock protocol, and `--mode proxy` security guards:
 ```bash
@@ -101,7 +101,7 @@ python3 bridge/llm_bridge.py --mode proxy \
 
 **`--mode proxy` security rules**:
 - `--upstream` must use **`https://`** (non-HTTPS upstreams are rejected unless `--allow-insecure-upstream` is explicitly passed for local testing).
-- Cross-origin redirects (any redirect changing scheme or `netloc`) are blocked so host Bearer credentials cannot leak.
+- All HTTP `3xx` redirects (including same-origin redirects) are unconditionally rejected with HTTP `502` without reading upstream redirect response bodies, preventing Bearer credential leaks and unbounded pre-redirect reads.
 - Binding `--mode proxy` to a non-loopback address (`--host` other than `127.0.0.1`, `localhost`, or `::1`) refuses startup unless `--bridge-token-env <ENV_VAR>` (matched against the inbound `X-Bridge-Token` header on `/v1/chat/completions`) or `--allow-unauthenticated-lan` is explicitly provided:
   ```bash
   export OPENAI_API_KEY="your-key-here"

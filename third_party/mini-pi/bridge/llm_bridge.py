@@ -236,16 +236,26 @@ def normalize_upstream_url(mode: str, upstream: str) -> str:
     return url
 
 
-class CrossOriginRedirectError(RuntimeError):
-    """Raised when an upstream redirect attempts to change scheme or netloc."""
+class UpstreamRedirectError(RuntimeError):
+    """Raised when an upstream returns any HTTP 3xx redirect."""
 
 
 class OversizedResponseError(RuntimeError):
     """Raised when an upstream response body exceeds MAX_UPSTREAM_RESP_BYTES."""
 
 
-class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject redirects that change scheme or netloc (origin) so Bearer tokens never leak."""
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Unconditionally reject all HTTP 3xx redirects without reading response bodies."""
+
+    def _reject_redirect(self, fp: Any, code: int) -> Any:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise UpstreamRedirectError(
+            f"Bad Gateway: upstream redirects are disabled (HTTP {code})"
+        )
 
     def redirect_request(
         self,
@@ -256,22 +266,26 @@ class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        old_parts = urllib.parse.urlsplit(req.full_url)
-        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
-        new_parts = urllib.parse.urlsplit(resolved_url)
-        old_origin = (old_parts.scheme.lower(), old_parts.netloc.lower())
-        new_origin = (new_parts.scheme.lower(), new_parts.netloc.lower())
-        if old_origin != new_origin:
-            if fp is not None:
-                try:
-                    fp.close()
-                except Exception:
-                    pass
-            raise CrossOriginRedirectError(
-                f"blocked cross-origin redirect ({old_origin[0]}://{old_origin[1]} -> "
-                f"{new_origin[0]}://{new_origin[1]})"
-            )
-        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        self._reject_redirect(fp, code)
+        return None
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        return self._reject_redirect(fp, code)
+
+    http_error_300 = http_error_302
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_304 = http_error_302
+    http_error_305 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
 
 
 def read_bounded(stream: Any, max_bytes: int = MAX_UPSTREAM_RESP_BYTES) -> bytes:
@@ -283,8 +297,8 @@ def read_bounded(stream: Any, max_bytes: int = MAX_UPSTREAM_RESP_BYTES) -> bytes
 
 
 def build_upstream_opener(upstream_url: str) -> urllib.request.OpenerDirector:
-    """Build a urllib opener enforcing same-origin redirects and TLS verification."""
-    handlers: list[urllib.request.BaseHandler] = [SameOriginRedirectHandler()]
+    """Build a urllib opener that rejects all HTTP 3xx redirects and verifies TLS."""
+    handlers: list[urllib.request.BaseHandler] = [NoRedirectHandler()]
     if upstream_url.lower().startswith("https://"):
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     return urllib.request.build_opener(*handlers)
@@ -357,10 +371,48 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[http.server.BaseHTTPRequestHandler],
+        bind_and_activate: bool = True,
+        max_concurrent: int = MAX_CONCURRENT_REQUESTS,
+    ) -> None:
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent must be >= 1")
+        self._max_concurrent = max_concurrent
+        self._inflight_sem = threading.Semaphore(max_concurrent)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._inflight_sem.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n"
+                    b"\r\n"
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._inflight_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._inflight_sem.release()
+
 
 def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
-    inflight_sem = threading.Semaphore(cfg.max_concurrent)
-
     class MiniPiBridgeHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = INBOUND_SOCKET_TIMEOUT_SEC
@@ -384,25 +436,13 @@ def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if not inflight_sem.acquire(blocking=False):
-                self._send_json(503, {"error": {"message": "bridge busy: concurrency limit reached"}})
+            if self.path.rstrip("/") == "/health":
+                self._send_json(200, {"status": "ok", "mode": cfg.mode})
                 return
-            try:
-                if self.path.rstrip("/") == "/health":
-                    self._send_json(200, {"status": "ok", "mode": cfg.mode})
-                    return
-                self._send_json(404, {"error": {"message": f"unknown path: {self.path}"}})
-            finally:
-                inflight_sem.release()
+            self._send_json(404, {"error": {"message": f"unknown path: {self.path}"}})
 
         def do_POST(self) -> None:
-            if not inflight_sem.acquire(blocking=False):
-                self._send_json(503, {"error": {"message": "bridge busy: concurrency limit reached"}})
-                return
-            try:
-                self._handle_post()
-            finally:
-                inflight_sem.release()
+            self._handle_post()
 
         def _handle_post(self) -> None:
             if self.path.rstrip("/") != "/v1/chat/completions":
@@ -503,14 +543,35 @@ def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
                         )
                         sys.stderr.flush()
                     self._send_json(resp.status, resp_bytes)
-            except (CrossOriginRedirectError, OversizedResponseError) as exc:
+            except UpstreamRedirectError as exc:
+                self._send_json(502, {"error": {"message": str(exc)}})
+            except OversizedResponseError as exc:
                 self._send_json(502, {"error": {"message": f"upstream rejected: {exc}"}})
             except urllib.error.HTTPError as err:
                 try:
-                    err_body = read_bounded(err, MAX_UPSTREAM_RESP_BYTES)
-                except OversizedResponseError as exc:
-                    self._send_json(502, {"error": {"message": f"upstream rejected: {exc}"}})
-                    return
+                    if 300 <= err.code < 400:
+                        self._send_json(
+                            502,
+                            {
+                                "error": {
+                                    "message": (
+                                        f"Bad Gateway: upstream redirects are disabled "
+                                        f"(HTTP {err.code})"
+                                    )
+                                }
+                            },
+                        )
+                        return
+                    try:
+                        err_body = read_bounded(err, MAX_UPSTREAM_RESP_BYTES)
+                    except OversizedResponseError as exc:
+                        self._send_json(502, {"error": {"message": f"upstream rejected: {exc}"}})
+                        return
+                finally:
+                    try:
+                        err.close()
+                    except Exception:
+                        pass
                 if not cfg.quiet:
                     sys.stderr.write(
                         f"[llm_bridge:{cfg.mode}] upstream HTTP error {err.code} "
@@ -527,7 +588,9 @@ def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
 def run_self_test() -> int:
     """Verify `--mode mock` `/health` and full 4-turn `/v1/chat/completions` script."""
     cfg = BridgeConfig(mode="mock", model="mini-pi-mock", quiet=True)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg))
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_handler(cfg), max_concurrent=cfg.max_concurrent
+    )
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -690,9 +753,59 @@ def run_self_test() -> int:
         "0.0.0.0",
     )
 
-    # 4. Verify /health does not leak upstream URL, X-Bridge-Token auth, cross-origin redirect rejection,
-    #    and oversized upstream response capping in proxy mode.
+    # 4. Verify /health does not leak upstream URL, X-Bridge-Token auth, unconditional 3xx redirect
+    #    rejection (cross-origin + same-origin 302 with oversized body), and oversized response cap.
+    # 4.0 Direct NoRedirectHandler unit check: fp.read() must NEVER be called and fp.close() MUST run
+    handler_under_test = NoRedirectHandler()
+    dummy_req = urllib.request.Request("https://api.example.com/v1/chat/completions", method="POST")
+    for redir_code in (301, 302, 303, 307, 308):
+        class _GuardFP:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def read(self, *_args: Any, **_kwargs: Any) -> bytes:
+                raise AssertionError("NoRedirectHandler must never call fp.read()")
+
+            def close(self) -> None:
+                self.closed = True
+
+        guard_fp = _GuardFP()
+        method_fn = getattr(handler_under_test, f"http_error_{redir_code}")
+        try:
+            method_fn(
+                dummy_req,
+                guard_fp,
+                redir_code,
+                "Redirect",
+                {"Location": "https://api.example.com/other"},
+            )
+            raise AssertionError(f"expected UpstreamRedirectError for HTTP {redir_code}")
+        except UpstreamRedirectError as exc:
+            assert "upstream redirects are disabled" in str(exc), f"unexpected error: {exc}"
+        assert guard_fp.closed, f"fp.close() was not called for HTTP {redir_code}"
+
+        guard_fp_req = _GuardFP()
+        try:
+            handler_under_test.redirect_request(
+                dummy_req,
+                guard_fp_req,
+                redir_code,
+                "Redirect",
+                {"Location": "https://api.example.com/other"},
+                "https://api.example.com/other",
+            )
+            raise AssertionError(f"expected UpstreamRedirectError from redirect_request({redir_code})")
+        except UpstreamRedirectError as exc:
+            assert "upstream redirects are disabled" in str(exc), f"unexpected error: {exc}"
+        assert guard_fp_req.closed, f"fp.close() was not called in redirect_request({redir_code})"
+
     victim_hits: list[dict[str, str]] = []
+    same_origin_target_hits: list[str] = []
+    same_origin_bytes_written = 0
+    same_origin_stream_aborted = False
+    same_origin_done = threading.Event()
+    stop_stream = threading.Event()
+    huge_redirect_len = 64 * 1024 * 1024
 
     class VictimHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -716,15 +829,54 @@ def run_self_test() -> int:
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
+        def do_GET(self) -> None:
+            if self.path == "/same-origin-target":
+                same_origin_target_hits.append("GET")
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
         def do_POST(self) -> None:
+            nonlocal same_origin_bytes_written, same_origin_stream_aborted
             cl = int(self.headers.get("Content-Length", "0"))
             if cl > 0:
                 self.rfile.read(cl)
+            if self.path == "/same-origin-target":
+                same_origin_target_hits.append("POST")
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", f"http://127.0.0.1:{victim_port}/steal")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+                return
+            if self.path == "/same-origin-redirect":
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{upstream_port}/same-origin-target",
+                )
+                self.send_header("Content-Length", str(huge_redirect_len))
+                self.end_headers()
+                self.wfile.flush()
+                chunk = b"R" * 65536
+                remaining = huge_redirect_len
+                try:
+                    while remaining > 0 and not stop_stream.is_set():
+                        to_send = chunk if remaining >= len(chunk) else chunk[:remaining]
+                        self.wfile.write(to_send)
+                        self.wfile.flush()
+                        same_origin_bytes_written += len(to_send)
+                        remaining -= len(to_send)
+                except OSError:
+                    same_origin_stream_aborted = True
+                finally:
+                    same_origin_done.set()
                 return
             if self.path == "/oversize":
                 blob = b"A" * (MAX_UPSTREAM_RESP_BYTES + 128)
@@ -757,9 +909,26 @@ def run_self_test() -> int:
         quiet=True,
     )
     validate_config(redirect_cfg, "0.0.0.0")
-    proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(redirect_cfg))
+    proxy_srv = ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_handler(redirect_cfg), max_concurrent=redirect_cfg.max_concurrent
+    )
     proxy_port = proxy_srv.server_address[1]
     threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+    same_origin_cfg = BridgeConfig(
+        mode="proxy",
+        upstream=f"http://127.0.0.1:{upstream_port}/same-origin-redirect",
+        api_key_env=test_api_env,
+        allow_insecure_upstream=True,
+        quiet=True,
+    )
+    same_origin_srv = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        make_handler(same_origin_cfg),
+        max_concurrent=same_origin_cfg.max_concurrent,
+    )
+    same_origin_port = same_origin_srv.server_address[1]
+    threading.Thread(target=same_origin_srv.serve_forever, daemon=True).start()
 
     oversize_cfg = BridgeConfig(
         mode="proxy",
@@ -768,7 +937,9 @@ def run_self_test() -> int:
         allow_insecure_upstream=True,
         quiet=True,
     )
-    oversize_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(oversize_cfg))
+    oversize_srv = ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_handler(oversize_cfg), max_concurrent=oversize_cfg.max_concurrent
+    )
     oversize_port = oversize_srv.server_address[1]
     threading.Thread(target=oversize_srv.serve_forever, daemon=True).start()
 
@@ -796,7 +967,7 @@ def run_self_test() -> int:
         except urllib.error.HTTPError as err:
             assert err.code == 401, f"expected 401, got {err.code}"
 
-        # 4c. Cross-origin redirect must be blocked with 502 and zero hits to victim server
+        # 4c. Cross-origin 302 redirect must be blocked with 502 and zero hits to victim server
         redir_req = urllib.request.Request(
             f"http://127.0.0.1:{proxy_port}/v1/chat/completions",
             data=payload,
@@ -812,10 +983,34 @@ def run_self_test() -> int:
         except urllib.error.HTTPError as err:
             assert err.code == 502, f"expected 502, got {err.code}"
             err_json = json.loads(err.read().decode("utf-8"))
-            assert "cross-origin redirect" in err_json["error"]["message"]
+            assert "upstream redirects are disabled" in err_json["error"]["message"]
         assert len(victim_hits) == 0, f"Bearer credentials leaked to redirect target: {victim_hits}"
 
-        # 4d. Oversized upstream response (> 2 MiB) must be rejected with 502
+        # 4d. Same-origin 302 redirect with oversized 64 MiB body must be rejected with 502
+        #     without reading the body or following the redirect
+        same_req = urllib.request.Request(
+            f"http://127.0.0.1:{same_origin_port}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(same_req, timeout=5)
+            raise AssertionError("expected 502 on same-origin 302 redirect")
+        except urllib.error.HTTPError as err:
+            assert err.code == 502, f"expected 502, got {err.code}"
+            err_json = json.loads(err.read().decode("utf-8"))
+            assert "upstream redirects are disabled" in err_json["error"]["message"]
+        assert (
+            len(same_origin_target_hits) == 0
+        ), f"same-origin redirect was followed: {same_origin_target_hits}"
+        assert same_origin_done.wait(timeout=5.0), "same-origin redirect handler did not finish"
+        assert same_origin_stream_aborted, "expected bridge to close socket before draining 64 MiB"
+        assert (
+            same_origin_bytes_written < huge_redirect_len
+        ), f"bridge drained full oversized redirect body ({same_origin_bytes_written} bytes)"
+
+        # 4e. Oversized upstream response (> 2 MiB) must be rejected with 502
         over_req = urllib.request.Request(
             f"http://127.0.0.1:{oversize_port}/v1/chat/completions",
             data=payload,
@@ -830,8 +1025,11 @@ def run_self_test() -> int:
             err_json = json.loads(err.read().decode("utf-8"))
             assert "exceeded" in err_json["error"]["message"]
     finally:
+        stop_stream.set()
         proxy_srv.shutdown()
         proxy_srv.server_close()
+        same_origin_srv.shutdown()
+        same_origin_srv.server_close()
         oversize_srv.shutdown()
         oversize_srv.server_close()
         upstream_srv.shutdown()
@@ -841,9 +1039,91 @@ def run_self_test() -> int:
         os.environ.pop(test_api_env, None)
         os.environ.pop(test_tok_env, None)
 
+    # 5. Verify pre-thread concurrency cap returns 503 without spawning extra threads when saturated
+    class CountingThreadingHTTPServer(ThreadingHTTPServer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.threads_spawned = 0
+            self.active_threads = 0
+            self.max_active_threads = 0
+            self._count_lock = threading.Lock()
+            self.saturated_evt = threading.Event()
+
+        def process_request_thread(self, request: Any, client_address: Any) -> None:
+            with self._count_lock:
+                self.threads_spawned += 1
+                self.active_threads += 1
+                if self.active_threads > self.max_active_threads:
+                    self.max_active_threads = self.active_threads
+                if self.active_threads >= self._max_concurrent:
+                    self.saturated_evt.set()
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                with self._count_lock:
+                    self.active_threads -= 1
+
+    cap_cfg = BridgeConfig(mode="mock", max_concurrent=2, quiet=True)
+    cap_srv = CountingThreadingHTTPServer(
+        ("127.0.0.1", 0), make_handler(cap_cfg), max_concurrent=cap_cfg.max_concurrent
+    )
+    cap_port = cap_srv.server_address[1]
+    threading.Thread(target=cap_srv.serve_forever, daemon=True).start()
+
+    held_sockets: list[socket.socket] = []
+    try:
+        # Hold max_concurrent=2 connections open to saturate all worker slots
+        for _ in range(2):
+            held_sockets.append(socket.create_connection(("127.0.0.1", cap_port), timeout=5))
+        assert cap_srv.saturated_evt.wait(timeout=5.0), "failed to saturate concurrency slots"
+        assert cap_srv.threads_spawned == 2, f"expected 2 threads, got {cap_srv.threads_spawned}"
+
+        # While saturated, 5 inbound requests must all get 503 without spawning any new threads
+        for _ in range(5):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{cap_port}/health", timeout=5)
+                raise AssertionError("expected 503 when concurrency limit is saturated")
+            except urllib.error.HTTPError as err:
+                assert err.code == 503, f"expected 503 when saturated, got {err.code}"
+
+        assert cap_srv.threads_spawned == 2, (
+            f"saturated server spawned extra threads: {cap_srv.threads_spawned} > 2"
+        )
+        assert cap_srv.max_active_threads == 2, (
+            f"active threads exceeded cap: {cap_srv.max_active_threads} > 2"
+        )
+
+        # Release held connections and verify semaphore permits are returned
+        for sock in held_sockets:
+            sock.close()
+        held_sockets.clear()
+
+        recovered = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cap_port}/health", timeout=5) as r:
+                    if r.status == 200:
+                        recovered = True
+                        break
+            except urllib.error.HTTPError as err:
+                if err.code == 503:
+                    time.sleep(0.02)
+                    continue
+                raise
+        assert recovered, "server did not recover after saturated slots were released"
+    finally:
+        for sock in held_sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        cap_srv.shutdown()
+        cap_srv.server_close()
+
     print(
         "PASS [llm_bridge self-test]: /health schema, 4-turn mock, proxy HTTPS/auth guards, "
-        "cross-origin redirect block, and response size cap verified!"
+        "unconditional 3xx redirect block, response size cap, and pre-thread concurrency cap verified!"
     )
     return 0
 
@@ -934,7 +1214,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.flush()
         return 2
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(cfg))
+    server = ThreadingHTTPServer(
+        (args.host, args.port), make_handler(cfg), max_concurrent=cfg.max_concurrent
+    )
     sys.stderr.write(
         f"[llm_bridge] Listening on http://{args.host}:{args.port} "
         f"(mode={cfg.mode})\n"
