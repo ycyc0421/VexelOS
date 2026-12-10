@@ -6402,6 +6402,414 @@ pub fn test_m14_file_mmap_and_crash_inject() {
     );
     vfs::unlink(demo_path).expect("M14 cleanup /mnt/ext4/mmap_test.bin");
 
+    // 2.5 M14 Audit Regressions (P0-1/P2-2 dual-VMA W^X + 64-inode fail-closed, P0-2 tight-quota mmap, P1-3 live-peer/fork msync)
+    {
+        let emit_fail_if_ne = |buf: &mut alloc::vec::Vec<u8>, code: u8| {
+            buf.extend_from_slice(&[0x74, 0x0C]); // je +12
+            buf.extend_from_slice(&[0xBF, code, 0, 0, 0]); // mov edi, code
+            buf.extend_from_slice(&[0xB8, 60, 0, 0, 0]); // mov eax, SYS_EXIT
+            buf.extend_from_slice(&[0x0F, 0x05]); // syscall
+        };
+        let emit_fail_if_neg = |buf: &mut alloc::vec::Vec<u8>, code: u8| {
+            buf.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+            buf.extend_from_slice(&[0x79, 0x0C]); // jns +12
+            buf.extend_from_slice(&[0xBF, code, 0, 0, 0]);
+            buf.extend_from_slice(&[0xB8, 60, 0, 0, 0]);
+            buf.extend_from_slice(&[0x0F, 0x05]);
+        };
+        let emit_fail_if_le_zero = |buf: &mut alloc::vec::Vec<u8>, code: u8| {
+            buf.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+            buf.extend_from_slice(&[0x7F, 0x0C]); // jg +12
+            buf.extend_from_slice(&[0xBF, code, 0, 0, 0]);
+            buf.extend_from_slice(&[0xB8, 60, 0, 0, 0]);
+            buf.extend_from_slice(&[0x0F, 0x05]);
+        };
+
+        // 2.5a [P0-1 / P2-2]: ActiveMmapInodeTable 64 槽位 Fail-Closed + 0o755 双 VMA W^X 反别名隔离
+        for i in 0..64u32 {
+            ext4.inc_mmap_inode(9000 + i, false, false)
+                .expect("M14 P0-1 inc_mmap_inode within 64-slot capacity");
+        }
+        assert_eq!(
+            ext4.inc_mmap_inode(9064, false, false),
+            Err(VfsError::NoSpace),
+            "M14 P0-1 ActiveMmapInodeTable MUST fail closed with NoSpace past 64 inodes"
+        );
+        for i in 0..64u32 {
+            ext4.dec_mmap_inode(9000 + i, false, false);
+        }
+        assert_eq!(ext4.active_mmap_inodes_count(), 0);
+
+        let wx_path = "/mnt/ext4/.m14_probe_wx.bin";
+        let _ = vfs::unlink(wx_path);
+        {
+            let seed = alloc::vec![0x90u8; 4096];
+            vfs::write_all_with_mode(wx_path, &seed, 0o755).expect("M14 seed 0o755 wx probe");
+        }
+        let mut wx_code = alloc::vec::Vec::<u8>::new();
+        wx_code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x40]); // sub rsp, 64
+        // open(wx_path, O_RDWR=2, 0) -> r12
+        wx_code.push(0xBF);
+        let wx_patch1 = wx_code.len();
+        wx_code.extend_from_slice(&[0, 0, 0, 0]);
+        wx_code.extend_from_slice(&[0xBE, 2, 0, 0, 0, 0x31, 0xD2]);
+        wx_code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_neg(&mut wx_code, 1);
+        wx_code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
+        // open(wx_path, O_RDONLY|O_EXEC=0x10000, 0) -> r13
+        wx_code.push(0xBF);
+        let wx_patch2 = wx_code.len();
+        wx_code.extend_from_slice(&[0, 0, 0, 0]);
+        wx_code.extend_from_slice(&[0xBE, 0x00, 0x00, 0x01, 0x00, 0x31, 0xD2]);
+        wx_code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_neg(&mut wx_code, 2);
+        wx_code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
+        // Dir 1: mmap_file(r12, 0, 4096, PROT_READ|PROT_WRITE=3, MAP_SHARED=1) -> r14
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x31, 0xF6, 0xBA, 0x00, 0x10, 0x00, 0x00]);
+        wx_code.extend_from_slice(&[0x41, 0xBA, 3, 0, 0, 0, 0x41, 0xB8, 1, 0, 0, 0]);
+        wx_code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_le_zero(&mut wx_code, 3);
+        wx_code.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax
+        // Concurrent PROT_READ|PROT_EXEC MAP_SHARED -> EACCES (-13 = 0xF3)
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x31, 0xF6, 0xBA, 0x00, 0x10, 0x00, 0x00]);
+        wx_code.extend_from_slice(&[0x41, 0xBA, 5, 0, 0, 0, 0x41, 0xB8, 1, 0, 0, 0]);
+        wx_code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+        wx_code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF3]);
+        emit_fail_if_ne(&mut wx_code, 4);
+        // Concurrent PROT_READ|PROT_EXEC MAP_PRIVATE -> EACCES (-13 = 0xF3)
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x31, 0xF6, 0xBA, 0x00, 0x10, 0x00, 0x00]);
+        wx_code.extend_from_slice(&[0x41, 0xBA, 5, 0, 0, 0, 0x41, 0xB8, 2, 0, 0, 0]);
+        wx_code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+        wx_code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF3]);
+        emit_fail_if_ne(&mut wx_code, 5);
+        // munmap(r14, 4096) == 0
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xF7, 0xBE, 0x00, 0x10, 0x00, 0x00]);
+        wx_code.extend_from_slice(&[0xB8, 11, 0, 0, 0, 0x0F, 0x05]);
+        wx_code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);
+        emit_fail_if_ne(&mut wx_code, 6);
+        // Dir 2 (vice versa): mmap_file(r13, 0, 4096, PROT_READ|PROT_EXEC=5, MAP_SHARED=1) -> r15
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x31, 0xF6, 0xBA, 0x00, 0x10, 0x00, 0x00]);
+        wx_code.extend_from_slice(&[0x41, 0xBA, 5, 0, 0, 0, 0x41, 0xB8, 1, 0, 0, 0]);
+        wx_code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_le_zero(&mut wx_code, 7);
+        wx_code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
+        // Concurrent PROT_READ|PROT_WRITE MAP_SHARED -> EACCES (-13 = 0xF3)
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x31, 0xF6, 0xBA, 0x00, 0x10, 0x00, 0x00]);
+        wx_code.extend_from_slice(&[0x41, 0xBA, 3, 0, 0, 0, 0x41, 0xB8, 1, 0, 0, 0]);
+        wx_code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+        wx_code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF3]);
+        emit_fail_if_ne(&mut wx_code, 8);
+        // munmap(r15, 4096) == 0, close both, exit(0)
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xFF, 0xBE, 0x00, 0x10, 0x00, 0x00]);
+        wx_code.extend_from_slice(&[0xB8, 11, 0, 0, 0, 0x0F, 0x05]);
+        wx_code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);
+        emit_fail_if_ne(&mut wx_code, 9);
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+        wx_code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+        wx_code.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+        let wx_str_va = (0x0040_0000u32) + (wx_code.len() as u32);
+        wx_code.extend_from_slice(b"/mnt/ext4/.m14_probe_wx.bin\0");
+        wx_code[wx_patch1..wx_patch1 + 4].copy_from_slice(&wx_str_va.to_le_bytes());
+        wx_code[wx_patch2..wx_patch2 + 4].copy_from_slice(&wx_str_va.to_le_bytes());
+
+        let wx_elf = build_synthetic_elf64(&wx_code);
+        let (_, wx_rc) = user::run_elf_bytes_and_wait("m14-wx-probe", &wx_elf)
+            .expect("M14 run m14-wx-probe");
+        assert_eq!(
+            wx_rc, 0,
+            "M14 P2-2 dual-VMA W^X anti-aliasing probe failed at step {}",
+            wx_rc
+        );
+        assert_eq!(page_cache::mmap_pinned_pages(), 0);
+        assert_eq!(ext4.active_mmap_inodes_count(), 0);
+        vfs::unlink(wx_path).expect("M14 cleanup wx probe");
+
+        // 2.5b [P0-2]: 紧配额沙箱 (mem_quota_pages = 2) 映射 16 KiB (4 页) MAP_SHARED 文件必须命中配额以 -12 (ENOMEM) 熔断并全归零
+        let q_path = "/mnt/ext4/.m14_probe_quota.bin";
+        let _ = vfs::unlink(q_path);
+        {
+            let seed16k = alloc::vec![0x51u8; 16384];
+            vfs::write_all(q_path, &seed16k).expect("M14 seed 16KiB quota probe");
+        }
+        let mut q_code = alloc::vec::Vec::<u8>::new();
+        q_code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x40]);
+        // SYS_SANDBOX_CTL(SANDBOX_OP_SET_MEM_QUOTA=3, 2, 0) == 2
+        q_code.extend_from_slice(&[0xBF, 3, 0, 0, 0, 0xBE, 2, 0, 0, 0, 0x31, 0xD2]);
+        q_code.extend_from_slice(&[0xB8, 204, 0, 0, 0, 0x0F, 0x05]);
+        q_code.extend_from_slice(&[0x48, 0x83, 0xF8, 2]);
+        emit_fail_if_ne(&mut q_code, 1);
+        // open(q_path, O_RDWR=2, 0) -> r12
+        q_code.push(0xBF);
+        let q_patch = q_code.len();
+        q_code.extend_from_slice(&[0, 0, 0, 0]);
+        q_code.extend_from_slice(&[0xBE, 2, 0, 0, 0, 0x31, 0xD2]);
+        q_code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_neg(&mut q_code, 2);
+        q_code.extend_from_slice(&[0x49, 0x89, 0xC4]);
+        // mmap_file(r12, 0, 16384, PROT_READ|PROT_WRITE=3, MAP_SHARED=1) -> r14
+        q_code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x31, 0xF6, 0xBA, 0x00, 0x40, 0x00, 0x00]);
+        q_code.extend_from_slice(&[0x41, 0xBA, 3, 0, 0, 0, 0x41, 0xB8, 1, 0, 0, 0]);
+        q_code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_le_zero(&mut q_code, 3);
+        q_code.extend_from_slice(&[0x49, 0x89, 0xC6]);
+        // 依次触碰 4 个页（第 3 页必然击中 mem_quota_pages = 2 并由内核 #PF 以 -12 终止）
+        q_code.extend_from_slice(&[0x41, 0xC6, 0x06, 0x61]); // mov byte [r14], 0x61
+        q_code.extend_from_slice(&[0x41, 0xC6, 0x86, 0x00, 0x10, 0x00, 0x00, 0x62]); // [r14+0x1000]
+        q_code.extend_from_slice(&[0x41, 0xC6, 0x86, 0x00, 0x20, 0x00, 0x00, 0x63]); // [r14+0x2000]
+        q_code.extend_from_slice(&[0x41, 0xC6, 0x86, 0x00, 0x30, 0x00, 0x00, 0x64]); // [r14+0x3000]
+        q_code.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+        let q_str_va = (0x0040_0000u32) + (q_code.len() as u32);
+        q_code.extend_from_slice(b"/mnt/ext4/.m14_probe_quota.bin\0");
+        q_code[q_patch..q_patch + 4].copy_from_slice(&q_str_va.to_le_bytes());
+
+        let q_elf = build_synthetic_elf64(&q_code);
+        let (_, q_rc) = user::run_elf_bytes_and_wait("m14-quota-probe", &q_elf)
+            .expect("M14 run m14-quota-probe");
+        assert_eq!(
+            q_rc, -12,
+            "M14 P0-2 tight-quota MAP_SHARED 4-page fault MUST terminate with -12 (ENOMEM), got {}",
+            q_rc
+        );
+        sched::reap_exited();
+        assert_eq!(page_cache::mmap_pinned_pages(), 0);
+        assert_eq!(ext4.active_mmap_inodes_count(), 0);
+
+        // 验证 FilePrivate 钉扎页 CoW 替换 1:1 配额无双扣/无双释
+        {
+            let q_meta = vfs::stat(q_path).expect("M14 stat quota probe");
+            let (q_ino, q_dev_id, q_dev, q_sz) = ext4
+                .open_mmap_info(".m14_probe_quota.bin", q_meta.ino)
+                .expect("M14 open_mmap_info quota probe");
+            let acct = alloc::sync::Arc::new(address_space::SandboxMemAccount::new_unlimited());
+            acct.tighten_quota(1).expect("M14 P0-2 tighten quota to 1");
+            let as_lock = IrqSpinLock::new(
+                AddressSpace::new_user_with_account(alloc::sync::Arc::clone(&acct), false)
+                    .expect("M14 P0-2 CoW AddressSpace"),
+            );
+            let va_p = as_lock
+                .lock()
+                .alloc_file_vma(
+                    alloc::sync::Arc::clone(&ext4),
+                    q_dev_id,
+                    alloc::sync::Arc::clone(&q_dev),
+                    q_ino,
+                    0,
+                    4096,
+                    q_sz,
+                    VmaFlags::READ | VmaFlags::WRITE,
+                    false,
+                )
+                .expect("M14 P0-2 alloc FilePrivate");
+            address_space::handle_file_page_in(&as_lock, va_p, false)
+                .expect("M14 P0-2 fault read FilePrivate");
+            assert_eq!(acct.used_pages(), 1);
+            assert_eq!(page_cache::mmap_pinned_pages(), 1);
+            uaccess::copy_to_user(&as_lock, va_p, b"COW-1TO1")
+                .expect("M14 P0-2 FilePrivate CoW with quota=1 must transfer existing charge");
+            assert_eq!(acct.used_pages(), 1);
+            assert_eq!(page_cache::mmap_pinned_pages(), 0);
+            as_lock.lock().munmap_range(va_p, 4096).expect("M14 P0-2 munmap FilePrivate");
+            assert_eq!(acct.used_pages(), 0);
+            assert_eq!(acct.vm_pages(), 0);
+        }
+        vfs::unlink(q_path).expect("M14 cleanup quota probe");
+
+        // 2.5c [P1-3]: 2 页文件同时独立验证 Case A (fork 前写 -> clone_cow 收割脏位) 与 Case B (fork 时干净页 -> fork 后存活父进程直写 -> 子进程 MS_SYNC)
+        let ms_path = "/mnt/ext4/.m14_probe_msync.bin";
+        let _ = vfs::unlink(ms_path);
+        {
+            let seed = alloc::vec![0x41u8; 8192];
+            vfs::write_all(ms_path, &seed).expect("M14 seed 8KiB msync probe");
+        }
+        let ms_meta = vfs::stat(ms_path).expect("M14 stat msync probe");
+        let (ms_ino, ms_dev_id, ms_dev, ms_sz) = ext4
+            .open_mmap_info(".m14_probe_msync.bin", ms_meta.ino)
+            .expect("M14 open_mmap_info msync probe");
+        let ms_pblk0 = ext4
+            .resolve_mmap_block(ms_ino, 0, false)
+            .expect("M14 resolve msync probe block 0")
+            .expect("M14 msync probe block 0 allocated");
+        let ms_pblk1 = ext4
+            .resolve_mmap_block(ms_ino, 1, false)
+            .expect("M14 resolve msync probe block 1")
+            .expect("M14 msync probe block 1 allocated");
+        page_cache::writeback_blocks_and_flush(ms_dev_id, ms_dev.as_ref(), &[ms_pblk0, ms_pblk1])
+            .expect("M14 flush initial msync probe seed");
+        assert!(
+            !page_cache::is_block_dirty(ms_dev_id, ms_pblk0)
+                && !page_cache::is_block_dirty(ms_dev_id, ms_pblk1),
+            "M14 P1-3 initial probe blocks must be clean in PageCache"
+        );
+
+        // Ring 3 真硬件 PTE DIRTY 回归：
+        // - 页 0: 父进程在 fork() 前直写 "PREFORK1"（仅置父 PTE DIRTY）；
+        // - 页 1: 父进程在 fork() 前只读调入（干净页，PageCache.dirty == false），fork() 后保持存活直写 "LIVEP13!"（仅置父 PTE DIRTY）；
+        // - 父进程阻塞于 pipe2 保持存活，子进程对 8 KiB 调用 SYS_MSYNC(MS_SYNC) 后才放行父进程直接退出（父进程绝不调 msync）。
+        let mut ms_code = alloc::vec::Vec::<u8>::new();
+        ms_code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 128
+        // open(ms_path, O_RDWR=2, 0) -> r12
+        ms_code.push(0xBF);
+        let ms_patch = ms_code.len();
+        ms_code.extend_from_slice(&[0, 0, 0, 0]);
+        ms_code.extend_from_slice(&[0xBE, 2, 0, 0, 0, 0x31, 0xD2]);
+        ms_code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_neg(&mut ms_code, 1);
+        ms_code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
+        // mmap_file(r12, 0, 8192, PROT_READ|PROT_WRITE=3, MAP_SHARED=1) -> r14
+        ms_code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x31, 0xF6, 0xBA, 0x00, 0x20, 0x00, 0x00]);
+        ms_code.extend_from_slice(&[0x41, 0xBA, 3, 0, 0, 0, 0x41, 0xB8, 1, 0, 0, 0]);
+        ms_code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_le_zero(&mut ms_code, 2);
+        ms_code.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax
+        // 页 0：fork() 前直写 "PREFORK1" 到 [r14+0]
+        ms_code.extend_from_slice(&[0x48, 0xB8]);
+        ms_code.extend_from_slice(b"PREFORK1");
+        ms_code.extend_from_slice(&[0x49, 0x89, 0x06]); // mov [r14], rax
+        // 页 1：fork() 前仅只读调入 [r14+0x1000]（保持 DIRTY=0 且 PageCache.dirty=false）
+        ms_code.extend_from_slice(&[0x41, 0x8A, 0x86, 0x00, 0x10, 0x00, 0x00]); // mov al, [r14+0x1000]
+        // pipe1 at [rsp+0x00], pipe2 at [rsp+0x10]
+        ms_code.extend_from_slice(&[0x48, 0x89, 0xE7, 0xB8, 22, 0, 0, 0, 0x0F, 0x05]);
+        ms_code.extend_from_slice(&[0x48, 0x83, 0xF8, 0]);
+        emit_fail_if_ne(&mut ms_code, 3);
+        ms_code.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x10, 0xB8, 22, 0, 0, 0, 0x0F, 0x05]);
+        ms_code.extend_from_slice(&[0x48, 0x83, 0xF8, 0]);
+        emit_fail_if_ne(&mut ms_code, 4);
+        // fork()
+        ms_code.extend_from_slice(&[0xB8, 57, 0, 0, 0, 0x0F, 0x05]);
+        emit_fail_if_neg(&mut ms_code, 5);
+        ms_code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85]); // test rax, rax; jnz parent
+        let parent_jnz_patch = ms_code.len();
+        ms_code.extend_from_slice(&[0, 0, 0, 0]);
+
+        // --- Child ---
+        // read(r1=[rsp+0], [rsp+0x20], 1) == 1 (等待父进程完成 post-fork 页 1 写入并保持存活)
+        ms_code.extend_from_slice(&[0x48, 0x8B, 0x3C, 0x24, 0x48, 0x8D, 0x74, 0x24, 0x20]);
+        ms_code.extend_from_slice(&[0xBA, 1, 0, 0, 0, 0x31, 0xC0, 0x0F, 0x05]);
+        ms_code.extend_from_slice(&[0x48, 0x83, 0xF8, 1]);
+        emit_fail_if_ne(&mut ms_code, 10);
+        // msync(r14, 8192, MS_SYNC=4) == 0 (此时父进程仍存活且未调 msync/munmap!)
+        ms_code.extend_from_slice(&[0x4C, 0x89, 0xF7, 0xBE, 0x00, 0x20, 0x00, 0x00, 0xBA, 4, 0, 0, 0]);
+        ms_code.extend_from_slice(&[0xB8, 26, 0, 0, 0, 0x0F, 0x05]);
+        ms_code.extend_from_slice(&[0x48, 0x83, 0xF8, 0]);
+        emit_fail_if_ne(&mut ms_code, 11);
+        // write(w2=[rsp+0x18], [rsp+0x20], 1) == 1 (通知父进程 msync 已完成)
+        ms_code.extend_from_slice(&[0xC6, 0x44, 0x24, 0x20, 0x5A]);
+        ms_code.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x18, 0x48, 0x8D, 0x74, 0x24, 0x20]);
+        ms_code.extend_from_slice(&[0xBA, 1, 0, 0, 0, 0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+        ms_code.extend_from_slice(&[0x48, 0x83, 0xF8, 1]);
+        emit_fail_if_ne(&mut ms_code, 12);
+        ms_code.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+
+        // --- Parent ---
+        let parent_target = ms_code.len();
+        let parent_rel = (parent_target as i32) - ((parent_jnz_patch + 4) as i32);
+        ms_code[parent_jnz_patch..parent_jnz_patch + 4].copy_from_slice(&parent_rel.to_le_bytes());
+        ms_code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax (child_pid)
+        // 页 1：fork() 后父进程保持存活直写 "LIVEP13!" 到 [r14+0x1000]（仅置父 PTE DIRTY 位，PageCache.dirty 仍为 false）
+        ms_code.extend_from_slice(&[0x48, 0xB8]);
+        ms_code.extend_from_slice(b"LIVEP13!");
+        ms_code.extend_from_slice(&[0x49, 0x89, 0x86, 0x00, 0x10, 0x00, 0x00]); // mov [r14+0x1000], rax
+        // write(w1=[rsp+0x08], [rsp+0x20], 1) == 1 (唤醒子进程调用 msync)
+        ms_code.extend_from_slice(&[0xC6, 0x44, 0x24, 0x20, 0x47]);
+        ms_code.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x08, 0x48, 0x8D, 0x74, 0x24, 0x20]);
+        ms_code.extend_from_slice(&[0xBA, 1, 0, 0, 0, 0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+        ms_code.extend_from_slice(&[0x48, 0x83, 0xF8, 1]);
+        emit_fail_if_ne(&mut ms_code, 20);
+        // read(r2=[rsp+0x10], [rsp+0x20], 1) == 1 (保持存活直到子进程 msync 返回!)
+        ms_code.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x10, 0x48, 0x8D, 0x74, 0x24, 0x20]);
+        ms_code.extend_from_slice(&[0xBA, 1, 0, 0, 0, 0x31, 0xC0, 0x0F, 0x05]);
+        ms_code.extend_from_slice(&[0x48, 0x83, 0xF8, 1]);
+        emit_fail_if_ne(&mut ms_code, 21);
+        // waitpid(r13, [rsp+0x28]) == r13 && status == 0
+        ms_code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x48, 0x8D, 0x74, 0x24, 0x28]);
+        ms_code.extend_from_slice(&[0xB8, 61, 0, 0, 0, 0x0F, 0x05]);
+        ms_code.extend_from_slice(&[0x4C, 0x39, 0xE8]);
+        emit_fail_if_ne(&mut ms_code, 22);
+        ms_code.extend_from_slice(&[0x8B, 0x44, 0x24, 0x28, 0x83, 0xF8, 0]);
+        emit_fail_if_ne(&mut ms_code, 23);
+        // 父进程不调 msync 直接退出
+        ms_code.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+
+        let ms_str_va = (0x0040_0000u32) + (ms_code.len() as u32);
+        ms_code.extend_from_slice(b"/mnt/ext4/.m14_probe_msync.bin\0");
+        ms_code[ms_patch..ms_patch + 4].copy_from_slice(&ms_str_va.to_le_bytes());
+
+        let ms_elf = build_synthetic_elf64(&ms_code);
+        let (_, ms_rc) = user::run_elf_bytes_and_wait("m14-msync-probe", &ms_elf)
+            .expect("M14 run m14-msync-probe");
+        assert_eq!(
+            ms_rc, 0,
+            "M14 P1-3 live-parent fork+pipe+msync probe failed at step {}",
+            ms_rc
+        );
+        // 绕过 PageCache 直接读取底层块设备扇区：父进程从未调用 msync，唯一可能写盘的仅有父存活期间子进程的 MS_SYNC！
+        let mut raw_blk0 = alloc::vec![0u8; 4096];
+        let mut raw_blk1 = alloc::vec![0u8; 4096];
+        ms_dev
+            .read_sectors(ms_pblk0 * block::SECTORS_PER_4K, &mut raw_blk0)
+            .expect("M14 P1-3 raw block 0 read_sectors");
+        ms_dev
+            .read_sectors(ms_pblk1 * block::SECTORS_PER_4K, &mut raw_blk1)
+            .expect("M14 P1-3 raw block 1 read_sectors");
+        assert_eq!(
+            &raw_blk0[0..8],
+            b"PREFORK1",
+            "M14 P1-3 raw disk block 0 missing parent pre-fork stamp after child MS_SYNC"
+        );
+        assert_eq!(
+            &raw_blk1[0..8],
+            b"LIVEP13!",
+            "M14 P1-3 raw disk block 1 missing live-parent post-fork stamp after child MS_SYNC"
+        );
+
+        // 同步验证父 AddressSpace 尚未退出/尚未 munmap 时的即时落盘：父进程存活期间，子进程 prepare_msync(MS_SYNC) 即刻刷新裸盘
+        {
+            let parent_as = IrqSpinLock::new(
+                AddressSpace::new_user().expect("M14 P1-3 kernel parent AddressSpace"),
+            );
+            let va_ms = parent_as
+                .lock()
+                .alloc_file_vma(
+                    alloc::sync::Arc::clone(&ext4),
+                    ms_dev_id,
+                    alloc::sync::Arc::clone(&ms_dev),
+                    ms_ino,
+                    0,
+                    4096,
+                    ms_sz,
+                    VmaFlags::READ | VmaFlags::WRITE,
+                    true,
+                )
+                .expect("M14 P1-3 kernel alloc_file_vma");
+            uaccess::copy_to_user(&parent_as, va_ms + 16, b"STILL-ALIVE-SYNC")
+                .expect("M14 P1-3 parent write before clone_cow");
+            let mut child_as = parent_as
+                .lock()
+                .clone_cow()
+                .expect("M14 P1-3 kernel clone_cow");
+            let (d_id, d_dev, d_blks) = child_as
+                .prepare_msync(va_ms, 4096, true)
+                .expect("M14 P1-3 child prepare_msync")
+                .expect("M14 P1-3 FileShared must return Some");
+            page_cache::writeback_blocks_and_flush(d_id, d_dev.as_ref(), &d_blks)
+                .expect("M14 P1-3 child writeback_blocks_and_flush");
+            // 此时 parent_as 仍然存活且处于映射态！立即读取底层块设备扇区验证落盘
+            ms_dev
+                .read_sectors(ms_pblk0 * block::SECTORS_PER_4K, &mut raw_blk0)
+                .expect("M14 P1-3 raw block read while parent alive");
+            assert_eq!(
+                &raw_blk0[16..32],
+                b"STILL-ALIVE-SYNC",
+                "M14 P1-3 raw disk block must reflect parent write BEFORE parent exits/munmaps"
+            );
+            drop(child_as);
+            drop(parent_as);
+        }
+        assert_eq!(page_cache::mmap_pinned_pages(), 0);
+        assert_eq!(ext4.active_mmap_inodes_count(), 0);
+        vfs::unlink(ms_path).expect("M14 cleanup msync probe");
+    }
+
     // 3. 运行确定性块层掉电 & 4K 跨扇区撕裂写故障注入基准（严格零页缓存/零 Buddy/零 SLUB 泄漏）
     let pc_before_crash = page_cache::stats().cached_pages;
     let rd_before_crash = block::ramdisk_overlay_frames();

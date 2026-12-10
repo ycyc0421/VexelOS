@@ -1271,13 +1271,40 @@ pub fn defer_page_refcount_release(phys: PhysAddr) -> bool {
     false
 }
 
+/// 在 `#PF` 异常回滚路径将未绑定额外配额的刚分配帧延后回收（排空时仅释放物理帧，不扣减 `SandboxMemAccount`）。
+pub fn defer_frame_free_untagged(phys: PhysAddr) -> bool {
+    let raw = phys.as_u64();
+    if raw == 0 || !phys.is_aligned(PAGE_SIZE_4K) {
+        return false;
+    }
+    let tagged = raw | 1;
+    for slot in &DEFERRED_REF_RELEASES {
+        if slot
+            .compare_exchange(0, tagged, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    DEFERRED_REF_OVERFLOW.fetch_add(1, Ordering::AcqRel);
+    crate::serial_println!(
+        "[Buddy][ERROR] deferred untagged frame free queue overflow for pa={:#018x} (overflow={})",
+        raw,
+        DEFERRED_REF_OVERFLOW.load(Ordering::Acquire)
+    );
+    false
+}
+
 /// 在任务上下文中排空所有延迟的 CoW 页引用递减请求（若帧归零释放且携带 `PG_VM_QUOTA_CHARGED`，精确归还原属账本）。
 pub fn drain_deferred_refcount_releases() {
     for slot in &DEFERRED_REF_RELEASES {
         let raw = slot.swap(0, Ordering::AcqRel);
         if raw != 0 {
-            let (new_rc, freed_acct) = dec_page_refcount_and_free_tagged(PhysAddr::new(raw));
-            if new_rc == 0
+            let skip_quota = (raw & 1) != 0;
+            let pa = PhysAddr::new(raw & !1);
+            let (new_rc, freed_acct) = dec_page_refcount_and_free_tagged(pa);
+            if !skip_quota
+                && new_rc == 0
                 && let Some(acct_id) = freed_acct
             {
                 crate::mm::address_space::SandboxMemAccount::release_vm_by_id(acct_id, 1);

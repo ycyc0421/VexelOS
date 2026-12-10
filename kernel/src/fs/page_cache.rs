@@ -17,6 +17,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::drivers::block::{
     BLOCK_SIZE_4K, BlockDevice, BlockError, SECTOR_SIZE, SECTORS_PER_4K,
@@ -29,6 +30,9 @@ use crate::sync::{IrqSpinLock, TaskMutex};
 pub const DEFAULT_CACHE_CAPACITY: usize = 128;
 /// 开放定址哈希索引槽位数（覆盖 `set_capacity(4..=512)` 时负载因子恒 ≤ 0.5，且为 WAL 弹性钉扎留足裕量）。
 const PAGE_INDEX_CAP: usize = 1024;
+/// `SYS_MMAP_FILE` 允许同时钉扎在页缓存中的独立物理块数硬上限（严格小于 `PAGE_INDEX_CAP / 2 = 512`，
+/// 永久为常规页缓存读写与 `ext4` JBD2 WAL 事务钉扎保留至少 256 个槽位）。
+pub const MAX_MMAP_PINNED_ENTRIES: usize = 256;
 const PAGE_INDEX_EMPTY: u16 = u16::MAX;
 
 #[derive(Clone, Copy)]
@@ -460,7 +464,7 @@ static PAGE_CACHE: IrqSpinLock<PageCache> = IrqSpinLock::new(PageCache::new());
 
 /// 关中断 `#PF` CoW 替换 `MAP_PRIVATE` 页时若 `PAGE_CACHE` 自旋锁争用，将解钉请求暂存至此有界队列，
 /// 杜绝 `#PF` 路径死锁，并在后续任意页缓存操作中即时排空（绝不与 `PAGE_CACHE` 嵌套持锁）。
-const DEFERRED_MMAP_UNPIN_CAP: usize = 256;
+const DEFERRED_MMAP_UNPIN_CAP: usize = 512;
 
 #[derive(Clone, Copy)]
 struct DeferredMmapUnpin {
@@ -489,6 +493,24 @@ impl DeferredMmapUnpinQueue {
 
 static DEFERRED_MMAP_UNPINS: IrqSpinLock<DeferredMmapUnpinQueue> =
     IrqSpinLock::new(DeferredMmapUnpinQueue::new());
+/// 已预留与已入队的延迟解钉槽位总数（严格单原子守恒 `q.len + active_reservations == DEFERRED_MMAP_RESERVED <= DEFERRED_MMAP_UNPIN_CAP`，
+/// 杜绝多核 ABA 与任意争用场景下的解钉丢失）。
+static DEFERRED_MMAP_RESERVED: AtomicUsize = AtomicUsize::new(0);
+
+/// 供 `#PF` CoW 在修改 PTE 前原子预留 1 个延迟解钉槽位（队列满返回 `false`，由调用方返回 `Retry` 协助排空）。
+pub fn try_reserve_deferred_mmap_unpin() -> bool {
+    DEFERRED_MMAP_RESERVED
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < DEFERRED_MMAP_UNPIN_CAP).then_some(cur + 1)
+        })
+        .is_ok()
+}
+
+/// `#PF` CoW 在修改 PTE 前中途回滚时归还先前预留的 1 个延迟解钉槽位。
+pub fn cancel_deferred_mmap_unpin_reservation() {
+    let prev = DEFERRED_MMAP_RESERVED.fetch_sub(1, Ordering::AcqRel);
+    debug_assert!(prev > 0);
+}
 
 /// 将延迟队列中待处理的 `mmap_pinned` 解钉项安全排空至 `PAGE_CACHE`（两把锁严格顺序分批获取，绝不嵌套）。
 fn drain_deferred_mmap_unpins() {
@@ -508,6 +530,7 @@ fn drain_deferred_mmap_unpins() {
                 q.len -= 1;
                 *item = q.buf[q.len];
             }
+            DEFERRED_MMAP_RESERVED.fetch_sub(take, Ordering::Release);
             take
         };
         let mut pc = PAGE_CACHE.lock();
@@ -524,6 +547,39 @@ fn drain_deferred_mmap_unpins() {
             }
         }
     }
+}
+
+/// 供 `#PF` `UserPfOutcome::Retry` 自旋路径调用：全程非阻塞 `try_lock` 协助排空延迟解钉队列，
+/// 保证在任意多核高争用下满队都能即时疏通且绝不产生锁序死锁。
+pub fn try_drain_deferred_mmap_unpins_nonblocking() {
+    if DEFERRED_MMAP_RESERVED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(mut pc) = PAGE_CACHE.try_lock() else {
+        return;
+    };
+    let Some(mut q) = DEFERRED_MMAP_UNPINS.try_lock() else {
+        return;
+    };
+    let take = q.len.min(32);
+    if take == 0 {
+        return;
+    }
+    for _ in 0..take {
+        q.len -= 1;
+        let item = q.buf[q.len];
+        let key = PageKey {
+            dev_id: item.dev_id,
+            block_no: item.block_no,
+        };
+        if let Some(slot) = pc.index.get(&key) {
+            if item.mark_dirty {
+                pc.entries[slot].dirty = true;
+            }
+            pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
+        }
+    }
+    DEFERRED_MMAP_RESERVED.fetch_sub(take, Ordering::Release);
 }
 
 /// 在持有 `PAGE_CACHE_IO` 的前提下，将单个脏槽位回写至底层设备（I/O 在解锁 `PAGE_CACHE` 后开中断执行）。
@@ -654,6 +710,22 @@ fn with_cached_block_under_io<R, F>(
 where
     F: FnOnce(&mut CacheEntry) -> R,
 {
+    with_cached_block_under_io_ex(dev_id, dev, block_no, skip_disk_read, false, f)
+}
+
+/// `with_cached_block_under_io` 内部实现：`user_headroom == true` 时严格通过
+/// `buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES)` 分配页帧，保护内核 1 MiB 物理帧余量。
+fn with_cached_block_under_io_ex<R, F>(
+    dev_id: u32,
+    dev: &Arc<dyn BlockDevice>,
+    block_no: u64,
+    skip_disk_read: bool,
+    user_headroom: bool,
+    f: F,
+) -> Result<R, BlockError>
+where
+    F: FnOnce(&mut CacheEntry) -> R,
+{
     let key = PageKey { dev_id, block_no };
 
     // 1. 快速命中路径（纳秒级内存操作）
@@ -692,10 +764,22 @@ where
                 pc.entries.len() >= (PAGE_INDEX_CAP / 2)
             };
             if full {
-                return Err(BlockError::IoError);
+                return Err(if user_headroom {
+                    BlockError::QuotaExceeded
+                } else {
+                    BlockError::IoError
+                });
             }
-            buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?
+            if user_headroom {
+                buddy::alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES)
+                    .ok_or(BlockError::QuotaExceeded)?
+            } else {
+                buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?
+            }
         }
+    } else if user_headroom {
+        buddy::alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES)
+            .ok_or(BlockError::QuotaExceeded)?
     } else {
         buddy::alloc_frame_zeroed().ok_or(BlockError::IoError)?
     };
@@ -1021,6 +1105,7 @@ fn abort_wal_blocks_under_io(dev_id: u32, blocks: &[u64]) {
     if blocks.is_empty() {
         return;
     }
+    drain_deferred_mmap_unpins();
     let mut frames_to_free: Vec<PhysAddr> = Vec::with_capacity(blocks.len());
     {
         let mut pc = PAGE_CACHE.lock();
@@ -1054,17 +1139,18 @@ pub fn abort_wal_blocks(dev_id: u32, blocks: &[u64]) {
 }
 
 /// 清除并丢弃已释放物理块在页缓存中的脏标志与 WAL 钉扎（供 `ext4::free_block` 调用，防止已释放块被写回污染磁盘）。
-/// 与 `discard_device` 一致获取 `PAGE_CACHE_IO` 串行化，确保 `free_block` 返回前不存在针对该块的在途写回竞态。
+/// 与 `discard_device` 一致获取 `PAGE_CACHE_IO` 串行化，确保 `free_block` 返回前不存在针对该块的在途写回竞态；
+/// 若该块仍存在活跃 `io_pinned` 或 `mmap_pinned` 引用，则保留条目与脏状态，杜绝页缓存与活跃 Ring 3 PTE 脑裂。
 pub fn discard_block(dev_id: u32, block_no: u64) {
-    drain_deferred_mmap_unpins();
     let _io = PAGE_CACHE_IO.lock();
+    drain_deferred_mmap_unpins();
     let frame_to_free: Option<PhysAddr> = {
         let mut pc = PAGE_CACHE.lock();
         let key = PageKey { dev_id, block_no };
         if let Some(slot) = pc.index.get(&key) {
-            pc.entries[slot].dirty = false;
             pc.entries[slot].wal_pinned = false;
-            if pc.entries[slot].io_pinned == 0 {
+            if pc.entries[slot].io_pinned == 0 && pc.entries[slot].mmap_pinned == 0 {
+                pc.entries[slot].dirty = false;
                 let frame_pa = pc.entries[slot].frame_pa;
                 pc.index.remove(&key);
                 pc.remove_slot_swap(slot);
@@ -1107,17 +1193,42 @@ pub fn mmap_pinned_pages() -> usize {
     pc.entries.iter().map(|e| e.mmap_pinned as usize).sum()
 }
 
+/// 查询指定设备物理块当前的 `mmap_pinned` 引用计数（用于 `SYS_MSYNC` 检测活跃跨进程共享映射）。
+pub fn block_mmap_pin_count(dev_id: u32, block_no: u64) -> u32 {
+    drain_deferred_mmap_unpins();
+    let pc = PAGE_CACHE.lock();
+    let key = PageKey { dev_id, block_no };
+    pc.index
+        .get(&key)
+        .map_or(0, |slot| pc.entries[slot].mmap_pinned)
+}
+
 /// 供 `SYS_MMAP_FILE` 缺页/uaccess 调入使用：在任务态开中断环境下将 `(dev_id, block_no)` 载入页缓存，
+/// 受 `MAX_MMAP_PINNED_ENTRIES` 与 `KERNEL_BUDDY_HEADROOM_FRAMES` 双重保护，
 /// 原子递增 `entry.mmap_pinned` 与 Buddy `PageMeta.refcount` 后返回可直接映射至 Ring 3 页表的物理帧地址。
 pub fn pin_block_frame(
     dev_id: u32,
     dev: &Arc<dyn BlockDevice>,
     block_no: u64,
 ) -> Result<PhysAddr, BlockError> {
-    drain_deferred_mmap_unpins();
     let _ = validate_full_block(dev.as_ref(), block_no)?;
     let _io = PAGE_CACHE_IO.lock();
-    with_cached_block_under_io(dev_id, dev, block_no, false, |entry| {
+    drain_deferred_mmap_unpins();
+    {
+        let pc = PAGE_CACHE.lock();
+        let key = PageKey { dev_id, block_no };
+        let already_pinned = pc
+            .index
+            .get(&key)
+            .is_some_and(|slot| pc.entries[slot].mmap_pinned > 0);
+        if !already_pinned {
+            let distinct_pinned = pc.entries.iter().filter(|e| e.mmap_pinned > 0).count();
+            if distinct_pinned >= MAX_MMAP_PINNED_ENTRIES {
+                return Err(BlockError::QuotaExceeded);
+            }
+        }
+    }
+    with_cached_block_under_io_ex(dev_id, dev, block_no, false, true, |entry| {
         entry.mmap_pinned = entry.mmap_pinned.saturating_add(1);
         let _ = buddy::inc_page_refcount(entry.frame_pa);
         entry.frame_pa
@@ -1171,18 +1282,22 @@ pub fn unpin_mmap_block(dev_id: u32, block_no: u64, mark_dirty: bool) {
     }
 }
 
-/// 供关中断 `#PF` CoW 路径使用：非阻塞递减 `mmap_pinned`（锁争用时安全压入 `DEFERRED_MMAP_UNPINS`，绝不自旋死锁）。
-pub fn try_unpin_mmap_only_from_pf(dev_id: u32, block_no: u64) -> bool {
+/// 供关中断 `#PF` CoW 路径在 `try_reserve_deferred_mmap_unpin()` 成功后提交解钉：
+/// 优先非阻塞直接扣减 `PAGE_CACHE`，争用时获取严格叶锁 `DEFERRED_MMAP_UNPINS.lock()` 入队，
+/// 因预留守恒保证队列必有空槽，数学上彻底消除任意 SMP 争用下的 `mmap_pinned` 泄漏。
+pub fn commit_deferred_mmap_unpin_from_pf(dev_id: u32, block_no: u64) {
     if let Some(mut pc) = PAGE_CACHE.try_lock() {
         let key = PageKey { dev_id, block_no };
         if let Some(slot) = pc.index.get(&key) {
             pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
         }
-        return true;
+        drop(pc);
+        DEFERRED_MMAP_RESERVED.fetch_sub(1, Ordering::Release);
+        return;
     }
-    if let Some(mut q) = DEFERRED_MMAP_UNPINS.try_lock()
-        && q.len < DEFERRED_MMAP_UNPIN_CAP
-    {
+    let mut q = DEFERRED_MMAP_UNPINS.lock();
+    debug_assert!(q.len < DEFERRED_MMAP_UNPIN_CAP);
+    if q.len < DEFERRED_MMAP_UNPIN_CAP {
         let idx = q.len;
         q.buf[idx] = DeferredMmapUnpin {
             dev_id,
@@ -1190,9 +1305,9 @@ pub fn try_unpin_mmap_only_from_pf(dev_id: u32, block_no: u64) -> bool {
             mark_dirty: false,
         };
         q.len += 1;
-        return true;
+    } else {
+        DEFERRED_MMAP_RESERVED.fetch_sub(1, Ordering::Release);
     }
-    false
 }
 
 /// 将页缓存中的 `(dev_id, block_no)` 显式标记为脏页（供 `SYS_MSYNC` 与 `uaccess` 写入 `MAP_SHARED` 调用）。
@@ -1224,6 +1339,7 @@ pub fn writeback_blocks_and_flush(
         return Ok(0);
     }
     let _io = PAGE_CACHE_IO.lock();
+    drain_deferred_mmap_unpins();
     let mut sorted: Vec<u64> = blocks.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -1246,6 +1362,7 @@ pub fn writeback_blocks_and_flush(
 /// 将指定设备的全部未钉扎脏页回写到底层块设备并执行硬件刷盘（同步覆盖跨淘汰遗留的 `pending_flush`）。
 pub fn sync_device(dev_id: u32, dev: &dyn BlockDevice) -> Result<usize, BlockError> {
     let _io = PAGE_CACHE_IO.lock();
+    drain_deferred_mmap_unpins();
     let mut keys: Vec<PageKey> = {
         let pc = PAGE_CACHE.lock();
         pc.entries
@@ -1275,6 +1392,7 @@ pub fn sync_device(dev_id: u32, dev: &dyn BlockDevice) -> Result<usize, BlockErr
 /// 将页缓存中所有设备的未钉扎脏页回写并刷盘（含已淘汰但仍处于 `pending_flush` 状态的设备）。
 pub fn sync_all() -> Result<usize, BlockError> {
     let _io = PAGE_CACHE_IO.lock();
+    drain_deferred_mmap_unpins();
     let mut keys: Vec<PageKey> = {
         let pc = PAGE_CACHE.lock();
         pc.entries
@@ -1312,6 +1430,7 @@ pub fn sync_all() -> Result<usize, BlockError> {
 #[allow(dead_code)]
 pub fn invalidate_clean_device(dev_id: u32) -> Result<(), BlockError> {
     let _io = PAGE_CACHE_IO.lock();
+    drain_deferred_mmap_unpins();
     let frames_to_free: Vec<PhysAddr> = {
         let mut pc = PAGE_CACHE.lock();
         if pc
@@ -1348,23 +1467,33 @@ pub fn invalidate_clean_device(dev_id: u32) -> Result<(), BlockError> {
 /// 显式丢弃指定设备的全部缓存页（含脏页与 `pending_flush`）并归还 Buddy 物理帧。
 /// 仅限临时沙箱/基准设备卸载或掉电崩溃恢复演练显式调用。
 pub fn discard_device(dev_id: u32) {
-    drain_deferred_mmap_unpins();
     let _io = PAGE_CACHE_IO.lock();
+    drain_deferred_mmap_unpins();
     let frames_to_free: Vec<PhysAddr> = {
         let mut pc = PAGE_CACHE.lock();
-        pc.pending_flush.remove(&dev_id);
+        let mut any_pinned = false;
         let mut frames = Vec::new();
         let mut i = 0usize;
         while i < pc.entries.len() {
             if pc.entries[i].key.dev_id == dev_id {
-                let key = pc.entries[i].key;
-                let frame_pa = pc.entries[i].frame_pa;
-                pc.index.remove(&key);
-                pc.remove_slot_swap(i);
-                frames.push(frame_pa);
+                pc.entries[i].wal_pinned = false;
+                if pc.entries[i].io_pinned == 0 && pc.entries[i].mmap_pinned == 0 {
+                    pc.entries[i].dirty = false;
+                    let key = pc.entries[i].key;
+                    let frame_pa = pc.entries[i].frame_pa;
+                    pc.index.remove(&key);
+                    pc.remove_slot_swap(i);
+                    frames.push(frame_pa);
+                } else {
+                    any_pinned = true;
+                    i += 1;
+                }
             } else {
                 i += 1;
             }
+        }
+        if !any_pinned {
+            pc.pending_flush.remove(&dev_id);
         }
         frames
     };

@@ -885,6 +885,7 @@ fn handle_page_fault(frame: &TrapFrame) {
                 }
                 Ok(UserPfOutcome::Retry) if retries < 5_000_000 => {
                     retries += 1;
+                    crate::fs::page_cache::try_drain_deferred_mmap_unpins_nonblocking();
                     smp::poll_pending_tlb_shootdown();
                     core::hint::spin_loop();
                     continue;

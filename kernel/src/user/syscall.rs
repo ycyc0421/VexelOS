@@ -1092,7 +1092,7 @@ fn sys_msync(proc: &UserProcess, addr: u64, len: u64, flags: u64) -> i64 {
     }
     let prep = {
         let mut as_guard = proc.address_space.lock();
-        as_guard.prepare_msync(addr, len)
+        as_guard.prepare_msync(addr, len, flags == MS_SYNC)
     };
     let Some((dev_id, dev, dirty_blks)) = (match prep {
         Ok(v) => v,

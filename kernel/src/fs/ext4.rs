@@ -2938,41 +2938,106 @@ impl Ext4Inner {
 /// `Ext4Fs` 活跃 `mmap` Inode 固定容量零堆分配跟踪表（在 `IrqSpinLock` 下永不触发 SLUB 分配）。
 const MAX_ACTIVE_MMAP_INODES: usize = 64;
 
+#[derive(Clone, Copy)]
+struct ActiveMmapInodeEntry {
+    ino: u32,
+    total_refs: u32,
+    shared_write_refs: u32,
+    exec_refs: u32,
+}
+
+impl ActiveMmapInodeEntry {
+    const fn empty() -> Self {
+        Self {
+            ino: 0,
+            total_refs: 0,
+            shared_write_refs: 0,
+            exec_refs: 0,
+        }
+    }
+}
+
 struct ActiveMmapInodeTable {
-    entries: [(u32, u32); MAX_ACTIVE_MMAP_INODES],
+    entries: [ActiveMmapInodeEntry; MAX_ACTIVE_MMAP_INODES],
     len: usize,
 }
 
 impl ActiveMmapInodeTable {
     const fn new() -> Self {
         Self {
-            entries: [(0, 0); MAX_ACTIVE_MMAP_INODES],
+            entries: [ActiveMmapInodeEntry::empty(); MAX_ACTIVE_MMAP_INODES],
             len: 0,
         }
     }
 
-    fn inc(&mut self, ino: u32) {
+    fn inc(&mut self, ino: u32, shared_write: bool, exec: bool) -> Result<(), VfsError> {
+        if shared_write && exec {
+            return Err(VfsError::PermissionDenied);
+        }
         for i in 0..self.len {
-            if self.entries[i].0 == ino {
-                self.entries[i].1 = self.entries[i].1.saturating_add(1);
-                return;
+            if self.entries[i].ino == ino {
+                // 双 VMA W^X 反别名隔离：禁止同一 Inode 同时存在 MAP_SHARED|PROT_WRITE 与 PROT_EXEC 映射
+                if (shared_write && self.entries[i].exec_refs > 0)
+                    || (exec && self.entries[i].shared_write_refs > 0)
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                let new_total = self.entries[i]
+                    .total_refs
+                    .checked_add(1)
+                    .ok_or(VfsError::NoSpace)?;
+                let new_sw = if shared_write {
+                    self.entries[i]
+                        .shared_write_refs
+                        .checked_add(1)
+                        .ok_or(VfsError::NoSpace)?
+                } else {
+                    self.entries[i].shared_write_refs
+                };
+                let new_exec = if exec {
+                    self.entries[i]
+                        .exec_refs
+                        .checked_add(1)
+                        .ok_or(VfsError::NoSpace)?
+                } else {
+                    self.entries[i].exec_refs
+                };
+                self.entries[i].total_refs = new_total;
+                self.entries[i].shared_write_refs = new_sw;
+                self.entries[i].exec_refs = new_exec;
+                return Ok(());
             }
         }
-        if self.len < MAX_ACTIVE_MMAP_INODES {
-            self.entries[self.len] = (ino, 1);
-            self.len += 1;
+        // Fail-closed：表满时严禁静默丢弃跟踪（杜绝绕过 EBUSY 触发 unlink/truncate UAF）
+        if self.len >= MAX_ACTIVE_MMAP_INODES {
+            return Err(VfsError::NoSpace);
         }
+        self.entries[self.len] = ActiveMmapInodeEntry {
+            ino,
+            total_refs: 1,
+            shared_write_refs: u32::from(shared_write),
+            exec_refs: u32::from(exec),
+        };
+        self.len += 1;
+        Ok(())
     }
 
-    fn dec(&mut self, ino: u32) {
+    fn dec(&mut self, ino: u32, shared_write: bool, exec: bool) {
         for i in 0..self.len {
-            if self.entries[i].0 == ino {
-                if self.entries[i].1 <= 1 {
+            if self.entries[i].ino == ino {
+                if shared_write {
+                    self.entries[i].shared_write_refs =
+                        self.entries[i].shared_write_refs.saturating_sub(1);
+                }
+                if exec {
+                    self.entries[i].exec_refs = self.entries[i].exec_refs.saturating_sub(1);
+                }
+                if self.entries[i].total_refs <= 1 {
                     self.len -= 1;
                     self.entries[i] = self.entries[self.len];
-                    self.entries[self.len] = (0, 0);
+                    self.entries[self.len] = ActiveMmapInodeEntry::empty();
                 } else {
-                    self.entries[i].1 -= 1;
+                    self.entries[i].total_refs -= 1;
                 }
                 return;
             }
@@ -2981,7 +3046,7 @@ impl ActiveMmapInodeTable {
 
     fn is_active(&self, ino: u32) -> bool {
         for i in 0..self.len {
-            if self.entries[i].0 == ino && self.entries[i].1 > 0 {
+            if self.entries[i].ino == ino && self.entries[i].total_refs > 0 {
                 return true;
             }
         }
@@ -3053,14 +3118,14 @@ impl Ext4Fs {
         })
     }
 
-    /// 递增指定 Inode 的活跃 `mmap` 映射引用计数。
-    pub fn inc_mmap_inode(&self, ino: u32) {
-        self.mmap_active_inodes.lock().inc(ino);
+    /// 递增指定 Inode 的活跃 `mmap` 映射引用计数（含双 VMA `W^X` 反别名检查与表满 Fail-Closed）。
+    pub fn inc_mmap_inode(&self, ino: u32, shared_write: bool, exec: bool) -> Result<(), VfsError> {
+        self.mmap_active_inodes.lock().inc(ino, shared_write, exec)
     }
 
     /// 递减指定 Inode 的活跃 `mmap` 映射引用计数（归零时移除表项）。
-    pub fn dec_mmap_inode(&self, ino: u32) {
-        self.mmap_active_inodes.lock().dec(ino);
+    pub fn dec_mmap_inode(&self, ino: u32, shared_write: bool, exec: bool) {
+        self.mmap_active_inodes.lock().dec(ino, shared_write, exec);
     }
 
     /// 查询指定 Inode 当前是否存在活跃的 `mmap` 映射。

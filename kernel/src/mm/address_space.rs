@@ -574,7 +574,7 @@ pub enum UaccessResolve {
     NeedFilePageIn(u64),
 }
 
-/// 单个文件映射 VMA 的后端元数据（绑定 `Ext4Fs`、块设备、Inode、文件偏移与已钉扎页缓存块映射）。
+/// 单个文件映射 VMA 的后端元数据（绑定 `Ext4Fs`、块设备、Inode、文件偏移、权限属性与已钉扎页缓存块映射）。
 #[derive(Clone)]
 pub struct FileVmaMeta {
     pub start: u64,
@@ -585,6 +585,7 @@ pub struct FileVmaMeta {
     pub file_offset: u64,
     pub shared: bool,
     pub writable: bool,
+    pub executable: bool,
     /// 记录当前已建立 PTE 并钉扎 `PageCache.mmap_pinned` 的 `page_va -> phys_blk`。
     pub pinned_blocks: BTreeMap<u64, u64>,
 }
@@ -857,6 +858,7 @@ impl AddressSpace {
             }
             if !self.vmas.has_overlap(cand, end) {
                 let writable = prot_flags.contains(VmaFlags::WRITE);
+                let executable = prot_flags.contains(VmaFlags::EXEC);
                 let mut flags = prot_flags | VmaFlags::READ | VmaFlags::USER | VmaFlags::DEMAND;
                 if !shared && writable {
                     flags |= VmaFlags::COW;
@@ -866,7 +868,14 @@ impl AddressSpace {
                 } else {
                     (VmaKind::FilePrivate, "user.mmap.private")
                 };
-                self.vmas
+                // 严格在插入 VMA/file_mappings 之前完成 Fail-Closed Inode 跟踪与双 VMA W^X 反别名检查
+                ext4.inc_mmap_inode(ino, shared && writable, executable)
+                    .map_err(|e| match e {
+                        crate::fs::vfs::VfsError::PermissionDenied => VmmError::PermissionDenied,
+                        _ => VmmError::OutOfMemory,
+                    })?;
+                if self
+                    .vmas
                     .insert(VmaArea {
                         start: cand,
                         end,
@@ -874,8 +883,11 @@ impl AddressSpace {
                         flags,
                         name,
                     })
-                    .map_err(|_| VmmError::NoVirtualSpace)?;
-                ext4.inc_mmap_inode(ino);
+                    .is_err()
+                {
+                    ext4.dec_mmap_inode(ino, shared && writable, executable);
+                    return Err(VmmError::NoVirtualSpace);
+                }
                 self.file_mappings.insert(
                     cand,
                     FileVmaMeta {
@@ -887,6 +899,7 @@ impl AddressSpace {
                         file_offset,
                         shared,
                         writable,
+                        executable,
                         pinned_blocks: BTreeMap::new(),
                     },
                 );
@@ -944,6 +957,7 @@ impl AddressSpace {
                             phys_blk,
                             meta.shared && meta.writable && pte_dirty,
                         );
+                        self.mem_account.release_vm(1);
                     }
                     let (rem_rc, freed_acct) = buddy::dec_page_refcount_and_free_tagged(old_pa);
                     if rem_rc == 0
@@ -963,8 +977,10 @@ impl AddressSpace {
         if let Some(meta) = file_meta {
             for (_, phys_blk) in meta.pinned_blocks {
                 crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, false);
+                self.mem_account.release_vm(1);
             }
-            meta.ext4.dec_mmap_inode(meta.ino);
+            meta.ext4
+                .dec_mmap_inode(meta.ino, meta.shared && meta.writable, meta.executable);
         }
         Ok(())
     }
@@ -975,6 +991,7 @@ impl AddressSpace {
         &mut self,
         addr: u64,
         len: u64,
+        is_sync: bool,
     ) -> Result<Option<(u32, Arc<dyn crate::drivers::block::BlockDevice>, Vec<u64>)>, VmmError> {
         if len == 0 || !addr.is_multiple_of(PAGE_SIZE_4K) {
             return Err(VmmError::InvalidFlags);
@@ -1005,10 +1022,11 @@ impl AddressSpace {
                     } else {
                         false
                     };
-                    if hw_dirty {
+                    let cache_dirty = crate::fs::page_cache::is_block_dirty(meta.dev_id, phys_blk);
+                    let shared_live_peers = is_sync
+                        && crate::fs::page_cache::block_mmap_pin_count(meta.dev_id, phys_blk) > 1;
+                    if hw_dirty || cache_dirty || shared_live_peers {
                         let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
-                        dirty_blks.push(phys_blk);
-                    } else if crate::fs::page_cache::is_block_dirty(meta.dev_id, phys_blk) {
                         dirty_blks.push(phys_blk);
                     }
                 }
@@ -1126,6 +1144,14 @@ impl AddressSpace {
         if self.vmas.len() > MAX_USER_VMAS || self.resident_pages > MAX_USER_RESIDENT_PAGES {
             return Err(VmmError::OutOfMemory);
         }
+        let total_pinned_usize: usize = self
+            .file_mappings
+            .values()
+            .map(|m| m.pinned_blocks.len())
+            .sum();
+        let total_pinned =
+            u32::try_from(total_pinned_usize).map_err(|_| VmmError::OutOfMemory)?;
+
         let child_account = if self.mem_account.quota_pages().is_some() {
             // 已受有限配额约束的沙箱 fork() 共享同一配额账本，杜绝借 fork() 倍增绕过硬上限
             Arc::clone(&self.mem_account)
@@ -1134,12 +1160,50 @@ impl AddressSpace {
             Arc::new(self.mem_account.fork_inherit())
         };
         let mut child = Self::new_user_with_account(child_account, self.zero_on_free)?;
+
+        // 先收割父进程所有可写 FileShared PTE 的硬件 DIRTY 位到 PageCache，防止子进程克隆清零 DIRTY 后丢失写回
+        for meta in self.file_mappings.values() {
+            if meta.shared && meta.writable {
+                for (&page_va, &phys_blk) in &meta.pinned_blocks {
+                    if vmm::test_and_clear_dirty_4k_in(self.pml4_phys, VirtAddr::new(page_va)) {
+                        let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
+                    }
+                }
+            }
+        }
+
+        // 在克隆页表与文件映射前，先完成子进程 pinned_blocks 1:1 VM 配额预扣与 Ext4Fs Inode 计数递增（任一步失败均完整回滚）
+        if total_pinned > 0 && child.mem_account.try_charge_vm(total_pinned).is_err() {
+            return Err(VmmError::OutOfMemory);
+        }
+
+        let mut inced_inodes: Vec<(Arc<crate::fs::ext4::Ext4Fs>, u32, bool, bool)> =
+            Vec::with_capacity(self.file_mappings.len());
+        for meta in self.file_mappings.values() {
+            let sw = meta.shared && meta.writable;
+            if meta.ext4.inc_mmap_inode(meta.ino, sw, meta.executable).is_err() {
+                for (ext4, ino, prev_sw, prev_exec) in inced_inodes {
+                    ext4.dec_mmap_inode(ino, prev_sw, prev_exec);
+                }
+                if total_pinned > 0 {
+                    child.mem_account.release_vm(total_pinned);
+                }
+                return Err(VmmError::OutOfMemory);
+            }
+            inced_inodes.push((Arc::clone(&meta.ext4), meta.ino, sw, meta.executable));
+        }
+
         self.vmas.mark_writable_user_cow();
         for &area in self.vmas.iter() {
-            child
-                .vmas
-                .insert(area)
-                .map_err(|_| VmmError::AlreadyMapped)?;
+            if child.vmas.insert(area).is_err() {
+                for (ext4, ino, prev_sw, prev_exec) in inced_inodes {
+                    ext4.dec_mmap_inode(ino, prev_sw, prev_exec);
+                }
+                if total_pinned > 0 {
+                    child.mem_account.release_vm(total_pinned);
+                }
+                return Err(VmmError::AlreadyMapped);
+            }
         }
         let shared_ranges: Vec<(u64, u64)> = self
             .vmas
@@ -1149,14 +1213,24 @@ impl AddressSpace {
             .collect();
         child.next_mmap_va = self.next_mmap_va;
         child.resident_pages = self.resident_pages;
-        vmm::clone_user_pages_cow_with_shared(self.pml4_phys, child.pml4_phys, &shared_ranges)?;
+        if let Err(e) =
+            vmm::clone_user_pages_cow_with_shared(self.pml4_phys, child.pml4_phys, &shared_ranges)
+        {
+            for (ext4, ino, prev_sw, prev_exec) in inced_inodes {
+                ext4.dec_mmap_inode(ino, prev_sw, prev_exec);
+            }
+            if total_pinned > 0 {
+                child.mem_account.release_vm(total_pinned);
+            }
+            return Err(e);
+        }
         for (&start, meta) in &self.file_mappings {
-            meta.ext4.inc_mmap_inode(meta.ino);
             for &phys_blk in meta.pinned_blocks.values() {
                 let _ = crate::fs::page_cache::inc_mmap_pin_only(meta.dev_id, phys_blk);
             }
             child.file_mappings.insert(start, meta.clone());
         }
+        child.charged_vm_pages = child.charged_vm_pages.saturating_add(total_pinned);
         Ok(child)
     }
 
@@ -1306,7 +1380,9 @@ impl AddressSpace {
                 inc_cow_fault_count();
                 return Ok(UaccessResolve::Ready(cur_pa));
             }
-            if !precharged {
+            // FilePrivate 已钉扎页已为 pinned_blocks 支付过 1 页 VM 配额：CoW 替换时无缝将配额所有权转移给新帧 PG_VM_QUOTA_CHARGED，绝不重复扣费
+            let need_charge = !precharged && !is_file_pinned;
+            if need_charge {
                 if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
                     return Err("user resident page quota exceeded on uaccess CoW");
                 }
@@ -1320,7 +1396,9 @@ impl AddressSpace {
                 self.mem_account.id(),
             );
             let Some(new_pa) = new_pa else {
-                self.mem_account.release_vm(1);
+                if precharged || need_charge {
+                    self.mem_account.release_vm(1);
+                }
                 return Err("OOM/headroom on uaccess CoW copy");
             };
             unsafe {
@@ -1332,13 +1410,17 @@ impl AddressSpace {
             }
             if vmm::remap_cow_4k_in(self.pml4_phys, page_va, Some(new_pa), new_flags).is_err() {
                 buddy::free_frame(new_pa);
-                self.mem_account.release_vm(1);
+                if precharged || need_charge {
+                    self.mem_account.release_vm(1);
+                }
                 return Err("uaccess CoW remap failed");
             }
             if template_vma {
                 self.resident_pages += 1;
             }
-            self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+            if precharged || need_charge {
+                self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+            }
             if area.kind == VmaKind::FilePrivate
                 && let Some(meta) = self.file_mappings.get_mut(&area.start)
                 && let Some(phys_blk) = meta.pinned_blocks.remove(&page_va.as_u64())
@@ -1518,8 +1600,13 @@ impl AddressSpace {
                 }
             }
 
-            // 共享引用（refcount > 1）：校验单进程常驻页上限与统一沙箱内存硬配额，再分配新 4 KiB 帧并绑定配额账本 ID
-            if !precharged {
+            // FilePrivate 页缓存钉扎页 CoW 前：先原子预留延迟解钉槽位，确保 PTE 替换成功后解钉 100% 不丢失；
+            // 且该页已于 pinned_blocks 扣过 1 页 VM 配额，替换后无缝转移至新帧 PG_VM_QUOTA_CHARGED（绝不重复扣费）
+            if is_file_pinned && !crate::fs::page_cache::try_reserve_deferred_mmap_unpin() {
+                return Ok(UserPfOutcome::Retry);
+            }
+            let need_charge = !precharged && !is_file_pinned;
+            if need_charge {
                 if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
                     return Ok(UserPfOutcome::Denied(
                         "user resident page quota exceeded on CoW #PF",
@@ -1537,11 +1624,21 @@ impl AddressSpace {
             let new_pa = match alloc_res {
                 Ok(Some(pa)) => pa,
                 Ok(None) => {
-                    self.mem_account.release_vm(1);
+                    if is_file_pinned {
+                        crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
+                    }
+                    if precharged || need_charge {
+                        self.mem_account.release_vm(1);
+                    }
                     return Err("out of memory/headroom during CoW #PF");
                 }
                 Err(()) => {
-                    self.mem_account.release_vm(1);
+                    if is_file_pinned {
+                        crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
+                    }
+                    if precharged || need_charge {
+                        self.mem_account.release_vm(1);
+                    }
                     return Ok(UserPfOutcome::Retry);
                 }
             };
@@ -1555,7 +1652,14 @@ impl AddressSpace {
             if let Err(err) =
                 vmm::try_remap_cow_4k_in_from_pf(self.pml4_phys, page_va, Some(new_pa), new_flags)
             {
-                if buddy::try_free_frame(new_pa) || !buddy::defer_page_refcount_release(new_pa) {
+                if is_file_pinned {
+                    crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
+                    if !buddy::try_free_frame(new_pa) {
+                        let _ = buddy::defer_frame_free_untagged(new_pa);
+                    }
+                } else if buddy::try_free_frame(new_pa)
+                    || !buddy::defer_page_refcount_release(new_pa)
+                {
                     self.mem_account.release_vm(1);
                 }
                 return match err {
@@ -1566,13 +1670,16 @@ impl AddressSpace {
             if template_vma {
                 self.resident_pages += 1;
             }
-            self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
-            if area.kind == VmaKind::FilePrivate
+            if precharged || need_charge {
+                self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+            }
+            if is_file_pinned
                 && let Some(meta) = self.file_mappings.get_mut(&area.start)
                 && let Some(phys_blk) = meta.pinned_blocks.remove(&page_va.as_u64())
             {
-                let _ =
-                    crate::fs::page_cache::try_unpin_mmap_only_from_pf(meta.dev_id, phys_blk);
+                crate::fs::page_cache::commit_deferred_mmap_unpin_from_pf(meta.dev_id, phys_blk);
+            } else if is_file_pinned {
+                crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
             }
             match buddy::try_dec_page_refcount_and_free_tagged(old_pa) {
                 Ok((0, Some(acct))) => {
@@ -1649,8 +1756,9 @@ impl AddressSpace {
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
-        // 先于 destroy_user_address_space 解钉全部文件映射页缓存条目（保留脏位）并释放 Ext4Fs 活跃 Inode 钉扎；
+        // 先于 destroy_user_address_space 解钉全部文件映射页缓存条目（保留脏位）、归还 1:1 VM 配额并释放 Ext4Fs 活跃 Inode 钉扎；
         // 物理页帧的 Buddy refcount 递减统一由下方 destroy_user_address_space 遍历叶 PTE 完成，绝不双减。
+        let mut pinned_released: u32 = 0;
         for (_, meta) in core::mem::take(&mut self.file_mappings) {
             for (page_va, phys_blk) in meta.pinned_blocks {
                 let pte_dirty = if meta.shared && meta.writable {
@@ -1660,8 +1768,13 @@ impl Drop for AddressSpace {
                     false
                 };
                 crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, pte_dirty);
+                pinned_released = pinned_released.saturating_add(1);
             }
-            meta.ext4.dec_mmap_inode(meta.ino);
+            meta.ext4
+                .dec_mmap_inode(meta.ino, meta.shared && meta.writable, meta.executable);
+        }
+        if pinned_released > 0 {
+            self.mem_account.release_vm(pinned_released);
         }
         // 将 VM 配额释放严格绑定到物理页帧 refcount 真正归零释放之时（杜绝 fork() + 父退出绕过共享配额）
         let freed_charged = vmm::destroy_user_address_space(
@@ -1677,14 +1790,14 @@ impl Drop for AddressSpace {
 
 /// 休眠态文件映射调页处理（由开中断 `#PF` 与 `uaccess` 共用）：
 /// 严格遵循锁序：短锁 `AddressSpace` 快照元数据 -> 释放锁 -> 开中断执行 `Ext4Fs::resolve_mmap_block` 与
-/// `page_cache::pin_block_frame` -> 重获 `AddressSpace` 锁并复检 VMA/并发竞态后安装 PTE。
+/// `page_cache::pin_block_frame` -> 重获 `AddressSpace` 锁并复检完整 VMA/FileVmaMeta 身份、配额与并发竞态后安装 PTE。
 pub fn handle_file_page_in(
     as_lock: &IrqSpinLock<AddressSpace>,
     page_va: u64,
     is_write: bool,
 ) -> Result<(), FilePfError> {
     let page_va = page_va & !(PAGE_SIZE_4K - 1);
-    let (area, ext4, dev_id, dev, ino, shared, logical_blk) = {
+    let (area, ext4, dev_id, dev, ino, file_offset, shared, writable, executable, logical_blk) = {
         let as_guard = as_lock.lock();
         let Some(area) = as_guard.vmas.find(page_va) else {
             return Err(FilePfError::Denied("file VMA disappeared before page-in"));
@@ -1701,6 +1814,15 @@ pub fn handle_file_page_in(
         if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
             return Ok(());
         }
+        // 满配额快速拦截：在任何磁盘稀疏块分配或 PageCache 钉扎之前立即止损
+        if let Some(q) = as_guard.mem_account.quota_pages()
+            && as_guard.mem_account.used_pages() >= q
+        {
+            as_guard.mem_account.record_quota_hit();
+            return Err(FilePfError::QuotaExceeded(
+                "mem_quota_pages exceeded on file mmap #PF",
+            ));
+        }
         let Some(meta) = as_guard.file_mappings.get(&area.start) else {
             return Err(FilePfError::Denied("missing file VMA metadata"));
         };
@@ -1715,9 +1837,24 @@ pub fn handle_file_page_in(
             meta.dev_id,
             Arc::clone(&meta.dev),
             meta.ino,
+            meta.file_offset,
             meta.shared,
+            meta.writable,
+            meta.executable,
             logical_blk,
         )
+    };
+
+    let meta_matches = |as_guard: &AddressSpace| -> bool {
+        as_guard.vmas.find(page_va) == Some(area)
+            && as_guard.file_mappings.get(&area.start).is_some_and(|m| {
+                m.dev_id == dev_id
+                    && m.ino == ino
+                    && m.file_offset == file_offset
+                    && m.shared == shared
+                    && m.writable == writable
+                    && m.executable == executable
+            })
     };
 
     if shared {
@@ -1728,14 +1865,17 @@ pub fn handle_file_page_in(
 
         if let Some(phys_blk) = phys_blk_opt {
             let frame_pa = crate::fs::page_cache::pin_block_frame(dev_id, &dev, phys_blk)
-                .map_err(|_| FilePfError::Denied("page_cache pin_block_frame failed"))?;
+                .map_err(|e| match e {
+                    crate::drivers::block::BlockError::QuotaExceeded => FilePfError::QuotaExceeded(
+                        "page cache mmap pin quota or headroom exceeded",
+                    ),
+                    _ => FilePfError::Denied("page_cache pin_block_frame failed"),
+                })?;
             let mut as_guard = as_lock.lock();
-            let vma_ok = as_guard.vmas.find(page_va) == Some(area)
-                && as_guard.file_mappings.contains_key(&area.start);
-            if !vma_ok {
+            if !meta_matches(&as_guard) {
                 drop(as_guard);
                 crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
-                return Err(FilePfError::Denied("file VMA removed concurrently"));
+                return Err(FilePfError::Denied("file VMA removed or replaced concurrently"));
             }
             if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
                 drop(as_guard);
@@ -1747,15 +1887,24 @@ pub fn handle_file_page_in(
                 crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
                 return Err(FilePfError::Denied("resident page quota exceeded on file mmap"));
             }
+            if as_guard.mem_account.try_charge_vm(1).is_err() {
+                drop(as_guard);
+                crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+                return Err(FilePfError::QuotaExceeded(
+                    "mem_quota_pages exceeded on file mmap #PF",
+                ));
+            }
             let page_flags = vma_to_page_flags(area.flags);
             if vmm::map_4k_in(as_guard.pml4_phys, VirtAddr::new(page_va), frame_pa, page_flags)
                 .is_err()
             {
+                as_guard.mem_account.release_vm(1);
                 drop(as_guard);
                 crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
                 return Err(FilePfError::Denied("vmm map_4k_in failed on FileShared"));
             }
             as_guard.resident_pages += 1;
+            as_guard.charged_vm_pages = as_guard.charged_vm_pages.saturating_add(1);
             if let Some(meta) = as_guard.file_mappings.get_mut(&area.start) {
                 meta.pinned_blocks.insert(page_va, phys_blk);
             }
@@ -1764,8 +1913,8 @@ pub fn handle_file_page_in(
 
         // 只读 FileShared 命中稀疏空洞：映射受控只读零页（私有 Buddy 帧，不计入 pinned_blocks）
         let mut as_guard = as_lock.lock();
-        if as_guard.vmas.find(page_va) != Some(area) {
-            return Err(FilePfError::Denied("file VMA removed concurrently"));
+        if !meta_matches(&as_guard) {
+            return Err(FilePfError::Denied("file VMA removed or replaced concurrently"));
         }
         if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
             return Ok(());
@@ -1809,14 +1958,17 @@ pub fn handle_file_page_in(
     {
         // 只读访问 FilePrivate：零拷贝共享页缓存物理帧并强制只读映射（后续写入自然触发 CoW）
         let frame_pa = crate::fs::page_cache::pin_block_frame(dev_id, &dev, phys_blk)
-            .map_err(|_| FilePfError::Denied("page_cache pin_block_frame failed"))?;
+            .map_err(|e| match e {
+                crate::drivers::block::BlockError::QuotaExceeded => FilePfError::QuotaExceeded(
+                    "page cache mmap pin quota or headroom exceeded",
+                ),
+                _ => FilePfError::Denied("page_cache pin_block_frame failed"),
+            })?;
         let mut as_guard = as_lock.lock();
-        let vma_ok = as_guard.vmas.find(page_va) == Some(area)
-            && as_guard.file_mappings.contains_key(&area.start);
-        if !vma_ok {
+        if !meta_matches(&as_guard) {
             drop(as_guard);
             crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
-            return Err(FilePfError::Denied("file VMA removed concurrently"));
+            return Err(FilePfError::Denied("file VMA removed or replaced concurrently"));
         }
         if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
             drop(as_guard);
@@ -1828,15 +1980,24 @@ pub fn handle_file_page_in(
             crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
             return Err(FilePfError::Denied("resident page quota exceeded on FilePrivate"));
         }
+        if as_guard.mem_account.try_charge_vm(1).is_err() {
+            drop(as_guard);
+            crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+            return Err(FilePfError::QuotaExceeded(
+                "mem_quota_pages exceeded on file mmap #PF",
+            ));
+        }
         let ro_flags = PageFlags::from_bits_truncate(
             vma_to_page_flags(area.flags).bits() & !PageFlags::WRITABLE.bits(),
         );
         if vmm::map_4k_in(as_guard.pml4_phys, VirtAddr::new(page_va), frame_pa, ro_flags).is_err() {
+            as_guard.mem_account.release_vm(1);
             drop(as_guard);
             crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
             return Err(FilePfError::Denied("vmm map_4k_in failed on FilePrivate"));
         }
         as_guard.resident_pages += 1;
+        as_guard.charged_vm_pages = as_guard.charged_vm_pages.saturating_add(1);
         if let Some(meta) = as_guard.file_mappings.get_mut(&area.start) {
             meta.pinned_blocks.insert(page_va, phys_blk);
         }
@@ -1854,8 +2015,8 @@ pub fn handle_file_page_in(
     };
 
     let mut as_guard = as_lock.lock();
-    if as_guard.vmas.find(page_va) != Some(area) {
-        return Err(FilePfError::Denied("file VMA removed concurrently"));
+    if !meta_matches(&as_guard) {
+        return Err(FilePfError::Denied("file VMA removed or replaced concurrently"));
     }
     if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
         return Ok(());

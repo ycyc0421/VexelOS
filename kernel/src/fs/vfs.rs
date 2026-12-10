@@ -38,6 +38,7 @@ impl From<BlockError> for VfsError {
     fn from(err: BlockError) -> Self {
         match err {
             BlockError::ReadOnly => Self::ReadOnly,
+            BlockError::QuotaExceeded => Self::QuotaExceeded,
             _ => Self::IoError,
         }
     }

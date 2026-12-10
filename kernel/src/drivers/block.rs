@@ -50,6 +50,8 @@ pub enum BlockError {
     IoError,
     /// 硬件轮询超时。
     Timeout,
+    /// 页缓存钉扎配额或内核物理内存余量耗尽。
+    QuotaExceeded,
 }
 
 impl fmt::Display for BlockError {
@@ -60,6 +62,7 @@ impl fmt::Display for BlockError {
             Self::ReadOnly => write!(f, "block device is read-only"),
             Self::IoError => write!(f, "hardware I/O error"),
             Self::Timeout => write!(f, "hardware I/O timeout"),
+            Self::QuotaExceeded => write!(f, "page cache quota or memory headroom exceeded"),
         }
     }
 }
