@@ -16,6 +16,9 @@ use core::fmt;
 /// Default maximum nesting depth for JSON arrays and objects.
 pub const MAX_JSON_DEPTH: usize = 32;
 
+/// Default maximum total JSON value nodes parsed in a single document.
+pub const MAX_JSON_NODES: usize = 1024;
+
 /// JSON parse error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonError {
@@ -27,6 +30,7 @@ pub enum JsonError {
     InvalidNumber { offset: usize },
     InvalidLiteral { offset: usize },
     MaxDepthExceeded,
+    MaxNodesExceeded,
     TrailingData { offset: usize },
     InvalidUtf8,
 }
@@ -51,6 +55,7 @@ impl fmt::Display for JsonError {
             Self::InvalidNumber { offset } => write!(f, "invalid number at offset {offset}"),
             Self::InvalidLiteral { offset } => write!(f, "invalid literal at offset {offset}"),
             Self::MaxDepthExceeded => write!(f, "JSON nesting depth limit exceeded"),
+            Self::MaxNodesExceeded => write!(f, "JSON node count limit exceeded"),
             Self::TrailingData { offset } => {
                 write!(f, "trailing data after JSON value at offset {offset}")
             }
@@ -217,17 +222,28 @@ pub fn escape_json_string(s: &str, out: &mut String) {
     }
 }
 
-/// Parse a JSON document with the default nesting depth cap (`MAX_JSON_DEPTH`).
+/// Parse a JSON document with the default nesting depth (`MAX_JSON_DEPTH`) and node cap (`MAX_JSON_NODES`).
 pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
-    parse_json_with_depth(input, MAX_JSON_DEPTH)
+    parse_json_with_limits(input, MAX_JSON_DEPTH, MAX_JSON_NODES)
 }
 
-/// Parse a JSON document with an explicit maximum nesting depth.
+/// Parse a JSON document with an explicit maximum nesting depth and default node cap (`MAX_JSON_NODES`).
 pub fn parse_json_with_depth(input: &str, max_depth: usize) -> Result<JsonValue, JsonError> {
+    parse_json_with_limits(input, max_depth, MAX_JSON_NODES)
+}
+
+/// Parse a JSON document with explicit maximum nesting depth and maximum node count.
+pub fn parse_json_with_limits(
+    input: &str,
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<JsonValue, JsonError> {
     let mut parser = Parser {
         bytes: input.as_bytes(),
         pos: 0,
         max_depth,
+        max_nodes,
+        nodes: 0,
     };
     parser.skip_ws();
     let val = parser.parse_value(0)?;
@@ -242,6 +258,8 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     max_depth: usize,
+    max_nodes: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -266,6 +284,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
+        self.nodes = self.nodes.checked_add(1).ok_or(JsonError::MaxNodesExceeded)?;
+        if self.nodes > self.max_nodes {
+            return Err(JsonError::MaxNodesExceeded);
+        }
         self.skip_ws();
         let b = self.peek().ok_or(JsonError::UnexpectedEof)?;
         match b {
@@ -591,5 +613,41 @@ mod tests {
         assert_eq!(s, r#"["\u0000\u0007\b\f\n\r\t"]"#);
         let reparsed = parse_json(&s).expect("control char roundtrip");
         assert_eq!(reparsed, v);
+    }
+
+    #[test]
+    fn rejects_excessive_json_nodes() {
+        // Array of MAX_JSON_NODES - 1 primitives => 1 array + (MAX_JSON_NODES - 1) elements == MAX_JSON_NODES.
+        let mut at_limit = String::from("[");
+        for i in 0..(MAX_JSON_NODES - 1) {
+            if i > 0 {
+                at_limit.push(',');
+            }
+            at_limit.push('0');
+        }
+        at_limit.push(']');
+        assert!(parse_json(&at_limit).is_ok());
+
+        // One more element exceeds MAX_JSON_NODES.
+        let mut over_limit = String::from("[");
+        for i in 0..MAX_JSON_NODES {
+            if i > 0 {
+                over_limit.push(',');
+            }
+            over_limit.push('0');
+        }
+        over_limit.push(']');
+        assert_eq!(parse_json(&over_limit), Err(JsonError::MaxNodesExceeded));
+
+        // Wide object exceeding MAX_JSON_NODES must also fail cleanly.
+        let mut wide_obj = String::from("{");
+        for i in 0..MAX_JSON_NODES {
+            if i > 0 {
+                wide_obj.push(',');
+            }
+            wide_obj.push_str(&format!("\"k{i}\":0"));
+        }
+        wide_obj.push('}');
+        assert_eq!(parse_json(&wide_obj), Err(JsonError::MaxNodesExceeded));
     }
 }

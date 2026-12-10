@@ -8,27 +8,40 @@ Modes:
              reading the Bearer token exclusively from an environment variable.
 
 Usage:
+  python3 bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18080
   python3 bridge/llm_bridge.py --mode mock --host 0.0.0.0 --port 18080
   python3 bridge/llm_bridge.py --mode ollama --upstream http://127.0.0.1:11434 --model qwen2.5-coder:7b
   python3 bridge/llm_bridge.py --mode proxy --upstream https://api.openai.com/v1/chat/completions \\
       --api-key-env OPENAI_API_KEY --model gpt-4o-mini
+  python3 bridge/llm_bridge.py --mode proxy --host 0.0.0.0 --port 18080 \\
+      --upstream https://api.openai.com/v1/chat/completions \\
+      --api-key-env OPENAI_API_KEY --bridge-token-env MINI_PI_BRIDGE_TOKEN
   python3 bridge/llm_bridge.py --self-test
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.server
 import json
 import os
+import socket
 import socketserver
 import ssl
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
+
+MAX_CONCURRENT_REQUESTS = 16
+INBOUND_SOCKET_TIMEOUT_SEC = 15.0
+MAX_INBOUND_REQ_BYTES = 2 * 1024 * 1024
+MAX_UPSTREAM_RESP_BYTES = 2 * 1024 * 1024
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def build_patched_app_rs(original: str) -> str:
@@ -223,6 +236,64 @@ def normalize_upstream_url(mode: str, upstream: str) -> str:
     return url
 
 
+class CrossOriginRedirectError(RuntimeError):
+    """Raised when an upstream redirect attempts to change scheme or netloc."""
+
+
+class OversizedResponseError(RuntimeError):
+    """Raised when an upstream response body exceeds MAX_UPSTREAM_RESP_BYTES."""
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that change scheme or netloc (origin) so Bearer tokens never leak."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        old_parts = urllib.parse.urlsplit(req.full_url)
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        new_parts = urllib.parse.urlsplit(resolved_url)
+        old_origin = (old_parts.scheme.lower(), old_parts.netloc.lower())
+        new_origin = (new_parts.scheme.lower(), new_parts.netloc.lower())
+        if old_origin != new_origin:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise CrossOriginRedirectError(
+                f"blocked cross-origin redirect ({old_origin[0]}://{old_origin[1]} -> "
+                f"{new_origin[0]}://{new_origin[1]})"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+
+def read_bounded(stream: Any, max_bytes: int = MAX_UPSTREAM_RESP_BYTES) -> bytes:
+    """Read at most `max_bytes` from `stream`, raising OversizedResponseError if larger."""
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise OversizedResponseError(f"upstream response exceeded {max_bytes} bytes")
+    return data
+
+
+def build_upstream_opener(upstream_url: str) -> urllib.request.OpenerDirector:
+    """Build a urllib opener enforcing same-origin redirects and TLS verification."""
+    handlers: list[urllib.request.BaseHandler] = [SameOriginRedirectHandler()]
+    if upstream_url.lower().startswith("https://"):
+        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    return urllib.request.build_opener(*handlers)
+
+
+def is_loopback_host(host: str) -> bool:
+    return host.strip().lower() in LOOPBACK_HOSTS
+
+
 class BridgeConfig:
     def __init__(
         self,
@@ -230,15 +301,56 @@ class BridgeConfig:
         upstream: str = "",
         model: str = "",
         api_key_env: str = "OPENAI_API_KEY",
+        bridge_token_env: str = "",
+        allow_insecure_upstream: bool = False,
+        allow_unauthenticated_lan: bool = False,
         timeout: float = 60.0,
         quiet: bool = False,
+        max_concurrent: int = MAX_CONCURRENT_REQUESTS,
     ) -> None:
         self.mode = mode
         self.upstream = normalize_upstream_url(mode, upstream) if upstream else ""
         self.model = model
         self.api_key_env = api_key_env
+        self.bridge_token_env = bridge_token_env
+        self.allow_insecure_upstream = allow_insecure_upstream
+        self.allow_unauthenticated_lan = allow_unauthenticated_lan
         self.timeout = timeout
         self.quiet = quiet
+        self.max_concurrent = max_concurrent
+
+
+def validate_config(cfg: BridgeConfig, host: str) -> None:
+    """Validate bridge security invariants before binding a listening socket."""
+    if cfg.mode in ("ollama", "proxy"):
+        if not cfg.upstream:
+            raise ValueError(f"--upstream is required for --mode {cfg.mode}")
+        parsed = urllib.parse.urlsplit(cfg.upstream)
+        scheme = parsed.scheme.lower()
+        if not parsed.netloc or scheme not in ("http", "https"):
+            raise ValueError(
+                f"invalid --upstream URL '{cfg.upstream}': expected http:// or https:// with host"
+            )
+        if cfg.mode == "proxy" and scheme != "https" and not cfg.allow_insecure_upstream:
+            raise ValueError(
+                f"refusing non-HTTPS --upstream '{cfg.upstream}' in --mode proxy "
+                "(pass --allow-insecure-upstream explicitly to override)"
+            )
+
+    if cfg.mode == "proxy" and not is_loopback_host(host):
+        if not cfg.bridge_token_env and not cfg.allow_unauthenticated_lan:
+            raise ValueError(
+                f"refusing to bind --mode proxy to non-loopback host '{host}' without authentication: "
+                "set --bridge-token-env <ENV_VAR> (matched against X-Bridge-Token) "
+                "or pass --allow-unauthenticated-lan explicitly"
+            )
+
+    if cfg.bridge_token_env:
+        token = os.environ.get(cfg.bridge_token_env, "").strip()
+        if not token:
+            raise ValueError(
+                f"environment variable '{cfg.bridge_token_env}' for --bridge-token-env is not set or empty"
+            )
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -247,8 +359,15 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
+    inflight_sem = threading.Semaphore(cfg.max_concurrent)
+
     class MiniPiBridgeHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = INBOUND_SOCKET_TIMEOUT_SEC
+
+        def setup(self) -> None:
+            self.request.settimeout(INBOUND_SOCKET_TIMEOUT_SEC)
+            super().setup()
 
         def log_message(self, fmt: str, *args: Any) -> None:
             if not cfg.quiet:
@@ -265,18 +384,40 @@ def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if self.path.rstrip("/") == "/health":
-                body: dict[str, Any] = {"status": "ok", "mode": cfg.mode}
-                if cfg.upstream:
-                    body["upstream"] = cfg.upstream
-                self._send_json(200, body)
+            if not inflight_sem.acquire(blocking=False):
+                self._send_json(503, {"error": {"message": "bridge busy: concurrency limit reached"}})
                 return
-            self._send_json(404, {"error": {"message": f"unknown path: {self.path}"}})
+            try:
+                if self.path.rstrip("/") == "/health":
+                    self._send_json(200, {"status": "ok", "mode": cfg.mode})
+                    return
+                self._send_json(404, {"error": {"message": f"unknown path: {self.path}"}})
+            finally:
+                inflight_sem.release()
 
         def do_POST(self) -> None:
+            if not inflight_sem.acquire(blocking=False):
+                self._send_json(503, {"error": {"message": "bridge busy: concurrency limit reached"}})
+                return
+            try:
+                self._handle_post()
+            finally:
+                inflight_sem.release()
+
+        def _handle_post(self) -> None:
             if self.path.rstrip("/") != "/v1/chat/completions":
                 self._send_json(404, {"error": {"message": f"unknown path: {self.path}"}})
                 return
+
+            if cfg.bridge_token_env:
+                expected_token = os.environ.get(cfg.bridge_token_env, "").strip()
+                provided_token = self.headers.get("X-Bridge-Token", "")
+                if not expected_token or not hmac.compare_digest(provided_token, expected_token):
+                    self._send_json(
+                        401,
+                        {"error": {"message": "unauthorized: missing or invalid X-Bridge-Token"}},
+                    )
+                    return
 
             try:
                 content_len = int(self.headers.get("Content-Length", "0"))
@@ -284,11 +425,16 @@ def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
                 self._send_json(400, {"error": {"message": "invalid Content-Length"}})
                 return
 
-            if content_len <= 0 or content_len > 2 * 1024 * 1024:
+            if content_len <= 0 or content_len > MAX_INBOUND_REQ_BYTES:
                 self._send_json(400, {"error": {"message": "request body empty or too large"}})
                 return
 
-            raw_body = self.rfile.read(content_len)
+            try:
+                raw_body = self.rfile.read(content_len)
+            except (TimeoutError, socket.timeout):
+                self._send_json(408, {"error": {"message": "request body read timed out"}})
+                return
+
             try:
                 req_obj = json.loads(raw_body.decode("utf-8"))
             except Exception as exc:
@@ -345,13 +491,11 @@ def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
             upstream_req = urllib.request.Request(
                 cfg.upstream, data=fwd_bytes, headers=headers, method="POST"
             )
-            ssl_ctx = ssl.create_default_context() if cfg.upstream.startswith("https://") else None
+            opener = build_upstream_opener(cfg.upstream)
 
             try:
-                with urllib.request.urlopen(
-                    upstream_req, timeout=cfg.timeout, context=ssl_ctx
-                ) as resp:
-                    resp_bytes = resp.read()
+                with opener.open(upstream_req, timeout=cfg.timeout) as resp:
+                    resp_bytes = read_bounded(resp, MAX_UPSTREAM_RESP_BYTES)
                     if not cfg.quiet:
                         sys.stderr.write(
                             f"[llm_bridge:{cfg.mode}] upstream HTTP {resp.status} "
@@ -359,8 +503,14 @@ def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
                         )
                         sys.stderr.flush()
                     self._send_json(resp.status, resp_bytes)
+            except (CrossOriginRedirectError, OversizedResponseError) as exc:
+                self._send_json(502, {"error": {"message": f"upstream rejected: {exc}"}})
             except urllib.error.HTTPError as err:
-                err_body = err.read()
+                try:
+                    err_body = read_bounded(err, MAX_UPSTREAM_RESP_BYTES)
+                except OversizedResponseError as exc:
+                    self._send_json(502, {"error": {"message": f"upstream rejected: {exc}"}})
+                    return
                 if not cfg.quiet:
                     sys.stderr.write(
                         f"[llm_bridge:{cfg.mode}] upstream HTTP error {err.code} "
@@ -490,12 +640,212 @@ def run_self_test() -> int:
         assert "blocked=True" in final_text
         assert "wt_apply" in final_text
         assert "/wt/pi-agent" in final_text
-
-        print("PASS [llm_bridge self-test]: /health + 4-turn deterministic tool_calls verified!")
-        return 0
     finally:
         server.shutdown()
         server.server_close()
+
+    # 2. Verify HTTP-scheme rejection in proxy mode (unless --allow-insecure-upstream)
+    insecure_proxy_cfg = BridgeConfig(
+        mode="proxy",
+        upstream="http://api.example.com/v1/chat/completions",
+        quiet=True,
+    )
+    try:
+        validate_config(insecure_proxy_cfg, "127.0.0.1")
+        raise AssertionError("expected proxy mode to reject http:// upstream")
+    except ValueError as exc:
+        assert "non-HTTPS" in str(exc), f"unexpected error: {exc}"
+
+    # Verify explicit --allow-insecure-upstream permits http:// on loopback
+    validate_config(
+        BridgeConfig(
+            mode="proxy",
+            upstream="http://127.0.0.1:9999/v1/chat/completions",
+            allow_insecure_upstream=True,
+            quiet=True,
+        ),
+        "127.0.0.1",
+    )
+
+    # 3. Verify non-loopback proxy refuses startup without --bridge-token-env or --allow-unauthenticated-lan
+    lan_proxy_cfg = BridgeConfig(
+        mode="proxy",
+        upstream="https://api.example.com/v1/chat/completions",
+        quiet=True,
+    )
+    try:
+        validate_config(lan_proxy_cfg, "0.0.0.0")
+        raise AssertionError("expected non-loopback proxy without auth to be refused")
+    except ValueError as exc:
+        assert "non-loopback" in str(exc), f"unexpected error: {exc}"
+
+    # Explicit opt-in allows non-loopback proxy
+    validate_config(
+        BridgeConfig(
+            mode="proxy",
+            upstream="https://api.example.com/v1/chat/completions",
+            allow_unauthenticated_lan=True,
+            quiet=True,
+        ),
+        "0.0.0.0",
+    )
+
+    # 4. Verify /health does not leak upstream URL, X-Bridge-Token auth, cross-origin redirect rejection,
+    #    and oversized upstream response capping in proxy mode.
+    victim_hits: list[dict[str, str]] = []
+
+    class VictimHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            victim_hits.append({"path": self.path, "auth": self.headers.get("Authorization", "")})
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def do_GET(self) -> None:
+            self.do_POST()
+
+    victim_srv = ThreadingHTTPServer(("127.0.0.1", 0), VictimHandler)
+    victim_port = victim_srv.server_address[1]
+    threading.Thread(target=victim_srv.serve_forever, daemon=True).start()
+
+    class RedirectAndOversizeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            cl = int(self.headers.get("Content-Length", "0"))
+            if cl > 0:
+                self.rfile.read(cl)
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{victim_port}/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/oversize":
+                blob = b"A" * (MAX_UPSTREAM_RESP_BYTES + 128)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    upstream_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectAndOversizeHandler)
+    upstream_port = upstream_srv.server_address[1]
+    threading.Thread(target=upstream_srv.serve_forever, daemon=True).start()
+
+    test_api_env = "_MINI_PI_SELFTEST_API_KEY"
+    test_tok_env = "_MINI_PI_SELFTEST_BRIDGE_TOKEN"
+    os.environ[test_api_env] = "dummy-selftest-bearer-token"
+    os.environ[test_tok_env] = "selftest-bridge-secret"
+
+    redirect_cfg = BridgeConfig(
+        mode="proxy",
+        upstream=f"http://127.0.0.1:{upstream_port}/redirect",
+        api_key_env=test_api_env,
+        bridge_token_env=test_tok_env,
+        allow_insecure_upstream=True,
+        quiet=True,
+    )
+    validate_config(redirect_cfg, "0.0.0.0")
+    proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(redirect_cfg))
+    proxy_port = proxy_srv.server_address[1]
+    threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+    oversize_cfg = BridgeConfig(
+        mode="proxy",
+        upstream=f"http://127.0.0.1:{upstream_port}/oversize",
+        api_key_env=test_api_env,
+        allow_insecure_upstream=True,
+        quiet=True,
+    )
+    oversize_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(oversize_cfg))
+    oversize_port = oversize_srv.server_address[1]
+    threading.Thread(target=oversize_srv.serve_forever, daemon=True).start()
+
+    try:
+        # 4a. /health must NOT expose upstream URL even in proxy mode
+        with urllib.request.urlopen(f"http://127.0.0.1:{proxy_port}/health", timeout=5) as resp:
+            assert resp.status == 200
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health == {"status": "ok", "mode": "proxy"}, f"health leaked fields: {health}"
+
+        payload = json.dumps(
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        ).encode("utf-8")
+
+        # 4b. Missing X-Bridge-Token must return 401
+        unauth_req = urllib.request.Request(
+            f"http://127.0.0.1:{proxy_port}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(unauth_req, timeout=5)
+            raise AssertionError("expected 401 when X-Bridge-Token is missing")
+        except urllib.error.HTTPError as err:
+            assert err.code == 401, f"expected 401, got {err.code}"
+
+        # 4c. Cross-origin redirect must be blocked with 502 and zero hits to victim server
+        redir_req = urllib.request.Request(
+            f"http://127.0.0.1:{proxy_port}/v1/chat/completions",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Bridge-Token": "selftest-bridge-secret",
+            },
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(redir_req, timeout=5)
+            raise AssertionError("expected 502 on cross-origin redirect")
+        except urllib.error.HTTPError as err:
+            assert err.code == 502, f"expected 502, got {err.code}"
+            err_json = json.loads(err.read().decode("utf-8"))
+            assert "cross-origin redirect" in err_json["error"]["message"]
+        assert len(victim_hits) == 0, f"Bearer credentials leaked to redirect target: {victim_hits}"
+
+        # 4d. Oversized upstream response (> 2 MiB) must be rejected with 502
+        over_req = urllib.request.Request(
+            f"http://127.0.0.1:{oversize_port}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(over_req, timeout=5)
+            raise AssertionError("expected 502 on oversized upstream response")
+        except urllib.error.HTTPError as err:
+            assert err.code == 502, f"expected 502, got {err.code}"
+            err_json = json.loads(err.read().decode("utf-8"))
+            assert "exceeded" in err_json["error"]["message"]
+    finally:
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+        oversize_srv.shutdown()
+        oversize_srv.server_close()
+        upstream_srv.shutdown()
+        upstream_srv.server_close()
+        victim_srv.shutdown()
+        victim_srv.server_close()
+        os.environ.pop(test_api_env, None)
+        os.environ.pop(test_tok_env, None)
+
+    print(
+        "PASS [llm_bridge self-test]: /health schema, 4-turn mock, proxy HTTPS/auth guards, "
+        "cross-origin redirect block, and response size cap verified!"
+    )
+    return 0
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -510,8 +860,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--host",
-        default="0.0.0.0",
-        help="Bind host address (default: 0.0.0.0 for QEMU SLIRP 10.0.2.2 access)",
+        default="127.0.0.1",
+        help="Bind host address (default: 127.0.0.1; pass --host 0.0.0.0 for QEMU SLIRP/LAN access)",
     )
     parser.add_argument("--port", type=int, default=18080, help="Listen port (default: 18080)")
     parser.add_argument(
@@ -526,6 +876,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Environment variable containing Bearer token for proxy mode (default: OPENAI_API_KEY)",
     )
     parser.add_argument(
+        "--bridge-token-env",
+        default="",
+        help="Environment variable containing required X-Bridge-Token for inbound /v1/chat/completions",
+    )
+    parser.add_argument(
+        "--allow-insecure-upstream",
+        action="store_true",
+        help="Allow non-https:// --upstream in proxy mode (insecure; local testing only)",
+    )
+    parser.add_argument(
+        "--allow-unauthenticated-lan",
+        action="store_true",
+        help="Allow binding --mode proxy to a non-loopback host without --bridge-token-env",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=60.0,
@@ -535,7 +900,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in mock server /health and 4-turn tool_calls verification and exit",
+        help="Run built-in mock server /health, 4-turn tool_calls, and security guard tests and exit",
     )
     return parser.parse_args(argv)
 
@@ -556,13 +921,23 @@ def main(argv: list[str] | None = None) -> int:
         upstream=upstream,
         model=args.model,
         api_key_env=args.api_key_env,
+        bridge_token_env=args.bridge_token_env,
+        allow_insecure_upstream=args.allow_insecure_upstream,
+        allow_unauthenticated_lan=args.allow_unauthenticated_lan,
         timeout=args.timeout,
         quiet=args.quiet,
     )
+    try:
+        validate_config(cfg, args.host)
+    except ValueError as exc:
+        sys.stderr.write(f"[llm_bridge] ERROR: {exc}\n")
+        sys.stderr.flush()
+        return 2
+
     server = ThreadingHTTPServer((args.host, args.port), make_handler(cfg))
     sys.stderr.write(
         f"[llm_bridge] Listening on http://{args.host}:{args.port} "
-        f"(mode={cfg.mode}, upstream={cfg.upstream or 'builtin-mock'})\n"
+        f"(mode={cfg.mode})\n"
     )
     sys.stderr.flush()
     try:

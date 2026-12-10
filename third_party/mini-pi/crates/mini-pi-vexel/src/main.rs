@@ -5,13 +5,13 @@
 //! 2. Resolve LLM endpoint from `/etc/llm_endpoint` (`a.b.c.d:port` or `host:port`) or fall back
 //!    to DHCP gateway `gateway_be:18080` (QEMU SLIRP -> host `10.0.2.2:18080`).
 //! 3. Read task prompt via `SANDBOX_OP_GET_PROMPT` (with clean built-in fallback).
-//! 4. Create isolated Checkout `pi-agent` (`/mnt/ext4/.pi_workspace` -> fallback `/mnt/ext4`),
+//! 4. Create isolated Checkout `pi-agent` strictly rooted at `/mnt/ext4/.pi_workspace` (fail closed),
 //!    bind Checkout (`SANDBOX_OP_BIND_WT`), drop role (`AGENT_ROLE_WORKER`), set unified hard
 //!    memory quota (`128` pages = `512 KiB`), and allowlist the single LLM endpoint
 //!    (`SANDBOX_OP_ALLOW_NET_ENDPOINT`).
 //! 5. Lock sandbox irreversibly with `SYS_CAP_ENTER()`.
 //! 6. Run the bounded multi-turn `mini-pi-core` ReAct loop over real TCP/HTTP/1.1.
-//! 7. Print final `wt_diff` + assistant summary + `MINI_PI PASS`, leaving Checkout intact for
+//! 7. Print final `wt_diff` + assistant summary + `MINI_PI PASS turns=<n>`, leaving Checkout intact for
 //!    coordinator/human review before `wt_apply` or `wt_discard`.
 
 #![no_std]
@@ -390,17 +390,14 @@ pub extern "C" fn _start() -> ! {
 
     // 3. Read task prompt (SANDBOX_OP_GET_PROMPT -> fallback demo prompt)
     let prompt = read_task_prompt();
-    print("[mini-pi] Task prompt: ");
-    print(&prompt);
-    print("\n");
+    print("[mini-pi] Task prompt loaded (");
+    print_u64(prompt.len() as u64);
+    print(" bytes)\n");
 
-    // 4. Create isolated Checkout `pi-agent` (/mnt/ext4/.pi_workspace -> fallback /mnt/ext4)
-    let mut wt_raw = sys_wt_create(b"pi-agent\0", b"/mnt/ext4/.pi_workspace\0");
+    // 4. Create isolated Checkout `pi-agent` strictly rooted at `/mnt/ext4/.pi_workspace` (fail closed)
+    let wt_raw = sys_wt_create(b"pi-agent\0", b"/mnt/ext4/.pi_workspace\0");
     if wt_raw <= 0 {
-        wt_raw = sys_wt_create(b"pi-agent\0", b"/mnt/ext4\0");
-    }
-    if wt_raw <= 0 {
-        print("[mini-pi] ERROR: sys_wt_create(pi-agent) failed: errno=");
+        print("[mini-pi] ERROR: sys_wt_create(pi-agent, /mnt/ext4/.pi_workspace) failed: errno=");
         print_i64(wt_raw);
         print("\n");
         sys_exit(3);
@@ -467,7 +464,7 @@ pub extern "C" fn _start() -> ! {
     };
 
     match run_agent(&mut env, &cfg, &prompt) {
-        Ok(outcome) => {
+        Ok(outcome) if outcome.completed => {
             print("[mini-pi] === Final Checkout Diff (/wt/pi-agent) ===\n");
             match env.read_wt_diff_text() {
                 Ok(diff) => {
@@ -496,8 +493,14 @@ pub extern "C" fn _start() -> ! {
             print_u64(outcome.net_denials as u64);
             print("\n");
 
-            print("MINI_PI PASS\n");
+            print("MINI_PI PASS turns=");
+            print_u64(outcome.turns as u64);
+            print("\n");
             sys_exit(0);
+        }
+        Ok(_) => {
+            print("[mini-pi] FAIL: agent loop terminated without completing task\n");
+            sys_exit(6);
         }
         Err(e) => {
             let msg = format!("[mini-pi] FAIL: {e}\n");

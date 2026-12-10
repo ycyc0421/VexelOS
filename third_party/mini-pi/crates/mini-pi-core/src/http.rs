@@ -211,17 +211,17 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, HttpError> {
         let end = pos
             .checked_add(chunk_len)
             .ok_or(HttpError::InvalidChunkedEncoding)?;
-        if end + 2 > raw.len() {
-            return Err(HttpError::IncompleteBody {
-                expected: chunk_len,
-                actual: raw.len().saturating_sub(pos),
-            });
+        let end_crlf = end
+            .checked_add(2)
+            .ok_or(HttpError::InvalidChunkedEncoding)?;
+        if end_crlf > raw.len() {
+            return Err(HttpError::InvalidChunkedEncoding);
         }
-        if &raw[end..end + 2] != b"\r\n" {
+        if &raw[end..end_crlf] != b"\r\n" {
             return Err(HttpError::InvalidChunkedEncoding);
         }
         out.extend_from_slice(&raw[pos..end]);
-        pos = end + 2;
+        pos = end_crlf;
     }
 }
 
@@ -295,6 +295,24 @@ mod tests {
         let bad_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nabc\r\n0\r\n\r\n";
         assert_eq!(
             parse_http_response(bad_chunk),
+            Err(HttpError::InvalidChunkedEncoding)
+        );
+    }
+
+    #[test]
+    fn rejects_chunk_size_overflow_without_panic() {
+        // On 64-bit: "ffffffffffffffed\r\n" puts pos at 18 (0x12), so pos + chunk_len == usize::MAX
+        // and end + 2 overflows without checked arithmetic.
+        let max_wrap = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffed\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(
+            parse_http_response(max_wrap),
+            Err(HttpError::InvalidChunkedEncoding)
+        );
+
+        // pos + chunk_len == usize::MAX - 1: end + 2 also overflows.
+        let max_minus_one = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffec\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(
+            parse_http_response(max_minus_one),
             Err(HttpError::InvalidChunkedEncoding)
         );
     }

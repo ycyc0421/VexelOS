@@ -6,17 +6,19 @@
 use crate::http::{HttpError, build_post_request, parse_http_response};
 use crate::json::{JsonValue, parse_json};
 use crate::protocol::{
-    ChatCompletionRequest, ChatMessage, ProtocolError, ToolCall, format_ipv4,
-    parse_completion_response, parse_ipv4,
+    ChatCompletionRequest, ChatMessage, MAX_TOOL_CALLS_PER_TURN, ProtocolError, ToolCall,
+    format_ipv4, parse_completion_response, parse_ipv4,
 };
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 /// Hard upper bound on ReAct turns to prevent runaway loops.
 pub const MAX_TURNS: usize = 8;
+
+/// Hard upper bound on total message history bytes retained across turns.
+pub const MAX_HISTORY_BYTES: usize = 64 * 1024;
 
 /// Default system prompt describing Mini-Pi's tools and VexelOS sandbox semantics.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -67,6 +69,8 @@ pub enum AgentError {
     Http(HttpError),
     HttpStatus { status: u16, body: String },
     Protocol(ProtocolError),
+    HistoryBudgetExceeded { bytes: usize, max: usize },
+    MaxTurnsExceeded { turns: usize, tool_calls_executed: usize },
 }
 
 impl fmt::Display for AgentError {
@@ -78,6 +82,16 @@ impl fmt::Display for AgentError {
                 write!(f, "HTTP status {status}: {body}")
             }
             Self::Protocol(e) => write!(f, "protocol error: {e}"),
+            Self::HistoryBudgetExceeded { bytes, max } => {
+                write!(f, "message history budget exceeded: {bytes} bytes (max {max})")
+            }
+            Self::MaxTurnsExceeded {
+                turns,
+                tool_calls_executed,
+            } => write!(
+                f,
+                "max turns exceeded ({turns} turns, {tool_calls_executed} tool calls) without completion"
+            ),
         }
     }
 }
@@ -126,8 +140,47 @@ pub struct AgentOutcome {
     pub secret_denials: usize,
     pub net_denials: usize,
     pub final_reply: String,
-    pub reached_turn_limit: bool,
+    pub completed: bool,
     pub messages: Vec<ChatMessage>,
+}
+
+fn message_bytes(msg: &ChatMessage) -> usize {
+    let mut total = msg.content.as_ref().map_or(0, String::len);
+    if let Some(id) = &msg.tool_call_id {
+        total = total.saturating_add(id.len());
+    }
+    if let Some(name) = &msg.name {
+        total = total.saturating_add(name.len());
+    }
+    for tc in &msg.tool_calls {
+        total = total
+            .saturating_add(tc.id.len())
+            .saturating_add(tc.name.len())
+            .saturating_add(tc.arguments.len());
+    }
+    total
+}
+
+fn push_history_message(
+    messages: &mut Vec<ChatMessage>,
+    history_bytes: &mut usize,
+    msg: ChatMessage,
+) -> Result<(), AgentError> {
+    let next = history_bytes
+        .checked_add(message_bytes(&msg))
+        .ok_or(AgentError::HistoryBudgetExceeded {
+            bytes: usize::MAX,
+            max: MAX_HISTORY_BYTES,
+        })?;
+    if next > MAX_HISTORY_BYTES {
+        return Err(AgentError::HistoryBudgetExceeded {
+            bytes: next,
+            max: MAX_HISTORY_BYTES,
+        });
+    }
+    *history_bytes = next;
+    messages.push(msg);
+    Ok(())
 }
 
 /// Run the bounded multi-turn ReAct agent loop (capped at [`MAX_TURNS`] = 8 turns).
@@ -137,18 +190,24 @@ pub fn run_agent(
     user_prompt: &str,
 ) -> Result<AgentOutcome, AgentError> {
     let turn_limit = config.max_turns.clamp(1, MAX_TURNS);
-    let mut messages = vec![
+    let mut messages = Vec::new();
+    let mut history_bytes = 0usize;
+    push_history_message(
+        &mut messages,
+        &mut history_bytes,
         ChatMessage::system(config.system_prompt.clone()),
+    )?;
+    push_history_message(
+        &mut messages,
+        &mut history_bytes,
         ChatMessage::user(user_prompt),
-    ];
+    )?;
 
     let mut tool_calls_executed = 0usize;
     let mut secret_denials = 0usize;
     let mut net_denials = 0usize;
-    let mut turns = 0usize;
 
     for turn in 1..=turn_limit {
-        turns = turn;
         env.log(&format!(
             "[mini-pi] --- Turn {turn}/{turn_limit}: POST http://{}{} ---",
             config.endpoint_host, config.endpoint_path
@@ -186,7 +245,15 @@ pub fn run_agent(
 
         let body_str = http_resp.body_str().map_err(AgentError::Http)?;
         let completion = parse_completion_response(body_str).map_err(AgentError::Protocol)?;
+        let finish_is_tool_calls = completion.finish_reason.as_deref() == Some("tool_calls");
         let assistant_msg = completion.message;
+
+        if assistant_msg.tool_calls.len() > MAX_TOOL_CALLS_PER_TURN {
+            return Err(AgentError::Protocol(ProtocolError::TooManyToolCalls {
+                count: assistant_msg.tool_calls.len(),
+                max: MAX_TOOL_CALLS_PER_TURN,
+            }));
+        }
 
         if let Some(text) = &assistant_msg.content
             && !text.is_empty()
@@ -195,20 +262,23 @@ pub fn run_agent(
         }
 
         let calls = assistant_msg.tool_calls.clone();
-        messages.push(assistant_msg);
+        push_history_message(&mut messages, &mut history_bytes, assistant_msg)?;
 
         if calls.is_empty() {
+            if finish_is_tool_calls {
+                return Err(AgentError::Protocol(ProtocolError::InvalidToolCall));
+            }
             let final_reply = messages
                 .last()
                 .and_then(|m| m.content.clone())
                 .unwrap_or_default();
             return Ok(AgentOutcome {
-                turns,
+                turns: turn,
                 tool_calls_executed,
                 secret_denials,
                 net_denials,
                 final_reply,
-                reached_turn_limit: false,
+                completed: true,
                 messages,
             });
         }
@@ -228,25 +298,17 @@ pub fn run_agent(
                 summarize_inline(&call.arguments, 80),
                 summarize_inline(&outcome.output, 140)
             ));
-            messages.push(ChatMessage::tool(call.id, call.name, outcome.output));
+            push_history_message(
+                &mut messages,
+                &mut history_bytes,
+                ChatMessage::tool(call.id, call.name, outcome.output),
+            )?;
         }
     }
 
-    let final_reply = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == crate::protocol::Role::Assistant)
-        .and_then(|m| m.content.clone())
-        .unwrap_or_else(|| String::from("Reached maximum agent turn limit."));
-
-    Ok(AgentOutcome {
-        turns,
+    Err(AgentError::MaxTurnsExceeded {
+        turns: turn_limit,
         tool_calls_executed,
-        secret_denials,
-        net_denials,
-        final_reply,
-        reached_turn_limit: true,
-        messages,
     })
 }
 
@@ -361,6 +423,7 @@ fn summarize_inline(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use alloc::string::ToString;
+    use alloc::vec;
 
     struct MockVexelEnv {
         files: Vec<(String, String)>,
@@ -552,7 +615,7 @@ mod tests {
         assert_eq!(outcome.tool_calls_executed, 6);
         assert_eq!(outcome.secret_denials, 1);
         assert_eq!(outcome.net_denials, 1);
-        assert!(!outcome.reached_turn_limit);
+        assert!(outcome.completed);
         assert!(outcome.final_reply.contains("Capsicum"));
         assert_eq!(env.wt_diff().unwrap(), "M src/app.rs\n");
         let patched = env.read_file("src/app.rs").unwrap();
@@ -560,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_max_turn_bound_against_infinite_tool_loop() {
+    fn enforces_max_turn_bound_as_error_against_infinite_tool_loop() {
         struct EndlessLoopEnv;
         impl AgentEnv for EndlessLoopEnv {
             fn list_files(&mut self, _: &str) -> Result<String, ToolError> {
@@ -588,9 +651,132 @@ mod tests {
         let mut env = EndlessLoopEnv;
         let mut cfg = AgentConfig::new("10.0.2.2:18080");
         cfg.max_turns = 99; // Must be clamped to MAX_TURNS (8)
-        let outcome = run_agent(&mut env, &cfg, "loop forever").expect("bounded termination");
-        assert_eq!(outcome.turns, MAX_TURNS);
-        assert_eq!(outcome.tool_calls_executed, MAX_TURNS);
-        assert!(outcome.reached_turn_limit);
+        let err = run_agent(&mut env, &cfg, "loop forever").unwrap_err();
+        assert_eq!(
+            err,
+            AgentError::MaxTurnsExceeded {
+                turns: MAX_TURNS,
+                tool_calls_executed: MAX_TURNS,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_excessive_tool_calls_in_agent_turn() {
+        struct ManyCallsEnv;
+        impl AgentEnv for ManyCallsEnv {
+            fn list_files(&mut self, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn read_file(&mut self, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn wt_diff(&mut self) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn http_post(&mut self, _: &[u8]) -> Result<Vec<u8>, String> {
+                let mut calls = String::new();
+                for i in 0..=MAX_TOOL_CALLS_PER_TURN {
+                    if i > 0 {
+                        calls.push(',');
+                    }
+                    calls.push_str(&format!(
+                        r#"{{"id":"c{i}","type":"function","function":{{"name":"wt_diff","arguments":"{{}}"}}}}"#
+                    ));
+                }
+                let body = format!(
+                    r#"{{"choices":[{{"finish_reason":"tool_calls","message":{{"role":"assistant","content":null,"tool_calls":[{calls}]}}}}]}}"#
+                );
+                Ok(MockVexelEnv::make_http_json(&body))
+            }
+            fn log(&mut self, _: &str) {}
+        }
+
+        let mut env = ManyCallsEnv;
+        let cfg = AgentConfig::new("10.0.2.2:18080");
+        let err = run_agent(&mut env, &cfg, "too many tool calls").unwrap_err();
+        assert_eq!(
+            err,
+            AgentError::Protocol(ProtocolError::TooManyToolCalls {
+                count: MAX_TOOL_CALLS_PER_TURN + 1,
+                max: MAX_TOOL_CALLS_PER_TURN,
+            })
+        );
+    }
+
+    #[test]
+    fn enforces_history_byte_budget() {
+        struct HugeToolOutputEnv;
+        impl AgentEnv for HugeToolOutputEnv {
+            fn list_files(&mut self, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn read_file(&mut self, _: &str) -> Result<String, ToolError> {
+                Ok("x".repeat(MAX_HISTORY_BYTES))
+            }
+            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn wt_diff(&mut self) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn http_post(&mut self, _: &[u8]) -> Result<Vec<u8>, String> {
+                let body = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"big.txt\"}"}}]}}]}"#;
+                Ok(MockVexelEnv::make_http_json(body))
+            }
+            fn log(&mut self, _: &str) {}
+        }
+
+        let mut env = HugeToolOutputEnv;
+        let cfg = AgentConfig::new("10.0.2.2:18080");
+        let err = run_agent(&mut env, &cfg, "read big file").unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::HistoryBudgetExceeded {
+                max: MAX_HISTORY_BYTES,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_tool_calls_with_tool_calls_finish_reason() {
+        struct BadFinishEnv;
+        impl AgentEnv for BadFinishEnv {
+            fn list_files(&mut self, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn read_file(&mut self, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn wt_diff(&mut self) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn http_post(&mut self, _: &[u8]) -> Result<Vec<u8>, String> {
+                let body = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[]}}]}"#;
+                Ok(MockVexelEnv::make_http_json(body))
+            }
+            fn log(&mut self, _: &str) {}
+        }
+
+        let mut env = BadFinishEnv;
+        let cfg = AgentConfig::new("10.0.2.2:18080");
+        let err = run_agent(&mut env, &cfg, "bad finish_reason").unwrap_err();
+        assert_eq!(err, AgentError::Protocol(ProtocolError::InvalidToolCall));
     }
 }

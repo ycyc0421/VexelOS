@@ -13,13 +13,16 @@ pub mod json;
 pub mod protocol;
 
 pub use agent::{
-    AgentConfig, AgentEnv, AgentError, AgentOutcome, DEFAULT_SYSTEM_PROMPT, MAX_TURNS, ToolError,
-    run_agent,
+    AgentConfig, AgentEnv, AgentError, AgentOutcome, DEFAULT_SYSTEM_PROMPT, MAX_HISTORY_BYTES,
+    MAX_TURNS, ToolError, run_agent,
 };
 pub use http::{HttpError, HttpResponse, build_post_request, parse_http_response};
-pub use json::{JsonError, JsonValue, MAX_JSON_DEPTH, escape_json_string, parse_json};
+pub use json::{
+    JsonError, JsonValue, MAX_JSON_DEPTH, MAX_JSON_NODES, escape_json_string, parse_json,
+    parse_json_with_depth, parse_json_with_limits,
+};
 pub use protocol::{
-    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ProtocolError, Role, ToolCall,
-    builtin_tools_schema, format_ipv4, ipv4_from_be, ipv4_to_be, parse_completion_response,
-    parse_ipv4,
+    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, MAX_TOOL_CALLS_PER_TURN,
+    ProtocolError, Role, ToolCall, builtin_tools_schema, format_ipv4, ipv4_from_be, ipv4_to_be,
+    parse_completion_response, parse_ipv4,
 };

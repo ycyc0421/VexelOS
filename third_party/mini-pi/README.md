@@ -73,14 +73,16 @@ This produces `target/vexel/x86_64-unknown-none/release/mini_pi` and automatical
 
 ### 3. Run the LLM Bridge / Deterministic Mock Server
 
-Self-test the 4-turn deterministic mock protocol:
+The bridge binds to **`127.0.0.1`** by default (loopback-only) with a 16-request concurrency cap, 15s inbound socket timeout, 2 MiB upstream response cap, and minimal `/health` output (`{"status": "ok", "mode": "..."}`).
+
+Self-test `/health`, the 4-turn deterministic mock protocol, and `--mode proxy` security guards:
 ```bash
 python3 bridge/llm_bridge.py --self-test
 ```
 
-Start the deterministic offline mock server (for QEMU SLIRP guest `10.0.2.2:18080`):
+Start the deterministic offline mock server (loopback default; pass `--host 0.0.0.0` explicitly for QEMU SLIRP guest `10.0.2.2:18080` access):
 ```bash
-python3 bridge/llm_bridge.py --mode mock --host 0.0.0.0 --port 18080
+python3 bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18080
 ```
 
 Bridge to a local Ollama instance:
@@ -96,6 +98,19 @@ python3 bridge/llm_bridge.py --mode proxy \
     --api-key-env OPENAI_API_KEY \
     --model gpt-4o-mini
 ```
+
+**`--mode proxy` security rules**:
+- `--upstream` must use **`https://`** (non-HTTPS upstreams are rejected unless `--allow-insecure-upstream` is explicitly passed for local testing).
+- Cross-origin redirects (any redirect changing scheme or `netloc`) are blocked so host Bearer credentials cannot leak.
+- Binding `--mode proxy` to a non-loopback address (`--host` other than `127.0.0.1`, `localhost`, or `::1`) refuses startup unless `--bridge-token-env <ENV_VAR>` (matched against the inbound `X-Bridge-Token` header on `/v1/chat/completions`) or `--allow-unauthenticated-lan` is explicitly provided:
+  ```bash
+  export OPENAI_API_KEY="your-key-here"
+  export MINI_PI_BRIDGE_TOKEN="random-shared-secret"
+  python3 bridge/llm_bridge.py --mode proxy --host 0.0.0.0 --port 18080 \
+      --upstream https://api.openai.com/v1/chat/completions \
+      --api-key-env OPENAI_API_KEY \
+      --bridge-token-env MINI_PI_BRIDGE_TOKEN
+  ```
 
 ---
 

@@ -10,6 +10,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+/// Hard upper bound on tool calls accepted in a single assistant turn.
+pub const MAX_TOOL_CALLS_PER_TURN: usize = 8;
+
 /// Protocol encode/decode error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -18,6 +21,7 @@ pub enum ProtocolError {
     MissingChoices,
     MissingMessage,
     InvalidToolCall,
+    TooManyToolCalls { count: usize, max: usize },
 }
 
 impl fmt::Display for ProtocolError {
@@ -28,6 +32,9 @@ impl fmt::Display for ProtocolError {
             Self::MissingChoices => write!(f, "completion response missing choices[0]"),
             Self::MissingMessage => write!(f, "completion choice missing message object"),
             Self::InvalidToolCall => write!(f, "malformed tool_call entry in completion"),
+            Self::TooManyToolCalls { count, max } => {
+                write!(f, "too many tool calls in one turn: {count} (max {max})")
+            }
         }
     }
 }
@@ -341,6 +348,12 @@ pub fn parse_completion_response(json_text: &str) -> Result<ChatCompletionRespon
         let arr = calls_val
             .as_array()
             .ok_or(ProtocolError::InvalidToolCall)?;
+        if arr.len() > MAX_TOOL_CALLS_PER_TURN {
+            return Err(ProtocolError::TooManyToolCalls {
+                count: arr.len(),
+                max: MAX_TOOL_CALLS_PER_TURN,
+            });
+        }
         for (idx, item) in arr.iter().enumerate() {
             let id = item
                 .get("id")
@@ -501,5 +514,36 @@ mod tests {
         assert_eq!(format_ipv4(octets), "10.0.2.2");
         assert_eq!(parse_ipv4("256.0.0.1"), None);
         assert_eq!(parse_ipv4("10.0.2"), None);
+    }
+
+    #[test]
+    fn rejects_too_many_tool_calls_per_turn() {
+        let make_resp = |n: usize| {
+            let mut calls = String::new();
+            for i in 0..n {
+                if i > 0 {
+                    calls.push(',');
+                }
+                calls.push_str(&format!(
+                    r#"{{"id":"c{i}","type":"function","function":{{"name":"wt_diff","arguments":"{{}}"}}}}"#
+                ));
+            }
+            format!(
+                r#"{{"choices":[{{"finish_reason":"tool_calls","message":{{"role":"assistant","content":null,"tool_calls":[{calls}]}}}}]}}"#
+            )
+        };
+
+        let ok = parse_completion_response(&make_resp(MAX_TOOL_CALLS_PER_TURN))
+            .expect("exact tool call limit accepted");
+        assert_eq!(ok.message.tool_calls.len(), MAX_TOOL_CALLS_PER_TURN);
+
+        let err = parse_completion_response(&make_resp(MAX_TOOL_CALLS_PER_TURN + 1));
+        assert_eq!(
+            err,
+            Err(ProtocolError::TooManyToolCalls {
+                count: MAX_TOOL_CALLS_PER_TURN + 1,
+                max: MAX_TOOL_CALLS_PER_TURN,
+            })
+        );
     }
 }
