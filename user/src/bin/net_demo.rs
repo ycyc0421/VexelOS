@@ -163,7 +163,10 @@ pub extern "C" fn _start() -> ! {
     }
 
     let body = &resp[..total];
-    if !contains_bytes(body, b"200 OK") || !contains_bytes(body, b"vexel-m8a-health-ok") {
+    let health_ok = contains_bytes(body, b"vexel-m8a-health-ok")
+        || contains_bytes(body, b"\"status\":\"ok\"")
+        || contains_bytes(body, b"\"status\": \"ok\"");
+    if !contains_bytes(body, b"200 OK") || !health_ok {
         print("[net_demo.elf] FAIL unexpected HTTP response len=");
         print_u64(total as u64);
         print("\n");

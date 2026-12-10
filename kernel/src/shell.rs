@@ -17,6 +17,7 @@ use crate::drivers::block;
 use crate::drivers::e1000;
 use crate::drivers::ps2::{self, KeyEvent};
 use crate::fs;
+use crate::fs::checkout::{self, CheckoutError};
 use crate::fs::page_cache::{self, CachePolicy};
 use crate::fs::vfs;
 use crate::hud::{HudController, HudKeyOutcome, HudPanel};
@@ -29,7 +30,7 @@ use crate::user;
 use crate::{kprint, kprintln, selftest, serial};
 
 /// 命令行输入最大长度。
-const MAX_LINE_LEN: usize = 128;
+const MAX_LINE_LEN: usize = 256;
 /// 历史命令最大保留条数。
 const MAX_HISTORY: usize = 16;
 /// 顶部状态栏刷新周期（25 ticks = 250 ms）。
@@ -408,6 +409,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "hud" => cmd_hud(parts.next(), hud),
         "net" => cmd_net(&mut parts),
         "ping" => cmd_ping(parts.next()),
+        "pi" => cmd_pi(cmdline),
         "bench-agent" => {
             if let Err(e) = crate::agent_bench::run_bench_agent() {
                 kprintln!("\x1b[31m[BENCH-AGENT] Failed:\x1b[0m {}", e);
@@ -449,6 +451,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
         kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m  Ring 3 CoW, Capsicum, fault & CAP_NET demos");
         kprintln!("  \x1b[33mnet info\x1b[0m / \x1b[33mnet dhcp\x1b[0m / \x1b[33mping <ip>\x1b[0m / \x1b[33mnet http <ip> <port> <path>\x1b[0m  M8a e1000 TCP/IP");
+        kprintln!("  \x1b[33mpi [prompt]\x1b[0m / \x1b[33mpi diff\x1b[0m / \x1b[33mpi apply\x1b[0m / \x1b[33mpi discard\x1b[0m  M8c Mini-Pi Ring 3 Coding Agent & Checkout review");
         kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
         kprintln!("  \x1b[33mclear\x1b[0m                     Clear console output viewport");
     });
@@ -1500,6 +1503,169 @@ fn cmd_ping(arg: Option<&str>) {
         }
         Err(e) => {
             kprintln!("\x1b[31m[PING]\x1b[0m {} failed: {}", Ipv4Fmt(ip), e);
+        }
+    }
+}
+
+const PI_CHECKOUT_NAME: &str = "pi-agent";
+
+fn cmd_pi(cmdline: &str) {
+    let rest = cmdline.strip_prefix("pi").unwrap_or("").trim();
+
+    match rest {
+        "diff" => {
+            console::with_batch(|| {
+                let Some(wt_id) = checkout::find_id_by_name(PI_CHECKOUT_NAME) else {
+                    kprintln!(
+                        "\x1b[33m[PI DIFF]\x1b[0m No active '{}' Checkout found (run 'pi [prompt]' first).",
+                        PI_CHECKOUT_NAME
+                    );
+                    return;
+                };
+                match checkout::diff_checkout(wt_id) {
+                    Ok(entries) => {
+                        kprintln!(
+                            "\x1b[1;36m=== Checkout Diff (/wt/{}, {} Source changes) ===\x1b[0m",
+                            PI_CHECKOUT_NAME,
+                            entries.len()
+                        );
+                        if entries.is_empty() {
+                            kprintln!("  (no staged Source changes)");
+                        } else {
+                            for (tag, rel) in &entries {
+                                kprintln!("  {} {}", tag, rel);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        kprintln!("\x1b[31m[PI DIFF] Failed:\x1b[0m {:?}", e);
+                    }
+                }
+            });
+            return;
+        }
+        "apply" => {
+            let Some(wt_id) = checkout::find_id_by_name(PI_CHECKOUT_NAME) else {
+                kprintln!(
+                    "\x1b[33m[PI APPLY]\x1b[0m No active '{}' Checkout found (run 'pi [prompt]' first).",
+                    PI_CHECKOUT_NAME
+                );
+                return;
+            };
+            match checkout::apply_checkout(wt_id) {
+                Ok(committed) => {
+                    if let Err(e) = vfs::sync_all() {
+                        kprintln!(
+                            "\x1b[33m[PI APPLY]\x1b[0m Applied {} file(s), but vfs::sync_all reported {:?}",
+                            committed,
+                            e
+                        );
+                    }
+                    let discard_res = checkout::discard_checkout(wt_id, None, false);
+                    checkout::gc_drain();
+                    match discard_res {
+                        Ok(()) => {
+                            kprintln!(
+                                "\x1b[32m[PI APPLY]\x1b[0m Committed {} Source file(s) via ext4 JBD2 WAL and reclaimed '{}' Checkout (IDLE_GC drained).",
+                                committed,
+                                PI_CHECKOUT_NAME
+                            );
+                        }
+                        Err(e) => {
+                            kprintln!(
+                                "\x1b[33m[PI APPLY]\x1b[0m Committed {} Source file(s), discard reported {:?}.",
+                                committed,
+                                e
+                            );
+                        }
+                    }
+                }
+                Err(CheckoutError::Conflict) => {
+                    kprintln!(
+                        "\x1b[31m[PI APPLY] ECONFLICT:\x1b[0m 3-way hash conflict detected — base workspace was modified concurrently since '{}' was created.",
+                        PI_CHECKOUT_NAME
+                    );
+                    kprintln!(
+                        "  Checkout '{}' was preserved (NOT discarded). Use 'pi diff' to review or 'pi discard' to roll back.",
+                        PI_CHECKOUT_NAME
+                    );
+                }
+                Err(e) => {
+                    kprintln!(
+                        "\x1b[31m[PI APPLY] Failed:\x1b[0m {:?} (Checkout '{}' preserved).",
+                        e,
+                        PI_CHECKOUT_NAME
+                    );
+                }
+            }
+            return;
+        }
+        "discard" => {
+            let Some(wt_id) = checkout::find_id_by_name(PI_CHECKOUT_NAME) else {
+                kprintln!(
+                    "\x1b[33m[PI DISCARD]\x1b[0m No active '{}' Checkout found.",
+                    PI_CHECKOUT_NAME
+                );
+                return;
+            };
+            match checkout::discard_checkout(wt_id, None, false) {
+                Ok(()) => {
+                    checkout::gc_drain();
+                    kprintln!(
+                        "\x1b[32m[PI DISCARD]\x1b[0m Discarded '{}' Checkout and drained IDLE_GC trash.",
+                        PI_CHECKOUT_NAME
+                    );
+                }
+                Err(e) => {
+                    kprintln!("\x1b[31m[PI DISCARD] Failed:\x1b[0m {:?}", e);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // Launch `/bin/mini_pi.elf` with optional caller-supplied prompt
+    if !e1000::is_present() || !e1000::link_up() || !net::config().configured {
+        kprintln!(
+            "\x1b[33m[PI]\x1b[0m Intel e1000 NIC / DHCP link required; run QEMU with -netdev user,id=n0 -device e1000,netdev=n0 or enable VMware e1000 NAT"
+        );
+        return;
+    }
+
+    if let Some(stale_id) = checkout::find_id_by_name(PI_CHECKOUT_NAME) {
+        kprintln!(
+            "\x1b[33m[PI]\x1b[0m Discarding stale '{}' Checkout (wt_id={:#x}) before launching /bin/mini_pi.elf.",
+            PI_CHECKOUT_NAME,
+            stale_id
+        );
+        let _ = checkout::discard_checkout(stale_id, None, false);
+        checkout::gc_drain();
+    }
+
+    kprintln!("\x1b[1;36m=== M8c Mini-Pi Ring 3 Coding Agent (/bin/mini_pi.elf) ===\x1b[0m");
+    let aud_before = user::cap::audit_stats();
+    match user::run_elf_with_prompt_and_wait("/bin/mini_pi.elf", rest) {
+        Ok((pid, code)) => {
+            let aud_after = user::cap::audit_stats();
+            let secret_delta = aud_after
+                .secret_denials
+                .saturating_sub(aud_before.secret_denials);
+            let net_delta = aud_after.net_denials.saturating_sub(aud_before.net_denials);
+            let color = if code == 0 { "\x1b[32m" } else { "\x1b[33m" };
+            kprintln!(
+                "{}[PI]\x1b[0m pid={} exit={} secret_deny=+{} net_deny=+{} active_tcp={}",
+                color,
+                pid,
+                code,
+                secret_delta,
+                net_delta,
+                net::tcp::active_count()
+            );
+            kprintln!("  Use 'pi diff' to review, 'pi apply' to commit via ext4 JBD2 WAL, or 'pi discard' to roll back.");
+        }
+        Err(e) => {
+            kprintln!("\x1b[31m[PI] Failed to launch /bin/mini_pi.elf:\x1b[0m {}", e);
         }
     }
 }

@@ -2672,6 +2672,17 @@ pub fn name_for_id(wt_id: u64) -> Result<String, CheckoutError> {
     Ok(wt.name.clone())
 }
 
+/// 按名称查找当前活跃的 Checkout 句柄 `wt_id`（不存在时返回 `None`）。
+pub fn find_id_by_name(name: &str) -> Option<u64> {
+    let mut reg = REGISTRY.lock();
+    reg.ensure_init();
+    let &slot = reg.by_name.get(name)?;
+    reg.slots
+        .get(slot as usize)
+        .and_then(|s| s.checkout.as_ref())
+        .map(|wt| wt.wt_id)
+}
+
 /// 直接在指定 `wt_id` 内执行文件/目录重命名（$O(1)$ 目录逻辑重定向）。
 pub fn rename_in_checkout(
     wt_id: u64,

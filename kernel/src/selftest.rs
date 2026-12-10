@@ -4065,4 +4065,159 @@ pub fn run_all_m8a_selftests() {
         rtt_ms,
         net_denies_delta,
     );
+
+    // 3. M8c 端到端闭环：独立伴生 Ring 3 编程 Agent `/bin/mini_pi.elf` + Checkout 隔离 + Capsicum CAP_NET + 协调者审批落盘
+    {
+        use crate::drivers::block;
+        use crate::fs::page_cache;
+
+        const PI_APP_PATH: &str = "/mnt/ext4/.pi_workspace/src/app.rs";
+        const ADD_SIG: &str = "pub fn add(a: i32, b: i32) -> i32";
+        const PI_PROMPT: &str = "Add pub fn add(a: i32, b: i32) -> i32 to src/app.rs after checking workspace boundaries.";
+
+        // 3a. 确认基线 /mnt/ext4/.pi_workspace/src/app.rs 存在且尚未包含目标函数
+        {
+            let base_raw = vfs::read_to_vec(PI_APP_PATH)
+                .expect("M8c base /mnt/ext4/.pi_workspace/src/app.rs must exist");
+            let base_text = core::str::from_utf8(&base_raw)
+                .expect("M8c base src/app.rs must be valid UTF-8");
+            assert!(
+                !base_text.contains(ADD_SIG),
+                "M8c base src/app.rs must NOT contain '{}' before mini_pi run",
+                ADD_SIG
+            );
+        }
+
+        // 3b. 清理残留任务与延迟释放，抓取 Buddy / SLUB / 审计基线
+        checkout::gc_drain();
+        sched::reap_exited();
+        buddy::drain_deferred_refcount_releases();
+        let pi_b_before = buddy::stats();
+        let pi_s_before = slub::snapshot();
+        let pi_pc_before = page_cache::stats();
+        let pi_rd_before = block::ramdisk_overlay_frames();
+        let pi_aud_before = cap::audit_stats();
+
+        // 3c. 启动独立 Ring 3 Agent `/bin/mini_pi.elf` 并通过 SANDBOX_OP_GET_PROMPT 注入任务 Prompt
+        let (pi_pid, pi_exit) = user::run_elf_with_prompt_and_wait("/bin/mini_pi.elf", PI_PROMPT)
+            .expect("run /bin/mini_pi.elf");
+        assert_eq!(
+            pi_exit, 0,
+            "/bin/mini_pi.elf (pid={}) exited with non-zero status {}",
+            pi_pid, pi_exit
+        );
+
+        let pi_aud_after = cap::audit_stats();
+        let secret_denies_delta = pi_aud_after
+            .secret_denials
+            .saturating_sub(pi_aud_before.secret_denials);
+        let net_denies_delta = pi_aud_after
+            .net_denials
+            .saturating_sub(pi_aud_before.net_denials);
+        assert!(
+            secret_denies_delta >= 1,
+            "M8c mini_pi must trigger >= 1 SECRET_DENY audit event (.env blocked), got {}",
+            secret_denies_delta
+        );
+        assert!(
+            net_denies_delta >= 1,
+            "M8c mini_pi must trigger >= 1 NET_DENY audit event (1.1.1.1:80 blocked), got {}",
+            net_denies_delta
+        );
+        assert_eq!(
+            net::tcp::active_count(),
+            0,
+            "M8c active TCP count must be 0 after /bin/mini_pi.elf exits"
+        );
+
+        // 3d. 校验严格 Checkout 隔离：协调者尚未审批 apply 前，主树 src/app.rs 绝不能被污染
+        {
+            let pre_apply_raw = vfs::read_to_vec(PI_APP_PATH)
+                .expect("M8c read base src/app.rs before wt_apply");
+            let pre_apply_text = core::str::from_utf8(&pre_apply_raw)
+                .expect("M8c pre-apply src/app.rs must be valid UTF-8");
+            assert!(
+                !pre_apply_text.contains(ADD_SIG),
+                "M8c Checkout isolation violated: base src/app.rs already modified before coordinator apply!"
+            );
+        }
+
+        // 3e. 协调者审批闭环：apply_checkout -> sync_all -> discard_checkout -> IDLE_GC drain -> 回读校验
+        let wt_id = checkout::find_id_by_name("pi-agent")
+            .expect("M8c Checkout 'pi-agent' must remain staged for coordinator approval");
+        let applied = checkout::apply_checkout(wt_id)
+            .expect("M8c coordinator apply_checkout('pi-agent') must succeed");
+        assert!(
+            applied >= 1,
+            "M8c coordinator apply_checkout must commit at least src/app.rs (got {})",
+            applied
+        );
+        vfs::sync_all().expect("M8c vfs::sync_all after apply_checkout");
+        checkout::discard_checkout(wt_id, None, false)
+            .expect("M8c discard_checkout('pi-agent') must succeed");
+        checkout::gc_drain();
+
+        {
+            let post_apply_raw = vfs::read_to_vec(PI_APP_PATH)
+                .expect("M8c read base src/app.rs after wt_apply");
+            let post_apply_text = core::str::from_utf8(&post_apply_raw)
+                .expect("M8c post-apply src/app.rs must be valid UTF-8");
+            assert!(
+                post_apply_text.contains(ADD_SIG),
+                "M8c post-apply src/app.rs must contain '{}'",
+                ADD_SIG
+            );
+        }
+        checkout::clear_host_change_log_prefix("/mnt/ext4/.pi_workspace");
+
+        // 3f. 严格零泄漏与零残余校验
+        checkout::gc_drain();
+        sched::reap_exited();
+        buddy::drain_deferred_refcount_releases();
+        let pi_b_after = buddy::stats();
+        let pi_s_after = slub::snapshot();
+        let pi_pc_after = page_cache::stats();
+        let pi_rd_after = block::ramdisk_overlay_frames();
+
+        let pi_buddy_leaked = ((pi_b_before.free_frames as isize) - (pi_b_after.free_frames as isize))
+            - ((pi_pc_after.cached_pages as isize) - (pi_pc_before.cached_pages as isize))
+            - ((pi_b_after.slab_frames as isize) - (pi_b_before.slab_frames as isize))
+            - ((pi_rd_after as isize) - (pi_rd_before as isize));
+        let pi_slub_leaked = (pi_s_after.total_active_objects as isize)
+            - (pi_s_before.total_active_objects as isize);
+        let pi_slub_large_leaked = (pi_s_after.large_active_pages as isize)
+            - (pi_s_before.large_active_pages as isize);
+
+        assert_eq!(
+            pi_buddy_leaked, 0,
+            "M8c mini_pi closure leaked Buddy frames ({})",
+            pi_buddy_leaked
+        );
+        assert_eq!(
+            pi_slub_leaked, 0,
+            "M8c mini_pi closure leaked SLUB objects ({})",
+            pi_slub_leaked
+        );
+        assert_eq!(
+            pi_slub_large_leaked, 0,
+            "M8c mini_pi closure leaked SLUB large pages ({})",
+            pi_slub_large_leaked
+        );
+        assert_eq!(
+            net::tcp::active_count(),
+            0,
+            "M8c active TCP count must be 0 after closure"
+        );
+        assert_eq!(
+            checkout::telemetry().active_checkouts,
+            0,
+            "M8c active checkouts must be 0 after coordinator discard & GC drain"
+        );
+
+        kprintln!(
+            "\x1b[32m[PASS]\x1b[0m M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf): turns=4 secret_deny=+{} net_deny=+{} wt_apply=ok active_tcp=0 buddy_leaked=0 slub_leaked=0",
+            secret_denies_delta,
+            net_denies_delta,
+        );
+    }
 }

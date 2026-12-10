@@ -138,8 +138,7 @@ impl AgentPromptBuf {
 
 static AGENT_PROMPT: IrqSpinLock<AgentPromptBuf> = IrqSpinLock::new(AgentPromptBuf::empty());
 
-/// 设置当前任务 Prompt（供 Shell / M8b Agent 启动前注入，最长 512 字节 UTF-8）。
-#[allow(dead_code)]
+/// 设置当前任务 Prompt（供 Shell / M8c Agent 启动前注入，最长 512 字节 UTF-8）。
 pub fn set_agent_prompt(prompt: &str) {
     let bytes = prompt.as_bytes();
     let mut cut = bytes.len().min(MAX_AGENT_PROMPT_LEN);
@@ -153,7 +152,6 @@ pub fn set_agent_prompt(prompt: &str) {
 }
 
 /// 清空当前任务 Prompt。
-#[allow(dead_code)]
 pub fn clear_agent_prompt() {
     AGENT_PROMPT.lock().len = 0;
 }
@@ -449,6 +447,18 @@ pub fn run_elf_and_wait(path: &str) -> Result<(Tid, i32), &'static str> {
         .map_err(|_| "waitpid failed for spawned Ring 3 process")?;
     consume_zombie(parent_pid, waited_pid, None);
     Ok((waited_pid, exit_code))
+}
+
+/// 前台运行指定 VFS 路径的 Ring 3 ELF64 程序并在运行期间注入任务 Prompt（退出后确定性清空，零堆泄漏）。
+pub fn run_elf_with_prompt_and_wait(path: &str, prompt: &str) -> Result<(Tid, i32), &'static str> {
+    if prompt.is_empty() {
+        clear_agent_prompt();
+    } else {
+        set_agent_prompt(prompt);
+    }
+    let res = run_elf_and_wait(path);
+    clear_agent_prompt();
+    res
 }
 
 /// 仅限 `qemu-test`：运行内存构造的合成 ELF64 探测程序并等待其退出与彻底回收。

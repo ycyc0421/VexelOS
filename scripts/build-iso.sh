@@ -65,6 +65,23 @@ for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline age
     fi
 done
 
+MINI_PI_SRC="${MINI_PI_SRC:-third_party/mini-pi}"
+MINI_PI_TARGET_DIR="build/mini-pi-target"
+echo "==> [build-iso] Compiling Ring 3 no_std+alloc Coding Agent (${MINI_PI_SRC}/crates/mini-pi-vexel -> ${MINI_PI_TARGET_DIR})..."
+CARGO_PROFILE_RELEASE_LTO="false" \
+    RUSTFLAGS="-C relocation-model=static -C code-model=small -C link-arg=-z -C link-arg=max-page-size=0x1000" \
+    CARGO_TARGET_DIR="${MINI_PI_TARGET_DIR}" \
+    cargo build --offline --locked \
+        --manifest-path "${MINI_PI_SRC}/crates/mini-pi-vexel/Cargo.toml" \
+        --release \
+        --target x86_64-unknown-none
+
+MINI_PI_BIN="${MINI_PI_TARGET_DIR}/x86_64-unknown-none/release/mini_pi"
+if [[ ! -f "${MINI_PI_BIN}" ]]; then
+    echo "ERROR: Expected Ring 3 mini_pi ELF not found at ${MINI_PI_BIN}" >&2
+    exit 1
+fi
+
 echo "==> [build-iso] Compiling VexelOS kernel (mode=${MODE}, target_dir=${CARGO_TARGET_DIR})..."
 cargo "${CARGO_ARGS[@]}"
 
@@ -79,7 +96,7 @@ rm -rf "${STAGE_DIR}"
 echo "==> [build-iso] Generating M3b InitRD (with /bin/*.elf), ext4 (JBD2) & Btrfs disk images..."
 IMG_DIR="${STAGE_DIR}/boot"
 mkdir -p build "${STAGE_DIR}/boot/limine" "${STAGE_DIR}/EFI/BOOT" "${STAGE_DIR}/notices"
-USER_BIN_DIR="${USER_BIN_DIR}" bash scripts/gen-disk-images.sh "${IMG_DIR}"
+USER_BIN_DIR="${USER_BIN_DIR}" MINI_PI_BIN="${MINI_PI_BIN}" bash scripts/gen-disk-images.sh "${IMG_DIR}"
 
 cp "${KERNEL_ELF}" "${STAGE_DIR}/boot/vexel-os"
 cp "${LIMINE_CONF}" "${STAGE_DIR}/boot/limine/limine.conf"

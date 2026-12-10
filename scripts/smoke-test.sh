@@ -241,30 +241,10 @@ run_net_case() {
     cp "${WORK_DIR}/base/ext4.img" "${ext4_work}"
 
     echo "============================================================"
-    echo "==> [smoke-test] Starting local Python http.server on 127.0.0.1:18080 for M8a SLIRP test..."
+    echo "==> [smoke-test] Running llm_bridge.py --self-test & starting mock bridge on 127.0.0.1:18080 for M8a+M8c SLIRP test..."
     echo "============================================================"
-    python3 -u -c '
-import http.server, socketserver
-class ReuseTCPServer(socketserver.TCPServer):
-    allow_reuse_address = True
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/health":
-            body = b"vexel-m8a-health-ok\n"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-    def log_message(self, fmt, *args):
-        pass
-with ReuseTCPServer(("127.0.0.1", 18080), Handler) as httpd:
-    httpd.serve_forever()
-' >/dev/null 2>&1 &
+    python3 third_party/mini-pi/bridge/llm_bridge.py --self-test
+    python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18080 --quiet >/dev/null 2>&1 &
     HTTP_SERVER_PID=$!
 
     # Wait until 127.0.0.1:18080 is accepting connections
@@ -278,12 +258,12 @@ for _ in range(50):
         time.sleep(0.05)
 sys.exit(1)
 ' || {
-        echo "FAIL [${mode}]: local HTTP test server failed to bind 127.0.0.1:18080" >&2
+        echo "FAIL [${mode}]: llm_bridge.py --mode mock failed to bind 127.0.0.1:18080" >&2
         return 1
     }
 
     echo "============================================================"
-    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + ATA + Intel e1000 SLIRP, iso=${ISO_PATH})"
+    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + ATA + Intel e1000 SLIRP + Mini-Pi, iso=${ISO_PATH})"
     echo "============================================================"
 
     set +e
@@ -332,24 +312,32 @@ sys.exit(1)
         "[net_demo.elf] CHECK5 ok: CAP_REVOKE(sock_fd) -> write/read EREVOKED (-128)"
         "[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE verified"
         "[PASS] M8a Intel e1000 + TCP/IP + CAP_NET (/bin/net_demo.elf):"
+        "[mini-pi] Sandbox locked:"
+        "MINI_PI PASS"
+        "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
     for marker in "${net_markers[@]}"; do
         if ! grep -Fq "${marker}" "${log_file}"; then
-            echo "FAIL [${mode}]: missing required M8a network marker '${marker}'" >&2
+            echo "FAIL [${mode}]: missing required M8a/M8c network marker '${marker}'" >&2
             return 1
         fi
     done
 
-    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' on disposable ATA ext4 (${mode})..."
+    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M8c patch verification on disposable ATA ext4 (${mode})..."
     e2fsck -fn "${ext4_work}"
+    debugfs -R "cat /.pi_workspace/src/app.rs" "${ext4_work}" | grep -Fq "pub fn add(a: i32, b: i32) -> i32" || {
+        echo "FAIL [${mode}]: /.pi_workspace/src/app.rs does not contain committed 'pub fn add(a: i32, b: i32) -> i32'!" >&2
+        return 1
+    }
+    btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
     if debugfs -R "ls /" "${ext4_work}" | grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b4_base|m8a_list_base)'; then
         echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
         return 1
     fi
-    echo "PASS [${mode^^}]: exit code ${rc}, all ${#net_markers[@]} M8a e1000/DHCP/ping/HTTP/CAP_NET markers + e2fsck -fn=0 verified!"
+    echo "PASS [${mode^^}]: exit code ${rc}, all ${#net_markers[@]} M8a+M8c e1000/DHCP/ping/HTTP/CAP_NET/Mini-Pi markers + debugfs app.rs + e2fsck -fn=0 + btrfs check=0 verified!"
 }
 
 run_serial_none_case() {
@@ -397,5 +385,5 @@ run_net_case
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL SMOKE TESTS PASSED: 3 no-NIC serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 78/78 markers + exit 33) + 2 -serial none modes (BIOS, UEFI: exit 33) + 1 M8a UEFI+ATA+e1000 SLIRP network mode (DHCP+ping+HTTP200+CAP_NET+zero-leak + e2fsck=0 + RO btrfs check=0)"
+echo "==> ALL SMOKE TESTS PASSED: 3 no-NIC serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 78/78 markers + exit 33) + 2 -serial none modes (BIOS, UEFI: exit 33) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode (DHCP+ping+HTTP200+CAP_NET+Mini-Pi 4-turn+wt_apply+debugfs+zero-leak + e2fsck=0 + RO btrfs check=0)"
 echo "============================================================"

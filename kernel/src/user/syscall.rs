@@ -1328,11 +1328,11 @@ fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u64, _flags: 
 
 /// M7 Checkout 统一控制入口（复用单系统调用实现 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`）。
 fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
-    // 能力模式严格权限边界：仅允许对绑定到本沙箱的 `wt_id` 执行受限文件操作，禁止跨沙箱越权与全局写回
+    // 能力模式严格权限边界：仅允许对绑定到本沙箱的 `wt_id` 执行受限文件操作与只读 Source 差异自省，禁止跨沙箱越权与全局写回
     if proc.in_cap_mode() {
         let allowed_in_cap = matches!(
             op,
-            WT_OP_OPEN | WT_OP_STAT | WT_OP_RENAME | WT_OP_UNLINK | WT_OP_LIST
+            WT_OP_OPEN | WT_OP_DIFF | WT_OP_STAT | WT_OP_RENAME | WT_OP_UNLINK | WT_OP_LIST
         );
         if !allowed_in_cap {
             cap::record_cap_event(

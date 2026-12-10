@@ -242,10 +242,15 @@ fi
 tar -xf "${WORK_DIR}/boot/initrd.tar" -C "${WORK_DIR}/initrd"
 
 USER_COUNT=0
-for elf_name in hello.elf cow_demo.elf cap_demo.elf fault_demo.elf bench_syscall.elf sandbox_pipeline.elf agent_demo.elf net_demo.elf; do
+for elf_name in hello.elf cow_demo.elf cap_demo.elf fault_demo.elf bench_syscall.elf sandbox_pipeline.elf agent_demo.elf net_demo.elf mini_pi.elf; do
     USER_ELF="${WORK_DIR}/initrd/bin/${elf_name}"
     if [[ ! -f "${USER_ELF}" ]]; then
         echo "FAIL [verify-iso]: Missing /bin/${elf_name} inside initrd.tar" >&2
+        exit 1
+    fi
+    EHDR="$(readelf -hW "${USER_ELF}")"
+    if ! echo "${EHDR}" | grep -Eq 'Type:[[:space:]]+EXEC'; then
+        echo "FAIL [verify-iso]: /bin/${elf_name} is not static ET_EXEC" >&2
         exit 1
     fi
     PHDRS="$(readelf -lW "${USER_ELF}")"
@@ -260,7 +265,7 @@ for elf_name in hello.elf cow_demo.elf cap_demo.elf fault_demo.elf bench_syscall
     UDISASM="${WORK_DIR}/${elf_name}.asm"
     objdump -d -M intel "${USER_ELF}" >"${UDISASM}"
     read -r U_XMM U_X87 U_CRC32 _ _ _ < <(scan_objdump_asm "${UDISASM}")
-    echo "INFO [verify-iso]: /bin/${elf_name}: xmm=${U_XMM} x87=${U_X87} crc32=${U_CRC32} static=ok W^X=ok"
+    echo "INFO [verify-iso]: /bin/${elf_name}: type=ET_EXEC xmm=${U_XMM} x87=${U_X87} crc32=${U_CRC32} static=ok W^X=ok"
     if [[ "${U_XMM}" -ne 0 || "${U_X87}" -ne 0 || "${U_CRC32}" -ne 0 ]]; then
         echo "FAIL [verify-iso]: /bin/${elf_name} contains disallowed FP/SIMD/CRC32 instructions!" >&2
         exit 1
