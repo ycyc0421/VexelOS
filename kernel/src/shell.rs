@@ -410,6 +410,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "cache" => cmd_cache(parts.next()),
         "btrfs" => cmd_btrfs(parts.next(), parts.next()),
         "ext4-journal-demo" => cmd_ext4_journal_demo(),
+        "bench-crash" => cmd_bench_crash(),
         "hud" => cmd_hud(parts.next(), hud),
         "smp" => cmd_smp(),
         "irq" => cmd_irq(),
@@ -457,7 +458,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mmount\x1b[0m / \x1b[33msync\x1b[0m              Show mounted filesystems & block devices / flush dirty pages");
         kprintln!("  \x1b[33mcache [status|lru|clock|bench]\x1b[0m  Page Cache telemetry, hot-switch & benchmark");
         kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
-        kprintln!("  \x1b[33mext4-journal-demo\x1b[0m         JBD2 committed replay vs torn transaction rollback demo");
+        kprintln!("  \x1b[33mext4-journal-demo\x1b[0m / \x1b[33mbench-crash\x1b[0m  JBD2 recovery demo & power-loss/torn-sector fault injection sweep");
         kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
         kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m / \x1b[33mdemo swarm\x1b[0m / \x1b[33mdemo mmap\x1b[0m  Ring 3 demos");
         kprintln!("  \x1b[33mnet info\x1b[0m / \x1b[33mnet dhcp\x1b[0m / \x1b[33mping <ip>\x1b[0m / \x1b[33mnet http <ip> <port> <path>\x1b[0m  M8a e1000 TCP/IP");
@@ -1695,6 +1696,56 @@ fn cmd_ext4_journal_demo() {
                 );
             }
             Err(e) => kprintln!("\x1b[31mext4-journal-demo failed:\x1b[0m {}", e),
+        }
+    });
+}
+
+fn cmd_bench_crash() {
+    console::with_batch(|| {
+        let Some(ext4) = fs::mounted_ext4() else {
+            kprintln!("\x1b[31mbench-crash:\x1b[0m /mnt/ext4 is not mounted");
+            return;
+        };
+        let b_before = buddy::stats();
+        let s_before = slub::snapshot();
+        let pc_before = fs::page_cache::stats().cached_pages;
+        let rd_before = crate::drivers::block::ramdisk_overlay_frames();
+
+        match ext4.run_crash_consistency_bench() {
+            Ok(r) => {
+                let b_after = buddy::stats();
+                let s_after = slub::snapshot();
+                let pc_after = fs::page_cache::stats().cached_pages;
+                let rd_after = crate::drivers::block::ramdisk_overlay_frames();
+                let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+                    - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize))
+                    - ((pc_after as isize) - (pc_before as isize))
+                    - ((rd_after as isize) - (rd_before as isize));
+                let slub_leaked = (s_after.total_active_objects as isize)
+                    - (s_before.total_active_objects as isize);
+                let zero_leak = if buddy_leaked == 0 && slub_leaked == 0 {
+                    "ok"
+                } else {
+                    "LEAK"
+                };
+                kprintln!(
+                    "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection: crash_points={} (whole_block={}, torn_4k_sector={}, traced_writes={}, traced_flushes={}) | state_S0={} state_S1={} state_S2={} | jbd2_replays={} torn_rollbacks={} | corruptions={} | avg_recovery={} cyc | zero_leak={}",
+                    r.crash_points,
+                    r.whole_block_cuts,
+                    r.torn_4k_sector_cuts,
+                    r.total_traced_writes,
+                    r.total_traced_flushes,
+                    r.state_s0,
+                    r.state_s1,
+                    r.state_s2,
+                    r.jbd2_replays,
+                    r.torn_rollbacks,
+                    r.corruptions,
+                    r.avg_recovery_cycles,
+                    zero_leak
+                );
+            }
+            Err(e) => kprintln!("\x1b[31mbench-crash failed:\x1b[0m {}", e),
         }
     });
 }

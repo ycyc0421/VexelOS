@@ -6207,3 +6207,317 @@ pub fn test_m13b_getrandom_and_m12_p2() {
         d256,
     );
 }
+
+/// M14 端到端闭环自检：
+/// 1. 校验 `SYS_MMAP_FILE` (`MAP_SHARED`) 物理帧逐位同一性 (`walk_va_in == page_cache::query_block_frame_pa`)；
+/// 2. 校验活跃 `mmap` Inode 拒绝 `unlink` 与 `truncate`/`O_TRUNC` (`VfsError::Busy` / `EBUSY`)，解映射后立即放行；
+/// 3. 运行 Ring 3 `/bin/mmap_demo.elf`（`cap_mode` + `W^X` + Capsicum + `MAP_PRIVATE` CoW + `fork()` `MAP_SHARED` + `msync` + `munmap`），
+///    并在 `page_cache::discard_block` 丢弃页缓存后直接从磁盘重读验证 `SYS_MSYNC(MS_SYNC)` 持久化落盘；
+/// 4. 校验 `uaccess` 对未触碰 `FileShared` VMA 自动调页并标脏 `PageCache` 块，验证 `mmap_pinned == 0` 与 `active_mmap_inodes == 0`；
+/// 5. 运行 `Ext4Fs::run_crash_consistency_bench()` 验证块层整块掉电 + 4K 跨扇区撕裂写零损坏、JBD2 重放与回滚计数及零泄漏。
+#[cfg(feature = "qemu-test")]
+pub fn test_m14_file_mmap_and_crash_inject() {
+    use crate::drivers::block;
+    use crate::fs::{self, page_cache, vfs::{self, VfsError}};
+    use crate::mm::address_space::{self, AddressSpace};
+    use crate::mm::addr::VirtAddr;
+    use crate::mm::vma::VmaFlags;
+    use crate::mm::vmm;
+    use crate::sync::IrqSpinLock;
+    use crate::user::{self, cap, uaccess};
+
+    let ext4 = fs::mounted_ext4().expect("M14 selftest requires mounted /mnt/ext4");
+    assert_eq!(
+        page_cache::mmap_pinned_pages(),
+        0,
+        "M14 pre-check: unexpected non-zero mmap_pinned_pages"
+    );
+    assert_eq!(
+        ext4.active_mmap_inodes_count(),
+        0,
+        "M14 pre-check: unexpected non-zero active_mmap_inodes"
+    );
+
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_before = buddy::stats();
+    let s_before = slub::snapshot();
+    let pc_before = page_cache::stats().cached_pages;
+    let rd_before = block::ramdisk_overlay_frames();
+    let cap_before = cap::active_node_count();
+    let exit_before = user::debug_exit_table_counts();
+
+    // 1. 物理帧逐位同一性 + EBUSY 保护（unlink / truncate）+ uaccess 标脏传播
+    let probe_path = "/mnt/ext4/.m14_probe.bin";
+    let probe_rel = ".m14_probe.bin";
+    let _ = vfs::unlink(probe_path);
+    {
+        let mut seed = alloc::vec![0x41u8; 4096];
+        seed[..16].copy_from_slice(b"M14-PHYS-FUSION!");
+        vfs::write_all(probe_path, &seed).expect("M14 seed probe file");
+    }
+    let probe_meta = vfs::stat(probe_path).expect("M14 stat probe file");
+    let (ino_u32, dev_id, dev, file_size) = ext4
+        .open_mmap_info(probe_rel, probe_meta.ino)
+        .expect("M14 open_mmap_info");
+    let phys_blk = ext4
+        .resolve_mmap_block(ino_u32, 0, false)
+        .expect("M14 resolve_mmap_block")
+        .expect("M14 probe block must be allocated");
+
+    let matched_pa: u64;
+    {
+        let as_lock = IrqSpinLock::new(
+            AddressSpace::new_user().expect("M14 probe AddressSpace::new_user"),
+        );
+        let va = as_lock
+            .lock()
+            .alloc_file_vma(
+                alloc::sync::Arc::clone(&ext4),
+                dev_id,
+                alloc::sync::Arc::clone(&dev),
+                ino_u32,
+                0,
+                4096,
+                file_size,
+                VmaFlags::READ | VmaFlags::WRITE,
+                true,
+            )
+            .expect("M14 alloc_file_vma");
+
+        // 活跃映射期间：unlink 与 truncate (O_TRUNC) 必须返回 VfsError::Busy (EBUSY)
+        assert_eq!(ext4.active_mmap_inodes_count(), 1);
+        assert_eq!(
+            vfs::unlink(probe_path),
+            Err(VfsError::Busy),
+            "M14 unlink on active mmap inode must fail with Busy"
+        );
+        assert_eq!(
+            vfs::truncate(probe_path, 0),
+            Err(VfsError::Busy),
+            "M14 truncate/O_TRUNC on active mmap inode must fail with Busy"
+        );
+
+        // uaccess 直接写入尚未触发 Ring 3 #PF 的 FileShared VMA -> 自动调入并标脏 PageCache
+        let ua_msg = b"M14-UACCESS-DIRTY";
+        uaccess::copy_to_user(&as_lock, va, ua_msg).expect("M14 uaccess copy_to_user FileShared");
+        let mut ua_back = [0u8; 17];
+        uaccess::copy_from_user(&as_lock, va, &mut ua_back)
+            .expect("M14 uaccess copy_from_user FileShared");
+        assert_eq!(&ua_back, ua_msg, "M14 uaccess readback mismatch");
+
+        // 逐位验证 VMM PTE 物理帧 == PageCache 物理帧，且 PageCache 已被标脏并钉扎
+        let pml4 = as_lock.lock().pml4_phys();
+        let walk = vmm::walk_va_in(pml4, VirtAddr::new(va));
+        let pc_pa = page_cache::query_block_frame_pa(dev_id, phys_blk)
+            .expect("M14 block must be resident in PageCache");
+        assert!(walk.mapped, "M14 FileShared page must be mapped");
+        assert_eq!(
+            walk.phys_addr,
+            Some(pc_pa),
+            "M14 VMM phys_addr MUST bit-for-bit match PageCache frame_pa!"
+        );
+        matched_pa = pc_pa.as_u64();
+        assert!(
+            page_cache::is_block_dirty(dev_id, phys_blk),
+            "M14 uaccess write to FileShared must mark PageCache block dirty"
+        );
+        assert_eq!(page_cache::mmap_pinned_pages(), 1);
+
+        // 通过 VFS read_at 读取同一文件：必须即时看到 uaccess 写入内容（零拷贝一致）
+        let mut vfs_back = [0u8; 17];
+        let n = vfs::read_at(probe_path, 0, &mut vfs_back).expect("M14 vfs read_at probe");
+        assert_eq!(n, ua_msg.len());
+        assert_eq!(&vfs_back, ua_msg, "M14 VFS read must see FileShared mutation");
+
+        // 解除映射后：mmap_pinned 归零、active_inodes 归零，unlink 立即成功
+        as_lock
+            .lock()
+            .munmap_range(va, 4096)
+            .expect("M14 munmap_range");
+        assert_eq!(page_cache::mmap_pinned_pages(), 0);
+        assert_eq!(ext4.active_mmap_inodes_count(), 0);
+
+        // 也验证 handle_file_page_in 直接调页 + AddressSpace::drop 自动清理
+        let va2 = as_lock
+            .lock()
+            .alloc_file_vma(
+                alloc::sync::Arc::clone(&ext4),
+                dev_id,
+                alloc::sync::Arc::clone(&dev),
+                ino_u32,
+                0,
+                4096,
+                file_size,
+                VmaFlags::READ,
+                false,
+            )
+            .expect("M14 alloc_file_vma FilePrivate");
+        address_space::handle_file_page_in(&as_lock, va2, false)
+            .expect("M14 handle_file_page_in FilePrivate RO");
+        assert_eq!(page_cache::mmap_pinned_pages(), 1);
+        assert_eq!(ext4.active_mmap_inodes_count(), 1);
+    }
+    // AddressSpace Drop 后必须全自动归零
+    assert_eq!(page_cache::mmap_pinned_pages(), 0);
+    assert_eq!(ext4.active_mmap_inodes_count(), 0);
+    vfs::unlink(probe_path).expect("M14 unlink must succeed immediately after munmap/drop");
+
+    // 2. 运行 Ring 3 /bin/mmap_demo.elf 并校验 SYS_MSYNC(MS_SYNC) 跨 page_cache::discard_block 持久落盘
+    let (_, demo_rc) =
+        user::run_elf_and_wait("/bin/mmap_demo.elf").expect("M14 run /bin/mmap_demo.elf");
+    assert_eq!(
+        demo_rc, 0,
+        "M14 /bin/mmap_demo.elf exited with non-zero status {}",
+        demo_rc
+    );
+    assert_eq!(
+        page_cache::mmap_pinned_pages(),
+        0,
+        "M14 mmap_pinned_pages leaked after /bin/mmap_demo.elf"
+    );
+    assert_eq!(
+        ext4.active_mmap_inodes_count(),
+        0,
+        "M14 active_mmap_inodes leaked after /bin/mmap_demo.elf"
+    );
+
+    let demo_path = "/mnt/ext4/mmap_test.bin";
+    let demo_meta = vfs::stat(demo_path).expect("M14 stat /mnt/ext4/mmap_test.bin");
+    let (demo_ino, demo_dev_id, _, _) = ext4
+        .open_mmap_info("mmap_test.bin", demo_meta.ino)
+        .expect("M14 open_mmap_info mmap_test.bin");
+    let demo_pblk = ext4
+        .resolve_mmap_block(demo_ino, 0, false)
+        .expect("M14 resolve mmap_test.bin block")
+        .expect("M14 mmap_test.bin block must exist");
+    // 强制从 PageCache 丢弃该物理块，验证 msync(MS_SYNC) 已真实写回底层块设备扇区！
+    page_cache::discard_block(demo_dev_id, demo_pblk);
+    let mut disk_buf = [0u8; 24];
+    let dn = vfs::read_at(demo_path, 0, &mut disk_buf).expect("M14 post-discard disk read");
+    assert_eq!(dn, 24);
+    assert_eq!(
+        &disk_buf, b"SHARED-CHILD-STAMP-M14!!",
+        "M14 SYS_MSYNC(MS_SYNC) writeback did not survive page_cache::discard_block!"
+    );
+    vfs::unlink(demo_path).expect("M14 cleanup /mnt/ext4/mmap_test.bin");
+
+    // 3. 运行确定性块层掉电 & 4K 跨扇区撕裂写故障注入基准（严格零页缓存/零 Buddy/零 SLUB 泄漏）
+    let pc_before_crash = page_cache::stats().cached_pages;
+    let rd_before_crash = block::ramdisk_overlay_frames();
+    let report = ext4
+        .run_crash_consistency_bench()
+        .expect("M14 ext4 run_crash_consistency_bench failed");
+    let pc_after_crash = page_cache::stats().cached_pages;
+    let rd_after_crash = block::ramdisk_overlay_frames();
+    assert_eq!(report.corruptions, 0, "M14 bench-crash detected corruptions!");
+    assert!(
+        report.crash_points >= 20,
+        "M14 bench-crash crash_points={} < 20",
+        report.crash_points
+    );
+    assert!(
+        report.whole_block_cuts >= 10,
+        "M14 bench-crash whole_block_cuts={} < 10",
+        report.whole_block_cuts
+    );
+    assert!(
+        report.torn_4k_sector_cuts >= 8,
+        "M14 bench-crash torn_4k_sector_cuts={} < 8",
+        report.torn_4k_sector_cuts
+    );
+    assert!(
+        report.state_s0 >= 1 && report.state_s1 >= 1 && report.state_s2 >= 1,
+        "M14 bench-crash missing S0/S1/S2 coverage ({}/{}/{})",
+        report.state_s0,
+        report.state_s1,
+        report.state_s2
+    );
+    assert!(
+        report.jbd2_replays >= 1,
+        "M14 bench-crash expected jbd2_replays >= 1"
+    );
+    assert!(
+        report.torn_rollbacks >= 1,
+        "M14 bench-crash expected torn_rollbacks >= 1"
+    );
+    assert_eq!(
+        pc_after_crash, pc_before_crash,
+        "M14 bench-crash leaked PageCache entries ({} -> {})",
+        pc_before_crash, pc_after_crash
+    );
+    assert_eq!(
+        rd_after_crash, rd_before_crash,
+        "M14 bench-crash leaked RamDisk overlay frames ({} -> {})",
+        rd_before_crash, rd_after_crash
+    );
+
+    // 4. 全项严格零泄漏审计
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_after = buddy::stats();
+    let s_after = slub::snapshot();
+    let pc_after = page_cache::stats().cached_pages;
+    let rd_after = block::ramdisk_overlay_frames();
+    let cap_after = cap::active_node_count();
+    let exit_after = user::debug_exit_table_counts();
+
+    let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+        - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize))
+        - ((pc_after as isize) - (pc_before as isize))
+        - ((rd_after as isize) - (rd_before as isize));
+    let slub_leaked =
+        (s_after.total_active_objects as isize) - (s_before.total_active_objects as isize);
+    let slub_large_leaked =
+        (s_after.large_active_pages as isize) - (s_before.large_active_pages as isize);
+
+    assert_eq!(
+        buddy_leaked, 0,
+        "M14 selftest leaked Buddy frames ({})",
+        buddy_leaked
+    );
+    assert_eq!(
+        slub_leaked, 0,
+        "M14 selftest leaked SLUB objects ({})",
+        slub_leaked
+    );
+    assert_eq!(
+        slub_large_leaked, 0,
+        "M14 selftest leaked SLUB large pages ({})",
+        slub_large_leaked
+    );
+    assert_eq!(
+        cap_after, cap_before,
+        "M14 selftest leaked CapTree nodes ({} -> {})",
+        cap_before, cap_after
+    );
+    assert_eq!(
+        exit_after, exit_before,
+        "M14 selftest leaked EXIT_TABLE slots ({:?} -> {:?})",
+        exit_before, exit_after
+    );
+    assert_eq!(page_cache::mmap_pinned_pages(), 0);
+    assert_eq!(ext4.active_mmap_inodes_count(), 0);
+
+    kprintln!(
+        "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection: crash_points={} (whole_block={}, torn_4k_sector={}) | state_S0={} state_S1={} state_S2={} | jbd2_replays={} torn_rollbacks={} | corruptions=0 | avg_recovery={} cyc | zero_leak=ok",
+        report.crash_points,
+        report.whole_block_cuts,
+        report.torn_4k_sector_cuts,
+        report.state_s0,
+        report.state_s1,
+        report.state_s2,
+        report.jbd2_replays,
+        report.torn_rollbacks,
+        report.avg_recovery_cycles
+    );
+    kprintln!(
+        "\x1b[32m[SELFTEST][M14] PASS\x1b[0m: phys_frame_fusion={:#x} ebusy=ok mmap_demo=ok msync_durable=ok uaccess=ok crash_points={} (wb={}, torn4k={}) replays={} rollbacks={} corruptions=0 mmap_pinned=0 active_inodes=0 zero_leak=ok",
+        matched_pa,
+        report.crash_points,
+        report.whole_block_cuts,
+        report.torn_4k_sector_cuts,
+        report.jbd2_replays,
+        report.torn_rollbacks
+    );
+}

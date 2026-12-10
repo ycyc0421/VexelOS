@@ -9,6 +9,7 @@
 
 pub mod btrfs;
 pub mod checkout;
+pub mod crash_inject;
 pub mod crc32c;
 pub mod ext4;
 pub mod initrd;

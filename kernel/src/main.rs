@@ -212,6 +212,7 @@ pub extern "C" fn _start() -> ! {
             selftest::test_m11_ahci_dma_and_e1000_irq();
             selftest::test_m12_exec_ipc_epoll();
             selftest::test_m13b_getrandom_and_m12_p2();
+            selftest::test_m14_file_mmap_and_crash_inject();
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });

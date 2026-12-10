@@ -218,6 +218,9 @@ run_case() {
         "[PASS] M5 VMware Console/Scanline/Serial:"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
         "[PASS] M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish:"
+        "MMAP_DEMO PASS"
+        "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
+        "[SELFTEST][M14] PASS"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -241,7 +244,7 @@ run_case() {
         DBG_STAT_4="$(debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}")"
         grep -Fq "Size: 2777096" <<<"${DBG_STAT_4}"
         DBG_ROOT_LS="$(debugfs -R "ls /" "${ext4_work}")"
-        if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp' <<<"${DBG_ROOT_LS}"; then
+        if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_ROOT_LS}"; then
             echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
             return 1
         fi
@@ -364,6 +367,9 @@ sys.exit(1)
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
         "[PASS] M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish:"
+        "MMAP_DEMO PASS"
+        "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
+        "[SELFTEST][M14] PASS"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -389,7 +395,7 @@ sys.exit(1)
     }
     btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
     DBG_NET_LS="$(debugfs -R "ls /" "${ext4_work}")"
-    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp' <<<"${DBG_NET_LS}"; then
+    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_NET_LS}"; then
         echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
         return 1
     fi
@@ -553,6 +559,9 @@ for port in (18080, 18443):
         "[PASS] M11 DMA & Hardware IRQ I/O: storage=ahci-dma"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
         "[PASS] M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish:"
+        "MMAP_DEMO PASS"
+        "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
+        "[SELFTEST][M14] PASS"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -592,7 +601,7 @@ for port in (18080, 18443):
     grep -Fq "Size: 2777096" <<<"${DBG_STAT_4}"
     btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
     DBG_AHCI_LS="$(debugfs -R "ls /" "${ext4_work}")"
-    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp' <<<"${DBG_AHCI_LS}"; then
+    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_AHCI_LS}"; then
         echo "FAIL [${mode}]: residual scratch file/dir found on AHCI ext4!" >&2
         return 1
     fi
