@@ -608,8 +608,9 @@ fn run_suite_ring3() -> Result<Ring3SuiteReport, &'static str> {
     }
     sched::reap_exited();
 
-    let buddy_before = buddy::stats().free_frames;
+    let buddy_before = buddy::stats();
     let pc_before = page_cache::stats().cached_pages;
+    let rd_before = crate::drivers::block::ramdisk_overlay_frames();
     let slub_before = slub::snapshot();
     let sc_before = user::syscall::total_syscalls();
     let cow_before = address_space::cow_fault_count();
@@ -620,16 +621,21 @@ fn run_suite_ring3() -> Result<Ring3SuiteReport, &'static str> {
     let t1 = cpu::rdtsc_end();
 
     sched::reap_exited();
-    let buddy_after = buddy::stats().free_frames;
+    let buddy_after = buddy::stats();
     let pc_after = page_cache::stats().cached_pages;
+    let rd_after = crate::drivers::block::ramdisk_overlay_frames();
     let slub_after = slub::snapshot();
     let sc_after = user::syscall::total_syscalls();
     let cow_after = address_space::cow_fault_count();
 
-    // 显式按受控 Page Cache 常驻页帧增量净核算 Buddy 帧差，确证真实 Buddy 泄露严格为 0
-    let raw_buddy_delta = (buddy_before as isize) - (buddy_after as isize);
+    // 显式按受控 Page Cache / SLUB Slab / RamDisk Overlay 页帧增量净核算 Buddy 帧差，确证真实 Buddy 泄露严格为 0
+    let raw_buddy_delta =
+        (buddy_before.free_frames as isize) - (buddy_after.free_frames as isize);
     let pc_pages_delta = (pc_after as isize) - (pc_before as isize);
-    let net_buddy_leaked = raw_buddy_delta - pc_pages_delta;
+    let slab_frames_delta =
+        (buddy_after.slab_frames as isize) - (buddy_before.slab_frames as isize);
+    let ramdisk_delta = (rd_after as isize) - (rd_before as isize);
+    let net_buddy_leaked = raw_buddy_delta - pc_pages_delta - slab_frames_delta - ramdisk_delta;
 
     Ok(Ring3SuiteReport {
         exit_code,
@@ -662,18 +668,20 @@ pub fn run_demo_workload() -> Result<WorkloadReport, &'static str> {
         .map_err(|_| "workload: /mnt/btrfs/snap_ro/manifest.txt unavailable")?;
     let btrfs_bytes = btrfs_meta.size;
 
-    // 首次冷启动预热 1 轮，稳定 PageCache BTreeMap / SLUB / SCHED 容器容量，保证实测轮次零假阳性泄漏
-    if !WORKLOAD_WARMED.swap(true, Ordering::AcqRel) {
+    // 首次冷启动预热 1 轮，仅在预热成功后置位 WORKLOAD_WARMED，避免失败后永久跳过预热
+    if !WORKLOAD_WARMED.load(Ordering::Acquire) {
         let (_, warm_rc) = user::run_elf_and_wait("/bin/sandbox_pipeline.elf")?;
         if warm_rc != 0 {
             return Err("workload: warmup /bin/sandbox_pipeline.elf exited non-zero");
         }
         let _ = vfs::sync_all();
+        WORKLOAD_WARMED.store(true, Ordering::Release);
     }
 
     sched::reap_exited();
     let buddy_before = buddy::stats();
     let pc_before = page_cache::stats();
+    let rd_before = crate::drivers::block::ramdisk_overlay_frames();
     let slub_before = slub::snapshot();
     let cow_before = address_space::cow_fault_count();
     let audit_before = user::cap::audit_stats();
@@ -732,6 +740,7 @@ pub fn run_demo_workload() -> Result<WorkloadReport, &'static str> {
 
         let buddy_after = buddy::stats();
         let pc_after = page_cache::stats();
+        let rd_after = crate::drivers::block::ramdisk_overlay_frames();
         let slub_after = slub::snapshot();
         let cow_after = address_space::cow_fault_count();
         let audit_after = user::cap::audit_stats();
@@ -741,7 +750,9 @@ pub fn run_demo_workload() -> Result<WorkloadReport, &'static str> {
         let pc_pages_delta = (pc_after.cached_pages as isize) - (pc_before.cached_pages as isize);
         let slab_frames_delta =
             (buddy_after.slab_frames as isize) - (buddy_before.slab_frames as isize);
-        let net_buddy_leaked = raw_buddy_delta - pc_pages_delta - slab_frames_delta;
+        let ramdisk_delta = (rd_after as isize) - (rd_before as isize);
+        let net_buddy_leaked =
+            raw_buddy_delta - pc_pages_delta - slab_frames_delta - ramdisk_delta;
         let slub_leaked_objs = (slub_after.total_active_objects as isize)
             - (slub_before.total_active_objects as isize);
         let slub_leaked_large_pages = (slub_after.large_active_pages as isize)

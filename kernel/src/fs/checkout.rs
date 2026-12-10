@@ -2579,11 +2579,100 @@ pub fn owner_pid(wt_id: u64) -> Result<u32, CheckoutError> {
     Ok(wt.owner_pid)
 }
 
+/// 预检将指定 Checkout 绑定到 `account`（按目标新配额 `new_limit`）是否合法：
+/// 1. 严禁将已绑定到更严格有限配额账本的 Checkout 重绑到更宽松账本（返回 `AccessDenied`）；
+/// 2. 校验既有未计费 Memory Tier 页数叠加 `account.used_pages()` 不超过 `new_limit`（否则记审计并返回 `QuotaExceeded`）。
+pub fn preview_bind_for_quota(
+    wt_id: u64,
+    account: &Arc<SandboxMemAccount>,
+    new_limit: u32,
+) -> Result<(), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+
+    if let Some(ref old_acc) = wt.owner_account
+        && !Arc::ptr_eq(old_acc, account)
+        && let Some(old_q) = old_acc.quota_pages()
+        && new_limit > old_q
+    {
+        return Err(CheckoutError::AccessDenied);
+    }
+
+    let mut upper_pages: usize = 0;
+    for entry in wt.upper.entries.values() {
+        if let LayerEntry::File(mf) = entry {
+            let already_same = mf
+                .account
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, account));
+            if !already_same {
+                upper_pages = upper_pages.saturating_add(mf.page_count());
+            }
+        }
+    }
+    let mut frozen_pages: usize = 0;
+    for layer in wt.frozen_layers.iter() {
+        for entry in layer.entries.values() {
+            if let LayerEntry::File(mf) = entry {
+                let already_same = mf
+                    .account
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, account));
+                if !already_same {
+                    frozen_pages = frozen_pages.saturating_add(mf.page_count());
+                }
+            }
+        }
+    }
+    let desired_total = upper_pages.saturating_add(frozen_pages);
+    let old_shared_same = wt
+        .shared_frozen_charge
+        .account
+        .as_ref()
+        .is_some_and(|old| Arc::ptr_eq(old, account));
+    let old_shared_pages = wt.shared_frozen_charge.pages as usize;
+    let net_charge = if old_shared_same {
+        desired_total.saturating_sub(old_shared_pages)
+    } else {
+        desired_total
+    };
+
+    let projected = (account.used_pages() as usize).saturating_add(net_charge);
+    if projected > new_limit as usize {
+        account.record_quota_hit();
+        let pid = sched::current_tid_lockfree();
+        cap::record_cap_event(
+            pid,
+            AuditEventKind::MemQuotaDenied,
+            -1,
+            wt_id,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "set_mem_quota bound wt exceeds limit",
+        );
+        return Err(CheckoutError::QuotaExceeded);
+    }
+    Ok(())
+}
+
 /// 将指定 Checkout 绑定到调用方沙箱的统一内存配额账本，并原子迁移 `upper.entries` 与全部 `frozen_layers` 中
-/// 既有 `MemTierFile` 配额记账。若新账本配额不足以承接既有页数，直接拒绝绑定并返回 `CheckoutError::QuotaExceeded`。
+/// 既有 `MemTierFile` 配额记账。若新账本配额不足以承接既有页数，直接拒绝绑定并返回 `CheckoutError::QuotaExceeded`；
+/// 严禁将已绑定到更严格有限配额账本的 Checkout 重绑到更宽松或无配额账本（防兄弟进程解绑逃逸）。
 pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), CheckoutError> {
     let mut reg = REGISTRY.lock();
     let wt = reg.get_by_id_mut(wt_id)?;
+
+    // 单调收紧保护：禁止用无配额或更宽松配额的账本覆写已绑定有限配额的 Checkout
+    if let Some(ref old_acc) = wt.owner_account
+        && !Arc::ptr_eq(old_acc, &account)
+        && let Some(old_q) = old_acc.quota_pages()
+    {
+        match account.quota_pages() {
+            None => return Err(CheckoutError::AccessDenied),
+            Some(new_q) if new_q > old_q => return Err(CheckoutError::AccessDenied),
+            _ => {}
+        }
+    }
 
     // 1. 统计 upper.entries 中尚未记在 `account` 名下的全部既有物理页数
     let mut upper_pages: usize = 0;
@@ -2763,6 +2852,48 @@ pub fn fork_checkout_owned(
     }
     let (slot, generation) = reg.alloc_slot().ok_or(CheckoutError::SlotsFull)?;
 
+    // 在冻结/修改源 Checkout 之前，先计算继承的 Upper + FrozenLayers 中尚未计入 `owner_account` 的 Memory Tier 页数并原子预扣
+    let mut shared_frozen_charge = SharedFrozenCharge::empty();
+    if let Some(ref acct) = owner_account {
+        let src = reg.get_by_id_mut(src_wt_id)?;
+        let mut unbilled_pages: usize = 0;
+        for entry in src.upper.entries.values() {
+            if let LayerEntry::File(mf) = entry {
+                let same = mf.account.as_ref().is_some_and(|old| Arc::ptr_eq(old, acct));
+                if !same {
+                    unbilled_pages = unbilled_pages.saturating_add(mf.page_count());
+                }
+            }
+        }
+        for layer in &src.frozen_layers {
+            for entry in layer.entries.values() {
+                if let LayerEntry::File(mf) = entry {
+                    let same = mf.account.as_ref().is_some_and(|old| Arc::ptr_eq(old, acct));
+                    if !same {
+                        unbilled_pages = unbilled_pages.saturating_add(mf.page_count());
+                    }
+                }
+            }
+        }
+        if unbilled_pages > 0 {
+            let charge_u32 = u32::try_from(unbilled_pages).unwrap_or(u32::MAX);
+            if acct.try_charge_wt(charge_u32).is_err() {
+                let pid = sched::current_tid_lockfree();
+                cap::record_cap_event(
+                    pid,
+                    AuditEventKind::MemQuotaDenied,
+                    -1,
+                    src_wt_id,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "wt_fork frozen layers quota exceeded",
+                );
+                return Err(CheckoutError::QuotaExceeded);
+            }
+            shared_frozen_charge.replace_without_release(Some(Arc::clone(acct)), charge_u32);
+        }
+    }
+
     // 先将源 Checkout 的非空 Upper 在 O(1) 内冻结为不可变层（严格执行 MAX_FROZEN_LAYERS 硬上限）
     let mut next_snap = reg.next_snap_id;
     let (base, frozen_layers, fence_epoch) = {
@@ -2795,7 +2926,7 @@ pub fn fork_checkout_owned(
         frozen_layers,
         upper: UpperLayer::new(),
         owner_account,
-        shared_frozen_charge: SharedFrozenCharge::empty(),
+        shared_frozen_charge,
         cache_fence_masks: 0,
         secret_denials: 0,
     };

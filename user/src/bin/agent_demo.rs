@@ -46,6 +46,7 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
     print("[agent_demo] === VexelOS M7 AI-Native Kernel 6-Step Closure ===\n");
 

@@ -455,6 +455,8 @@ pub struct Task {
     pub vlag: i64,
     // MLFQ / RR 字段
     pub mlfq_level: u8,
+    /// 公平带 PIP 临时提升至 Q0 前保存的原 MLFQ 队列级数（解锁恢复时精确还原，杜绝非 IdleGc 任务提升泄漏）。
+    pub saved_mlfq_level: Option<u8>,
     pub quantum_remaining: u64,
     // 统计计数器
     pub ticks_run: u64,
@@ -537,6 +539,7 @@ impl Task {
             vtime_rem: 0,
             vlag: 0,
             mlfq_level: init_mlfq_level,
+            saved_mlfq_level: None,
             quantum_remaining: init_quantum.max(1),
             ticks_run: 0,
             switches: 0,
@@ -615,6 +618,7 @@ impl Task {
             vtime_rem: 0,
             vlag: 0,
             mlfq_level: init_mlfq_level,
+            saved_mlfq_level: None,
             quantum_remaining: init_quantum.max(1),
             ticks_run: 0,
             switches: 0,

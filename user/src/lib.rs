@@ -258,8 +258,17 @@ pub fn sys_write(fd: u64, buf: &[u8]) -> i64 {
     unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64) }
 }
 
+/// 校验传递给内核 `copy_user_str` 的字节切片包含尾随 NUL 终止符（防止越界读取邻近内存）。
+#[inline]
+fn is_nul_terminated(bytes: &[u8]) -> bool {
+    bytes.last() == Some(&0)
+}
+
 #[inline]
 pub fn sys_open(path_nul: &[u8], flags: u32, mode: u16) -> i64 {
+    if !is_nul_terminated(path_nul) {
+        return EINVAL;
+    }
     unsafe { syscall3(SYS_OPEN, path_nul.as_ptr() as u64, flags as u64, mode as u64) }
 }
 
@@ -336,6 +345,9 @@ pub fn sys_cap_enter() -> i64 {
 /// 删除路径文件；当 `expected_ino != 0` 时内核在单文件系统锁内校验 inode 绑定后再删除。
 #[inline]
 pub fn sys_unlink(path_nul: &[u8], expected_ino: u64) -> i64 {
+    if !is_nul_terminated(path_nul) {
+        return EINVAL;
+    }
     unsafe { syscall2(SYS_UNLINK, path_nul.as_ptr() as u64, expected_ino) }
 }
 
@@ -414,6 +426,9 @@ pub fn sys_sandbox_get_prompt(buf: &mut [u8]) -> i64 {
 
 #[inline]
 pub fn sys_wt_create(name_nul: &[u8], base_path_nul: &[u8]) -> i64 {
+    if !is_nul_terminated(name_nul) || !is_nul_terminated(base_path_nul) {
+        return EINVAL;
+    }
     unsafe {
         syscall3(
             SYS_WT_CREATE,
@@ -426,6 +441,9 @@ pub fn sys_wt_create(name_nul: &[u8], base_path_nul: &[u8]) -> i64 {
 
 #[inline]
 pub fn sys_wt_open(wt_id: u64, rel_nul: &[u8], flags: u32, mode: u16) -> i64 {
+    if !is_nul_terminated(rel_nul) {
+        return EINVAL;
+    }
     unsafe {
         syscall5(
             SYS_WT_CTL,
@@ -445,6 +463,9 @@ pub fn sys_wt_snap(wt_id: u64) -> i64 {
 
 #[inline]
 pub fn sys_wt_fork(wt_id: u64, new_name_nul: &[u8]) -> i64 {
+    if !is_nul_terminated(new_name_nul) {
+        return EINVAL;
+    }
     unsafe {
         syscall5(
             SYS_WT_CTL,
@@ -497,6 +518,9 @@ pub fn sys_wt_stat(wt_id: u64, st: &mut UserWtStat) -> i64 {
 
 #[inline]
 pub fn sys_wt_fence_bump(abs_path_nul: &[u8]) -> i64 {
+    if !is_nul_terminated(abs_path_nul) {
+        return EINVAL;
+    }
     unsafe {
         syscall5(
             SYS_WT_CTL,
@@ -511,6 +535,9 @@ pub fn sys_wt_fence_bump(abs_path_nul: &[u8]) -> i64 {
 
 #[inline]
 pub fn sys_wt_rename(wt_id: u64, old_rel_nul: &[u8], new_rel_nul: &[u8]) -> i64 {
+    if !is_nul_terminated(old_rel_nul) || !is_nul_terminated(new_rel_nul) {
+        return EINVAL;
+    }
     unsafe {
         syscall5(
             SYS_WT_CTL,
@@ -525,6 +552,9 @@ pub fn sys_wt_rename(wt_id: u64, old_rel_nul: &[u8], new_rel_nul: &[u8]) -> i64 
 
 #[inline]
 pub fn sys_wt_unlink(wt_id: u64, rel_nul: &[u8]) -> i64 {
+    if !is_nul_terminated(rel_nul) {
+        return EINVAL;
+    }
     unsafe {
         syscall5(
             SYS_WT_CTL,
@@ -544,6 +574,9 @@ pub fn sys_wt_gc_drain() -> i64 {
 
 #[inline]
 pub fn sys_wt_list(wt_id: u64, rel_dir_nul: &[u8], out_buf: &mut [u8]) -> i64 {
+    if !is_nul_terminated(rel_dir_nul) {
+        return EINVAL;
+    }
     unsafe {
         syscall5(
             SYS_WT_CTL,
@@ -563,6 +596,9 @@ pub fn sys_net_connect(ipv4_be: u32, port: u16, timeout_ms: u64) -> i64 {
 
 #[inline]
 pub fn sys_net_resolve(hostname_nul: &[u8], out_ipv4_be: &mut u32, timeout_ms: u64) -> i64 {
+    if !is_nul_terminated(hostname_nul) {
+        return EINVAL;
+    }
     unsafe {
         syscall3(
             SYS_NET_RESOLVE,

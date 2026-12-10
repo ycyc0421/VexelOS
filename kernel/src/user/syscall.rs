@@ -295,7 +295,17 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     let ret: i64 = match nr {
         SYS_READ => sys_read(&proc, a1, a2, a3),
         SYS_WRITE => sys_write(&proc, a1, a2, a3),
-        SYS_OPEN => sys_open(&proc, a1, a2 as u32, a3 as u16),
+        SYS_OPEN => {
+            let Ok(flags) = u32::try_from(a2) else {
+                frame.rax = EINVAL as u64;
+                return;
+            };
+            let Ok(mode) = u16::try_from(a3) else {
+                frame.rax = EINVAL as u64;
+                return;
+            };
+            sys_open(&proc, a1, flags, mode)
+        }
         SYS_CLOSE => sys_close(&proc, a1),
         SYS_STAT => sys_stat(&proc, a1, a2),
         SYS_MMAP_ANON => sys_mmap_anon(&proc, a1, a2, a3),
@@ -305,7 +315,14 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         }
         SYS_SLEEP => {
             let ticks = a1.min(1000);
-            sched::sleep_ticks(ticks);
+            if crate::arch::pit::is_calibrated() {
+                sched::sleep_ticks(ticks);
+            } else {
+                // PIT 不可用时退化为有界礼让，防止用户进程永久挂死
+                for _ in 0..ticks.min(64) {
+                    sched::yield_now();
+                }
+            }
             0
         }
         SYS_GETPID => proc.pid() as i64,
@@ -319,7 +336,13 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         }
         SYS_WAITPID => sys_waitpid(&proc, a1 as i64, a2),
         SYS_UNLINK => sys_unlink(&proc, a1, a2),
-        SYS_CAP_DERIVE => sys_cap_derive(&proc, a1, a2 as u32),
+        SYS_CAP_DERIVE => {
+            let Ok(mask_bits) = u32::try_from(a2) else {
+                frame.rax = EINVAL as u64;
+                return;
+            };
+            sys_cap_derive(&proc, a1, mask_bits)
+        }
         SYS_CAP_REVOKE => sys_cap_revoke(&proc, a1),
         SYS_CAP_RIGHTS => sys_cap_rights(&proc, a1),
         SYS_CAP_ENTER => sys_cap_enter(&proc),
@@ -811,9 +834,16 @@ fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64) -> i64 {
 
 #[inline(never)]
 fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
+    // 严格在克隆地址空间前校验单进程子进程配额与全局 EXIT_TABLE 余量（防 EXIT_TABLE DoS 与 children 堆 OOM）
+    if !user::exit_table_has_headroom() || !parent.try_reserve_child_slot() {
+        return EAGAIN;
+    }
     let child_as = match parent.address_space.lock().clone_cow() {
         Ok(a) => a,
-        Err(_) => return ENOMEM,
+        Err(_) => {
+            parent.cancel_child_slot();
+            return ENOMEM;
+        }
     };
     let child_pml4 = child_as.pml4_phys();
     let child_pcid = child_as.pcid();
@@ -841,10 +871,13 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
         parent_role,
     ) {
         Ok(tid) => tid,
-        Err(_) => return ENOMEM,
+        Err(_) => {
+            parent.cancel_child_slot();
+            return ENOMEM;
+        }
     };
 
-    parent.register_child(child_tid);
+    parent.commit_child_slot(child_tid);
     child_tid as i64
 }
 
@@ -1089,11 +1122,14 @@ fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -> i64 {
     }
 }
 
-/// 校验并规范化 Checkout 相对路径安全边界（折叠 `.` 与 `//`，拒绝绝对路径、空串、NUL 与 `..` 路径穿越）。
+/// 校验并规范化 Checkout 相对路径安全边界（折叠 `.` 与 `//`，拒绝绝对路径、空串、NUL、尾斜杠与 `..` 路径穿越）。
 fn validate_wt_rel_path(rel: &str) -> Result<alloc::string::String, i64> {
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.bytes().any(|b| b == 0) {
         return Err(EINVAL);
+    }
+    if trimmed.ends_with('/') {
+        return Err(ENOTDIR);
     }
     for seg in trimmed.split('/') {
         if seg == ".." {
@@ -1132,8 +1168,47 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
             let Ok(limit) = u32::try_from(arg1) else {
                 return EINVAL;
             };
+            if limit == 0 || limit == address_space::MEM_QUOTA_UNLIMITED {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::RoleEscalationDenied,
+                    -1,
+                    arg1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "mem_quota raise denied",
+                );
+                return EPERM;
+            }
+            if let Some(cur_q) = proc.mem_account.quota_pages()
+                && limit > cur_q
+            {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::RoleEscalationDenied,
+                    -1,
+                    arg1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "mem_quota raise denied",
+                );
+                return EPERM;
+            }
+            let bound_wt = proc.bound_wt_id();
+            if bound_wt != 0 {
+                match checkout::preview_bind_for_quota(bound_wt, &proc.mem_account, limit) {
+                    Ok(()) | Err(CheckoutError::Stale) => {}
+                    Err(e) => return checkout_err_to_errno(e),
+                }
+            }
             match proc.mem_account.tighten_quota(limit) {
                 Ok(q) => {
+                    if bound_wt != 0 {
+                        match checkout::bind_account(bound_wt, Arc::clone(&proc.mem_account)) {
+                            Ok(()) | Err(CheckoutError::Stale) => {}
+                            Err(e) => return checkout_err_to_errno(e),
+                        }
+                    }
                     proc.address_space.lock().enable_zero_on_free();
                     q as i64
                 }
@@ -1217,7 +1292,10 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
                 if arg1 == 0 {
                     return EINVAL;
                 }
-                return 0;
+                match checkout::bind_account(arg1, Arc::clone(&proc.mem_account)) {
+                    Ok(()) | Err(CheckoutError::Stale) => return 0,
+                    Err(e) => return checkout_err_to_errno(e),
+                }
             }
             if arg1 == 0 {
                 return EINVAL;
@@ -1401,7 +1479,15 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
     }
 
     match op {
-        WT_OP_OPEN => sys_wt_open(proc, wt_id, arg1, arg2 as u32, arg3 as u16),
+        WT_OP_OPEN => {
+            let Ok(flags) = u32::try_from(arg2) else {
+                return EINVAL;
+            };
+            let Ok(mode) = u16::try_from(arg3) else {
+                return EINVAL;
+            };
+            sys_wt_open(proc, wt_id, arg1, flags, mode)
+        }
         WT_OP_SNAP => match checkout::snap_checkout(wt_id) {
             Ok(snap_id) => snap_id as i64,
             Err(e) => checkout_err_to_errno(e),

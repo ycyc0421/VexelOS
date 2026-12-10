@@ -124,8 +124,10 @@ fn register_base_kernel_vmas(fb_range: Option<(u64, u64)>) {
 
     if let Some((fb_base, fb_len)) = fb_range {
         let start = align_down(fb_base, PAGE_SIZE_4K);
-        let end = align_up(fb_base.saturating_add(fb_len), PAGE_SIZE_4K);
-        if end > start {
+        if let Some(raw_end) = fb_base.checked_add(fb_len)
+            && let Some(end) = crate::mm::addr::checked_align_up(raw_end, PAGE_SIZE_4K)
+            && end > start
+        {
             let _ = vma::insert(VmaArea {
                 start,
                 end,

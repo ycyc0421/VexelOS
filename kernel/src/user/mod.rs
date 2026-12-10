@@ -27,6 +27,8 @@ use crate::user::syscall::{ECHILD, EINVAL};
 
 /// 静态定长退出状态槽位数（对齐 `MAX_TASKS = 256`，零堆分配记录退出状态且绝不驱逐活跃父进程的僵尸记录）。
 const EXIT_TABLE_CAP: usize = sched::MAX_TASKS;
+/// 单进程允许同时持有的最大活跃与未回收子进程上限（防单进程无限 `fork()` 耗尽全局 `EXIT_TABLE` 或撑爆 `children` 堆向量）。
+pub const MAX_CHILDREN_PER_PROC: usize = 32;
 
 #[derive(Clone, Copy)]
 struct ExitRecord {
@@ -63,8 +65,9 @@ impl ExitTable {
         if parent_pid == 0 {
             return;
         }
+        // 第一趟先匹配同 PID 既有槽位（防止产生重复 PID 条目）
         for slot in &mut self.slots {
-            if !slot.used || slot.pid == pid {
+            if slot.used && slot.pid == pid {
                 *slot = ExitRecord {
                     used: true,
                     pid,
@@ -74,6 +77,22 @@ impl ExitTable {
                 return;
             }
         }
+        // 第二趟寻找首个空闲槽位
+        for slot in &mut self.slots {
+            if !slot.used {
+                *slot = ExitRecord {
+                    used: true,
+                    pid,
+                    parent_pid,
+                    exit_code,
+                };
+                return;
+            }
+        }
+    }
+
+    fn free_slots(&self) -> usize {
+        self.slots.iter().filter(|s| !s.used).count()
     }
 
     /// 严格按 `parent_pid` 校验直系父子归属并只读查看匹配僵尸记录（不移除，待 `copy_to_user` 成功后消费）。
@@ -118,6 +137,25 @@ impl ExitTable {
 }
 
 static EXIT_TABLE: IrqSpinLock<ExitTable> = IrqSpinLock::new(ExitTable::new());
+
+/// 校验全局 `EXIT_TABLE` 仍保留安全余量（防止 `fork()` 在全局僵尸表将满时盲目创建无法记录退出码的子进程）。
+pub fn exit_table_has_headroom() -> bool {
+    EXIT_TABLE.lock().free_slots() > 4
+}
+
+struct ChildSlots {
+    tids: Vec<Tid>,
+    reserved: usize,
+}
+
+impl ChildSlots {
+    fn new() -> Self {
+        Self {
+            tids: Vec::new(),
+            reserved: 0,
+        }
+    }
+}
 
 /// 每进程私有任务 Prompt 最大长度（512 字节 UTF-8，退出或析构时确定性 `write_volatile` 清零，不跨进程共享且不被 `fork()` 继承）。
 pub const MAX_AGENT_PROMPT_LEN: usize = 512;
@@ -185,7 +223,7 @@ pub struct UserProcess {
     pub mem_account: Arc<SandboxMemAccount>,
     pub address_space: IrqSpinLock<AddressSpace>,
     pub cap_table: IrqSpinLock<CapTable>,
-    children: IrqSpinLock<Vec<Tid>>,
+    children: IrqSpinLock<ChildSlots>,
 }
 
 impl UserProcess {
@@ -233,7 +271,7 @@ impl UserProcess {
             mem_account,
             address_space: IrqSpinLock::new(address_space),
             cap_table: IrqSpinLock::new(cap_table),
-            children: IrqSpinLock::new(Vec::new()),
+            children: IrqSpinLock::new(ChildSlots::new()),
         }
     }
 
@@ -331,46 +369,57 @@ impl UserProcess {
         self.parent_pid.store(0, Ordering::Release);
     }
 
-    pub fn register_child(&self, child_pid: Tid) {
-        self.children.lock().push(child_pid);
+    /// 在 `sys_fork` 克隆地址空间前预留一个子进程槽位（严格受 `MAX_CHILDREN_PER_PROC` 约束）。
+    pub fn try_reserve_child_slot(&self) -> bool {
+        let mut g = self.children.lock();
+        if g.tids.len().saturating_add(g.reserved) >= MAX_CHILDREN_PER_PROC {
+            return false;
+        }
+        g.reserved += 1;
+        true
+    }
+
+    pub fn commit_child_slot(&self, child_pid: Tid) {
+        let mut g = self.children.lock();
+        g.reserved = g.reserved.saturating_sub(1);
+        if !g.tids.contains(&child_pid) {
+            g.tids.push(child_pid);
+        }
+    }
+
+    pub fn cancel_child_slot(&self) {
+        let mut g = self.children.lock();
+        g.reserved = g.reserved.saturating_sub(1);
     }
 
     pub fn remove_child(&self, child_pid: Tid) {
-        self.children.lock().retain(|&c| c != child_pid);
+        self.children.lock().tids.retain(|&c| c != child_pid);
     }
 
     pub fn has_child(&self, child_pid: Tid) -> bool {
-        self.children.lock().contains(&child_pid)
+        self.children.lock().tids.contains(&child_pid)
     }
 
     pub fn has_any_child(&self) -> bool {
-        !self.children.lock().is_empty()
+        !self.children.lock().tids.is_empty()
     }
 }
 
-/// 终止当前 Ring 3 进程：清理本进程名下孤儿僵尸、孤儿化尚存子进程、记录退出状态、唤醒等待中的父进程并永久切离。
+/// 终止当前 Ring 3 进程：擦除私有 Prompt，随后在单次 `SCHED -> EXIT_TABLE` 原子临界区内完成
+/// 子进程孤儿化、重读并校验活跃 `parent_pid`、清理名下孤儿僵尸、写入退出状态、唤醒父进程并永久切离，
+/// 彻底消除父子并发退出导致的僵尸槽永久泄漏竞态。
 pub fn terminate_current_user_task(exit_code: i32) -> ! {
     let pid = sched::current_tid_lockfree();
-    let parent_pid = {
-        let p = sched::current_user_proc();
-        if let Some(ref proc) = p {
-            proc.scrub_prompt();
-        }
-        p.as_ref().map_or(0, |proc| proc.parent_pid())
-    };
-    // 孤儿化尚存直系子进程，防止父进程退出后子进程成为永久僵尸
-    sched::reparent_children_to_orphan(pid);
-    {
+    if let Some(proc) = sched::current_user_proc() {
+        proc.scrub_prompt();
+    }
+    sched::finish_user_exit_under_sched_lock(pid, |live_parent| {
         let mut tbl = EXIT_TABLE.lock();
         tbl.reap_children_of(pid);
-        if parent_pid != 0 {
-            tbl.record(pid, parent_pid, exit_code);
+        if let Some(ppid) = live_parent {
+            tbl.record(pid, ppid, exit_code);
         }
-    }
-    if parent_pid != 0 {
-        sched::wake_parent_for_child_exit(parent_pid);
-    }
-    sched::exit_current();
+    });
 }
 
 /// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（可选注入进程私有 Prompt），返回新进程 PID。

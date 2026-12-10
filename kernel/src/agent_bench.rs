@@ -14,7 +14,7 @@ use crate::arch::{self, cpu, pit};
 use crate::fs::checkout::{self, PathClass};
 use crate::fs::page_cache;
 use crate::fs::vfs;
-use crate::mm::addr::{PAGE_SIZE_4K, VirtAddr};
+use crate::mm::addr::{AGENT_B2_VA, PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use crate::mm::address_space::{self, SandboxMemAccount};
 use crate::mm::buddy::{self, KERNEL_BUDDY_HEADROOM_FRAMES};
 use crate::mm::slub;
@@ -27,28 +27,108 @@ use crate::user;
 use crate::user::cap::{self, CapRights};
 use crate::{console, kprintln};
 
-/// 供 B2 4K vs 2M 扫描对照使用的独立高半核虚拟地址窗口（2 MiB 对齐，与 `BENCH_PAGING_VA` 不重叠）。
-const AGENT_B2_VA: u64 = 0xffff_b400_0020_0000;
-
 static AGENT_INFRA_WARMED: AtomicBool = AtomicBool::new(false);
 
 /// 一次性预热 Checkout 注册表槽位与 `wt-trash-gc` 后台线程，消除冷启动固定结构分配对零泄漏基线的干扰。
 fn ensure_agent_infra_warmed() {
     checkout::ensure_trash_gc_started();
-    if !AGENT_INFRA_WARMED.swap(true, Ordering::AcqRel) {
-        for _ in 0..20 {
+    if !AGENT_INFRA_WARMED.load(Ordering::Acquire) {
+        for _ in 0..32 {
             if checkout::trash_gc_ready() {
                 break;
             }
-            sched::sleep_ticks(1);
+            if pit::is_calibrated() {
+                sched::sleep_ticks(1);
+            } else {
+                sched::yield_now();
+            }
         }
         if let Ok(wt_id) = checkout::create_checkout("_warm", "/etc", None) {
             // 走一次真实异步 trash 路径，预热 TRASH_SEM 等待队列与 wt-trash-gc 唤醒通道
             let _ = checkout::discard_checkout(wt_id, None, false);
         }
         checkout::gc_drain();
-        sched::sleep_ticks(1);
+        if pit::is_calibrated() {
+            sched::sleep_ticks(1);
+        } else {
+            sched::yield_now();
+        }
         sched::reap_exited();
+        AGENT_INFRA_WARMED.store(true, Ordering::Release);
+    }
+}
+
+/// RAII 临时 ext4 目录清理守卫（确保 B1/B4 任意错误早退时绝不残留临时文件树）。
+struct Ext4TreeGuard(&'static str);
+impl Drop for Ext4TreeGuard {
+    fn drop(&mut self) {
+        remove_ext4_tree(self.0);
+        let _ = vfs::sync_all();
+    }
+}
+
+/// RAII Checkout 句柄清理守卫（确保 B1/B3/B4 错误早退时自动回收 Checkout 并排空 trash）。
+struct CheckoutCleanupGuard(Option<u64>);
+impl CheckoutCleanupGuard {
+    fn disarm(&mut self) -> Option<u64> {
+        self.0.take()
+    }
+}
+impl Drop for CheckoutCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            let _ = checkout::discard_checkout(id, None, true);
+            checkout::gc_drain();
+        }
+    }
+}
+
+/// RAII 2 MiB 物理模板块清理守卫（防止 B2 错误早退泄漏 512 物理帧）。
+struct Template2mGuard(Option<PhysAddr>);
+impl Drop for Template2mGuard {
+    fn drop(&mut self) {
+        if let Some(pa) = self.0.take() {
+            buddy::dec_2m_subframes_refcount_and_free(pa);
+        }
+    }
+}
+
+/// RAII 4 KiB 映射窗口清理守卫（防止 B2 映射循环中途出错残留 `AGENT_B2_VA` 映射）。
+struct Mapped4kGuard {
+    base_va: u64,
+    mapped: usize,
+}
+impl Drop for Mapped4kGuard {
+    fn drop(&mut self) {
+        for i in 0..self.mapped {
+            let va = VirtAddr::new(self.base_va + (i as u64) * PAGE_SIZE_4K);
+            let _ = vmm::unmap_4k(va);
+        }
+        self.mapped = 0;
+    }
+}
+
+/// RAII 2 MiB 映射窗口清理守卫（防止 B2 错误早退残留 `AGENT_B2_VA` 2M 映射）。
+struct Mapped2mGuard {
+    base_va: u64,
+    active: bool,
+}
+impl Drop for Mapped2mGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = vmm::unmap_2m(VirtAddr::new(self.base_va));
+            self.active = false;
+        }
+    }
+}
+
+/// RAII Capsicum 根令牌清理守卫（防止 B4 错误早退泄漏 `CAP_TREE` 节点）。
+struct CapTokenGuard(Option<u64>);
+impl Drop for CapTokenGuard {
+    fn drop(&mut self) {
+        if let Some(tok) = self.0.take() {
+            cap::release_token(tok);
+        }
     }
 }
 
@@ -437,6 +517,11 @@ fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
     remove_ext4_tree(src_copy_dir);
 
     // 构造真实基线：4 个 2 KiB Source 文件 (8 KiB) + 8 个 4 KiB Cache 构建产物 (32 KiB)
+    let _base_guard = Ext4TreeGuard(base);
+    let _copy_guard = Ext4TreeGuard(copy_dir);
+    let _fork_guard = Ext4TreeGuard(fork_dir);
+    let _src_copy_guard = Ext4TreeGuard(src_copy_dir);
+
     vfs::mkdir(base, 0o755).map_err(|_| "B1 mkdir base")?;
     vfs::mkdir(&format!("{}/src", base), 0o755).map_err(|_| "B1 mkdir src")?;
     vfs::mkdir(&format!("{}/cache", base), 0o755).map_err(|_| "B1 mkdir cache")?;
@@ -559,6 +644,7 @@ fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
         let wt_id =
             checkout::create_checkout(&wt_name, base, None).map_err(|_| "B1 wt create")?;
         wt_create[r] = cpu::rdtsc_end().saturating_sub(t4);
+        let mut wt_guard = CheckoutCleanupGuard(Some(wt_id));
 
         let t5 = cpu::rdtsc_start();
         vfs::write_all(&format!("/wt/{}/src/mod_0.rs", wt_name), patch_bytes)
@@ -575,6 +661,7 @@ fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
         let fk_id =
             checkout::fork_checkout(wt_id, &wt_fork_name, None).map_err(|_| "B1 wt fork")?;
         wt_snapfork[r] = cpu::rdtsc_end().saturating_sub(t6);
+        let mut fk_guard = CheckoutCleanupGuard(Some(fk_id));
 
         let w_wb1 = page_cache::stats().writebacks;
         if r == 0 {
@@ -599,8 +686,10 @@ fn run_b1_worktree_efficiency() -> Result<AgentB1Report, &'static str> {
         let _ = vfs::sync_all();
 
         let t7 = cpu::rdtsc_start();
-        checkout::discard_checkout(fk_id, None, false).map_err(|_| "B1 wt discard fork")?;
-        checkout::discard_checkout(wt_id, None, false).map_err(|_| "B1 wt discard")?;
+        let fk_raw = fk_guard.disarm().unwrap_or(fk_id);
+        let wt_raw = wt_guard.disarm().unwrap_or(wt_id);
+        checkout::discard_checkout(fk_raw, None, false).map_err(|_| "B1 wt discard fork")?;
+        checkout::discard_checkout(wt_raw, None, false).map_err(|_| "B1 wt discard")?;
         wt_discard[r] = cpu::rdtsc_end().saturating_sub(t7);
 
         // 显式测量后台 gc_drain 回收耗时，透明披露异步释放成本
@@ -640,6 +729,7 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
     const PAGES: usize = 512;
 
     let base_pa = buddy::alloc_2m_template_frames().ok_or("B2 alloc 2M template failed")?;
+    let _base_guard = Template2mGuard(Some(base_pa));
     // 构造伪随机跨页指针追逐环（每页首 8 字节存下一页索引，强迫 TLB 逐页翻译，消除硬件预取器作弊）
     unsafe {
         let base_ptr = base_pa.as_mut_ptr::<u8>();
@@ -655,10 +745,15 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
     let mut cyc_2m = [0u64; ROUNDS];
 
     let measure_4k = || -> Result<u64, &'static str> {
+        let mut map_guard = Mapped4kGuard {
+            base_va: AGENT_B2_VA,
+            mapped: 0,
+        };
         for i in 0..PAGES {
             let va = VirtAddr::new(AGENT_B2_VA + (i as u64) * PAGE_SIZE_4K);
-            let pa = crate::mm::addr::PhysAddr::new(base_pa.as_u64() + (i as u64) * PAGE_SIZE_4K);
+            let pa = PhysAddr::new(base_pa.as_u64() + (i as u64) * PAGE_SIZE_4K);
             vmm::map_4k(va, pa, ro_flags).map_err(|_| "B2 map_4k failed")?;
+            map_guard.mapped = i + 1;
         }
         vmm::flush_tlb_current();
 
@@ -675,6 +770,7 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
         arch::sti();
         core::hint::black_box(acc);
 
+        map_guard.mapped = 0;
         for i in 0..PAGES {
             let va = VirtAddr::new(AGENT_B2_VA + (i as u64) * PAGE_SIZE_4K);
             let _ = vmm::unmap_4k(va).map_err(|_| "B2 unmap_4k failed")?;
@@ -685,6 +781,10 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
     let measure_2m = || -> Result<u64, &'static str> {
         vmm::map_2m(VirtAddr::new(AGENT_B2_VA), base_pa, ro_flags)
             .map_err(|_| "B2 map_2m failed")?;
+        let mut map_guard = Mapped2mGuard {
+            base_va: AGENT_B2_VA,
+            active: true,
+        };
         vmm::flush_tlb_current();
 
         arch::cli();
@@ -700,6 +800,7 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
         arch::sti();
         core::hint::black_box(acc2);
 
+        map_guard.active = false;
         let _ = vmm::unmap_2m(VirtAddr::new(AGENT_B2_VA)).map_err(|_| "B2 unmap_2m failed")?;
         Ok(elapsed)
     };
@@ -742,6 +843,7 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
     // 3b. 真实 2M 私有拷贝对照组（通过 Buddy 前后真实 free_frames 差值实测 == 512 页 / 2048 KiB，零硬编码常量）
     let free_before_full = buddy::stats().free_frames;
     let full_copy_pa = buddy::alloc_2m_template_frames().ok_or("B2 full 2M copy alloc failed")?;
+    let _full_guard = Template2mGuard(Some(full_copy_pa));
     unsafe {
         core::ptr::copy_nonoverlapping(
             base_pa.as_mut_ptr::<u8>() as *const u8,
@@ -752,8 +854,8 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
     let free_after_full = buddy::stats().free_frames;
     let full_copy_pages = free_before_full.saturating_sub(free_after_full) as u64;
     let full_copy_kib = full_copy_pages * 4;
-    buddy::dec_2m_subframes_refcount_and_free(full_copy_pa);
-    buddy::dec_2m_subframes_refcount_and_free(base_pa);
+    drop(_full_guard);
+    drop(_base_guard);
 
     // 4. 校验统一沙箱配额账本硬拦截（VM + Checkout Memory Tier 共享同一上限）
     let acc = SandboxMemAccount::new_unlimited();
@@ -796,8 +898,34 @@ fn run_b2_template_and_quota() -> Result<AgentB2Report, &'static str> {
 fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
     const SAMPLES: usize = 16;
 
+    if !pit::is_calibrated() {
+        return Err("B3 requires calibrated PIT 100Hz");
+    }
+
     let saved_policy = sched::current_policy();
     let saved_pip = crate::sync::pip_enabled();
+
+    /// B3 单组运行 RAII 回收守卫：无论中途哪个线程 spawn 失败或提前返回，
+    /// 必然发 stop 信号、join 全部已派生线程、销毁 `coord_wt_id` 并排空 trash，杜绝无限循环孤儿线程。
+    struct B3ModeGuard {
+        stop: Arc<AtomicBool>,
+        bg_tids: Vec<u32>,
+        coord_wt_id: Option<u64>,
+    }
+
+    impl Drop for B3ModeGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            for tid in self.bg_tids.drain(..) {
+                sched::join(tid);
+            }
+            if let Some(wt_id) = self.coord_wt_id.take() {
+                let _ = checkout::discard_checkout(wt_id, None, true);
+            }
+            checkout::gc_drain();
+            sched::reap_exited();
+        }
+    }
 
     fn run_one_mode(
         policy: SchedPolicy,
@@ -812,16 +940,24 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
             .map_err(|_| "B3 create coord checkout")?;
 
         let stop = Arc::new(AtomicBool::new(false));
-        let wake_tsc = Arc::new(AtomicU64::new(0));
+        let mut guard = B3ModeGuard {
+            stop: Arc::clone(&stop),
+            bg_tids: Vec::with_capacity(4),
+            coord_wt_id: Some(coord_wt_id),
+        };
+
+        // 按样本索引独立存放 wake_tsc，配合 done_sem 每轮闭环握手，彻底消除开环覆写与信号量积压失真
+        let wake_tsc: Arc<[AtomicU64; SAMPLES]> =
+            Arc::new(core::array::from_fn(|_| AtomicU64::new(0)));
         let tool_ops = Arc::new(AtomicU64::new(0));
         let tool_sem = Arc::new(Semaphore::new(0));
+        let done_sem = Arc::new(Semaphore::new(0));
         let shared_lock = Arc::new(RtMutex::new(()));
         let lat_samples = Arc::new(crate::sync::IrqSpinLock::new([0u64; SAMPLES]));
 
         let pip_before = sched::status().trace.pip_inherits;
 
         // 1. 后台锁持有 Worker（模拟持有共享元数据/锁的后台任务，在临界区内主动让出以制造真实优先级反转场景）
-        let mut bg_tids = Vec::new();
         {
             let cfg = SpawnConfig::for_role(AgentRole::Worker);
             let stop_c = Arc::clone(&stop);
@@ -850,7 +986,7 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
                 }
             })
             .map_err(|_| "B3 spawn worker-0")?;
-            bg_tids.push(tid);
+            guard.bg_tids.push(tid);
         }
 
         // 2. 后台纯 CPU 竞争 Worker（模拟高算力并行推理/编译任务，在 PIP OFF 时压制持锁者）
@@ -868,34 +1004,39 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
                 }
             })
             .map_err(|_| "B3 spawn worker-1")?;
-            bg_tids.push(tid);
+            guard.bg_tids.push(tid);
         }
 
         // 3. 后台 Checkout 创建与 trash 销毁负载线程（全部 4 组统一保持 AgentRole::Worker，仅内核 wt-trash-gc 为 IdleGc）
-        let trash_cfg = SpawnConfig::for_role(AgentRole::Worker);
-        let stop_t = Arc::clone(&stop);
-        let trash_tid = sched::spawn_with_config("b3-trash-load", trash_cfg, move || {
-            static TRASH_PAYLOAD: [u8; 4096] = [0xA5u8; 4096];
-            let mut seq = 0u64;
-            while !stop_t.load(Ordering::Acquire) {
-                let nm = format!("b3t_{}", seq & 7);
-                if let Ok(id) = checkout::create_checkout(&nm, "/etc", None) {
-                    for p in 0..4usize {
-                        let _ =
-                            vfs::write_all(&format!("/wt/{}/tmp_{}.bin", nm, p), &TRASH_PAYLOAD);
+        {
+            let trash_cfg = SpawnConfig::for_role(AgentRole::Worker);
+            let stop_t = Arc::clone(&stop);
+            let trash_tid = sched::spawn_with_config("b3-trash-load", trash_cfg, move || {
+                static TRASH_PAYLOAD: [u8; 4096] = [0xA5u8; 4096];
+                let mut seq = 0u64;
+                while !stop_t.load(Ordering::Acquire) {
+                    let nm = format!("b3t_{}", seq & 7);
+                    if let Ok(id) = checkout::create_checkout(&nm, "/etc", None) {
+                        for p in 0..4usize {
+                            let _ = vfs::write_all(
+                                &format!("/wt/{}/tmp_{}.bin", nm, p),
+                                &TRASH_PAYLOAD,
+                            );
+                        }
+                        let _ = checkout::discard_checkout(id, None, sync_trash);
                     }
-                    let _ = checkout::discard_checkout(id, None, sync_trash);
+                    seq = seq.wrapping_add(1);
+                    sched::yield_now();
                 }
-                seq = seq.wrapping_add(1);
-                sched::yield_now();
-            }
-        })
-        .map_err(|_| "B3 spawn trash load")?;
-        bg_tids.push(trash_tid);
+            })
+            .map_err(|_| "B3 spawn trash load")?;
+            guard.bg_tids.push(trash_tid);
+        }
 
-        // 4. 前台交互 Coordinator 工具调用线程（SpawnConfig::for_role(Coordinator)，计时窗覆盖真实锁竞争 + stat_checkout）
+        // 4. 前台交互 Coordinator 工具调用线程（SpawnConfig::for_role(Coordinator)，闭环每轮握手汇报完成）
         let coord_cfg = SpawnConfig::for_role(AgentRole::Coordinator);
         let sem_c = Arc::clone(&tool_sem);
+        let done_c = Arc::clone(&done_sem);
         let wake_c = Arc::clone(&wake_tsc);
         let ops_c = Arc::clone(&tool_ops);
         let lock_coord = Arc::clone(&shared_lock);
@@ -909,29 +1050,29 @@ fn run_b3_mixed_agent_tail_latency() -> Result<AgentB3Report, &'static str> {
                     ops_c.fetch_add(1, Ordering::AcqRel);
                 }
                 let now = cpu::rdtsc_end();
-                let w = wake_c.load(Ordering::Acquire);
+                let w = wake_c[s].load(Ordering::Acquire);
                 lat_c.lock()[s] = now.saturating_sub(w);
+                done_c.up();
             }
         })
         .map_err(|_| "B3 spawn coord")?;
 
-        // 公平预热 2 ticks 让后台任务与锁状态进入稳态，随后每 2 ticks 触发一次交互工具调用
+        // 公平预热 2 ticks 让后台任务与锁状态进入稳态，随后逐轮闭环采样：
+        // 严格等待 b3-coord 阻塞于 tool_sem (waiting > 0) 后再写入 wake_tsc[s] 并释放许可，待 done_sem 返回后再开始下一样本
         sched::sleep_ticks(2);
-        for _ in 0..SAMPLES {
-            wake_tsc.store(cpu::rdtsc_start(), Ordering::Release);
+        for s in 0..SAMPLES {
+            while tool_sem.stats().waiting == 0 {
+                sched::yield_now();
+            }
+            sched::sleep_ticks(1);
+            wake_tsc[s].store(cpu::rdtsc_start(), Ordering::Release);
             tool_sem.up();
-            sched::sleep_ticks(2);
+            done_sem.down();
         }
 
         sched::join(coord_tid);
-        stop.store(true, Ordering::Release);
-        for tid in bg_tids {
-            sched::join(tid);
-        }
+        drop(guard);
         let pip_after = sched::status().trace.pip_inherits;
-        let _ = checkout::discard_checkout(coord_wt_id, None, true);
-        checkout::gc_drain();
-        sched::reap_exited();
 
         let mut copy = *lat_samples.lock();
         let (med, p95, avg) = stats_med_p95_avg(&mut copy);
@@ -996,6 +1137,7 @@ fn run_b4_honest_security_overhead() -> Result<AgentB4Report, &'static str> {
 
     let base = "/mnt/ext4/.b4_base";
     remove_ext4_tree(base);
+    let _base_guard = Ext4TreeGuard(base);
     vfs::mkdir(base, 0o755).map_err(|_| "B4 mkdir base")?;
     vfs::mkdir(&format!("{}/cache", base), 0o755).map_err(|_| "B4 mkdir cache")?;
     vfs::write_all(&format!("{}/cache/obj.o", base), b"B4-CACHE-PAYLOAD\n")
@@ -1003,8 +1145,10 @@ fn run_b4_honest_security_overhead() -> Result<AgentB4Report, &'static str> {
     let _ = vfs::sync_all();
 
     let wt_id = checkout::create_checkout("b4_wt", base, None).map_err(|_| "B4 wt create")?;
+    let _wt_guard = CheckoutCleanupGuard(Some(wt_id));
     let cap_tok = cap::create_root_token(CapRights::READ | CapRights::STAT)
         .map_err(|_| "B4 cap token")?;
+    let _cap_guard = CapTokenGuard(Some(cap_tok));
 
     let mut direct_cyc = [0u64; ROUNDS];
     let mut fenced_cyc = [0u64; ROUNDS];
@@ -1046,11 +1190,9 @@ fn run_b4_honest_security_overhead() -> Result<AgentB4Report, &'static str> {
         }
     }
 
-    cap::release_token(cap_tok);
-    let _ = checkout::discard_checkout(wt_id, None, true);
-    checkout::gc_drain();
-    remove_ext4_tree(base);
-    let _ = vfs::sync_all();
+    drop(_cap_guard);
+    drop(_wt_guard);
+    drop(_base_guard);
 
     let (direct_lookup_med, direct_lookup_p95, _) = stats_med_p95_avg(&mut direct_cyc);
     let (fenced_lookup_med, fenced_lookup_p95, _) = stats_med_p95_avg(&mut fenced_cyc);

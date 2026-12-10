@@ -380,7 +380,9 @@ pub fn test_slub_and_alloc(strict_smoke: bool) {
 
 /// 6. 可容错版本的 2 MiB 大页映射 -> `walk_va(2M)` -> `split_2m_page` -> `protect_4k` -> `walk_va(4K)` -> 全量自动回收测试。
 pub fn try_test_hugepage_split() -> Result<(), &'static str> {
-    let buddy_before = buddy::stats().free_frames;
+    let stats_before = buddy::stats();
+    let buddy_before = stats_before.free_frames;
+    let slab_before = stats_before.slab_frames;
 
     let huge_pa =
         buddy::alloc_order(ORDER_2M).ok_or("Order 9 (2 MiB) unavailable due to fragmentation")?;
@@ -487,12 +489,12 @@ pub fn try_test_hugepage_split() -> Result<(), &'static str> {
     buddy::free_order(huge_pa, ORDER_2M);
     let _ = vma::remove(TEST_HUGEPAGE_VA);
 
-    let buddy_after = buddy::stats().free_frames;
-    assert_eq!(
-        buddy_after, buddy_before,
-        "Buddy frames leaked in test-hugepage ({} -> {})",
-        buddy_before, buddy_after
-    );
+    let stats_after = buddy::stats();
+    let raw_delta = (buddy_before as isize) - (stats_after.free_frames as isize);
+    let slab_delta = (stats_after.slab_frames as isize) - (slab_before as isize);
+    if raw_delta - slab_delta > 0 {
+        return Err("Buddy frames leaked in test-hugepage");
+    }
 
     kprintln!(
         "\x1b[32m[PASS]\x1b[0m HugePage 2M->4K Split: map_2m(pa={:#x}) -> split(pt={:#x}) -> protect_4k(RO) -> data intact -> full reclaim",
@@ -515,8 +517,11 @@ pub fn test_hugepage_split() {
 
 /// 7. 可容错版本的按需调页 `#PF` 测试：访问未映射 Anonymous VMA 触发自动补页、清零校验与完整回收。
 pub fn try_test_demand_paging() -> Result<(), &'static str> {
-    let buddy_before = buddy::stats().free_frames;
-    if buddy_before < 4 {
+    let stats_before = buddy::stats();
+    let buddy_before = stats_before.free_frames;
+    let slab_before = stats_before.slab_frames;
+    // 至少保留 8 帧余量（2 个按需数据页 + 最多 3 个中间页表帧 + 3 帧安全冗余），避免 #PF 触发 fatal_exception_halt
+    if buddy_before < 8 {
         return Err("insufficient free physical frames for demand paging test");
     }
     let faults_before = idt::demand_fault_count();
@@ -564,12 +569,12 @@ pub fn try_test_demand_paging() -> Result<(), &'static str> {
     buddy::free_frame(pa3);
     let _ = vma::remove(TEST_DEMAND_VA);
 
-    let buddy_after = buddy::stats().free_frames;
-    assert_eq!(
-        buddy_after, buddy_before,
-        "Buddy frames leaked in test-demand ({} -> {})",
-        buddy_before, buddy_after
-    );
+    let stats_after = buddy::stats();
+    let raw_delta = (buddy_before as isize) - (stats_after.free_frames as isize);
+    let slab_delta = (stats_after.slab_frames as isize) - (slab_before as isize);
+    if raw_delta - slab_delta > 0 {
+        return Err("Buddy frames leaked in test-demand");
+    }
 
     kprintln!(
         "\x1b[32m[PASS]\x1b[0m Demand Paging #PF: auto-faulted 2 pages (total_faults={}) -> zero+magic ok -> reclaimed",
@@ -2331,6 +2336,7 @@ pub fn test_m3b_capsicum_capabilities() {
     let free_before = buddy::stats().free_frames;
     let slab_before = buddy::stats().slab_frames;
     let pc_before = page_cache::stats().cached_pages;
+    let rd_before = crate::drivers::block::ramdisk_overlay_frames();
     let slub_before = slub::snapshot();
     let audit_before = user::cap::audit_stats();
     let cap_nodes_before = user::cap::active_node_count();
@@ -2359,15 +2365,17 @@ pub fn test_m3b_capsicum_capabilities() {
     let free_after = buddy::stats().free_frames;
     let slab_after = buddy::stats().slab_frames;
     let pc_after = page_cache::stats().cached_pages;
+    let rd_after = crate::drivers::block::ramdisk_overlay_frames();
     let slub_after = slub::snapshot();
     let raw_buddy_delta = (free_before as isize) - (free_after as isize);
     let pc_delta = (pc_after as isize) - (pc_before as isize);
     let slab_delta = (slab_after as isize) - (slab_before as isize);
-    let net_buddy_leaked = raw_buddy_delta - pc_delta - slab_delta;
+    let rd_delta = (rd_after as isize) - (rd_before as isize);
+    let net_buddy_leaked = raw_buddy_delta - pc_delta - slab_delta - rd_delta;
     assert_eq!(
         net_buddy_leaked, 0,
-        "cap_demo leaked {} Buddy frames (raw={}, pc_delta={}, slab_delta={})",
-        net_buddy_leaked, raw_buddy_delta, pc_delta, slab_delta
+        "cap_demo leaked {} Buddy frames (raw={}, pc_delta={}, slab_delta={}, rd_delta={})",
+        net_buddy_leaked, raw_buddy_delta, pc_delta, slab_delta, rd_delta
     );
     assert_eq!(
         slub_after.total_active_objects, slub_before.total_active_objects,
@@ -3910,13 +3918,223 @@ pub fn test_m7a_review_regressions() {
     );
 }
 
+/// M9a 全量审计加固回归自检：覆盖 P0-2 (`PML4[480]` `AGENT_B2_VA` 钉扎)、P1-4 (`fork()`+父退出共享配额保持与零泄漏)、
+/// P1-6 (Checkout 单调配额绑定与 `fork` 冻结层计费)、P1-9 (`CAP_TREE` 路径压缩防死链耗尽与级联吊销保留) 与 P2-4 (`ZERO_ON_FREE` 幂等)。
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+pub fn test_m9a_audit_regressions() {
+    use alloc::sync::Arc;
+    use crate::fs::{checkout, vfs};
+    use crate::mm::addr::{AGENT_B2_VA, KERNEL_VMALLOC_BASE};
+    use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
+    use crate::user::cap::{self, CapError, CapRights};
+
+    checkout::gc_drain();
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+
+    let b_before = buddy::stats();
+    let s_before = slub::snapshot();
+
+    // 1. P0-2: 验证 AGENT_B2_VA 位于启动钉扎的 PML4[480]，映射/解映射后高半核 PDPT 绝不被摘除或泄漏
+    {
+        assert_eq!(
+            VirtAddr::new(AGENT_B2_VA).pml4_index(),
+            VirtAddr::new(KERNEL_VMALLOC_BASE).pml4_index(),
+            "AGENT_B2_VA must reside in pinned PML4[480]"
+        );
+        let pml4_entry_before = vmm::walk_va(VirtAddr::new(AGENT_B2_VA)).pml4_entry;
+        assert_ne!(
+            pml4_entry_before & PageFlags::PRESENT.bits(),
+            0,
+            "PML4[480] must be pre-allocated and PRESENT"
+        );
+        let frame = buddy::alloc_frame_zeroed().expect("M9a alloc frame for AGENT_B2_VA");
+        vmm::map_4k(
+            VirtAddr::new(AGENT_B2_VA),
+            frame,
+            PageFlags::PRESENT | PageFlags::NO_EXECUTE,
+        )
+        .expect("M9a map_4k AGENT_B2_VA");
+        let unmapped = vmm::unmap_4k(VirtAddr::new(AGENT_B2_VA)).expect("M9a unmap_4k AGENT_B2_VA");
+        assert_eq!(unmapped, frame);
+        buddy::free_frame(frame);
+        let pml4_entry_after = vmm::walk_va(VirtAddr::new(AGENT_B2_VA)).pml4_entry;
+        assert_eq!(
+            pml4_entry_after, pml4_entry_before,
+            "PML4[480] shared higher-half PDPT must never be unlinked on unmap"
+        );
+    }
+
+    // 2. P1-4 + P3-3: fork() + 父进程退出共享硬配额不归零，且子进程退出后精确归零释放
+    {
+        let acct = Arc::new(SandboxMemAccount::new_unlimited());
+        assert_eq!(acct.tighten_quota(4), Ok(4));
+        let mut parent_as = AddressSpace::new_user_with_account(Arc::clone(&acct), false)
+            .expect("M9a parent AddressSpace");
+        let base_va = parent_as
+            .alloc_anon_vma(4 * PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "m9a.q")
+            .expect("M9a parent alloc_anon_vma");
+        for i in 0..4u64 {
+            let _ = parent_as
+                .resolve_user_page_for_uaccess(base_va + i * PAGE_SIZE_4K, true)
+                .expect("M9a demand page");
+        }
+        assert_eq!(acct.used_pages(), 4);
+        assert_eq!(acct.vm_pages(), 4);
+
+        let mut child_as = parent_as.clone_cow().expect("M9a clone_cow");
+        drop(parent_as);
+        assert_eq!(
+            acct.used_pages(),
+            4,
+            "parent exit must NOT release shared VM quota while child still holds frames"
+        );
+        assert_eq!(acct.vm_pages(), 4);
+
+        let hits_before = acct.quota_hits();
+        assert!(
+            child_as
+                .alloc_anon_vma(PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "m9a.over")
+                .is_err(),
+            "child must be blocked by preserved shared quota after parent exit"
+        );
+        assert!(
+            acct.quota_hits() > hits_before,
+            "alloc_anon_vma quota rejection must increment account.quota_hits"
+        );
+        drop(child_as);
+        assert_eq!(acct.used_pages(), 0, "shared VM quota must return to 0 after last holder exits");
+        assert_eq!(acct.vm_pages(), 0);
+    }
+
+    // 3. P1-9: CAP_TREE 路径压缩复用（64 次链式 derive+close 不累积死中间节点，且祖先 revoke 仍级联吊销后代）
+    {
+        let nodes_before = cap::active_node_count();
+        let root = cap::create_root_token(CapRights::ALL).expect("M9a cap root");
+        let mut cur = root;
+        for _ in 0..64 {
+            let (next, _) = cap::derive_token(cur, CapRights::READ | CapRights::DERIVE)
+                .expect("M9a cap derive chain");
+            if cur != root {
+                cap::release_token(cur);
+            }
+            cur = next;
+        }
+        assert_eq!(
+            cap::active_node_count(),
+            nodes_before + 2,
+            "CAP_TREE path compression must eliminate dead intermediate nodes (only root + live leaf remain)"
+        );
+        let (revoked_cnt, _) = cap::revoke_token(root).expect("M9a cap revoke root");
+        assert_eq!(revoked_cnt, 2, "cascade revoke must still reach compressed descendant");
+        assert_eq!(
+            cap::check_rights(cur, CapRights::READ).unwrap_err().0,
+            CapError::Revoked
+        );
+        cap::release_token(cur);
+        cap::release_token(root);
+        assert_eq!(cap::active_node_count(), nodes_before, "CAP_TREE must leak 0 nodes");
+    }
+
+    // 4. P2-4: enable_zero_on_free 幂等且仅遍历 PRESENT 页表子树
+    {
+        let (z_before, _) = buddy::zero_on_free_stats();
+        let mut user_as = AddressSpace::new_user().expect("M9a zof AddressSpace");
+        let sparse_va = user_as
+            .alloc_anon_vma(1024 * 1024, VmaFlags::READ | VmaFlags::WRITE, "m9a.sparse")
+            .expect("M9a sparse VMA");
+        let _ = user_as
+            .resolve_user_page_for_uaccess(sparse_va, true)
+            .expect("M9a touch 1 page in sparse VMA");
+        user_as.enable_zero_on_free();
+        assert!(user_as.zero_on_free_enabled());
+        user_as.enable_zero_on_free(); // 幂等早退
+        drop(user_as);
+        let (z_after, _) = buddy::zero_on_free_stats();
+        assert!(
+            z_after > z_before,
+            "ZERO_ON_FREE subtree walk must mark and scrub present private page ({} -> {})",
+            z_before,
+            z_after
+        );
+    }
+
+    // 5. P1-6: bind_account 禁止用无配额账本覆写有限配额 Checkout，且 fork_checkout_owned 对冻结层计费并校验上限
+    {
+        let strict_acct = Arc::new(SandboxMemAccount::new_unlimited());
+        assert_eq!(strict_acct.tighten_quota(4), Ok(4));
+        let loose_acct = Arc::new(SandboxMemAccount::new_unlimited());
+        let tiny_acct = Arc::new(SandboxMemAccount::new_unlimited());
+        assert_eq!(tiny_acct.tighten_quota(1), Ok(1));
+
+        let wt_id = checkout::create_checkout("m9a_q_src", "/etc", Some(Arc::clone(&strict_acct)))
+            .expect("M9a create checkout");
+        let two_pages = alloc::vec![0x5Au8; 2 * (PAGE_SIZE_4K as usize)];
+        vfs::write_all("/wt/m9a_q_src/blob.bin", &two_pages).expect("M9a write 2 pages");
+        assert_eq!(strict_acct.wt_mem_pages(), 2);
+
+        // 拒绝用无配额账本冲淡有限配额 Checkout
+        assert_eq!(
+            checkout::bind_account(wt_id, Arc::clone(&loose_acct)),
+            Err(checkout::CheckoutError::AccessDenied),
+            "bind_account must refuse loosening finite-quota Checkout to unlimited account"
+        );
+        // 新账本配额不足 (1 < 2) 时拒绝 fork_checkout_owned 继承冻结层
+        assert_eq!(
+            checkout::fork_checkout_owned(wt_id, "m9a_q_over", Some(Arc::clone(&tiny_acct)), 0),
+            Err(checkout::CheckoutError::QuotaExceeded),
+            "fork_checkout_owned must reject when inherited frozen layers exceed target quota"
+        );
+        // 充足账本 fork_checkout_owned 应精确扣费并在销毁后归零
+        let ok_acct = Arc::new(SandboxMemAccount::new_unlimited());
+        assert_eq!(ok_acct.tighten_quota(4), Ok(4));
+        let fk_id = checkout::fork_checkout_owned(wt_id, "m9a_q_ok", Some(Arc::clone(&ok_acct)), 0)
+            .expect("M9a fork_checkout_owned within quota");
+        assert_eq!(ok_acct.wt_mem_pages(), 2);
+        checkout::discard_checkout(fk_id, None, true).expect("M9a discard fork");
+        checkout::discard_checkout(wt_id, None, true).expect("M9a discard src");
+        checkout::gc_drain();
+        assert_eq!(ok_acct.wt_mem_pages(), 0);
+        assert_eq!(strict_acct.wt_mem_pages(), 0);
+    }
+
+    checkout::gc_drain();
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_after = buddy::stats();
+    let s_after = slub::snapshot();
+    let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+        - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize));
+    assert_eq!(
+        buddy_leaked, 0,
+        "M9a regressions leaked {} Buddy frames",
+        buddy_leaked
+    );
+    assert_eq!(
+        s_after.total_active_objects, s_before.total_active_objects,
+        "M9a regressions leaked SLUB objects ({} -> {})",
+        s_before.total_active_objects, s_after.total_active_objects
+    );
+    assert_eq!(
+        s_after.large_active_pages, s_before.large_active_pages,
+        "M9a regressions leaked SLUB large pages"
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M9a Audit Regressions: PML4[480] AGENT_B2_VA + fork-parent-exit quota + CAP_TREE path compression + ZERO_ON_FREE idempotency + Checkout quota monotonicity ok (leaked=0)"
+    );
+}
+
 /// 仅限 `qemu-test`：在多任务 TID 1 中执行 M4 遥测 HUD 与全栈定量微基准自检套件。
 #[cfg(feature = "qemu-test")]
+#[inline(never)]
 pub fn run_all_m4_selftests(kernel_virt_base: u64) {
     kprintln!("\x1b[1;36m--- VexelOS M4 Telemetry HUD & Quantitative Microbenchmark Self-Tests ---\x1b[0m");
     test_m4_hud_render_and_switch(kernel_virt_base);
     test_m4_bench_all();
     test_m7a_review_regressions();
+    test_m9a_audit_regressions();
     test_m5_vmware_console_and_serial();
 }
 

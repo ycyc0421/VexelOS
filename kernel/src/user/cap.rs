@@ -135,6 +135,9 @@ struct CapNode {
 struct CapTree {
     next_id: CapTokenId,
     nodes: BTreeMap<CapTokenId, CapNode>,
+    /// 预留于 `.bss` 的零堆/零栈迭代遍历缓冲（避免在 16 KiB 受保护内核栈上分配 4 KiB 局部数组）。
+    dead_scratch: [CapTokenId; MAX_CAP_NODES],
+    dfs_scratch: [CapTokenId; MAX_CAP_NODES],
 }
 
 impl CapTree {
@@ -142,6 +145,8 @@ impl CapTree {
         Self {
             next_id: 1,
             nodes: BTreeMap::new(),
+            dead_scratch: [0; MAX_CAP_NODES],
+            dfs_scratch: [0; MAX_CAP_NODES],
         }
     }
 
@@ -151,13 +156,12 @@ impl CapTree {
         id
     }
 
-    /// 有界迭代剪枝所有已关闭且无后代的叶子/已吊销死节点（绝不递归、零堆分配栈上遍历）。
-    fn prune_dead_bounded(&mut self) {
-        let mut dead = [0u64; MAX_CAP_NODES];
+    /// 递减指定子树的 `depth`（用于路径压缩移除死亡中间节点后维护深度不变量，零堆/零大栈迭代 DFS）。
+    fn dec_subtree_depth_bounded(&mut self, roots: &[CapTokenId]) {
         let mut sp = 0usize;
-        for (&id, node) in self.nodes.iter() {
-            if node.open_refs == 0 && node.children.is_empty() && sp < MAX_CAP_NODES {
-                dead[sp] = id;
+        for &r in roots {
+            if sp < MAX_CAP_NODES {
+                self.dfs_scratch[sp] = r;
                 sp += 1;
             }
         }
@@ -165,22 +169,77 @@ impl CapTree {
         while sp > 0 && steps < MAX_CAP_NODES {
             sp -= 1;
             steps += 1;
-            let nid = dead[sp];
-            let can_prune = self
-                .nodes
-                .get(&nid)
-                .is_some_and(|n| n.open_refs == 0 && n.children.is_empty());
-            if !can_prune {
-                continue;
-            }
-            if let Some(parent_id) = self.nodes.remove(&nid).and_then(|n| n.parent)
-                && let Some(pnode) = self.nodes.get_mut(&parent_id)
-            {
-                pnode.children.retain(|&c| c != nid);
-                if pnode.open_refs == 0 && pnode.children.is_empty() && sp < MAX_CAP_NODES {
-                    dead[sp] = parent_id;
-                    sp += 1;
+            let cur = self.dfs_scratch[sp];
+            if let Some(node) = self.nodes.get_mut(&cur) {
+                node.depth = node.depth.saturating_sub(1);
+                for &ch in &node.children {
+                    if sp < MAX_CAP_NODES {
+                        self.dfs_scratch[sp] = ch;
+                        sp += 1;
+                    }
                 }
+            }
+        }
+    }
+
+    /// 路径压缩移除单个 `open_refs == 0` 的死亡节点：
+    /// - 若无子节点，直接删除并从父节点 `children` 中摘除；
+    /// - 若有存活子节点，将其 `children` 重挂至 `node.parent`（完整保留祖先级联吊销语义）并递减子树 `depth`，
+    ///   杜绝通过反复 `cap_derive` + `close` 锚定死中间节点链耗尽全局 `CAP_TREE` (512 槽)。
+    /// 返回其父节点 ID（供调用方继续检查祖先）。
+    fn remove_or_compress_dead_node(&mut self, nid: CapTokenId) -> Option<CapTokenId> {
+        let is_dead = self.nodes.get(&nid).is_some_and(|n| n.open_refs == 0);
+        if !is_dead {
+            return None;
+        }
+        let Some(node) = self.nodes.remove(&nid) else {
+            return None;
+        };
+        let parent_id = node.parent;
+        let children = node.children;
+
+        if let Some(pid) = parent_id
+            && let Some(pnode) = self.nodes.get_mut(&pid)
+        {
+            pnode.children.retain(|&c| c != nid);
+            for &ch in &children {
+                if !pnode.children.contains(&ch) {
+                    pnode.children.push(ch);
+                }
+            }
+        }
+
+        if !children.is_empty() {
+            for &ch in &children {
+                if let Some(cnode) = self.nodes.get_mut(&ch) {
+                    cnode.parent = parent_id;
+                }
+            }
+            self.dec_subtree_depth_bounded(&children);
+        }
+        parent_id
+    }
+
+    /// 有界迭代剪枝并路径压缩所有 `open_refs == 0` 的死亡叶节点与死亡中间节点（绝不递归、零堆/零大栈遍历）。
+    fn prune_dead_bounded(&mut self) {
+        let mut sp = 0usize;
+        for (&id, node) in self.nodes.iter() {
+            if node.open_refs == 0 && sp < MAX_CAP_NODES {
+                self.dead_scratch[sp] = id;
+                sp += 1;
+            }
+        }
+        let mut steps = 0usize;
+        while sp > 0 && steps < MAX_CAP_NODES {
+            sp -= 1;
+            steps += 1;
+            let nid = self.dead_scratch[sp];
+            if let Some(parent_id) = self.remove_or_compress_dead_node(nid)
+                && self.nodes.get(&parent_id).is_some_and(|n| n.open_refs == 0)
+                && sp < MAX_CAP_NODES
+            {
+                self.dead_scratch[sp] = parent_id;
+                sp += 1;
             }
         }
     }
@@ -270,10 +329,9 @@ impl CapTree {
             return Err(CapError::Denied);
         }
 
-        // 零堆分配有界迭代 DFS（固定栈上数组上限 MAX_CAP_NODES），绝不递归或长时间关中断垄断 CPU
-        let mut stack = [0u64; MAX_CAP_NODES];
+        // 零堆/零大栈有界迭代 DFS（复用 `.bss` `dfs_scratch`，上限 MAX_CAP_NODES）
         let mut sp = 0usize;
-        stack[sp] = root_id;
+        self.dfs_scratch[sp] = root_id;
         sp += 1;
 
         let mut count = 0usize;
@@ -281,7 +339,7 @@ impl CapTree {
         while sp > 0 && steps < MAX_CAP_NODES {
             sp -= 1;
             steps += 1;
-            let cur = stack[sp];
+            let cur = self.dfs_scratch[sp];
             if let Some(node) = self.nodes.get_mut(&cur) {
                 if !node.revoked {
                     node.revoked = true;
@@ -289,7 +347,7 @@ impl CapTree {
                 }
                 for &ch in &node.children {
                     if sp < MAX_CAP_NODES {
-                        stack[sp] = ch;
+                        self.dfs_scratch[sp] = ch;
                         sp += 1;
                     }
                 }
@@ -322,7 +380,8 @@ impl CapTree {
         Ok(node.rights)
     }
 
-    /// 递减引用并执行有界自底向上剪枝（上限 `MAX_CAP_DEPTH + 2`），释放无引用且无后代的死亡/吊销节点。
+    /// 递减引用并执行有界自底向上剪枝/路径压缩（上限 `MAX_CAP_DEPTH + 2`），
+    /// 立即回收 `open_refs == 0` 的叶节点与死亡中间节点（保留祖先级联吊销关系）。
     fn release(&mut self, id: CapTokenId) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.open_refs = node.open_refs.saturating_sub(1);
@@ -335,20 +394,10 @@ impl CapTree {
             let Some(nid) = cur else {
                 break;
             };
-            let can_prune = self
-                .nodes
-                .get(&nid)
-                .is_some_and(|n| n.open_refs == 0 && n.children.is_empty());
-            if !can_prune {
+            if !self.nodes.get(&nid).is_some_and(|n| n.open_refs == 0) {
                 break;
             }
-            let parent = self.nodes.remove(&nid).and_then(|n| n.parent);
-            if let Some(pid) = parent
-                && let Some(pnode) = self.nodes.get_mut(&pid)
-            {
-                pnode.children.retain(|&c| c != nid);
-            }
-            cur = parent;
+            cur = self.remove_or_compress_dead_node(nid);
         }
     }
 }

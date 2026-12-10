@@ -174,6 +174,29 @@ impl MlfqRunQueue {
                 }
             }
         }
+        // 同步提升所有处于 Blocked/Sleeping 状态的常规任务（确保阻塞/休眠期间触发的全局 Boost 不遗漏）
+        for task in tasks.values_mut() {
+            if task.tid == 0
+                || task.is_rt_band()
+                || !matches!(
+                    task.state,
+                    crate::sched::task::TaskState::Blocked(_)
+                        | crate::sched::task::TaskState::Sleeping { .. }
+                )
+            {
+                continue;
+            }
+            if task.agent_role == AgentRole::IdleGc && task.effective_prio <= task.base_prio {
+                task.mlfq_level = 3;
+                task.quantum_remaining = MLFQ_QUANTA[3];
+            } else {
+                task.mlfq_level = 0;
+                task.quantum_remaining = MLFQ_QUANTA[0];
+            }
+            if let Some(ref mut saved) = task.saved_mlfq_level {
+                *saved = if task.agent_role == AgentRole::IdleGc { 3 } else { 0 };
+            }
+        }
         if let Some(cur) = running_normal
             && let Some(t) = tasks.get_mut(&cur)
         {
@@ -183,6 +206,9 @@ impl MlfqRunQueue {
             } else {
                 t.mlfq_level = 0;
                 t.quantum_remaining = MLFQ_QUANTA[0];
+            }
+            if let Some(ref mut saved) = t.saved_mlfq_level {
+                *saved = if t.agent_role == AgentRole::IdleGc { 3 } else { 0 };
             }
         }
         true

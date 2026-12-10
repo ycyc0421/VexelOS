@@ -388,11 +388,11 @@ fn parse_memory_map(raw_entries: &[&Entry]) -> MemoryMap {
 
     for entry in raw_entries {
         let kind = MemoryRegionKind::from_limine(entry.entry_type);
-        if kind == MemoryRegionKind::Usable {
-            usable_bytes = usable_bytes.saturating_add(entry.length);
-            usable_region_count += 1;
-        }
         if stored_entries < MAX_MEMORY_REGIONS {
+            if kind == MemoryRegionKind::Usable {
+                usable_bytes = usable_bytes.saturating_add(entry.length);
+                usable_region_count += 1;
+            }
             entries[stored_entries] = MemoryRegion {
                 base: entry.base,
                 length: entry.length,

@@ -41,6 +41,8 @@ pub const SLAB_CACHE_NONE: u8 = u8::MAX;
 const PG_USABLE: u8 = 1 << 0;
 /// `PageMeta::flags` 标志：敏感沙箱/Checkout 物理帧，归还 Buddy 前必须确定性清零 4096 字节（Zero-on-Free）。
 const PG_ZERO_ON_FREE: u8 = 1 << 1;
+/// `PageMeta::flags` 标志：该 Order-0 用户物理帧已计入某 `SandboxMemAccount` 的 VM 配额（其 `account_id` 存于 `PageMeta::prev`）。
+const PG_VM_QUOTA_CHARGED: u8 = 1 << 2;
 
 /// 敏感页帧释放确定性归零（Zero-on-Free）累计清零页数与序列化 RDTSC 周期统计。
 static ZERO_ON_FREE_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -665,6 +667,7 @@ impl BuddyAllocator {
         if meta.state == PageState::Slab {
             self.slab_frames = self.slab_frames.saturating_sub(1);
         }
+        self.meta_mut(pfn).flags &= !PG_VM_QUOTA_CHARGED;
 
         self.free_frames += block_pages;
         self.free_count += 1;
@@ -740,7 +743,28 @@ impl BuddyAllocator {
                         has_free = true;
                         pfn += 1usize << (m.order as usize).min(MAX_ORDER);
                     }
-                    PageState::Reserved | PageState::Tail => {
+                    PageState::Tail => {
+                        // 查找该 Tail 帧所属高阶伙伴块的头帧（按 2^order 对齐向上回溯），精确区分 Allocated / Free 尾块而非误标 Reserved
+                        let mut resolved_end = pfn + 1;
+                        for order in 1..=MAX_ORDER {
+                            let step = 1usize << order;
+                            let head_pfn = pfn & !(step - 1);
+                            let hm = self.meta(head_pfn);
+                            if hm.order as usize == order
+                                && matches!(hm.state, PageState::Allocated | PageState::Free)
+                            {
+                                match hm.state {
+                                    PageState::Allocated => has_alloc = true,
+                                    PageState::Free => has_free = true,
+                                    _ => {}
+                                }
+                                resolved_end = head_pfn + step;
+                                break;
+                            }
+                        }
+                        pfn = resolved_end.max(pfn + 1);
+                    }
+                    PageState::Reserved => {
                         pfn += 1;
                     }
                 }
@@ -998,9 +1022,10 @@ pub fn dec_page_refcount(phys: PhysAddr) -> u32 {
     m.refcount
 }
 
-/// 原子递减单页引用计数；若引用计数归零则在同一把 Buddy 锁内立即回收至 Buddy（用于 CoW 与地址空间销毁）。
+/// 原子递减单页引用计数；若引用计数归零则在同一把 Buddy 锁内立即回收至 Buddy，
+/// 并返回 `(remaining_refcount, freed_vm_quota_account_id)`（仅当该帧本次归零释放且曾绑定 `SandboxMemAccount` 时为 `Some(account_id)`）。
 #[inline]
-pub fn dec_page_refcount_and_free(phys: PhysAddr) -> u32 {
+pub fn dec_page_refcount_and_free_tagged(phys: PhysAddr) -> (u32, Option<u32>) {
     assert!(
         phys.is_aligned(PAGE_SIZE_4K),
         "dec_page_refcount_and_free: unaligned physical address"
@@ -1037,10 +1062,24 @@ pub fn dec_page_refcount_and_free(phys: PhysAddr) -> u32 {
     );
     m.refcount -= 1;
     let remaining = m.refcount;
-    if remaining == 0 {
+    let freed_acct = if remaining == 0 {
+        let acct = if (m.flags & PG_VM_QUOTA_CHARGED) != 0 {
+            Some(m.prev)
+        } else {
+            None
+        };
         guard.free_order(phys, 0, false);
-    }
-    remaining
+        acct
+    } else {
+        None
+    };
+    (remaining, freed_acct)
+}
+
+/// 原子递减单页引用计数；若引用计数归零则在同一把 Buddy 锁内立即回收至 Buddy（用于 CoW 与地址空间销毁）。
+#[inline]
+pub fn dec_page_refcount_and_free(phys: PhysAddr) -> u32 {
+    dec_page_refcount_and_free_tagged(phys).0
 }
 
 /// 非阻塞读取单页引用计数（供 `#PF` CoW 路径使用，锁争用返回 `Err(())`）。
@@ -1067,32 +1106,104 @@ pub fn try_page_refcount(phys: PhysAddr) -> Result<u32, ()> {
     }
 }
 
-/// 非阻塞原子递减单页引用计数并在归零时回收（供 `#PF` CoW 路径使用，锁争用返回 `Err(())`）。
+/// 非阻塞原子递减单页引用计数并在归零时回收（供 `#PF` CoW 路径使用，锁争用返回 `Err(())`），
+/// 同时返回本次归零释放帧绑定的 `SandboxMemAccount` ID（若有）。
 #[inline]
-pub fn try_dec_page_refcount_and_free(phys: PhysAddr) -> Result<u32, ()> {
+pub fn try_dec_page_refcount_and_free_tagged(phys: PhysAddr) -> Result<(u32, Option<u32>), ()> {
     if !phys.is_aligned(PAGE_SIZE_4K) {
-        return Ok(0);
+        return Ok((0, None));
     }
     let Some(mut guard) = BUDDY.try_lock() else {
         return Err(());
     };
     if !guard.initialized {
-        return Ok(0);
+        return Ok((0, None));
     }
     let pfn = phys.pfn();
     if pfn >= guard.total_pfn_slots {
-        return Ok(0);
+        return Ok((0, None));
     }
     let m = guard.meta_mut(pfn);
     if (m.flags & PG_USABLE) == 0 || m.state != PageState::Allocated || m.order != 0 || m.refcount == 0 {
-        return Ok(0);
+        return Ok((0, None));
     }
     m.refcount -= 1;
     let remaining = m.refcount;
-    if remaining == 0 {
+    let freed_acct = if remaining == 0 {
+        let acct = if (m.flags & PG_VM_QUOTA_CHARGED) != 0 {
+            Some(m.prev)
+        } else {
+            None
+        };
         guard.free_order(phys, 0, false);
+        acct
+    } else {
+        None
+    };
+    Ok((remaining, freed_acct))
+}
+
+/// 为指定沙箱配额账本分配单个清零 4 KiB 用户物理帧（可选打上 `PG_ZERO_ON_FREE`），
+/// 在同一把 Buddy 锁内原子写入 `PG_VM_QUOTA_CHARGED` 与 `account_id`，将配额释放严格绑定到帧实际归零释放。
+pub fn alloc_user_frame_for_account(
+    headroom_frames: usize,
+    sensitive: bool,
+    account_id: u32,
+) -> Option<PhysAddr> {
+    let phys = {
+        let mut guard = BUDDY.lock();
+        if !guard.initialized || guard.free_frames <= headroom_frames {
+            return None;
+        }
+        let pa = guard.alloc_order(0)?;
+        let m = guard.meta_mut(pa.pfn());
+        if sensitive {
+            m.flags |= PG_ZERO_ON_FREE;
+        }
+        if account_id != 0 && account_id != PFN_NONE {
+            m.flags |= PG_VM_QUOTA_CHARGED;
+            m.prev = account_id;
+        }
+        pa
+    };
+    unsafe {
+        core::ptr::write_bytes(phys.as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
     }
-    Ok(remaining)
+    Some(phys)
+}
+
+/// 非阻塞为指定沙箱配额账本分配单个清零 4 KiB 用户物理帧（供 `#PF` 按需/CoW 路径使用）。
+pub fn try_alloc_user_frame_for_account(
+    headroom_frames: usize,
+    sensitive: bool,
+    account_id: u32,
+) -> Result<Option<PhysAddr>, ()> {
+    let Some(mut guard) = BUDDY.try_lock() else {
+        return Err(());
+    };
+    if !guard.initialized || guard.free_frames <= headroom_frames {
+        return Ok(None);
+    }
+    let phys = guard.alloc_order(0);
+    if let Some(pa) = phys {
+        let m = guard.meta_mut(pa.pfn());
+        if sensitive {
+            m.flags |= PG_ZERO_ON_FREE;
+        }
+        if account_id != 0 && account_id != PFN_NONE {
+            m.flags |= PG_VM_QUOTA_CHARGED;
+            m.prev = account_id;
+        }
+    }
+    drop(guard);
+    if let Some(pa) = phys {
+        unsafe {
+            core::ptr::write_bytes(pa.as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+        }
+        Ok(Some(pa))
+    } else {
+        Ok(None)
+    }
 }
 
 /// 为用户态页分配单个清零 4 KiB 物理帧，严格保留至少 `headroom_frames` 个 Buddy 内核余量帧。
@@ -1247,6 +1358,7 @@ pub fn alloc_frame_sensitive(headroom_frames: usize) -> Option<PhysAddr> {
 }
 
 /// 非阻塞尝试为用户态敏感沙箱分配单个清零且标记 `PG_ZERO_ON_FREE` 的 4 KiB 帧（供 `#PF` 使用）。
+#[allow(dead_code)]
 pub fn try_alloc_user_frame_sensitive(headroom_frames: usize) -> Result<Option<PhysAddr>, ()> {
     let Some(mut guard) = BUDDY.try_lock() else {
         return Err(());

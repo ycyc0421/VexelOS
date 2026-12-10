@@ -122,6 +122,8 @@ struct Scheduler {
     reap_queue: Vec<(GuardedStack, Box<Task>)>,
     /// 已完全切离的用户态任务回收队列（严格仅在任务上下文 `reap_exited()` 中释放 `AddressSpace`，绝不在 PIT IRQ0 中销毁）。
     user_reap_queue: Vec<(GuardedStack, Box<Task>)>,
+    /// `set_pip_enabled` 重算期间零堆/零大栈收集优先级变更任务的 `.bss` 暂存数组。
+    pip_updates_scratch: [(Tid, u8, u8); MAX_TASKS],
     total_switches: u64,
 }
 
@@ -143,6 +145,7 @@ impl Scheduler {
             pending_exited_tid: None,
             reap_queue: Vec::new(),
             user_reap_queue: Vec::new(),
+            pip_updates_scratch: [(0, 0, 0); MAX_TASKS],
             total_switches: 0,
         }
     }
@@ -328,34 +331,61 @@ impl Scheduler {
         let running_fair = self.running_fair_tid();
         let avg_v = self.eevdf.update_avg_vruntime(&self.tasks, running_fair);
         let policy = self.policy;
-        let Some(task) = self.tasks.get_mut(&tid) else {
-            return false;
-        };
-        if !matches!(task.state, TaskState::Blocked(_) | TaskState::Sleeping { .. }) {
-            return false;
-        }
-        task.state = TaskState::Ready;
-        match policy {
-            SchedPolicy::Eevdf => {
-                if !task.is_rt_band() {
-                    eevdf::place_entity(task, avg_v);
+        let (needs_fair_pip_boost, is_rt_band) = {
+            let Some(task) = self.tasks.get_mut(&tid) else {
+                return false;
+            };
+            if !matches!(task.state, TaskState::Blocked(_) | TaskState::Sleeping { .. }) {
+                return false;
+            }
+            task.state = TaskState::Ready;
+            match policy {
+                SchedPolicy::Eevdf => {
+                    if !task.is_rt_band() {
+                        eevdf::place_entity(task, avg_v);
+                    }
+                }
+                SchedPolicy::Mlfq => {
+                    task.quantum_remaining = MlfqRunQueue::quantum_for_level(task.mlfq_level);
+                }
+                SchedPolicy::Rr => {
+                    task.quantum_remaining = RR_QUANTUM_TICKS;
                 }
             }
-            SchedPolicy::Mlfq => {
-                task.quantum_remaining = MlfqRunQueue::quantum_for_level(task.mlfq_level);
-            }
-            SchedPolicy::Rr => {
-                task.quantum_remaining = RR_QUANTUM_TICKS;
-            }
+            (task.effective_prio > task.base_prio, task.is_rt_band())
+        };
+        // 在 place_entity 之后应用公平带 PIP 提升，防止唤醒时旧负 vlag 覆盖正在生效的 PIP 提升
+        if !is_rt_band && needs_fair_pip_boost {
+            self.sync_pip_fair_boost_locked(tid);
         }
         self.enqueue_ready_locked(tid);
         trace::record(self.current_tid, tid, self.policy, SchedReason::Wake);
         true
     }
 
+    /// 当任务经 PIP 从 RT 优先带降回公平带时，将其冻结的 EEVDF `vruntime`/`eligible_time` 重锚定至当前 `avg_v`，
+    /// 防止其在 RT 带运行期间落后于公平虚拟时钟而在降回公平带后长期垄断 CPU。
+    fn reanchor_from_rt_to_fair_locked(&mut self, tid: Tid) {
+        let running_fair = self.running_fair_tid();
+        let avg_v = self.eevdf.update_avg_vruntime(&self.tasks, running_fair);
+        let Some(t) = self.tasks.get_mut(&tid) else {
+            return;
+        };
+        if t.is_rt_band() {
+            return;
+        }
+        t.vruntime = avg_v;
+        t.eligible_time = avg_v;
+        t.vlag = 0;
+        t.vtime_rem = 0;
+        t.weight = t.base_weight;
+        t.vdeadline = avg_v.saturating_add(calc_vslice(t.slice_ticks, t.weight));
+    }
+
     /// 同步公平带任务的 PIP 临时 EEVDF 权重/截止时间与 MLFQ 队列级别（提升与解锁恢复对称生效）。
     fn sync_pip_fair_boost_locked(&mut self, tid: Tid) {
-        let avg_v = self.eevdf.update_avg_vruntime(&self.tasks, None);
+        let running_fair = self.running_fair_tid();
+        let avg_v = self.eevdf.update_avg_vruntime(&self.tasks, running_fair);
         let Some(t) = self.tasks.get_mut(&tid) else {
             return;
         };
@@ -368,21 +398,40 @@ impl Scheduler {
             } else {
                 weight_for_nice(AgentRole::Worker.nice())
             };
-            t.weight = t.base_weight.max(donor_weight);
-            // 提升持锁者资格与虚拟截止时间，使 EEVDF 立即优先派发持锁者以尽快释锁
-            t.eligible_time = t.eligible_time.min(avg_v);
+            let new_weight = t.base_weight.max(donor_weight);
+            if t.weight != new_weight {
+                t.weight = new_weight;
+                t.vtime_rem = 0;
+            }
+            // 同步钳制 vruntime 与 eligible_time 至 <= avg_v，避免低权重任务（如 IdleGc）高 vruntime 污染 avg_v 并在 1 tick 后失格饥饿
+            t.vruntime = t.vruntime.min(avg_v);
+            t.eligible_time = t.vruntime;
             let boost_slice = t.slice_ticks.min(AgentRole::Coordinator.slice_ticks());
             t.vdeadline = t.eligible_time.saturating_add(calc_vslice(boost_slice, t.weight));
             if t.mlfq_level > 0 {
+                if t.saved_mlfq_level.is_none() {
+                    t.saved_mlfq_level = Some(t.mlfq_level);
+                }
                 t.mlfq_level = 0;
                 t.quantum_remaining = MlfqRunQueue::quantum_for_level(0);
             }
         } else {
-            t.weight = t.base_weight;
+            if t.weight != t.base_weight {
+                t.weight = t.base_weight;
+                t.vtime_rem = 0;
+            }
             t.vdeadline = t
                 .eligible_time
                 .saturating_add(calc_vslice(t.slice_ticks, t.weight));
-            if t.agent_role == AgentRole::IdleGc {
+            if let Some(saved_lvl) = t.saved_mlfq_level.take() {
+                let restored = if t.agent_role == AgentRole::IdleGc {
+                    3
+                } else {
+                    saved_lvl.min(3)
+                };
+                t.mlfq_level = restored;
+                t.quantum_remaining = MlfqRunQueue::quantum_for_level(restored);
+            } else if t.agent_role == AgentRole::IdleGc {
                 t.mlfq_level = 3;
                 t.quantum_remaining = MlfqRunQueue::quantum_for_level(3);
             }
@@ -776,10 +825,12 @@ fn idle_task_loop() {
             continue;
         }
         // Intel SDM 规范：`sti` 后的紧邻指令处于中断阴影窗口内，故 `sti; hlt` 原子开中断并休眠，
-        // 绝不在检查可运行队列与进入 `hlt` 之间丢失任何唤醒 IRQ（PIT 100 Hz / PS/2 IRQ1）。
+        // 移除 `nomem` 并配对编译器屏障，防止 LLVM 将上方 RUNNABLE_NON_IDLE / NEED_RESCHED 读取重排至 `cli` 之前。
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
         unsafe {
-            core::arch::asm!("sti; hlt", options(nomem, nostack));
+            core::arch::asm!("sti; hlt", options(nostack));
         }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
 
         reap_exited();
         if has_runnable_non_idle() || NEED_RESCHED.load(Ordering::Acquire) {
@@ -979,8 +1030,13 @@ where
 
         let running_fair = sched.running_fair_tid();
         let cur_avg_v = sched.eevdf.update_avg_vruntime(&sched.tasks, running_fair);
+        let init_mlfq_lvl = if AgentRole::from_nice(cfg.nice) == AgentRole::IdleGc {
+            3
+        } else {
+            0
+        };
         let init_quantum = match sched.policy {
-            SchedPolicy::Mlfq => MlfqRunQueue::quantum_for_level(0),
+            SchedPolicy::Mlfq => MlfqRunQueue::quantum_for_level(init_mlfq_lvl),
             SchedPolicy::Rr => RR_QUANTUM_TICKS,
             SchedPolicy::Eevdf => cfg.slice_ticks.clamp(1, task::MAX_SLICE_TICKS),
         };
@@ -1067,8 +1123,13 @@ pub fn spawn_user_task_with_role(
 
         let running_fair = sched.running_fair_tid();
         let cur_avg_v = sched.eevdf.update_avg_vruntime(&sched.tasks, running_fair);
+        let init_mlfq_lvl = if AgentRole::from_nice(cfg.nice) == AgentRole::IdleGc {
+            3
+        } else {
+            0
+        };
         let init_quantum = match sched.policy {
-            SchedPolicy::Mlfq => MlfqRunQueue::quantum_for_level(0),
+            SchedPolicy::Mlfq => MlfqRunQueue::quantum_for_level(init_mlfq_lvl),
             SchedPolicy::Rr => RR_QUANTUM_TICKS,
             SchedPolicy::Eevdf => cfg.slice_ticks.clamp(1, task::MAX_SLICE_TICKS),
         };
@@ -1138,7 +1199,12 @@ pub fn sleep_ticks(ticks: u64) {
     if !is_active() || ticks == 0 {
         return;
     }
-    let wake_tick = pit::ticks().saturating_add(ticks);
+    if !pit::is_calibrated() {
+        for _ in 0..ticks.min(64) {
+            yield_now();
+        }
+        return;
+    }
     unsafe {
         let sched_ptr = SCHED.lock_raw();
         let sched = &mut *sched_ptr;
@@ -1147,6 +1213,8 @@ pub fn sleep_ticks(ticks: u64) {
             SCHED.unlock_raw();
             return;
         }
+        // 在持有 SCHED 锁（关中断）内采样 pit::ticks()，消除锁前抢占导致过期仍多睡 1 tick 的竞态
+        let wake_tick = pit::ticks().saturating_add(ticks);
         sched.prepare_fair_block_locked(cur_tid);
         if let Some(t) = sched.tasks.get_mut(&cur_tid) {
             t.state = TaskState::Sleeping { wake_tick };
@@ -1167,7 +1235,12 @@ where
     if !is_active() || ticks == 0 {
         return;
     }
-    let wake_tick = pit::ticks().saturating_add(ticks);
+    if !pit::is_calibrated() {
+        if !has_input() {
+            yield_now();
+        }
+        return;
+    }
     let slept_tid: Option<Tid> = unsafe {
         let sched_ptr = SCHED.lock_raw();
         let sched = &mut *sched_ptr;
@@ -1176,6 +1249,7 @@ where
             SCHED.unlock_raw();
             None
         } else {
+            let wake_tick = pit::ticks().saturating_add(ticks);
             // 此时 IF == 0 且持有 SCHED 锁，IRQ1 绝无法在发布 waiter 与置位 Sleeping 之间抢先到达
             INPUT_WAITER_TID.store(cur_tid, Ordering::Release);
             sched.prepare_fair_block_locked(cur_tid);
@@ -1234,10 +1308,17 @@ pub(crate) fn block_current_if<F>(reason: WaitReason, should_block: F) -> bool
 where
     F: FnOnce(Tid) -> bool,
 {
+    if !is_active() {
+        return false;
+    }
     unsafe {
         let sched_ptr = SCHED.lock_raw();
         let sched = &mut *sched_ptr;
         let cur_tid = sched.current_tid;
+        if cur_tid == IDLE_TID {
+            SCHED.unlock_raw();
+            return false;
+        }
         if should_block(cur_tid) {
             sched.prepare_fair_block_locked(cur_tid);
             if let Some(t) = sched.tasks.get_mut(&cur_tid) {
@@ -1281,6 +1362,154 @@ where
     }
 }
 
+/// 在任务退出前强制释放其仍持有的全部 `RtMutex`（移交所有权并唤醒最高优先级等待者，防永久死锁）。
+fn release_all_owned_mutexes_locked(sched: &mut Scheduler, dying_tid: Tid) {
+    let policy = sched.policy;
+    loop {
+        let next_mid = sched
+            .tasks
+            .get_mut(&dying_tid)
+            .and_then(|t| t.owned_mutexes.pop());
+        let Some(mutex_id) = next_mid else {
+            break;
+        };
+        let owned_by_dying = sched
+            .pi_mutexes
+            .get(&mutex_id)
+            .is_some_and(|m| m.owner == Some(dying_tid));
+        if !owned_by_dying {
+            continue;
+        }
+        let next_owner: Option<Tid> = if let Some(m) = sched.pi_mutexes.get_mut(&mutex_id) {
+            if m.waiters.is_empty() {
+                m.owner = None;
+                None
+            } else {
+                let mut best_pos = 0usize;
+                let mut best_prio = 0u8;
+                for (i, &wtid) in m.waiters.iter().enumerate() {
+                    let p = sched.tasks.get(&wtid).map_or(0, |t| t.effective_prio);
+                    if i == 0 || p > best_prio {
+                        best_prio = p;
+                        best_pos = i;
+                    }
+                }
+                let chosen = m.waiters.remove(best_pos);
+                m.owner = Some(chosen);
+                Some(chosen)
+            }
+        } else {
+            None
+        };
+
+        if let Some(next_tid) = next_owner {
+            let mut rem_max_prio = 0u8;
+            if pip_enabled()
+                && let Some(m) = sched.pi_mutexes.get(&mutex_id)
+            {
+                for &wtid in &m.waiters {
+                    if let Some(wt) = sched.tasks.get(&wtid) {
+                        rem_max_prio = rem_max_prio.max(wt.effective_prio);
+                    }
+                }
+            }
+            let mut next_boosted = false;
+            if let Some(nt) = sched.tasks.get_mut(&next_tid) {
+                nt.waiting_on = None;
+                if !nt.owned_mutexes.contains(&mutex_id) {
+                    nt.owned_mutexes.push(mutex_id);
+                }
+                if rem_max_prio > nt.effective_prio {
+                    nt.effective_prio = rem_max_prio;
+                    next_boosted = true;
+                    trace::record(dying_tid, next_tid, policy, SchedReason::PipInherit);
+                }
+            }
+            if next_boosted {
+                sched.sync_pip_fair_boost_locked(next_tid);
+            }
+            let _ = sched.wake_task_for_reason_locked(
+                next_tid,
+                WakeTarget::Blocked(WaitReason::RtMutex(mutex_id)),
+            );
+        } else {
+            sched.pi_mutexes.remove(&mutex_id);
+        }
+    }
+}
+
+/// 供 `user::terminate_current_user_task` 专用：在单次 `SCHED` 锁（严格遵守 `SCHED -> EXIT_TABLE` 锁序）内
+/// 原子完成：孤儿化尚存直系子进程 -> 重读并核验活跃父进程 -> 执行 `record_exit` 写入 `EXIT_TABLE` ->
+/// 唤醒等待父进程 -> 释放持有的 `RtMutex` -> 唤醒 `join` 等待者并永久切离，彻底消除父子并发退出竞态。
+pub(crate) fn finish_user_exit_under_sched_lock<F>(dying_pid: Tid, record_exit: F) -> !
+where
+    F: FnOnce(Option<Tid>),
+{
+    reap_exited();
+    unsafe {
+        let sched_ptr = SCHED.lock_raw();
+        let sched = &mut *sched_ptr;
+        let cur_tid = sched.current_tid;
+        assert!(cur_tid != IDLE_TID, "idle task (TID 0) must never exit");
+        debug_assert_eq!(cur_tid, dying_pid);
+
+        // 1. 孤儿化全部尚存直系子进程（仍在 SCHED 锁内，不可被子进程抢占）
+        for t in sched.tasks.values() {
+            if let Some(ref proc) = t.user_proc
+                && proc.parent_pid() == cur_tid
+            {
+                proc.mark_orphaned();
+            }
+        }
+
+        // 2. 重读当前任务最新 parent_pid 并校验父任务仍在存活态
+        let raw_parent = sched
+            .tasks
+            .get(&cur_tid)
+            .and_then(|t| t.user_proc.as_ref())
+            .map_or(0, |p| p.parent_pid());
+        let live_parent = if raw_parent != 0
+            && sched
+                .tasks
+                .get(&raw_parent)
+                .is_some_and(|pt| pt.state != TaskState::Exited)
+        {
+            Some(raw_parent)
+        } else {
+            None
+        };
+
+        // 3. 在同一把 SCHED 锁内调用 EXIT_TABLE 回调（严格遵守 SCHED -> EXIT_TABLE 锁序）
+        record_exit(live_parent);
+
+        // 4. 若父任务存活且正等待 ChildExit，立即唤醒
+        if let Some(ppid) = live_parent {
+            let _ = sched.wake_task_for_reason_locked(
+                ppid,
+                WakeTarget::Blocked(WaitReason::ChildExit(ppid)),
+            );
+        }
+
+        // 5. 强制释放仍持有的任何 RtMutex，标记退出并唤醒 join 等待者
+        release_all_owned_mutexes_locked(sched, cur_tid);
+        if let Some(t) = sched.tasks.get_mut(&cur_tid) {
+            t.state = TaskState::Exited;
+        }
+        if let Some(waiters) = sched.join_waiters.remove(&cur_tid) {
+            for wtid in waiters {
+                let _ = sched.wake_task_for_reason_locked(
+                    wtid,
+                    WakeTarget::Blocked(WaitReason::TaskJoin(cur_tid)),
+                );
+            }
+        }
+
+        sched.pending_exited_tid = Some(cur_tid);
+        switch_locked(sched_ptr, SchedReason::Block, false);
+    }
+    unreachable!("Exited user task must never be resumed");
+}
+
 /// 结束当前任务并永久切换至其他任务；本任务的受保护内核栈将在切离后自动安全回收。
 pub fn exit_current() -> ! {
     // 退出前顺手回收其他已退出任务的栈（此时仍在安全进程上下文中）
@@ -1290,6 +1519,9 @@ pub fn exit_current() -> ! {
         let sched = &mut *sched_ptr;
         let cur_tid = sched.current_tid;
         assert!(cur_tid != IDLE_TID, "idle task (TID 0) must never exit");
+
+        // 强制释放退出任务仍持有的任何 RtMutex，防止等待者永久死锁
+        release_all_owned_mutexes_locked(sched, cur_tid);
 
         if let Some(t) = sched.tasks.get_mut(&cur_tid) {
             t.state = TaskState::Exited;
@@ -1321,6 +1553,11 @@ pub fn join(target_tid: Tid) {
             let sched_ptr = SCHED.lock_raw();
             let sched = &mut *sched_ptr;
             let cur_tid = sched.current_tid;
+            // 防自连接永久死锁
+            if target_tid == cur_tid || cur_tid == IDLE_TID {
+                SCHED.unlock_raw();
+                return;
+            }
             let alive = sched
                 .tasks
                 .get(&target_tid)
@@ -1706,16 +1943,22 @@ pub(crate) fn set_pip_enabled(enabled: bool) {
             }
         }
 
-        // 3. 收集所有有效优先级发生变化的任务并原地重排就绪队列 + 写入跟踪事件（零堆分配）
-        let mut updates = [(0u32, 0u8, 0u8); MAX_TASKS];
+        // 3. 收集所有有效优先级发生变化的任务并原地重排就绪队列 + 写入跟踪事件（零堆/零大栈分配）
         let mut update_len = 0usize;
         for (&tid, task) in sched.tasks.iter() {
-            if task.effective_prio != task.pi_saved_prio && update_len < updates.len() {
-                updates[update_len] = (tid, task.pi_saved_prio, task.effective_prio);
+            if task.effective_prio != task.pi_saved_prio
+                && update_len < sched.pip_updates_scratch.len()
+            {
+                sched.pip_updates_scratch[update_len] =
+                    (tid, task.pi_saved_prio, task.effective_prio);
                 update_len += 1;
             }
         }
-        for &(tid, old_p, new_p) in &updates[..update_len] {
+        for i in 0..update_len {
+            let (tid, old_p, new_p) = sched.pip_updates_scratch[i];
+            if old_p >= PRIO_RT_LOW && new_p < PRIO_RT_LOW {
+                sched.reanchor_from_rt_to_fair_locked(tid);
+            }
             sched.sync_pip_fair_boost_locked(tid);
             sched.reposition_if_ready_locked(tid);
             if new_p > old_p {
@@ -1742,6 +1985,9 @@ pub(crate) fn set_pip_enabled(enabled: bool) {
 ///
 /// 成功返回 `Ok((contended, boosted))` 供互斥锁统计使用。
 pub(crate) fn rt_mutex_lock(mutex_id: u64) -> Result<(bool, bool), RtMutexError> {
+    if !is_active() {
+        return Err(RtMutexError::Deadlock);
+    }
     let mut enqueued = false;
     let mut contended = false;
     let mut boosted = false;
@@ -1751,6 +1997,10 @@ pub(crate) fn rt_mutex_lock(mutex_id: u64) -> Result<(bool, bool), RtMutexError>
             let sched_ptr = SCHED.lock_raw();
             let sched = &mut *sched_ptr;
             let cur_tid = sched.current_tid;
+            if cur_tid == IDLE_TID {
+                SCHED.unlock_raw();
+                return Err(RtMutexError::Deadlock);
+            }
 
             let owner_opt = sched.pi_mutexes.get(&mutex_id).and_then(|m| m.owner);
 
@@ -1905,41 +2155,55 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
             );
         }
 
-        // 1. 从释放者 owned_mutexes 移除本锁
-        let remaining_owned: Vec<u64> = if let Some(cur) = sched.tasks.get_mut(&cur_tid) {
-            if let Some(pos) = cur.owned_mutexes.iter().position(|&m| m == mutex_id) {
-                cur.owned_mutexes.swap_remove(pos);
-            }
-            cur.owned_mutexes.clone()
-        } else {
-            Vec::new()
-        };
+        // 1. 从释放者 owned_mutexes 移除本锁，零堆分配重算剩余持有锁的最大等待者优先级（绝不在 SCHED 锁内 SLUB 分配！）
+        if let Some(cur) = sched.tasks.get_mut(&cur_tid)
+            && let Some(pos) = cur.owned_mutexes.iter().position(|&m| m == mutex_id)
+        {
+            cur.owned_mutexes.swap_remove(pos);
+        }
 
-        // 2. 基于 base_prio 与剩余仍持有互斥锁的最大等待者优先级精确重算 effective_prio
-        let base_prio = sched
+        // 2. 基于 base_prio 与剩余仍持有互斥锁的最大等待者优先级精确重算 effective_prio（分块栈上拷贝，零堆分配）
+        let (base_prio, old_eff, owned_len) = sched
             .tasks
             .get(&cur_tid)
-            .map_or(PRIO_NORMAL, |t| t.base_prio);
-        let old_eff = sched
-            .tasks
-            .get(&cur_tid)
-            .map_or(PRIO_NORMAL, |t| t.effective_prio);
+            .map_or((PRIO_NORMAL, PRIO_NORMAL, 0), |t| {
+                (t.base_prio, t.effective_prio, t.owned_mutexes.len())
+            });
 
         let mut recomputed = base_prio;
-        if pip_enabled() {
-            for &other_mid in &remaining_owned {
-                if let Some(other_m) = sched.pi_mutexes.get(&other_mid) {
-                    for &wtid in &other_m.waiters {
-                        if let Some(wt) = sched.tasks.get(&wtid) {
-                            recomputed = recomputed.max(wt.effective_prio);
+        if pip_enabled() && owned_len > 0 {
+            let mut offset = 0usize;
+            while offset < owned_len {
+                let mut chunk = [0u64; 32];
+                let mut chunk_len = 0usize;
+                if let Some(cur) = sched.tasks.get(&cur_tid) {
+                    for &mid in cur.owned_mutexes.iter().skip(offset).take(chunk.len()) {
+                        chunk[chunk_len] = mid;
+                        chunk_len += 1;
+                    }
+                }
+                if chunk_len == 0 {
+                    break;
+                }
+                for &other_mid in &chunk[..chunk_len] {
+                    if let Some(other_m) = sched.pi_mutexes.get(&other_mid) {
+                        for &wtid in &other_m.waiters {
+                            if let Some(wt) = sched.tasks.get(&wtid) {
+                                recomputed = recomputed.max(wt.effective_prio);
+                            }
                         }
                     }
                 }
+                offset += chunk_len;
             }
         }
         if recomputed < old_eff {
             if let Some(cur) = sched.tasks.get_mut(&cur_tid) {
                 cur.effective_prio = recomputed;
+            }
+            // 若经 PIP 从 RT 带回落至公平带，必须重锚定冻结的 vruntime/eligible_time 防止垄断公平带 CPU
+            if old_eff >= PRIO_RT_LOW && recomputed < PRIO_RT_LOW {
+                sched.reanchor_from_rt_to_fair_locked(cur_tid);
             }
             sched.sync_pip_fair_boost_locked(cur_tid);
             trace::record(cur_tid, cur_tid, policy, SchedReason::PipRestore);
@@ -2032,6 +2296,7 @@ pub fn current_tid_lockfree() -> Tid {
 }
 
 /// 唤醒正在 `waitpid` (`WaitReason::ChildExit(parent_tid)`) 阻塞等待任意子进程退出的父进程。
+#[allow(dead_code)]
 pub fn wake_parent_for_child_exit(parent_tid: Tid) {
     if !is_active() || parent_tid == IDLE_TID {
         return;
@@ -2082,6 +2347,7 @@ pub fn has_any_direct_user_child(parent_tid: Tid) -> bool {
 }
 
 /// 当父进程退出时，将其全部尚存的直接子进程标记为孤儿（`parent_pid = 0`），以便子进程退出后自动回收零僵尸泄露。
+#[allow(dead_code)]
 pub fn reparent_children_to_orphan(dying_parent_tid: Tid) {
     if !is_active() || dying_parent_tid == IDLE_TID {
         return;
@@ -2148,8 +2414,8 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
         let cur = sched.current_tid;
         let policy = sched.policy;
 
-        let (cur_role, owned_mutexes) = match sched.tasks.get(&cur) {
-            Some(t) => (t.agent_role, t.owned_mutexes.clone()),
+        let (cur_role, owned_len) = match sched.tasks.get(&cur) {
+            Some(t) => (t.agent_role, t.owned_mutexes.len()),
             None => return Err(()),
         };
         // 严格单调降权规则：Coordinator(0) -> Worker(1) -> IdleGc(2)；禁止逆向提权！
@@ -2159,42 +2425,65 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
 
         let new_base_prio = new_role.base_prio();
         let mut eff = new_base_prio;
-        if pip_enabled() {
-            for &mid in &owned_mutexes {
-                if let Some(m) = sched.pi_mutexes.get(&mid) {
-                    for &wtid in &m.waiters {
-                        if let Some(wt) = sched.tasks.get(&wtid) {
-                            eff = eff.max(wt.effective_prio);
+        if pip_enabled() && owned_len > 0 {
+            let mut offset = 0usize;
+            while offset < owned_len {
+                let mut chunk = [0u64; 32];
+                let mut chunk_len = 0usize;
+                if let Some(t) = sched.tasks.get(&cur) {
+                    for &mid in t.owned_mutexes.iter().skip(offset).take(chunk.len()) {
+                        chunk[chunk_len] = mid;
+                        chunk_len += 1;
+                    }
+                }
+                if chunk_len == 0 {
+                    break;
+                }
+                for &mid in &chunk[..chunk_len] {
+                    if let Some(m) = sched.pi_mutexes.get(&mid) {
+                        for &wtid in &m.waiters {
+                            if let Some(wt) = sched.tasks.get(&wtid) {
+                                eff = eff.max(wt.effective_prio);
+                            }
                         }
                     }
                 }
+                offset += chunk_len;
             }
         }
 
-        let (cur_ve, cur_vd, cur_lvl) = {
+        {
             let Some(t) = sched.tasks.get_mut(&cur) else {
                 return Err(());
             };
+            let new_base_weight = weight_for_nice(new_role.nice());
             t.agent_role = new_role;
             t.base_prio = new_base_prio;
             t.effective_prio = eff;
             t.nice = new_role.nice();
-            t.base_weight = weight_for_nice(t.nice);
+            t.base_weight = new_base_weight;
             t.slice_ticks = new_role.slice_ticks();
+            t.vtime_rem = 0;
             if eff <= new_base_prio {
                 t.weight = t.base_weight;
                 let vslice = calc_vslice(t.slice_ticks, t.weight);
                 t.vdeadline = t.eligible_time.saturating_add(vslice);
                 if new_role == AgentRole::IdleGc {
                     t.mlfq_level = 3;
+                    t.saved_mlfq_level = None;
                     t.quantum_remaining = MlfqRunQueue::quantum_for_level(3);
                 }
             }
-            (t.eligible_time, t.vdeadline, t.mlfq_level)
-        };
+        }
         if eff > new_base_prio {
             sched.sync_pip_fair_boost_locked(cur);
         }
+
+        // 在 sync_pip_fair_boost_locked 之后再快照 (ve, vd, lvl) 以避免使用过时字段
+        let (cur_ve, cur_vd, cur_lvl) = match sched.tasks.get(&cur) {
+            Some(t) => (t.eligible_time, t.vdeadline, t.mlfq_level),
+            None => return Err(()),
+        };
 
         let sched_ref = &mut *sched;
         sched_ref.should_preempt_for_rt()
@@ -2208,6 +2497,7 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
     };
     if need_resched {
         NEED_RESCHED.store(true, Ordering::Release);
+        resched_if_needed();
     }
     Ok(new_role)
 }

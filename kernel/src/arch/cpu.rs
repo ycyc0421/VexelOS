@@ -34,7 +34,7 @@ const CR0_TS: u64 = 1 << 3;
 /// `CR0.WP` (bit 16): 内核态写保护。
 const CR0_WP: u64 = 1 << 16;
 /// `CR4.PGE` (bit 7): 全局页使能。
-const CR4_PGE: u64 = 1 << 7;
+pub(crate) const CR4_PGE: u64 = 1 << 7;
 /// `CR4.OSFXSR` (bit 9): 操作系统 SSE/FXSAVE 支持位（显式清零，阻止用户态访问 XMM/MXCSR 状态）。
 const CR4_OSFXSR: u64 = 1 << 9;
 /// `CR4.OSXMMEXCPT` (bit 10): 未屏蔽 SIMD 浮点异常支持位（显式清零）。
@@ -137,19 +137,23 @@ pub unsafe fn rdmsr(msr: u32) -> u64 {
 }
 
 /// 写入 64-bit 模型特定寄存器 (MSR)。
+///
+/// 移除 `nomem`，确保 MSR 修改（如 `IA32_PAT`/`EFER`/`LSTAR`）充当完整编译器内存屏障。
 #[inline]
 pub unsafe fn wrmsr(msr: u32, value: u64) {
     let low = value as u32;
     let high = (value >> 32) as u32;
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
     unsafe {
         asm!(
             "wrmsr",
             in("ecx") msr,
             in("eax") low,
             in("edx") high,
-            options(nomem, nostack, preserves_flags)
+            options(nostack, preserves_flags)
         );
     }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 /// 读取 `CR0` 控制寄存器。
@@ -399,6 +403,8 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
                 // 使用 PA4 (PAT=1, PCD=0, PWT=0, bits [39:32]) 配置 WC=0x01，保持 PA0..PA3 与 PA5..PA7 不变
                 let new_pat = (cur_pat & !(0xFFu64 << 32)) | ((PAT_TYPE_WC as u64) << 32);
                 wrmsr(IA32_PAT_MSR, new_pat);
+                // 按 Intel SDM Vol. 3A 11.12.4 规范：修改 IA32_PAT 后立即执行全量 TLB（含 GLOBAL 页）刷新
+                crate::mm::vmm::flush_tlb_global();
                 let verified = rdmsr(IA32_PAT_MSR);
                 state.pat_msr = verified;
                 if (((verified >> 32) & 0xFF) as u8) == PAT_TYPE_WC {

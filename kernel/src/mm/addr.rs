@@ -39,6 +39,8 @@ pub const BENCH_4K_VA: u64 = 0xffff_f000_0200_0000;
 pub const BENCH_2M_VA: u64 = 0xffff_f000_0220_0000;
 /// M4 F2 HUD 专用 2 MiB 大页演示映射虚拟地址窗口（仅在 F2 视图激活期间映射，退出即回收）。
 pub const HUD_HUGE_DEMO_VA: u64 = 0xffff_f000_0300_0000;
+/// M7/M9 B2 4K vs 2M 扫描基准专用 2 MiB 对齐虚拟地址窗口（位于启动预分配且永久钉扎的 `PML4[480]`，严禁使用未钉扎高半槽）。
+pub const AGENT_B2_VA: u64 = 0xffff_f000_0400_0000;
 
 /// M2 任务受保护内核栈专用高半核虚拟地址池基址（PML4[480]，与 IST1/测试窗口严格互斥）。
 pub const TASK_STACK_REGION_BASE: u64 = 0xffff_f000_1000_0000;
@@ -95,6 +97,16 @@ pub const fn align_down(addr: u64, align: u64) -> u64 {
 #[inline]
 pub const fn align_up(addr: u64, align: u64) -> u64 {
     (addr.saturating_add(align - 1)) & !(align - 1)
+}
+
+/// 严格防溢出向上对齐至指定 2 的幂次边界（若发生高位回绕则返回 `None`，绝不静默向下截断）。
+#[inline]
+pub const fn checked_align_up(addr: u64, align: u64) -> Option<u64> {
+    let mask = align - 1;
+    match addr.checked_add(mask) {
+        Some(sum) => Some(sum & !mask),
+        None => None,
+    }
 }
 
 /// 物理地址强类型包装（x86_64 52-bit 物理地址空间）。

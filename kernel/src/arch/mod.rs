@@ -15,33 +15,44 @@ pub mod pit;
 pub mod syscall;
 
 use core::arch::asm;
+use core::sync::atomic::{Ordering, compiler_fence};
 
 /// RFLAGS 中断使能位 (`IF`, bit 9)。
 const RFLAGS_IF: u64 = 1 << 9;
 
 /// 关闭本地可屏蔽外部中断 (`cli`)。
+///
+/// 移除 `nomem` 并配对 `SeqCst` 编译器屏障，防止 LLVM 将自旋锁/中断深度读写重排到 `cli` 之前。
 #[inline]
 pub fn cli() {
+    compiler_fence(Ordering::SeqCst);
     unsafe {
-        asm!("cli", options(nomem, nostack, preserves_flags));
+        asm!("cli", options(nostack, preserves_flags));
     }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// 开启本地可屏蔽外部中断 (`sti`)。
+///
+/// 移除 `nomem` 并配对 `SeqCst` 编译器屏障，防止 LLVM 将临界区内存访问下沉到 `sti` 之后。
 #[inline]
 pub fn sti() {
+    compiler_fence(Ordering::SeqCst);
     unsafe {
-        asm!("sti", options(nomem, nostack, preserves_flags));
+        asm!("sti", options(nostack, preserves_flags));
     }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// 等待下一次中断 (`hlt`)。
 #[inline]
 #[allow(dead_code)]
 pub fn hlt() {
+    compiler_fence(Ordering::SeqCst);
     unsafe {
-        asm!("hlt", options(nomem, nostack, preserves_flags));
+        asm!("hlt", options(nostack, preserves_flags));
     }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// 读取当前 `RFLAGS` 寄存器值。
