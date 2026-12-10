@@ -1,0 +1,25 @@
+//! `mini-pi-core`: Zero-dependency `#![no_std]` + `alloc` coding agent core.
+//!
+//! Designed for VexelOS AI-Native Ring 3 execution (`x86_64-unknown-none`, static `W^X`,
+//! zero FP/SIMD/CRC32 instructions) as well as host unit testing and standalone research.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod agent;
+pub mod http;
+pub mod json;
+pub mod protocol;
+
+pub use agent::{
+    AgentConfig, AgentEnv, AgentError, AgentOutcome, DEFAULT_SYSTEM_PROMPT, MAX_TURNS, ToolError,
+    run_agent,
+};
+pub use http::{HttpError, HttpResponse, build_post_request, parse_http_response};
+pub use json::{JsonError, JsonValue, MAX_JSON_DEPTH, escape_json_string, parse_json};
+pub use protocol::{
+    ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ProtocolError, Role, ToolCall,
+    builtin_tools_schema, format_ipv4, ipv4_from_be, ipv4_to_be, parse_completion_response,
+    parse_ipv4,
+};

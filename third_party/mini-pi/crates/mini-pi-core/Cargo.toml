@@ -1,0 +1,9 @@
+[package]
+name = "mini-pi-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency no_std + alloc coding agent core (JSON, HTTP/1.1, OpenAI tool_calls, ReAct loop) for VexelOS"
+
+[dependencies]

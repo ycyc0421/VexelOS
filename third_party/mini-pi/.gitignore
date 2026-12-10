@@ -1,0 +1,9 @@
+/target/
+**/target/
+*.elf
+*.swp
+*.swo
+__pycache__/
+*.pyc
+.DS_Store
+.env
