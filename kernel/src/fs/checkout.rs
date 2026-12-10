@@ -2695,6 +2695,17 @@ pub fn unlink_in_checkout(
     wt.unlink(rel, enforce_secret)
 }
 
+/// 直接列出指定 `wt_id` 内相对目录的可见目录项（严格过滤 `Hidden` / `Whiteout` / `opaque` / 过期 `Fence` 并应用 `Redirect`，按字典序稳定排序）。
+pub fn list_in_checkout(
+    wt_id: u64,
+    rel_dir: &str,
+    enforce_secret: bool,
+) -> Result<Vec<DirEntry>, CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    wt.readdir(rel_dir, enforce_secret)
+}
+
 // ============================================================================
 // VFS `Filesystem` 适配器：挂载于 `/wt` (`/wt/<checkout_name>/<rel_path>`)
 // ============================================================================

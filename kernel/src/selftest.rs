@@ -3837,3 +3837,232 @@ pub fn run_all_m4_selftests(kernel_virt_base: u64) {
     test_m7a_review_regressions();
     test_m5_vmware_console_and_serial();
 }
+
+/// 仅限 `qemu-test`：M8a 裸机 PCI Intel `e1000` + 原生 L2–L4 TCP/IP + Capsicum `CAP_NET` 全栈自检与无网卡安全降级验证。
+#[cfg(feature = "qemu-test")]
+pub fn run_all_m8a_selftests() {
+    use crate::drivers::e1000;
+    use crate::fs::checkout;
+    use crate::fs::vfs::{self, FileType};
+    use crate::mm::address_space::AddressSpace;
+    use crate::net::{self, Ipv4Fmt};
+    use crate::user::cap::{self, CapTable};
+    use crate::user::syscall::{self, ECAPMODE, EINVAL};
+    use crate::user::{self, MAX_AGENT_PROMPT_LEN, UserProcess};
+
+    kprintln!("\x1b[1;36m--- VexelOS M8a Bare-Metal e1000 TCP/IP & Capsicum CAP_NET Self-Tests ---\x1b[0m");
+
+    // 1. 验证 SANDBOX_OP_ALLOW_NET_ENDPOINT 在 cap_mode 下的先序安全红线（无论是否已设白名单、含传 0 必先返回 ECAPMODE 并计审计）
+    {
+        // 先创建 ext4 基线目录与示例文件（避免 PageCache 缓存新块影响下方的纯内存零泄漏差值）
+        let wt_base = "/mnt/ext4/.m8a_list_base";
+        let _ = vfs::mkdir(wt_base, 0o755);
+        let _ = vfs::mkdir(&format!("{}/sub", wt_base), 0o755);
+        let _ = vfs::mkdir(&format!("{}/.venv", wt_base), 0o755);
+        vfs::write_all(&format!("{}/b.txt", wt_base), b"b").expect("write b.txt");
+        vfs::write_all(&format!("{}/a.txt", wt_base), b"a").expect("write a.txt");
+        vfs::write_all(&format!("{}/.venv/pyvenv.cfg", wt_base), b"ref").expect("write hidden");
+        let _ = vfs::sync_all();
+
+        checkout::gc_drain();
+        sched::reap_exited();
+        buddy::drain_deferred_refcount_releases();
+        let b_before = buddy::stats();
+        let s_before = slub::snapshot();
+
+        let as_cap_unset = AddressSpace::new_user().expect("cap_unset AddressSpace");
+        let ct_cap_unset = CapTable::new_with_stdio().expect("cap_unset CapTable");
+        let proc_unset = UserProcess::new_with_lineage_and_net(
+            0,
+            as_cap_unset,
+            ct_cap_unset,
+            true,
+            0,
+            None,
+            alloc::vec::Vec::new(),
+        );
+        let aud0 = cap::audit_stats().cap_mode_denials;
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_unset, 0, 0),
+            ECAPMODE,
+            "cap_mode unset process passing (0,0) must return ECAPMODE before EINVAL"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 1);
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_unset, 0x0A00_0202, 18080),
+            ECAPMODE,
+            "cap_mode unset process passing endpoint must return ECAPMODE"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 2);
+
+        let as_cap_set = AddressSpace::new_user().expect("cap_set AddressSpace");
+        let ct_cap_set = CapTable::new_with_stdio().expect("cap_set CapTable");
+        let proc_set = UserProcess::new_with_lineage_and_net(
+            0,
+            as_cap_set,
+            ct_cap_set,
+            true,
+            0,
+            Some((0x0A00_0202, 18080)),
+            alloc::vec::Vec::new(),
+        );
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_set, 0, 0),
+            ECAPMODE,
+            "cap_mode set process passing (0,0) must return ECAPMODE"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 3);
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_set, 0x0101_0101, 80),
+            ECAPMODE,
+            "cap_mode set process passing different endpoint must return ECAPMODE"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 4);
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_set, 0x0A00_0202, 18080),
+            0,
+            "cap_mode set process passing identical endpoint must remain idempotent Ok(0)"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 4);
+
+        let as_plain = AddressSpace::new_user().expect("plain AddressSpace");
+        let ct_plain = CapTable::new_with_stdio().expect("plain CapTable");
+        let proc_plain = UserProcess::new(0, as_plain, ct_plain);
+        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0, 80), EINVAL);
+        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 0), EINVAL);
+        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 70000), EINVAL);
+        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 18080), 0);
+        assert_eq!(proc_plain.allowed_net_endpoint(), Some((0x0A00_0202, 18080)));
+
+        // 验证 Prompt 静态存取与清空
+        user::set_agent_prompt("vexel-m8a-prompt-test");
+        let mut pbuf = [0u8; MAX_AGENT_PROMPT_LEN];
+        let plen = user::read_agent_prompt(&mut pbuf);
+        assert_eq!(&pbuf[..plen], b"vexel-m8a-prompt-test");
+        user::clear_agent_prompt();
+        assert_eq!(user::read_agent_prompt(&mut pbuf), 0);
+
+        // 验证 WT_OP_LIST 底层 list_in_checkout 支持 "" 与 "."、过滤 Hidden/Whiteout 且有序稳定
+        let wt_id = checkout::create_checkout("m8a_list", wt_base, None).expect("create m8a_list");
+        checkout::unlink_in_checkout(wt_id, "b.txt", false).expect("whiteout b.txt");
+
+        let root_empty = checkout::list_in_checkout(wt_id, "", true).expect("list root ''");
+        let root_dot = checkout::list_in_checkout(wt_id, ".", true).expect("list root '.'");
+        assert_eq!(root_empty.len(), root_dot.len());
+        assert_eq!(root_empty.len(), 2);
+        assert_eq!(root_empty[0].name, "a.txt");
+        assert_eq!(root_empty[0].file_type, FileType::File);
+        assert_eq!(root_empty[1].name, "sub");
+        assert_eq!(root_empty[1].file_type, FileType::Dir);
+        drop(root_empty);
+        drop(root_dot);
+
+        checkout::discard_checkout(wt_id, None, true).expect("discard m8a_list");
+        drop(proc_unset);
+        drop(proc_set);
+        drop(proc_plain);
+        checkout::gc_drain();
+        sched::reap_exited();
+        buddy::drain_deferred_refcount_releases();
+
+        let b_after = buddy::stats();
+        let s_after = slub::snapshot();
+        let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+            - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize));
+        let slub_leaked = (s_after.total_active_objects as isize)
+            - (s_before.total_active_objects as isize);
+        assert_eq!(buddy_leaked, 0, "M8a ABI selftest leaked Buddy frames ({})", buddy_leaked);
+        assert_eq!(slub_leaked, 0, "M8a ABI selftest leaked SLUB objects ({})", slub_leaked);
+
+        // 清理 ext4 临时目录，保证零残余
+        let _ = vfs::unlink(&format!("{}/.venv/pyvenv.cfg", wt_base));
+        let _ = vfs::unlink(&format!("{}/.venv", wt_base));
+        let _ = vfs::unlink(&format!("{}/a.txt", wt_base));
+        let _ = vfs::unlink(&format!("{}/b.txt", wt_base));
+        let _ = vfs::unlink(&format!("{}/sub", wt_base));
+        let _ = vfs::unlink(wt_base);
+        checkout::clear_host_change_log_prefix(wt_base);
+        let _ = vfs::sync_all();
+
+        kprintln!(
+            "\x1b[32m[PASS]\x1b[0m M8a Syscall ABI & CAP_NET Policy: allow_net cap_mode-first + prompt + WT_OP_LIST('' & '.') + zero-leak ok"
+        );
+    }
+
+    // 2. 若挂载了 Intel e1000 网卡，执行真实 DHCP + ICMP ping + Ring 3 /bin/net_demo.elf HTTP/1.1 + CAP_NET + 零泄漏验证
+    if !e1000::is_present() {
+        kprintln!(
+            "\x1b[32m[PASS]\x1b[0m M8a Safe Fallback (no e1000 NIC): nic_present=0, active_tcp=0, zero-impact verified"
+        );
+        return;
+    }
+
+    assert!(e1000::link_up(), "Intel e1000 link must be UP");
+    let cfg = net::config();
+    assert!(cfg.configured && cfg.ipv4_be != 0 && cfg.gateway_be != 0, "DHCP IPv4 lease must be configured");
+
+    let rtt_ms = net::ping(cfg.gateway_be, 2000).expect("ICMP ping to gateway must succeed");
+
+    // 预热并在启动 /bin/net_demo.elf 前抓取内存与审计基线
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_before = buddy::stats();
+    let s_before = slub::snapshot();
+    let net_denies_before = cap::audit_stats().net_denials;
+
+    let (pid, exit_code) =
+        user::run_elf_and_wait("/bin/net_demo.elf").expect("run /bin/net_demo.elf");
+    assert_eq!(
+        exit_code, 0,
+        "/bin/net_demo.elf (pid={}) exited with non-zero status {}",
+        pid, exit_code
+    );
+
+    let net_denies_delta = cap::audit_stats()
+        .net_denials
+        .saturating_sub(net_denies_before);
+    assert!(
+        net_denies_delta >= 2,
+        "Expected >= 2 NET_DENY audit events (DNS + unauthorized connect), got {}",
+        net_denies_delta
+    );
+    assert_eq!(
+        net::tcp::active_count(),
+        0,
+        "All TCP slots must be reclaimed after net_demo exit"
+    );
+
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_after = buddy::stats();
+    let s_after = slub::snapshot();
+    let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+        - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize));
+    let slub_leaked =
+        (s_after.total_active_objects as isize) - (s_before.total_active_objects as isize);
+    let slub_large_leaked =
+        (s_after.large_active_pages as isize) - (s_before.large_active_pages as isize);
+    assert_eq!(
+        buddy_leaked, 0,
+        "M8a net_demo leaked Buddy frames ({})",
+        buddy_leaked
+    );
+    assert_eq!(
+        slub_leaked, 0,
+        "M8a net_demo leaked SLUB objects ({})",
+        slub_leaked
+    );
+    assert_eq!(
+        slub_large_leaked, 0,
+        "M8a net_demo leaked SLUB large pages ({})",
+        slub_large_leaked
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M8a Intel e1000 + TCP/IP + CAP_NET (/bin/net_demo.elf): ip={} gw={} ping_gw={}ms http=200 net_deny=+{} active_tcp=0 buddy_leaked=0 slub_leaked=0",
+        Ipv4Fmt(cfg.ipv4_be),
+        Ipv4Fmt(cfg.gateway_be),
+        rtt_ms,
+        net_denies_delta,
+    );
+}

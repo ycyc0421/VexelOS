@@ -18,7 +18,7 @@ pub const MAX_USER_STR_LEN: usize = 256;
 
 /// 校验用户态缓冲区 `[user_ptr, user_ptr + len)` 的地址边界（零长度直接允许）。
 #[inline]
-fn validate_user_range(user_ptr: u64, len: usize) -> Result<u64, i64> {
+pub fn validate_user_range(user_ptr: u64, len: usize) -> Result<u64, i64> {
     if len == 0 {
         return Ok(user_ptr);
     }

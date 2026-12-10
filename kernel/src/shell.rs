@@ -14,6 +14,7 @@ use crate::arch::{cpu, gdt, idt, pit};
 use crate::bench;
 use crate::console;
 use crate::drivers::block;
+use crate::drivers::e1000;
 use crate::drivers::ps2::{self, KeyEvent};
 use crate::fs;
 use crate::fs::page_cache::{self, CachePolicy};
@@ -21,6 +22,7 @@ use crate::fs::vfs;
 use crate::hud::{HudController, HudKeyOutcome, HudPanel};
 use crate::mm::addr::{PAGE_SIZE_4K, VirtAddr, hhdm_offset};
 use crate::mm::{address_space, buddy, slub, vma, vmm};
+use crate::net::{self, Ipv4Fmt};
 use crate::sched::{self, demo, trace};
 use crate::sched::trace::SchedPolicy;
 use crate::user;
@@ -64,8 +66,9 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
     loop {
         let mut got_event = false;
 
-        // 1. 主动非阻塞轮询 i8042（兼容 VMware UEFI/PIC 丢边沿场景并自动丢弃辅口鼠标字节）
+        // 1. 主动非阻塞轮询 i8042（兼容 VMware UEFI/PIC 丢边沿场景并自动丢弃辅口鼠标字节）与后台网络报文（ARP/ICMP）
         ps2::poll();
+        net::poll_if_ready();
 
         // 2. 消费 PS/2 键盘事件（来自 IRQ1 或 100 Hz 轮询兜底，携带自动重复标记供 HUD 防抖）
         while let Some((ev, is_repeat)) = ps2::pop_event_ex() {
@@ -382,8 +385,9 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
                 Some("cow") => cmd_demo_cow(),
                 Some("cap") => cmd_demo_cap(),
                 Some("fault") => cmd_demo_fault(),
+                Some("net") => cmd_demo_net(),
                 _ => {
-                    kprintln!("\x1b[33mUsage:\x1b[0m demo agent | demo workload | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo agent | demo workload | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
                 }
             }
         }
@@ -402,6 +406,8 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "btrfs" => cmd_btrfs(parts.next(), parts.next()),
         "ext4-journal-demo" => cmd_ext4_journal_demo(),
         "hud" => cmd_hud(parts.next(), hud),
+        "net" => cmd_net(&mut parts),
+        "ping" => cmd_ping(parts.next()),
         "bench-agent" => {
             if let Err(e) = crate::agent_bench::run_bench_agent() {
                 kprintln!("\x1b[31m[BENCH-AGENT] Failed:\x1b[0m {}", e);
@@ -441,7 +447,8 @@ fn cmd_help() {
         kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
         kprintln!("  \x1b[33mext4-journal-demo\x1b[0m         JBD2 committed replay vs torn transaction rollback demo");
         kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
-        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m  M3b Ring 3 CoW fork, Capsicum & fault demos");
+        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m  Ring 3 CoW, Capsicum, fault & CAP_NET demos");
+        kprintln!("  \x1b[33mnet info\x1b[0m / \x1b[33mnet dhcp\x1b[0m / \x1b[33mping <ip>\x1b[0m / \x1b[33mnet http <ip> <port> <path>\x1b[0m  M8a e1000 TCP/IP");
         kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
         kprintln!("  \x1b[33mclear\x1b[0m                     Clear console output viewport");
     });
@@ -1320,18 +1327,196 @@ fn cmd_demo_fault() {
     });
 }
 
+fn cmd_demo_net() {
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== M8a Ring 3 Intel e1000 TCP/IP + Capsicum CAP_NET Isolation Demo ===\x1b[0m");
+        match user::run_elf_and_wait("/bin/net_demo.elf") {
+            Ok((pid, code)) => {
+                let st = user::cap::audit_stats();
+                let color = if code == 0 { "\x1b[32m" } else { "\x1b[33m" };
+                kprintln!(
+                    "{}[DEMO NET]\x1b[0m pid={} exit={} | audit: net_denials={} capmode={} revokes={} active_tcp={}",
+                    color,
+                    pid,
+                    code,
+                    st.net_denials,
+                    st.cap_mode_denials,
+                    st.revokes,
+                    net::tcp::active_count()
+                );
+            }
+            Err(e) => kprintln!("\x1b[31m[DEMO NET] Failed:\x1b[0m {}", e),
+        }
+    });
+}
+
+fn cmd_net<'a>(parts: &mut impl Iterator<Item = &'a str>) {
+    match parts.next() {
+        Some("info") | None => {
+            console::with_batch(|| {
+                kprintln!("\x1b[1;36m=== M8a Network Interface (Intel e1000 + Native L2-L4 Stack) ===\x1b[0m");
+                if !e1000::is_present() {
+                    kprintln!("  NIC      : \x1b[33mNot Present\x1b[0m (safe fallback; launch QEMU with '-netdev user,id=n0 -device e1000,netdev=n0')");
+                    return;
+                }
+                let cfg = net::config();
+                let mac = e1000::mac_addr();
+                kprintln!(
+                    "  NIC      : Intel e1000 (dev={:#06x})  Link: {}",
+                    e1000::device_id(),
+                    if e1000::link_up() { "\x1b[32mUP\x1b[0m" } else { "\x1b[31mDOWN\x1b[0m" }
+                );
+                kprintln!(
+                    "  MAC      : {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                );
+                kprintln!(
+                    "  IPv4     : {} ({})  Mask: {}  GW: {}  DNS: {}",
+                    Ipv4Fmt(cfg.ipv4_be),
+                    if cfg.configured { "DHCP" } else { "unconfigured" },
+                    Ipv4Fmt(cfg.netmask_be),
+                    Ipv4Fmt(cfg.gateway_be),
+                    Ipv4Fmt(cfg.dns_be)
+                );
+                kprintln!(
+                    "  Counters : tx_packets={}  rx_packets={}  active_tcp={}/{}",
+                    e1000::tx_packets(),
+                    e1000::rx_packets(),
+                    net::tcp::active_count(),
+                    net::tcp::MAX_TCP_CONNS
+                );
+            });
+        }
+        Some("dhcp") => {
+            kprintln!("\x1b[36m[NET]\x1b[0m Acquiring IPv4 lease via DHCPv4...");
+            match net::dhcp::acquire(2500) {
+                Ok(cfg) => {
+                    kprintln!(
+                        "\x1b[32m[NET]\x1b[0m DHCP ok: ip={} mask={} gw={} dns={}",
+                        Ipv4Fmt(cfg.ipv4_be),
+                        Ipv4Fmt(cfg.netmask_be),
+                        Ipv4Fmt(cfg.gateway_be),
+                        Ipv4Fmt(cfg.dns_be)
+                    );
+                }
+                Err(e) => kprintln!("\x1b[31m[NET]\x1b[0m DHCP failed: {}", e),
+            }
+        }
+        Some("http") => {
+            let Some(host_str) = parts.next() else {
+                kprintln!("\x1b[33mUsage:\x1b[0m net http <ip|host> <port> <path>");
+                return;
+            };
+            let Some(port_str) = parts.next() else {
+                kprintln!("\x1b[33mUsage:\x1b[0m net http <ip|host> <port> <path>");
+                return;
+            };
+            let path = parts.next().unwrap_or("/");
+            let Ok(port) = port_str.parse::<u16>() else {
+                kprintln!("\x1b[31m[NET]\x1b[0m Invalid port '{}'", port_str);
+                return;
+            };
+            let ip = match net::resolve(host_str, 3000) {
+                Ok(ip) => ip,
+                Err(e) => {
+                    kprintln!("\x1b[31m[NET]\x1b[0m Resolve '{}' failed: {:?}", host_str, e);
+                    return;
+                }
+            };
+            kprintln!(
+                "\x1b[36m[NET]\x1b[0m HTTP GET http://{}:{}{}",
+                Ipv4Fmt(ip),
+                port,
+                path
+            );
+            let h = match net::tcp::connect(ip, port, 5000) {
+                Ok(h) => h,
+                Err(e) => {
+                    kprintln!("\x1b[31m[NET]\x1b[0m TCP connect failed: {:?}", e);
+                    return;
+                }
+            };
+            let req = alloc::format!(
+                "GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+                path, host_str, port
+            );
+            if let Err(e) = net::tcp::send(h, req.as_bytes(), 5000) {
+                kprintln!("\x1b[31m[NET]\x1b[0m TCP send failed: {:?}", e);
+                net::tcp::close(h);
+                return;
+            }
+            let mut buf = [0u8; 1024];
+            let mut total = 0usize;
+            loop {
+                match net::tcp::recv(h, &mut buf, 5000) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n;
+                        if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                            kprint!("{}", s);
+                        }
+                        if total >= 4096 {
+                            kprintln!("\n\x1b[90m... (truncated at 4096 bytes)\x1b[0m");
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        kprintln!("\n\x1b[33m[NET]\x1b[0m recv ended: {:?}", e);
+                        break;
+                    }
+                }
+            }
+            kprintln!();
+            net::tcp::close(h);
+        }
+        Some(other) => {
+            kprintln!(
+                "\x1b[33mUsage:\x1b[0m net info | net dhcp | net http <ip> <port> <path>  (got '{}')",
+                other
+            );
+        }
+    }
+}
+
+fn cmd_ping(arg: Option<&str>) {
+    let Some(target) = arg else {
+        kprintln!("\x1b[33mUsage:\x1b[0m ping <ip|host>  (e.g. ping 10.0.2.2)");
+        return;
+    };
+    let ip = match net::resolve(target, 3000) {
+        Ok(ip) => ip,
+        Err(e) => {
+            kprintln!("\x1b[31m[PING]\x1b[0m Resolve '{}' failed: {:?}", target, e);
+            return;
+        }
+    };
+    match net::ping(ip, 2000) {
+        Ok(rtt_ms) => {
+            kprintln!(
+                "\x1b[32m[PING]\x1b[0m Reply from {}: icmp_echo ok (rtt~={} ms)",
+                Ipv4Fmt(ip),
+                rtt_ms
+            );
+        }
+        Err(e) => {
+            kprintln!("\x1b[31m[PING]\x1b[0m {} failed: {}", Ipv4Fmt(ip), e);
+        }
+    }
+}
+
 fn cmd_audit() {
     console::with_batch(|| {
         let st = user::cap::audit_stats();
         let events = user::cap::audit_snapshot();
         kprintln!(
-            "\x1b[1;36m=== Security Audit Ring Buffer (total={}, derives={}, revokes={}, EACCES={}, ECAPMODE={}, EREVOKED={}, faults={}) ===\x1b[0m",
+            "\x1b[1;36m=== Security Audit Ring Buffer (total={}, derives={}, revokes={}, EACCES={}, ECAPMODE={}, EREVOKED={}, net={}, faults={}) ===\x1b[0m",
             st.total_events,
             st.derives,
             st.revokes,
             st.cap_denials,
             st.cap_mode_denials,
             st.revoked_denials,
+            st.net_denials,
             st.user_faults
         );
         if events.is_empty() {
@@ -1363,6 +1548,7 @@ fn cmd_audit() {
                     | user::cap::AuditEventKind::MemQuotaDenied
                     | user::cap::AuditEventKind::RoleEscalationDenied
                     | user::cap::AuditEventKind::ConflictDenied
+                    | user::cap::AuditEventKind::NetDenied
             ) {
                 kprintln!(
                     "  {:3}  {:5}  {:3}  {:<12}  -    ------  {}",

@@ -1,4 +1,4 @@
-//! M3b + M7 Ring 3 系统调用分发器（20 个精炼操作系统原理系统调用：POSIX 基础 + Capsicum 能力 + CoW `fork()` + AI-Native Checkout/沙箱控制）。
+//! M3b + M7 + M8a Ring 3 系统调用分发器（23 个精炼操作系统原理系统调用：POSIX 基础 + Capsicum 能力 + CoW `fork()` + AI-Native Checkout/沙箱控制 + `CAP_NET` 隔离网络）。
 //!
 //! 系统调用号约定（x86_64 Linux 风格寄存器 ABI：`rax=nr, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5, r9=a6`）：
 //! - `0`   `SYS_READ(fd, buf, len)`
@@ -18,28 +18,35 @@
 //! - `201` `SYS_CAP_REVOKE(fd)`
 //! - `202` `SYS_CAP_RIGHTS(fd)`
 //! - `203` `SYS_CAP_ENTER()`（不可逆进入 Capsicum 能力模式，禁止全局路径访问）
-//! - `204` `SYS_SANDBOX_CTL(op, arg1, arg2)`（三级 Agent QoS 降权、统一硬内存配额、2M 共享模板映射、Zero-on-Free、绑定 Checkout）
+//! - `204` `SYS_SANDBOX_CTL(op, arg1, arg2)`（三级 Agent QoS 降权、硬内存配额、2M 共享模板、Zero-on-Free、绑定 Checkout、网络白名单端点、读取任务 Prompt）
 //! - `210` `SYS_WT_CREATE(name_ptr, base_path_ptr, flags)`（创建内核原生 AI-Native Checkout，返回 `wt_id`）
-//! - `211` `SYS_WT_CTL(wt_id, op, arg1, arg2, arg3)`（单入口复用 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`）
+//! - `211` `SYS_WT_CTL(wt_id, op, arg1, arg2, arg3)`（单入口复用 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`/`LIST`）
+//! - `220` `SYS_NET_CONNECT(ipv4_be, port, timeout_ms)`（受 Capsicum 白名单约束的原生 TCP 外连，返回能力 FD）
+//! - `221` `SYS_NET_RESOLVE(hostname_ptr, out_ipv4_ptr, timeout_ms)`（DNS A 记录解析；`cap_mode` 下无条件 `ECAPMODE` + `NET_DENY` 防外泄）
+//! - `222` `SYS_NET_INFO(out_info_ptr)`（查询 48 字节 `UserNetInfo` 网卡/IP/统计快照）
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::syscall::SyscallFrame;
+use crate::drivers::e1000;
 use crate::fs::checkout::{self, CheckoutError};
 use crate::fs::vfs::{self, FileType, VfsError};
 use crate::mm::address_space;
 use crate::mm::buddy;
 use crate::mm::vma::VmaFlags;
 use crate::mm::vmm::{self, VmmError};
+use crate::net::{self, NetError, tcp};
 use crate::sched;
 use crate::sched::task::AgentRole;
 use crate::sync::TaskMutex;
-use crate::user::cap::{self, AuditEventKind, CapError, CapRights, FdTarget, OpenFileInner};
-use crate::user::{self, UserProcess, uaccess};
+use crate::user::cap::{
+    self, AuditEventKind, CapError, CapRights, FdTarget, OpenFileInner, TcpSocketFd,
+};
+use crate::user::{self, MAX_AGENT_PROMPT_LEN, UserProcess, uaccess};
 use crate::kprint;
 
-// 系统调用号常量（共 20 个）
+// 系统调用号常量（共 23 个）
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
@@ -60,6 +67,9 @@ pub const SYS_CAP_ENTER: u64 = 203;
 pub const SYS_SANDBOX_CTL: u64 = 204;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
+pub const SYS_NET_CONNECT: u64 = 220;
+pub const SYS_NET_RESOLVE: u64 = 221;
+pub const SYS_NET_INFO: u64 = 222;
 
 // `SYS_SANDBOX_CTL` 子操作码
 pub const SANDBOX_OP_SET_ROLE: u64 = 1;
@@ -69,6 +79,8 @@ pub const SANDBOX_OP_GET_MEM_STAT: u64 = 4;
 pub const SANDBOX_OP_MAP_TEMPLATE_2M: u64 = 5;
 pub const SANDBOX_OP_ENABLE_ZERO_ON_FREE: u64 = 6;
 pub const SANDBOX_OP_BIND_WT: u64 = 7;
+pub const SANDBOX_OP_ALLOW_NET_ENDPOINT: u64 = 8;
+pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
 
 // `SYS_WT_CTL` 子操作码
 pub const WT_OP_OPEN: u64 = 1;
@@ -82,13 +94,15 @@ pub const WT_OP_FENCE_BUMP: u64 = 8;
 pub const WT_OP_RENAME: u64 = 9;
 pub const WT_OP_UNLINK: u64 = 10;
 pub const WT_OP_GC_DRAIN: u64 = 11;
+pub const WT_OP_LIST: u64 = 12;
 
-// 统一负值错误码（与 user/src/lib.rs 严格对齐）
+// 统一负值错误码（与 user/src/lib.rs 及 mini-pi 逐字节严格对齐）
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
 pub const EIO: i64 = -5;
 pub const EBADF: i64 = -9;
 pub const ECHILD: i64 = -10;
+pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
@@ -100,8 +114,12 @@ pub const EMFILE: i64 = -24;
 pub const ENOSPC: i64 = -28;
 pub const EROFS: i64 = -30;
 pub const ENOSYS: i64 = -38;
-/// FreeBSD Capsicum 能力模式拒绝错误码（禁止全局路径环境权限访问）。
+/// FreeBSD Capsicum 能力模式拒绝错误码（禁止全局路径与未授权出境网络访问）。
 pub const ECAPMODE: i64 = -94;
+pub const ENETUNREACH: i64 = -101;
+pub const ECONNRESET: i64 = -104;
+pub const ETIMEDOUT: i64 = -110;
+pub const ECONNREFUSED: i64 = -111;
 /// Checkout 槽位句柄已失效或代际过期。
 pub const ESTALE: i64 = -116;
 /// 三路哈希合并冲突或乐观 `if_touched` 删除冲突。
@@ -170,6 +188,24 @@ pub struct UserWtStat {
     pub _pad: u32,
 }
 
+/// 暴露给用户态 `SYS_NET_INFO` 的网络接口与统计快照（严格 48 字节，与 `mini-pi` 逐字节对齐）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserNetInfo {
+    pub nic_present: u32,
+    pub link_up: u32,
+    pub ipv4_be: u32,
+    pub netmask_be: u32,
+    pub gateway_be: u32,
+    pub dns_be: u32,
+    pub mac: [u8; 6],
+    pub _pad: [u8; 2],
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<UserNetInfo>() == 48);
+
 static TOTAL_SYSCALLS: AtomicU64 = AtomicU64::new(0);
 
 /// 返回累计完成的 Ring 3 系统调用总数。
@@ -224,6 +260,18 @@ fn cap_err_to_errno(e: CapError) -> i64 {
     }
 }
 
+#[inline]
+fn net_err_to_errno(e: NetError) -> i64 {
+    match e {
+        NetError::InvalidArg => EINVAL,
+        NetError::NetUnreach => ENETUNREACH,
+        NetError::ConnReset => ECONNRESET,
+        NetError::TimedOut => ETIMEDOUT,
+        NetError::ConnRefused => ECONNREFUSED,
+        NetError::NoSlots => EAGAIN,
+    }
+}
+
 /// Rust 系统调用统一分发入口（由 `arch/syscall.rs` `syscall_entry` 调用）。
 pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     TOTAL_SYSCALLS.fetch_add(1, Ordering::AcqRel);
@@ -274,6 +322,9 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_SANDBOX_CTL => sys_sandbox_ctl(&proc, a1, a2, a3),
         SYS_WT_CREATE => sys_wt_create(&proc, a1, a2, a3),
         SYS_WT_CTL => sys_wt_ctl(&proc, a1, a2, a3, a4, a5),
+        SYS_NET_CONNECT => sys_net_connect(&proc, a1, a2, a3),
+        SYS_NET_RESOLVE => sys_net_resolve(&proc, a1, a2, a3),
+        SYS_NET_INFO => sys_net_info(&proc, a1),
         _ => ENOSYS,
     };
 
@@ -324,6 +375,56 @@ fn lookup_and_check_fd(
     }
 }
 
+#[inline(never)]
+fn sys_tcp_read(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usize) -> i64 {
+    const NET_BOUNCE_SIZE: usize = 1024;
+    let chunk = len.min(NET_BOUNCE_SIZE);
+    if let Err(e) = uaccess::validate_user_range(buf_ptr, chunk) {
+        return e;
+    }
+    let mut kbuf = [0u8; NET_BOUNCE_SIZE];
+    match tcp::recv(sock.handle, &mut kbuf[..chunk], 15_000) {
+        Ok(0) => 0,
+        Ok(n) => match uaccess::copy_to_user(&proc.address_space, buf_ptr, &kbuf[..n]) {
+            Ok(()) => n as i64,
+            Err(e) => e,
+        },
+        Err(e) => net_err_to_errno(e),
+    }
+}
+
+#[inline(never)]
+fn sys_tcp_write(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usize) -> i64 {
+    const NET_BOUNCE_SIZE: usize = 1024;
+    let mut kbuf = [0u8; NET_BOUNCE_SIZE];
+    let mut total = 0usize;
+    while total < len {
+        let chunk = (len - total).min(NET_BOUNCE_SIZE);
+        let Some(src_va) = buf_ptr.checked_add(total as u64) else {
+            return if total > 0 { total as i64 } else { EFAULT };
+        };
+        if let Err(e) = uaccess::copy_from_user(&proc.address_space, src_va, &mut kbuf[..chunk]) {
+            return if total > 0 { total as i64 } else { e };
+        }
+        match tcp::send(sock.handle, &kbuf[..chunk], 15_000) {
+            Ok(n) => {
+                total += n;
+                if n < chunk {
+                    break;
+                }
+            }
+            Err(e) => {
+                return if total > 0 {
+                    total as i64
+                } else {
+                    net_err_to_errno(e)
+                };
+            }
+        }
+    }
+    total as i64
+}
+
 fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
     let (_, target) = match lookup_and_check_fd(proc, fd, CapRights::READ, "sys_read") {
         Ok(v) => v,
@@ -371,6 +472,7 @@ fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
             }
             total as i64
         }
+        FdTarget::TcpSocket(sock) => sys_tcp_read(proc, &sock, buf_ptr, len),
     }
 }
 
@@ -384,9 +486,9 @@ fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
         return 0;
     }
 
-    let mut kbuf = [0u8; IO_BOUNCE_SIZE];
     match target {
         FdTarget::ConsoleStdout | FdTarget::ConsoleStderr => {
+            let mut kbuf = [0u8; IO_BOUNCE_SIZE];
             let mut total = 0usize;
             while total < len {
                 let chunk = (len - total).min(IO_BOUNCE_SIZE);
@@ -416,6 +518,7 @@ fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
         FdTarget::VfsFile(file_arc) => {
             // 持有可休眠 RtMutex 串行化共享 OpenFile 游标偏移，并以固定 4 KiB 栈上中转缓冲分块写入（零 SLUB 分配）
             let mut f = file_arc.lock();
+            let mut kbuf = [0u8; IO_BOUNCE_SIZE];
             let mut total = 0usize;
             while total < len {
                 let chunk = (len - total).min(IO_BOUNCE_SIZE);
@@ -456,6 +559,7 @@ fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
             }
             total as i64
         }
+        FdTarget::TcpSocket(sock) => sys_tcp_write(proc, &sock, buf_ptr, len),
     }
 }
 
@@ -628,6 +732,12 @@ fn sys_stat(proc: &UserProcess, fd_raw: u64, stat_buf_ptr: u64) -> i64 {
                 Err(e) => return vfs_err_to_errno(e),
             }
         }
+        FdTarget::TcpSocket(sock) => UserStat {
+            ino: ((sock.handle.generation as u64) << 8) | (sock.handle.slot as u64),
+            size: tcp::rx_available(sock.handle) as u64,
+            mode: 0o600,
+            file_type: 5, // Socket
+        },
     };
 
     let raw = unsafe {
@@ -695,12 +805,13 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     let child_pcid = child_as.pcid();
     let child_caps = parent.cap_table.lock().clone_for_fork();
 
-    let child_proc = Arc::new(UserProcess::new_with_lineage(
+    let child_proc = Arc::new(UserProcess::new_with_lineage_and_net(
         parent.pid(),
         child_as,
         child_caps,
         parent.in_cap_mode(),
         parent.bound_wt_id(),
+        parent.allowed_net_endpoint(),
         parent.child_lineage_pids(),
     ));
     let mut child_frame = *parent_frame;
@@ -978,8 +1089,8 @@ fn validate_wt_rel_path(rel: &str) -> Result<alloc::string::String, i64> {
     checkout::normalize_rel_path(trimmed).map_err(|_| EINVAL)
 }
 
-/// M7 沙箱统一控制入口：三级 Agent QoS 单调降权、硬内存配额、2M 共享模板、Zero-on-Free 与绑定 Checkout。
-fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
+/// M7 + M8a 沙箱统一控制入口：三级 Agent QoS 单调降权、硬内存配额、2M 共享模板、Zero-on-Free、绑定 Checkout、网络白名单与任务 Prompt 读取。
+fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
     match op {
         SANDBOX_OP_SET_ROLE => {
             let Some(new_role) = AgentRole::from_u64(arg1) else {
@@ -1118,6 +1229,52 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
             proc.bind_wt_id(arg1);
             0
         }
+        SANDBOX_OP_ALLOW_NET_ENDPOINT => {
+            if proc.in_cap_mode() {
+                // Capsicum 红线（先于参数合法性校验）：进入 cap_mode 后只要目标与现有允许端点不同（含未设置或传 0）
+                // 必须无条件记录 CapModeDenied 并返回 ECAPMODE
+                let matches_existing = match proc.allowed_net_endpoint() {
+                    Some((ip, p)) => arg1 == (ip as u64) && arg2 == (p as u64),
+                    None => false,
+                };
+                if !matches_existing {
+                    cap::record_cap_event(
+                        proc.pid(),
+                        AuditEventKind::CapModeDenied,
+                        -1,
+                        arg1,
+                        CapRights::EMPTY,
+                        CapRights::EMPTY,
+                        "CAPMODE_ALLOW_NET",
+                    );
+                    return ECAPMODE;
+                }
+                return 0;
+            }
+            if arg1 == 0 || arg1 > u32::MAX as u64 || !(1..=65535).contains(&arg2) {
+                return EINVAL;
+            }
+            proc.set_allowed_net_endpoint(Some((arg1 as u32, arg2 as u16)));
+            0
+        }
+        SANDBOX_OP_GET_PROMPT => {
+            let max_len = (arg2 as usize).min(MAX_AGENT_PROMPT_LEN);
+            if max_len > 0 {
+                if let Err(e) = uaccess::validate_user_range(arg1, max_len) {
+                    return e;
+                }
+            }
+            let mut kbuf = [0u8; MAX_AGENT_PROMPT_LEN];
+            let plen = user::read_agent_prompt(&mut kbuf);
+            let copy_len = plen.min(max_len);
+            if copy_len > 0 {
+                if let Err(e) = uaccess::copy_to_user(&proc.address_space, arg1, &kbuf[..copy_len])
+                {
+                    return e;
+                }
+            }
+            copy_len as i64
+        }
         _ => EINVAL,
     }
 }
@@ -1126,6 +1283,12 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, _arg2: u64) -> i64 {
 #[cfg(feature = "qemu-test")]
 pub fn test_sandbox_bind_wt(proc: &UserProcess, wt_id: u64) -> i64 {
     sys_sandbox_ctl(proc, SANDBOX_OP_BIND_WT, wt_id, 0)
+}
+
+/// 仅限 `qemu-test`：直接验证 `SANDBOX_OP_ALLOW_NET_ENDPOINT` 在 `cap_mode` 下的先序审计拦截与边界返回码。
+#[cfg(feature = "qemu-test")]
+pub fn test_sandbox_allow_net(proc: &UserProcess, ipv4_be: u64, port: u64) -> i64 {
+    sys_sandbox_ctl(proc, SANDBOX_OP_ALLOW_NET_ENDPOINT, ipv4_be, port)
 }
 
 /// M7 创建内核原生 AI-Native Checkout（能力模式下拒绝，返回 `wt_id`）。
@@ -1167,7 +1330,10 @@ fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u64, _flags: 
 fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
     // 能力模式严格权限边界：仅允许对绑定到本沙箱的 `wt_id` 执行受限文件操作，禁止跨沙箱越权与全局写回
     if proc.in_cap_mode() {
-        let allowed_in_cap = matches!(op, WT_OP_OPEN | WT_OP_STAT | WT_OP_RENAME | WT_OP_UNLINK);
+        let allowed_in_cap = matches!(
+            op,
+            WT_OP_OPEN | WT_OP_STAT | WT_OP_RENAME | WT_OP_UNLINK | WT_OP_LIST
+        );
         if !allowed_in_cap {
             cap::record_cap_event(
                 proc.pid(),
@@ -1351,7 +1517,166 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
             checkout::gc_drain();
             0
         }
+        WT_OP_LIST => {
+            let raw_dir =
+                match uaccess::copy_user_str(&proc.address_space, arg1, uaccess::MAX_USER_STR_LEN) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+            let out_cap = (arg3 as usize).min(MAX_IO_CHUNK);
+            if out_cap > 0 {
+                if let Err(e) = uaccess::validate_user_range(arg2, out_cap) {
+                    return e;
+                }
+            }
+            let entries = match checkout::list_in_checkout(wt_id, &raw_dir, proc.in_cap_mode()) {
+                Ok(list) => list,
+                Err(e) => return checkout_err_to_errno(e),
+            };
+            let mut text = alloc::string::String::new();
+            for entry in &entries {
+                let tag = if entry.file_type == FileType::Dir {
+                    'D'
+                } else {
+                    'F'
+                };
+                text.push(tag);
+                text.push(' ');
+                text.push_str(&entry.name);
+                text.push('\n');
+            }
+            let copy_len = text.len().min(out_cap);
+            if copy_len > 0 {
+                if let Err(e) =
+                    uaccess::copy_to_user(&proc.address_space, arg2, &text.as_bytes()[..copy_len])
+                {
+                    return e;
+                }
+            }
+            copy_len as i64
+        }
         _ => EINVAL,
+    }
+}
+
+/// M8a `SYS_NET_CONNECT(ipv4_be, port, timeout_ms) -> fd | -errno`：
+/// 在 Capsicum `cap_mode` 下严格校验唯一授权端点，未授权立即记入 `NET_DENY` 并返回 `ECAPMODE`（绝不发包）。
+fn sys_net_connect(proc: &UserProcess, ipv4_be: u64, port: u64, timeout_ms: u64) -> i64 {
+    if proc.in_cap_mode() {
+        let authorized = match proc.allowed_net_endpoint() {
+            Some((ip, p)) => ipv4_be == (ip as u64) && port == (p as u64),
+            None => false,
+        };
+        if !authorized {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::NetDenied,
+                -1,
+                ipv4_be,
+                CapRights::EMPTY,
+                CapRights::WRITE,
+                "CAPMODE_NET_CONNECT",
+            );
+            return ECAPMODE;
+        }
+    }
+
+    if ipv4_be == 0 || ipv4_be > u32::MAX as u64 || !(1..=65535).contains(&port) {
+        return EINVAL;
+    }
+
+    let rights = CapRights::READ
+        | CapRights::WRITE
+        | CapRights::STAT
+        | CapRights::DERIVE
+        | CapRights::REVOKE;
+
+    let fd = match proc.cap_table.lock().reserve_fd() {
+        Ok(fd) => fd,
+        Err(e) => return cap_err_to_errno(e),
+    };
+    let token_id = match cap::create_root_token(rights) {
+        Ok(id) => id,
+        Err(e) => {
+            proc.cap_table.lock().cancel_reserved_fd(fd);
+            return cap_err_to_errno(e);
+        }
+    };
+
+    let timeout = if timeout_ms == 0 { 5000 } else { timeout_ms };
+    let handle = match tcp::connect(ipv4_be as u32, port as u16, timeout) {
+        Ok(h) => h,
+        Err(e) => {
+            cap::release_token(token_id);
+            proc.cap_table.lock().cancel_reserved_fd(fd);
+            return net_err_to_errno(e);
+        }
+    };
+
+    let target = FdTarget::TcpSocket(Arc::new(TcpSocketFd::new(handle)));
+    proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
+    fd as i64
+}
+
+/// M8a `SYS_NET_RESOLVE(hostname_ptr, out_ipv4_ptr, timeout_ms) -> 0 | -errno`：
+/// 在 Capsicum `cap_mode` 下无条件拦截 DNS 解析防外泄通道，记入 `NET_DENY` 并返回 `ECAPMODE`。
+fn sys_net_resolve(proc: &UserProcess, hostname_ptr: u64, out_ipv4_ptr: u64, timeout_ms: u64) -> i64 {
+    if proc.in_cap_mode() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::NetDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::READ,
+            "CAPMODE_NET_RESOLVE",
+        );
+        return ECAPMODE;
+    }
+
+    let host = match uaccess::copy_user_str(&proc.address_space, hostname_ptr, 255) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    if let Err(e) = uaccess::validate_user_range(out_ipv4_ptr, core::mem::size_of::<u32>()) {
+        return e;
+    }
+
+    let timeout = if timeout_ms == 0 { 3000 } else { timeout_ms };
+    let ip_be = match net::resolve(&host, timeout) {
+        Ok(ip) => ip,
+        Err(e) => return net_err_to_errno(e),
+    };
+    match uaccess::copy_to_user(&proc.address_space, out_ipv4_ptr, &ip_be.to_ne_bytes()) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// M8a `SYS_NET_INFO(out_info_ptr) -> 0 | -errno`：返回 48 字节 `UserNetInfo` 接口与统计快照。
+fn sys_net_info(proc: &UserProcess, out_info_ptr: u64) -> i64 {
+    let cfg = net::config();
+    let info = UserNetInfo {
+        nic_present: u32::from(e1000::is_present()),
+        link_up: u32::from(e1000::link_up()),
+        ipv4_be: cfg.ipv4_be,
+        netmask_be: cfg.netmask_be,
+        gateway_be: cfg.gateway_be,
+        dns_be: cfg.dns_be,
+        mac: e1000::mac_addr(),
+        _pad: [0; 2],
+        tx_packets: e1000::tx_packets(),
+        rx_packets: e1000::rx_packets(),
+    };
+    let raw = unsafe {
+        core::slice::from_raw_parts(
+            (&info as *const UserNetInfo) as *const u8,
+            core::mem::size_of::<UserNetInfo>(),
+        )
+    };
+    match uaccess::copy_to_user(&proc.address_space, out_info_ptr, raw) {
+        Ok(()) => 0,
+        Err(e) => e,
     }
 }
 

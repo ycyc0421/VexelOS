@@ -29,6 +29,7 @@ mod font;
 mod fs;
 mod hud;
 mod mm;
+mod net;
 mod sched;
 mod selftest;
 mod serial;
@@ -157,6 +158,21 @@ pub extern "C" fn _start() -> ! {
         fs_summary.btrfs_source_kind,
         fs::page_cache::current_policy()
     );
+    // 5.6 探测 Intel e1000 网卡并尝试轻量 DHCPv4（无网卡静默降级，失败不阻断启动）
+    net::init();
+    if drivers::e1000::is_present() {
+        let cfg = net::config();
+        let mac = drivers::e1000::mac_addr();
+        kprintln!(
+            "  \x1b[36mNetwork\x1b[0m  : Intel e1000 ({:#06x}) mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} ip={} gw={} dns={}",
+            drivers::e1000::device_id(),
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+            if drivers::e1000::link_up() { "UP" } else { "DOWN" },
+            net::Ipv4Fmt(cfg.ipv4_be),
+            net::Ipv4Fmt(cfg.gateway_be),
+            net::Ipv4Fmt(cfg.dns_be),
+        );
+    }
     console::refresh_status_bar();
 
     // 6. 启动 M2 抢占式多任务调度器（TID 0 `idle` + TID 1 `shell` / `smoke-init`，均运行于 20 KiB 受保护栈）
@@ -177,6 +193,7 @@ pub extern "C" fn _start() -> ! {
             selftest::run_all_m3a_selftests(true);
             selftest::run_all_m3b_selftests(true);
             selftest::run_all_m4_selftests(meta.kernel_virt_base);
+            selftest::run_all_m8a_selftests();
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });

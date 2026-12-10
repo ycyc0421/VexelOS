@@ -19,6 +19,7 @@ use core::ops::{BitAnd, BitOr, BitOrAssign};
 
 use crate::arch::pit;
 use crate::fs::vfs::{FileType, Filesystem};
+use crate::net::tcp::{self, TcpHandle};
 use crate::sched::task::Tid;
 use crate::sync::{IrqSpinLock, TaskMutex};
 
@@ -414,6 +415,23 @@ pub struct OpenFileInner {
 /// 跨 `fork()` 安全共享的稳定打开文件描述句柄。
 pub type OpenFile = Arc<TaskMutex<OpenFileInner>>;
 
+/// 跨 `fork()` / `SYS_CAP_DERIVE` 安全共享的 TCP 套接字句柄（最后引用释放时确定性发 FIN 并归还槽位）。
+pub struct TcpSocketFd {
+    pub handle: TcpHandle,
+}
+
+impl TcpSocketFd {
+    pub const fn new(handle: TcpHandle) -> Self {
+        Self { handle }
+    }
+}
+
+impl Drop for TcpSocketFd {
+    fn drop(&mut self) {
+        tcp::close(self.handle);
+    }
+}
+
 /// 文件描述符底层指向目标。
 #[derive(Clone)]
 pub enum FdTarget {
@@ -421,6 +439,7 @@ pub enum FdTarget {
     ConsoleStdout,
     ConsoleStderr,
     VfsFile(OpenFile),
+    TcpSocket(Arc<TcpSocketFd>),
 }
 
 /// 单个带能力令牌的进程文件描述符槽位。
@@ -577,6 +596,7 @@ pub enum AuditEventKind {
     MemQuotaDenied,
     RoleEscalationDenied,
     ConflictDenied,
+    NetDenied,
 }
 
 impl AuditEventKind {
@@ -594,6 +614,7 @@ impl AuditEventKind {
             Self::MemQuotaDenied => "MEM_QUOTA",
             Self::RoleEscalationDenied => "ROLE_DENY",
             Self::ConflictDenied => "WT_CONFLICT",
+            Self::NetDenied => "NET_DENY",
         }
     }
 }
@@ -648,6 +669,7 @@ pub struct AuditStats {
     pub quota_denials: u64,
     pub role_denials: u64,
     pub conflict_denials: u64,
+    pub net_denials: u64,
 }
 
 struct AuditRing {
@@ -677,6 +699,7 @@ impl AuditRing {
                 quota_denials: 0,
                 role_denials: 0,
                 conflict_denials: 0,
+                net_denials: 0,
             },
         }
     }
@@ -698,6 +721,7 @@ impl AuditRing {
             AuditEventKind::MemQuotaDenied => self.stats.quota_denials += 1,
             AuditEventKind::RoleEscalationDenied => self.stats.role_denials += 1,
             AuditEventKind::ConflictDenied => self.stats.conflict_denials += 1,
+            AuditEventKind::NetDenied => self.stats.net_denials += 1,
         }
         let idx = (self.head + self.len) % AUDIT_RING_CAP;
         self.buf[idx] = ev;

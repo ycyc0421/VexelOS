@@ -4,7 +4,7 @@
 //! - [`cap`]：FreeBSD Capsicum 风格能力文件描述符表、单调衰减派生、级联吊销与安全审计环形缓冲；
 //! - [`uaccess`]：安全跨特权级拷贝（`copy_from_user`/`copy_to_user`/`copy_user_str`）；
 //! - [`elf`]：严格 `W^X` 与溢出检查的静态 ELF64 加载器；
-//! - [`syscall`]：20 个精炼 Ring 3 系统调用（含 Capsicum 能力调用、CoW `fork()`、AI-Native Checkout 与沙箱配额/QoS 控制）；
+//! - [`syscall`]：23 个精炼 Ring 3 系统调用（含 Capsicum 能力、CoW `fork()`、AI-Native Checkout、沙箱配额/QoS 与 `CAP_NET` 隔离网络）；
 //! - 进程生命周期：`exec_elf_from_vfs`、`waitpid_for_parent`、`run_elf_and_wait`、`terminate_current_user_task`。
 
 pub mod cap;
@@ -119,6 +119,53 @@ impl ExitTable {
 
 static EXIT_TABLE: IrqSpinLock<ExitTable> = IrqSpinLock::new(ExitTable::new());
 
+/// Shell 预设任务 Prompt 最大长度（512 字节 UTF-8，固定静态缓冲零堆泄漏）。
+pub const MAX_AGENT_PROMPT_LEN: usize = 512;
+
+struct AgentPromptBuf {
+    len: usize,
+    data: [u8; MAX_AGENT_PROMPT_LEN],
+}
+
+impl AgentPromptBuf {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            data: [0; MAX_AGENT_PROMPT_LEN],
+        }
+    }
+}
+
+static AGENT_PROMPT: IrqSpinLock<AgentPromptBuf> = IrqSpinLock::new(AgentPromptBuf::empty());
+
+/// 设置当前任务 Prompt（供 Shell / M8b Agent 启动前注入，最长 512 字节 UTF-8）。
+#[allow(dead_code)]
+pub fn set_agent_prompt(prompt: &str) {
+    let bytes = prompt.as_bytes();
+    let mut cut = bytes.len().min(MAX_AGENT_PROMPT_LEN);
+    // 确保截断不劈裂 UTF-8 多字节字符边界
+    while cut > 0 && !prompt.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut g = AGENT_PROMPT.lock();
+    g.data[..cut].copy_from_slice(&bytes[..cut]);
+    g.len = cut;
+}
+
+/// 清空当前任务 Prompt。
+#[allow(dead_code)]
+pub fn clear_agent_prompt() {
+    AGENT_PROMPT.lock().len = 0;
+}
+
+/// 拷贝当前任务 Prompt 到指定缓冲区并返回实际字节数。
+pub fn read_agent_prompt(out: &mut [u8; MAX_AGENT_PROMPT_LEN]) -> usize {
+    let g = AGENT_PROMPT.lock();
+    let n = g.len.min(MAX_AGENT_PROMPT_LEN);
+    out[..n].copy_from_slice(&g.data[..n]);
+    n
+}
+
 /// Ring 3 用户进程控制块（绑定于 `Task::user_proc`）。
 pub struct UserProcess {
     pid: AtomicU32,
@@ -127,6 +174,8 @@ pub struct UserProcess {
     cap_mode: AtomicBool,
     /// 进程绑定的内核 Checkout 句柄（`0` 表示未绑定；`fork()` 继承，限制 `cap_mode` 子沙箱仅可访问自有 Checkout）。
     bound_wt_id: AtomicU64,
+    /// M8a Capsicum 能力模式下唯一允许外连的 `(ipv4_be, port)` 白名单端点（`fork()` 强制继承，进入 `cap_mode` 后不可篡改）。
+    allowed_net_endpoint: IrqSpinLock<Option<(u32, u16)>>,
     /// `fork()` 继承血缘祖先 PID 链（按创建顺序，用于校验 Checkout 属主血缘，防无关进程凭数字 `wt_id` 越权劫持）。
     lineage_pids: Vec<Tid>,
     /// 与 `AddressSpace` 共享的无锁统一沙箱内存配额账本（虚存按需/CoW 页 + Checkout Memory Tier 写缓冲页合一记账）。
@@ -149,18 +198,51 @@ impl UserProcess {
         bound_wt_id: u64,
         lineage_pids: Vec<Tid>,
     ) -> Self {
+        Self::new_with_lineage_and_net(
+            parent_pid,
+            address_space,
+            cap_table,
+            cap_mode,
+            bound_wt_id,
+            None,
+            lineage_pids,
+        )
+    }
+
+    pub fn new_with_lineage_and_net(
+        parent_pid: Tid,
+        address_space: AddressSpace,
+        cap_table: CapTable,
+        cap_mode: bool,
+        bound_wt_id: u64,
+        allowed_net_endpoint: Option<(u32, u16)>,
+        lineage_pids: Vec<Tid>,
+    ) -> Self {
         let mem_account = address_space.mem_account();
         Self {
             pid: AtomicU32::new(0),
             parent_pid: AtomicU32::new(parent_pid),
             cap_mode: AtomicBool::new(cap_mode),
             bound_wt_id: AtomicU64::new(bound_wt_id),
+            allowed_net_endpoint: IrqSpinLock::new(allowed_net_endpoint),
             lineage_pids,
             mem_account,
             address_space: IrqSpinLock::new(address_space),
             cap_table: IrqSpinLock::new(cap_table),
             children: IrqSpinLock::new(Vec::new()),
         }
+    }
+
+    /// 读取当前进程唯一允许的 Capsicum 出境网络端点白名单。
+    #[inline]
+    pub fn allowed_net_endpoint(&self) -> Option<(u32, u16)> {
+        *self.allowed_net_endpoint.lock()
+    }
+
+    /// 设置当前进程允许的 Capsicum 出境网络端点白名单（仅在非 `cap_mode` 下由 `SANDBOX_OP_ALLOW_NET_ENDPOINT` 调用）。
+    #[inline]
+    pub fn set_allowed_net_endpoint(&self, endpoint: Option<(u32, u16)>) {
+        *self.allowed_net_endpoint.lock() = endpoint;
     }
 
     /// 为 `fork()` 子进程构造继承血缘祖先列表（父祖先链 + 父进程自身 PID）。

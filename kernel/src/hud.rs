@@ -2473,7 +2473,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         )),
     );
 
-    // M7 AI-Native Checkout & 安全拦截紧凑摘要行（严格适配 1280x800 与 640x480 窄屏）
+    // M7/M8a AI-Native Checkout & 安全拦截紧凑摘要行（严格适配 1280x800 与 640x480 窄屏零溢出）
     let wt_y = aud_y + 29;
     if cw >= 860 {
         fb.draw_fmt_clipped(
@@ -2483,7 +2483,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             ACCENT_TEAL,
             Some(BG_CARD),
             format_args!(
-                "Checkouts: active={} snaps={} fence={} trash={} (mem={}p) | Denials: capmode={} secret={} quota={} conflict={} role={}",
+                "Checkouts: active={} snaps={} fence={} trash={} (mem={}p) | Denials: capmode={} secret={} quota={} conflict={} role={} net={}",
                 f.wt.active_checkouts,
                 f.wt.total_snaps,
                 f.wt.fence_masks,
@@ -2494,6 +2494,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                 f.audit_st.quota_denials,
                 f.audit_st.conflict_denials,
                 f.audit_st.role_denials,
+                f.audit_st.net_denials,
             ),
         );
     } else {
@@ -2504,7 +2505,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             ACCENT_TEAL,
             Some(BG_CARD),
             format_args!(
-                "WT: act={} snp={} fnc={} trsh={} | Deny: cap={} sec={} qta={} cnf={} rol={}",
+                "WT: a={} s={} f={} t={} | Deny: cap={} sec={} qta={} cnf={} rol={} net={}",
                 f.wt.active_checkouts,
                 f.wt.total_snaps,
                 f.wt.fence_masks,
@@ -2514,6 +2515,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                 f.audit_st.quota_denials,
                 f.audit_st.conflict_denials,
                 f.audit_st.role_denials,
+                f.audit_st.net_denials,
             ),
         );
     }
@@ -2559,6 +2561,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             | AuditEventKind::SecretDenied
             | AuditEventKind::MemQuotaDenied
             | AuditEventKind::RoleEscalationDenied
+            | AuditEventKind::NetDenied
             | AuditEventKind::UserFault
             | AuditEventKind::SysretBlocked => ACCENT_RED,
         };
@@ -2585,6 +2588,7 @@ fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                 | AuditEventKind::MemQuotaDenied
                 | AuditEventKind::RoleEscalationDenied
                 | AuditEventKind::ConflictDenied
+                | AuditEventKind::NetDenied
         ) {
             fb.draw_fmt_clipped(
                 cx + 12,
