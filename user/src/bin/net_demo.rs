@@ -14,9 +14,9 @@
 #![no_main]
 
 use vexel_user::{
-    ECAPMODE, EREVOKED, UserNetInfo, print, print_i64, print_u64, sys_cap_enter, sys_cap_revoke,
-    sys_close, sys_exit, sys_net_connect, sys_net_info, sys_net_resolve, sys_read,
-    sys_sandbox_allow_net_endpoint, sys_write,
+    ECAPMODE, EREVOKED, UserNetInfo, UserStat, print, print_i64, print_u64, sys_cap_enter,
+    sys_cap_revoke, sys_close, sys_exit, sys_fork, sys_net_connect, sys_net_info, sys_net_resolve,
+    sys_read, sys_sandbox_allow_net_endpoint, sys_stat, sys_waitpid, sys_write,
 };
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -113,18 +113,21 @@ pub extern "C" fn _start() -> ! {
     }
     print("[net_demo.elf] CHECK2 ok: connect(1.1.1.1:80) blocked with ECAPMODE (-94)\n");
 
-    // 3c. 验证 cap_mode 下篡改白名单端点（含传 0 或新端点）被 ECAPMODE 拦截
+    // 3c. 验证 cap_mode 下调用 allow_net_endpoint（含同端点、异端点、传 (0,0)）无条件返回 ECAPMODE
+    let rc_tamper_same = sys_sandbox_allow_net_endpoint(target_ip, target_port);
     let rc_tamper1 = sys_sandbox_allow_net_endpoint(0x0101_0101, 80);
     let rc_tamper2 = sys_sandbox_allow_net_endpoint(0, 0);
-    if rc_tamper1 != ECAPMODE || rc_tamper2 != ECAPMODE {
-        print("[net_demo.elf] FAIL cap_mode allow_net tamper not blocked rc1=");
+    if rc_tamper_same != ECAPMODE || rc_tamper1 != ECAPMODE || rc_tamper2 != ECAPMODE {
+        print("[net_demo.elf] FAIL cap_mode allow_net not unconditionally ECAPMODE same=");
+        print_i64(rc_tamper_same);
+        print(" rc1=");
         print_i64(rc_tamper1);
         print(" rc2=");
         print_i64(rc_tamper2);
         print("\n");
         sys_exit(7);
     }
-    print("[net_demo.elf] CHECK3 ok: allow_net_endpoint tamper blocked with ECAPMODE (-94)\n");
+    print("[net_demo.elf] CHECK3 ok: allow_net_endpoint tamper (same/diff/0) blocked with ECAPMODE (-94)\n");
 
     // 3d. 连接已授权端点 gateway:18080 并执行真实 HTTP/1.1 GET /health
     let sock_fd = sys_net_connect(target_ip, target_port, 5000);
@@ -201,6 +204,52 @@ pub extern "C" fn _start() -> ! {
     let _ = sys_close(sock_fd as u64);
 
     print("[net_demo.elf] CHECK5 ok: CAP_REVOKE(sock_fd) -> write/read EREVOKED (-128)\n");
-    print("[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE verified\n");
+
+    // 5. 演示 fork() 继承已打开授权 TCP 套接字后子进程触发 SIGSEGV (-11) 的安全回收闭环（零 TCP 槽与内存泄漏）
+    let sock_fd2 = sys_net_connect(target_ip, target_port, 5000);
+    if sock_fd2 < 0 {
+        print("[net_demo.elf] FAIL second authorized connect for fork+SIGSEGV test rc=");
+        print_i64(sock_fd2);
+        print("\n");
+        sys_exit(14);
+    }
+    let child_pid = sys_fork();
+    if child_pid < 0 {
+        print("[net_demo.elf] FAIL sys_fork rc=");
+        print_i64(child_pid);
+        print("\n");
+        let _ = sys_close(sock_fd2 as u64);
+        sys_exit(15);
+    }
+    if child_pid == 0 {
+        // 子进程校验继承了 sock_fd2，随后主动触发非法高半核读访存（SIGSEGV = -11）
+        let mut st = UserStat::default();
+        if sys_stat(sock_fd2 as u64, &mut st) != 0 || st.file_type != 5 {
+            sys_exit(98);
+        }
+        unsafe {
+            core::arch::asm!(
+                "mov rax, [rax]",
+                inout("rax") 0xffff_8000_0000_0000u64 => _,
+                options(nostack)
+            );
+        }
+        sys_exit(99);
+    }
+    let mut child_status: i32 = 0;
+    let waited = sys_waitpid(child_pid, &mut child_status);
+    let close_rc = sys_close(sock_fd2 as u64);
+    if waited != child_pid || child_status != -11 || close_rc != 0 {
+        print("[net_demo.elf] FAIL fork+SIGSEGV socket cleanup waited=");
+        print_i64(waited);
+        print(" status=");
+        print_i64(child_status as i64);
+        print(" close=");
+        print_i64(close_rc);
+        print("\n");
+        sys_exit(16);
+    }
+    print("[net_demo.elf] CHECK6 ok: fork() inherited TCP socket + child SIGSEGV (-11) cleanup verified\n");
+    print("[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE+FORK_SIGSEGV verified\n");
     sys_exit(0);
 }

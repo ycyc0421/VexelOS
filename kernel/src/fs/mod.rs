@@ -232,6 +232,7 @@ pub fn init() -> FsInitSummary {
 
     // 5. 挂载 M7 内核原生 AI-Native Checkout 隔离引擎于 /wt
     let wt_fs = Arc::new(checkout::WorktreeFs);
+    checkout::register_mounted_fs(Arc::clone(&wt_fs));
     let _ = vfs::mount("/wt", "checkout", wt_fs);
     serial_println!("[VexelOS] VFS: mounted AI-Native Checkout engine at /wt");
 

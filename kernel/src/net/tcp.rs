@@ -9,10 +9,10 @@
 
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
-use crate::arch::{cpu, pit};
+use crate::arch::{self, cpu, pit};
 use crate::drivers::e1000;
-use crate::net::{self, NetError, arp, ipv4};
-use crate::sync::IrqSpinLock;
+use crate::net::{self, NetDeadline, NetError, arp, ipv4};
+use crate::sync::{IrqSpinLock, spinlock};
 
 /// 最大并发 TCP 连接槽位数（硬上界）。
 pub const MAX_TCP_CONNS: usize = 16;
@@ -100,6 +100,7 @@ struct TcpConn {
     snd_nxt: u32,
     snd_wnd: u16,
     rcv_nxt: u32,
+    last_adv_wnd: u16,
     peer_fin: bool,
     reset_by_peer: bool,
     refused: bool,
@@ -132,6 +133,7 @@ impl TcpConn {
             snd_nxt: 0,
             snd_wnd: 4096,
             rcv_nxt: 0,
+            last_adv_wnd: TCP_RX_BUF_SIZE as u16,
             peer_fin: false,
             reset_by_peer: false,
             refused: false,
@@ -159,6 +161,7 @@ impl TcpConn {
         self.snd_nxt = 0;
         self.snd_wnd = 4096;
         self.rcv_nxt = 0;
+        self.last_adv_wnd = TCP_RX_BUF_SIZE as u16;
         self.peer_fin = false;
         self.reset_by_peer = false;
         self.refused = false;
@@ -192,17 +195,24 @@ impl TcpConn {
         n
     }
 
-    fn rx_pop(&mut self, out: &mut [u8]) -> usize {
+    fn rx_peek(&self, out: &mut [u8]) -> usize {
         let n = self.rx_len.min(out.len());
-        for dst in out.iter_mut().take(n) {
-            *dst = self.rx_buf[self.rx_head];
-            self.rx_head = (self.rx_head + 1) % TCP_RX_BUF_SIZE;
-            self.rx_len -= 1;
+        for (i, dst) in out.iter_mut().take(n).enumerate() {
+            *dst = self.rx_buf[(self.rx_head + i) % TCP_RX_BUF_SIZE];
         }
         n
     }
 
-    fn make_ctrl_seg(&self, flags: u8, seq: u32, include_mss: bool) -> TcpCtrlSeg {
+    fn rx_consume(&mut self, count: usize) -> usize {
+        let n = count.min(self.rx_len);
+        self.rx_head = (self.rx_head + n) % TCP_RX_BUF_SIZE;
+        self.rx_len -= n;
+        n
+    }
+
+    fn make_ctrl_seg(&mut self, flags: u8, seq: u32, include_mss: bool) -> TcpCtrlSeg {
+        let wnd = self.adv_window();
+        self.last_adv_wnd = wnd;
         TcpCtrlSeg {
             dst_ip: self.remote_ip,
             src_port: self.local_port,
@@ -210,7 +220,7 @@ impl TcpConn {
             seq,
             ack: self.rcv_nxt,
             flags,
-            window: self.adv_window(),
+            window: wnd,
             include_mss,
         }
     }
@@ -278,7 +288,7 @@ pub fn active_count() -> usize {
 }
 
 /// 锁外零大栈数组序列化并发送一条 TCP 分段（栈上仅占 24B TCP 头，载荷直接切片聚合发送）。
-fn transmit_seg(seg: &TcpCtrlSeg, payload: &[u8]) -> Result<(), &'static str> {
+fn transmit_seg_inner(seg: &TcpCtrlSeg, payload: &[u8], nonblocking: bool) -> Result<(), &'static str> {
     let cfg = net::config();
     let src_ip = cfg.ipv4_be;
     let hdr_len = if seg.include_mss { 24usize } else { 20usize };
@@ -309,11 +319,27 @@ fn transmit_seg(seg: &TcpCtrlSeg, payload: &[u8]) -> Result<(), &'static str> {
     let csum = ipv4::checksum_finish(sum);
     hdr[16..18].copy_from_slice(&csum.to_be_bytes());
 
-    if payload.is_empty() {
+    if nonblocking {
+        if payload.is_empty() {
+            ipv4::try_send_parts(seg.dst_ip, ipv4::PROTO_TCP, &[&hdr[..hdr_len]])
+        } else {
+            ipv4::try_send_parts(seg.dst_ip, ipv4::PROTO_TCP, &[&hdr[..hdr_len], payload])
+        }
+    } else if payload.is_empty() {
         ipv4::send_parts(seg.dst_ip, ipv4::PROTO_TCP, &[&hdr[..hdr_len]])
     } else {
         ipv4::send_parts(seg.dst_ip, ipv4::PROTO_TCP, &[&hdr[..hdr_len], payload])
     }
+}
+
+#[inline]
+fn transmit_seg(seg: &TcpCtrlSeg, payload: &[u8]) -> Result<(), &'static str> {
+    transmit_seg_inner(seg, payload, false)
+}
+
+#[inline]
+fn transmit_seg_nonblocking(seg: &TcpCtrlSeg, payload: &[u8]) -> Result<(), &'static str> {
+    transmit_seg_inner(seg, payload, true)
 }
 
 /// 解析 TCP 选项中的 MSS（Kind=2, Len=4），未提供或异常时回退为 `TCP_LOCAL_MSS`。
@@ -376,6 +402,8 @@ pub fn handle_rx(src_ip: u32, dst_ip: u32, raw: &[u8]) {
         let mut tbl = TCP_TABLE.lock();
         let Some(conn) = tbl.conns.iter_mut().find(|c| {
             c.in_use
+                && c.local_ip != 0
+                && c.local_ip == dst_ip
                 && c.local_port == dst_port
                 && c.remote_port == src_port
                 && c.remote_ip == src_ip
@@ -391,14 +419,13 @@ pub fn handle_rx(src_ip: u32, dst_ip: u32, raw: &[u8]) {
         match conn.state {
             TcpState::SynSent => {
                 if is_rst {
-                    if !is_ack || ack_num == conn.snd_nxt {
+                    // RFC 9293 §3.10.7.3: SynSent 仅接受携带合法 ACK 且 ack_num == snd_nxt 的 RST
+                    if is_ack && ack_num == conn.snd_nxt {
                         conn.refused = true;
                         conn.reset_by_peer = true;
                         conn.state = TcpState::Closed;
                     }
-                    return;
-                }
-                if is_syn && is_ack && ack_num == conn.snd_nxt {
+                } else if is_syn && is_ack && ack_num == conn.snd_nxt {
                     conn.snd_una = ack_num;
                     conn.rcv_nxt = seq_num.wrapping_add(1);
                     conn.snd_wnd = peer_wnd;
@@ -416,88 +443,110 @@ pub fn handle_rx(src_ip: u32, dst_ip: u32, raw: &[u8]) {
             | TcpState::LastAck
             | TcpState::Closing => {
                 if is_rst {
-                    conn.reset_by_peer = true;
-                    conn.state = TcpState::Closed;
-                    return;
-                }
-
-                // 1. 处理 ACK 推进未确认窗口与 FIN 确认
-                if is_ack {
-                    conn.snd_wnd = peer_wnd;
-                    if seq_gt(ack_num, conn.snd_una) && seq_le(ack_num, conn.snd_nxt) {
-                        let acked = ack_num.wrapping_sub(conn.snd_una) as usize;
-                        conn.snd_una = ack_num;
-                        if conn.tx_len > 0 {
-                            let consume = acked.min(conn.tx_len);
-                            let remain = conn.tx_len - consume;
-                            if remain > 0 {
-                                conn.tx_buf.copy_within(consume..conn.tx_len, 0);
-                            }
-                            conn.tx_len = remain;
-                        }
-                        conn.rto_ticks = INITIAL_RTO_TICKS;
-                        conn.retransmits = 0;
-                        conn.last_tx_tick = pit::ticks();
-                    }
-
-                    if conn.snd_una == conn.snd_nxt {
-                        match conn.state {
-                            TcpState::FinWait1 => conn.state = TcpState::FinWait2,
-                            TcpState::LastAck | TcpState::Closing => conn.state = TcpState::Closed,
-                            _ => {}
-                        }
-                    }
-                }
-
-                // 2. 处理顺序或部分重叠载荷数据
-                let mut need_ack = false;
-                if !payload.is_empty()
-                    && matches!(
-                        conn.state,
-                        TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
-                    )
-                {
+                    // RFC 9293 §3.10.7.4: 严格按接收窗口校验 RST 序号
+                    let rcv_wnd = conn.adv_window() as u32;
                     if seq_num == conn.rcv_nxt {
-                        let accepted = conn.rx_push(payload);
-                        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(accepted as u32);
-                        need_ack = true;
-                    } else if seq_lt(seq_num, conn.rcv_nxt) {
-                        let overlap = conn.rcv_nxt.wrapping_sub(seq_num) as usize;
-                        if overlap < payload.len() {
-                            let accepted = conn.rx_push(&payload[overlap..]);
-                            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(accepted as u32);
+                        conn.reset_by_peer = true;
+                        conn.state = TcpState::Closed;
+                    } else if rcv_wnd > 0
+                        && seq_gt(seq_num, conn.rcv_nxt)
+                        && seq_lt(seq_num, conn.rcv_nxt.wrapping_add(rcv_wnd))
+                    {
+                        // 窗内非精确 RST：发送 Challenge ACK
+                        reply_seg = Some(conn.make_ctrl_seg(TCP_FLAG_ACK, conn.snd_nxt, false));
+                    }
+                    // 窗外 RST：静默丢弃
+                } else {
+                    // 1. 处理 ACK 推进未确认窗口与 FIN 确认
+                    if is_ack {
+                        if seq_le(ack_num, conn.snd_nxt) && seq_le(conn.snd_una, ack_num) {
+                            conn.snd_wnd = peer_wnd;
                         }
-                        need_ack = true;
-                    } else {
-                        // 乱序到达：回复当前 rcv_nxt 的重复 ACK 提示对端快重传
-                        need_ack = true;
-                    }
-                }
-
-                // 3. 仅当 FIN 序号精确衔接当前 rcv_nxt 时消费 FIN
-                if is_fin {
-                    let fin_seq = seq_num.wrapping_add(payload.len() as u32);
-                    if fin_seq == conn.rcv_nxt {
-                        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                        conn.peer_fin = true;
-                        need_ack = true;
-                        conn.state = match conn.state {
-                            TcpState::Established => TcpState::CloseWait,
-                            TcpState::FinWait1 => {
-                                if conn.snd_una == conn.snd_nxt {
-                                    TcpState::Closed
-                                } else {
-                                    TcpState::Closing
+                        if seq_gt(ack_num, conn.snd_una) && seq_le(ack_num, conn.snd_nxt) {
+                            let acked = ack_num.wrapping_sub(conn.snd_una) as usize;
+                            conn.snd_una = ack_num;
+                            if conn.tx_len > 0 {
+                                let consume = acked.min(conn.tx_len);
+                                let remain = conn.tx_len - consume;
+                                if remain > 0 {
+                                    conn.tx_buf.copy_within(consume..conn.tx_len, 0);
                                 }
+                                conn.tx_len = remain;
                             }
-                            TcpState::FinWait2 => TcpState::Closed,
-                            other => other,
-                        };
-                    }
-                }
+                            conn.rto_ticks = INITIAL_RTO_TICKS;
+                            conn.retransmits = 0;
+                            conn.last_tx_tick = pit::ticks();
+                        }
 
-                if need_ack {
-                    reply_seg = Some(conn.make_ctrl_seg(TCP_FLAG_ACK, conn.snd_nxt, false));
+                        if conn.snd_una == conn.snd_nxt {
+                            match conn.state {
+                                TcpState::FinWait1 => conn.state = TcpState::FinWait2,
+                                TcpState::LastAck | TcpState::Closing => {
+                                    conn.state = TcpState::Closed
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    // 2. 处理重传 SYN+ACK / Keepalive 探测与顺序或部分重叠载荷数据
+                    let mut need_ack = false;
+                    if conn.state == TcpState::Established
+                        && (is_syn
+                            || (payload.is_empty()
+                                && !is_fin
+                                && seq_num == conn.rcv_nxt.wrapping_sub(1)))
+                    {
+                        need_ack = true;
+                    }
+                    if !payload.is_empty()
+                        && matches!(
+                            conn.state,
+                            TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+                        )
+                    {
+                        if seq_num == conn.rcv_nxt {
+                            let accepted = conn.rx_push(payload);
+                            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(accepted as u32);
+                            need_ack = true;
+                        } else if seq_lt(seq_num, conn.rcv_nxt) {
+                            let overlap = conn.rcv_nxt.wrapping_sub(seq_num) as usize;
+                            if overlap < payload.len() {
+                                let accepted = conn.rx_push(&payload[overlap..]);
+                                conn.rcv_nxt = conn.rcv_nxt.wrapping_add(accepted as u32);
+                            }
+                            need_ack = true;
+                        } else {
+                            // 乱序到达：回复当前 rcv_nxt 的重复 ACK 提示对端快重传
+                            need_ack = true;
+                        }
+                    }
+
+                    // 3. 仅当 FIN 序号精确衔接当前 rcv_nxt 时消费 FIN
+                    if is_fin {
+                        let fin_seq = seq_num.wrapping_add(payload.len() as u32);
+                        if fin_seq == conn.rcv_nxt {
+                            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
+                            conn.peer_fin = true;
+                            need_ack = true;
+                            conn.state = match conn.state {
+                                TcpState::Established => TcpState::CloseWait,
+                                TcpState::FinWait1 => {
+                                    if conn.snd_una == conn.snd_nxt {
+                                        TcpState::Closed
+                                    } else {
+                                        TcpState::Closing
+                                    }
+                                }
+                                TcpState::FinWait2 => TcpState::Closed,
+                                other => other,
+                            };
+                        }
+                    }
+
+                    if need_ack {
+                        reply_seg = Some(conn.make_ctrl_seg(TCP_FLAG_ACK, conn.snd_nxt, false));
+                    }
                 }
             }
             TcpState::Closed => {}
@@ -505,7 +554,8 @@ pub fn handle_rx(src_ip: u32, dst_ip: u32, raw: &[u8]) {
     }
 
     if let Some(seg) = reply_seg {
-        let _ = transmit_seg(&seg, &[]);
+        // RX 回包严格走非阻塞发送，绝不进入 arp::resolve / net::poll 递归
+        let _ = transmit_seg_nonblocking(&seg, &[]);
     }
 }
 
@@ -568,11 +618,12 @@ pub fn poll_timers() {
     }
 
     if let Some((seg, plen)) = to_send {
-        let _ = transmit_seg(&seg, &rtx_payload[..plen]);
+        // 定时器重传处于 net::poll() 内部，必须走非阻塞发送绝不重入 arp::resolve
+        let _ = transmit_seg_nonblocking(&seg, &rtx_payload[..plen]);
     }
 }
 
-/// 主动发起 TCP 三次握手连接（支持超时、RST 拒绝识别与失败零槽位泄漏）。
+/// 主动发起 TCP 三次握手连接（支持 PIT 停滞安全超时、RST 拒绝识别与失败零槽位泄漏）。
 pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle, NetError> {
     if dst_ip == 0 || dst_port == 0 {
         return Err(NetError::InvalidArg);
@@ -586,8 +637,7 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
     }
 
     let timeout = timeout_ms.clamp(200, 30_000);
-    let start_tick = pit::ticks();
-    let deadline = start_tick.saturating_add((timeout + 9) / 10);
+    let mut deadline = NetDeadline::new(timeout);
 
     // 先解析下一跳 ARP，避免 SYN 在等待 ARP 时浪费重传预算
     let hop = ipv4::next_hop(dst_ip).ok_or(NetError::NetUnreach)?;
@@ -666,7 +716,7 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
                 _ => {}
             }
         }
-        if pit::ticks() >= deadline {
+        if deadline.expired() {
             if let Some(c) = TCP_TABLE.lock().get_mut(handle) {
                 c.reset_slot();
             }
@@ -676,17 +726,17 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
     }
 }
 
-/// 通过已建立的 TCP 连接可靠发送数据（按对端 MSS 分段并等待全部 ACK 确认，支持超时重传）。
+/// 通过已建立的 TCP 连接可靠发送数据（严格遵守 `snd_wnd - in_flight` 流控、对端 MSS 分段与超时重传）。
 pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, NetError> {
     if data.is_empty() {
         return Ok(0);
     }
-    let deadline = pit::ticks().saturating_add((timeout_ms.clamp(500, 30_000) + 9) / 10);
+    let mut deadline = NetDeadline::new(timeout_ms.clamp(500, 30_000));
     let mut offset = 0usize;
 
     while offset < data.len() {
-        // 按对端 MSS 分段发送，载荷直引调用方切片 `data[seg_start..seg_end]`（零栈中转大缓冲）
-        let seg_to_send: Option<(TcpCtrlSeg, usize, usize)> = {
+        // 按对端通告窗口 `snd_wnd - in_flight` 与 MSS 分段发送，绝不超窗发送
+        let (seg_to_send, persist_probe): (Option<(TcpCtrlSeg, usize, usize)>, Option<TcpCtrlSeg>) = {
             let mut tbl = TCP_TABLE.lock();
             let c = tbl.get_mut(handle).ok_or(NetError::ConnReset)?;
             if c.reset_by_peer {
@@ -704,16 +754,30 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
                 };
             }
             let mss = (c.peer_mss as usize).clamp(536, TCP_LOCAL_MSS as usize);
-            let wnd = (c.snd_wnd as usize).max(mss);
+            let in_flight = (c.snd_nxt.wrapping_sub(c.snd_una) as usize).max(c.tx_len);
+            let avail_wnd = (c.snd_wnd as usize).saturating_sub(in_flight);
             let avail_tx = TCP_TX_BUF_SIZE.saturating_sub(c.tx_len);
-            if avail_tx == 0 {
-                None
+            let max_send = avail_tx.min(avail_wnd);
+            if max_send == 0 {
+                // 零窗口持续探测：在无在途字节且超过 RTO 时发 0 字节探测 ACK 请求窗口更新
+                let now = pit::ticks();
+                let probe = if c.snd_wnd == 0
+                    && in_flight == 0
+                    && now.saturating_sub(c.last_tx_tick) >= INITIAL_RTO_TICKS
+                {
+                    c.last_tx_tick = now;
+                    Some(c.make_ctrl_seg(TCP_FLAG_ACK, c.snd_nxt.wrapping_sub(1), false))
+                } else {
+                    None
+                };
+                (None, probe)
             } else {
                 let seg_start = offset;
-                let chunk = (data.len() - offset).min(mss).min(avail_tx).min(wnd);
+                let chunk = (data.len() - offset).min(mss).min(max_send);
                 let seq = c.snd_nxt;
                 let tx_pos = c.tx_len;
-                c.tx_buf[tx_pos..tx_pos + chunk].copy_from_slice(&data[seg_start..seg_start + chunk]);
+                c.tx_buf[tx_pos..tx_pos + chunk]
+                    .copy_from_slice(&data[seg_start..seg_start + chunk]);
                 c.tx_len += chunk;
                 c.snd_nxt = c.snd_nxt.wrapping_add(chunk as u32);
                 c.last_tx_tick = pit::ticks();
@@ -722,15 +786,17 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
 
                 let seg = c.make_ctrl_seg(TCP_FLAG_PSH | TCP_FLAG_ACK, seq, false);
                 offset += chunk;
-                Some((seg, seg_start, seg_start + chunk))
+                (Some((seg, seg_start, seg_start + chunk)), None)
             }
         };
 
         if let Some((seg, s, e)) = seg_to_send {
             let _ = transmit_seg(&seg, &data[s..e]);
+        } else if let Some(probe) = persist_probe {
+            let _ = transmit_seg_nonblocking(&probe, &[]);
         }
 
-        // 若已发完或 TX 缓冲已满，等待对端 ACK 确认
+        // 若已发完、TX 缓冲已满或对端接收窗口已满，等待对端 ACK / 窗口更新
         loop {
             net::poll();
             let done = {
@@ -751,13 +817,19 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
                 if offset >= data.len() {
                     c.tx_len == 0
                 } else {
-                    c.tx_len + (c.peer_mss as usize).min(data.len() - offset) <= TCP_TX_BUF_SIZE
+                    let in_flight = (c.snd_nxt.wrapping_sub(c.snd_una) as usize).max(c.tx_len);
+                    let avail_wnd = (c.snd_wnd as usize).saturating_sub(in_flight);
+                    let avail_tx = TCP_TX_BUF_SIZE.saturating_sub(c.tx_len);
+                    let persist_due = c.snd_wnd == 0
+                        && in_flight == 0
+                        && pit::ticks().saturating_sub(c.last_tx_tick) >= INITIAL_RTO_TICKS;
+                    (avail_tx > 0 && avail_wnd > 0) || persist_due
                 }
             };
             if done {
                 break;
             }
-            if pit::ticks() >= deadline {
+            if deadline.expired() {
                 return Err(NetError::TimedOut);
             }
             net::wait_brief();
@@ -767,53 +839,80 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
     Ok(offset)
 }
 
-/// 从 TCP 接收环读取数据（有已缓冲字节立即返回；对端 FIN 且缓冲读空后返回 `Ok(0)` EOF）。
-pub fn recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<usize, NetError> {
+/// 阻塞窥视 TCP 接收环数据但不推进读游标（供 `SYS_READ` 在 `copy_to_user` 成功后再提交消费，防 `EFAULT` 丢字节）。
+pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<usize, NetError> {
     if out.is_empty() {
         return Ok(0);
     }
-    let deadline = pit::ticks().saturating_add((timeout_ms.clamp(100, 30_000) + 9) / 10);
+    let mut deadline = NetDeadline::new(timeout_ms.clamp(100, 30_000));
 
     loop {
         net::poll();
-        let (res, win_update) = {
-            let mut tbl = TCP_TABLE.lock();
-            let Some(c) = tbl.get_mut(handle) else {
+        let res = {
+            let tbl = TCP_TABLE.lock();
+            let Some(c) = tbl.get(handle) else {
                 return Ok(0);
             };
             if c.rx_len > 0 {
-                let prev_free = c.rx_free();
-                let n = c.rx_pop(out);
-                let upd = if prev_free < 2048 && c.rx_free() >= 4096 && c.state == TcpState::Established {
-                    Some(c.make_ctrl_seg(TCP_FLAG_ACK, c.snd_nxt, false))
-                } else {
-                    None
-                };
-                (Some(Ok(n)), upd)
+                let n = c.rx_peek(out);
+                Some(Ok(n))
             } else if c.peer_fin || matches!(c.state, TcpState::CloseWait | TcpState::LastAck) {
-                (Some(Ok(0)), None)
+                Some(Ok(0))
             } else if c.reset_by_peer {
-                (Some(Err(NetError::ConnReset)), None)
+                Some(Err(NetError::ConnReset))
             } else if c.timed_out {
-                (Some(Err(NetError::TimedOut)), None)
+                Some(Err(NetError::TimedOut))
             } else if c.state == TcpState::Closed {
-                (Some(Ok(0)), None)
+                Some(Ok(0))
             } else {
-                (None, None)
+                None
             }
         };
 
-        if let Some(seg) = win_update {
-            let _ = transmit_seg(&seg, &[]);
-        }
         if let Some(r) = res {
             return r;
         }
-        if pit::ticks() >= deadline {
+        if deadline.expired() {
             return Err(NetError::TimedOut);
         }
         net::wait_brief();
     }
+}
+
+/// 在用户态或内核态完成拷贝后正式消费 `count` 字节并按 `last_adv_wnd` 增量主动重开接收窗口。
+pub fn consume_recv(handle: TcpHandle, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let win_update = {
+        let mut tbl = TCP_TABLE.lock();
+        let Some(c) = tbl.get_mut(handle) else {
+            return;
+        };
+        let _ = c.rx_consume(count);
+        let new_wnd = c.adv_window();
+        let should_reopen = c.state == TcpState::Established
+            && (new_wnd >= c.last_adv_wnd.saturating_add(2048)
+                || (c.last_adv_wnd < 1024 && new_wnd >= 2048));
+        if should_reopen {
+            Some(c.make_ctrl_seg(TCP_FLAG_ACK, c.snd_nxt, false))
+        } else {
+            None
+        }
+    };
+
+    if let Some(seg) = win_update {
+        let _ = transmit_seg_nonblocking(&seg, &[]);
+    }
+}
+
+/// 从 TCP 接收环读取数据（有已缓冲字节立即返回；对端 FIN 且缓冲读空后返回 `Ok(0)` EOF）。
+pub fn recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<usize, NetError> {
+    let n = peek_recv(handle, out, timeout_ms)?;
+    if n > 0 {
+        consume_recv(handle, n);
+    }
+    Ok(n)
 }
 
 /// 返回连接当前已缓冲待读字节数（供 `SYS_STAT` 遥测使用）。
@@ -821,8 +920,12 @@ pub fn rx_available(handle: TcpHandle) -> usize {
     TCP_TABLE.lock().get(handle).map_or(0, |c| c.rx_len)
 }
 
-/// 关闭 TCP 连接（发送 FIN、短暂等待对端挥手确认，并确定性释放槽位保证零泄漏）。
+/// 关闭 TCP 连接（IRQ 安全、非阻塞发送 FIN、有界等待对端挥手确认，并确定性释放槽位保证零泄漏与永不挂死）。
 pub fn close(handle: TcpHandle) {
+    let can_wait = arch::are_interrupts_enabled()
+        && spinlock::irq_disable_depth() == 0
+        && !net::is_in_net_poll();
+
     let fin_seg = {
         let mut tbl = TCP_TABLE.lock();
         let Some(c) = tbl.get_mut(handle) else {
@@ -834,38 +937,80 @@ pub fn close(handle: TcpHandle) {
                 c.snd_nxt = c.snd_nxt.wrapping_add(1);
                 c.state = TcpState::FinWait1;
                 c.last_tx_tick = pit::ticks();
-                Some(c.make_ctrl_seg(TCP_FLAG_FIN | TCP_FLAG_ACK, seq, false))
+                let seg = c.make_ctrl_seg(TCP_FLAG_FIN | TCP_FLAG_ACK, seq, false);
+                if !can_wait {
+                    c.reset_slot();
+                }
+                Some(seg)
             }
             TcpState::CloseWait => {
                 let seq = c.snd_nxt;
                 c.snd_nxt = c.snd_nxt.wrapping_add(1);
                 c.state = TcpState::LastAck;
                 c.last_tx_tick = pit::ticks();
-                Some(c.make_ctrl_seg(TCP_FLAG_FIN | TCP_FLAG_ACK, seq, false))
+                let seg = c.make_ctrl_seg(TCP_FLAG_FIN | TCP_FLAG_ACK, seq, false);
+                if !can_wait {
+                    c.reset_slot();
+                }
+                Some(seg)
             }
-            _ => None,
+            _ => {
+                c.reset_slot();
+                None
+            }
         }
     };
 
     if let Some(seg) = fin_seg {
-        let _ = transmit_seg(&seg, &[]);
-        // 有界等待最多 200 ms 让对端完成挥手 ACK/FIN，随后确定性释放连接槽
-        let deadline = pit::ticks().saturating_add(20);
-        while pit::ticks() < deadline {
-            net::poll();
-            let closed = {
-                let tbl = TCP_TABLE.lock();
-                tbl.get(handle)
-                    .is_none_or(|c| matches!(c.state, TcpState::Closed | TcpState::FinWait2))
-            };
-            if closed {
-                break;
+        // 绝不在 Drop / close 中阻塞于 arp::resolve()
+        let _ = transmit_seg_nonblocking(&seg, &[]);
+        if can_wait {
+            // 仅在开中断且无锁嵌套时执行严格有界（<= 10 ticks = 100 ms + RDTSC 停滞预算）挥手等待
+            let mut deadline = NetDeadline::from_ticks(10);
+            while !deadline.expired() {
+                net::poll();
+                let closed = {
+                    let tbl = TCP_TABLE.lock();
+                    tbl.get(handle)
+                        .is_none_or(|c| matches!(c.state, TcpState::Closed | TcpState::FinWait2))
+                };
+                if closed {
+                    break;
+                }
+                net::wait_brief();
             }
-            net::wait_brief();
         }
     }
 
     if let Some(c) = TCP_TABLE.lock().get_mut(handle) {
         c.reset_slot();
     }
+}
+
+/// 仅限 `qemu-test`：构造一个已建立但对端永不响应的合成连接槽，用于确定性验证静默对端与关中断场景下 `tcp::close` 永不死锁且槽位归零。
+#[cfg(feature = "qemu-test")]
+pub fn test_alloc_silent_established_slot(remote_ip: u32, remote_port: u16) -> Option<TcpHandle> {
+    let mut tbl = TCP_TABLE.lock();
+    let slot_idx = tbl.conns.iter().position(|c| !c.in_use)?;
+    let local_port = tbl.alloc_port();
+    let mut generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    if generation == 0 {
+        generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed).max(1);
+    }
+    let conn = &mut tbl.conns[slot_idx];
+    conn.reset_slot();
+    conn.in_use = true;
+    conn.generation = generation;
+    conn.state = TcpState::Established;
+    conn.local_ip = net::config().ipv4_be.max(0x0A00_020F);
+    conn.local_port = local_port;
+    conn.remote_ip = remote_ip;
+    conn.remote_port = remote_port;
+    conn.snd_una = 1000;
+    conn.snd_nxt = 1000;
+    conn.rcv_nxt = 2000;
+    Some(TcpHandle {
+        slot: slot_idx as u8,
+        generation,
+    })
 }

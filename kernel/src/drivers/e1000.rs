@@ -127,6 +127,7 @@ struct E1000State {
     tx_bufs_va: *mut u8,
     rx_cur: usize,
     tx_tail: usize,
+    dropping_frag: bool,
 }
 
 // 驱动内指针均指向永久内核 HHDM / 专用 MMIO 窗口，并由 `E1000` 全局 IrqSpinLock 串行化访问。
@@ -317,14 +318,26 @@ pub fn init() -> bool {
         let _ = mmio_read(mmio_base, REG_ICR);
         let pre_mac = detect_mac(mmio_base, pci_dev.device_id);
 
-        // 2. 执行芯片软复位（CTRL.RST）
+        // 2. 执行芯片软复位（CTRL.RST）；超时则立即中止并释放全部 DMA 帧与 MMIO 窗口
         let ctrl = mmio_read(mmio_base, REG_CTRL);
         mmio_write(mmio_base, REG_CTRL, ctrl | CTRL_RST);
+        let mut reset_done = false;
         for _ in 0..200_000u32 {
             if (mmio_read(mmio_base, REG_CTRL) & CTRL_RST) == 0 {
+                reset_done = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !reset_done {
+            serial_println!("[VexelOS] NET: e1000 CTRL.RST timed out; aborting init (safe fallback)");
+            buddy::free_order(tx_bufs_pa, DMA_BUF_ORDER);
+            buddy::free_order(rx_bufs_pa, DMA_BUF_ORDER);
+            buddy::free_frame(tx_desc_pa);
+            buddy::free_frame(rx_desc_pa);
+            unmap_mmio_window(pci_dev.bar0_size);
+            NIC_PRESENT.store(false, Ordering::Release);
+            return false;
         }
         // 等待复位后内部状态稳定
         let _ = pit::wait_ticks(1);
@@ -443,6 +456,7 @@ pub fn init() -> bool {
             tx_bufs_va,
             rx_cur: 0,
             tx_tail: 0,
+            dropping_frag: false,
         });
         NIC_DEVICE_ID.store(pci_dev.device_id, Ordering::Release);
         NIC_PRESENT.store(true, Ordering::Release);
@@ -531,50 +545,65 @@ pub fn send_frame_parts(parts: &[&[u8]]) -> Result<(), &'static str> {
         return Err("invalid ethernet frame length");
     }
 
-    let mut guard = E1000.lock();
-    let Some(st) = guard.as_mut() else {
-        return Err("e1000 not initialized");
-    };
+    const MAX_TX_ATTEMPTS: usize = 64;
+    for attempt in 0..MAX_TX_ATTEMPTS {
+        let sent = {
+            let mut guard = E1000.lock();
+            let Some(st) = guard.as_mut() else {
+                return Err("e1000 not initialized");
+            };
 
-    let idx = st.tx_tail;
-    unsafe {
-        let desc = st.tx_desc_va.add(idx);
-        let mut ready = false;
-        for _ in 0..200_000u32 {
-            fence(Ordering::SeqCst);
-            if (read_volatile(&(*desc).status) & TX_STATUS_DD) != 0 {
-                ready = true;
-                break;
+            let idx = st.tx_tail;
+            unsafe {
+                let desc = st.tx_desc_va.add(idx);
+                fence(Ordering::SeqCst);
+                if (read_volatile(&(*desc).status) & TX_STATUS_DD) != 0 {
+                    let dst = st.tx_bufs_va.add(idx * DMA_BUF_SIZE);
+                    let mut off = 0usize;
+                    for p in parts {
+                        if !p.is_empty() {
+                            core::ptr::copy_nonoverlapping(p.as_ptr(), dst.add(off), p.len());
+                            off += p.len();
+                        }
+                    }
+
+                    write_volatile(&mut (*desc).length, total_len as u16);
+                    write_volatile(&mut (*desc).cso, 0);
+                    write_volatile(&mut (*desc).cmd, TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS);
+                    write_volatile(&mut (*desc).status, 0);
+                    write_volatile(&mut (*desc).css, 0);
+                    write_volatile(&mut (*desc).special, 0);
+                    fence(Ordering::SeqCst);
+
+                    st.tx_tail = (idx + 1) % TX_RING_LEN;
+                    mmio_write(st.mmio_base, REG_TDT, st.tx_tail as u32);
+                    true
+                } else {
+                    false
+                }
             }
-            core::hint::spin_loop();
-        }
-        if !ready {
-            return Err("e1000 TX ring full");
+        };
+
+        if sent {
+            TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
         }
 
-        let dst = st.tx_bufs_va.add(idx * DMA_BUF_SIZE);
-        let mut off = 0usize;
-        for p in parts {
-            if !p.is_empty() {
-                core::ptr::copy_nonoverlapping(p.as_ptr(), dst.add(off), p.len());
-                off += p.len();
+        // TX 环满时已先释放 IrqSpinLock 恢复 IF=1，有界退避后重试，绝不长时间关中断自旋
+        if attempt + 1 < MAX_TX_ATTEMPTS {
+            if crate::arch::are_interrupts_enabled()
+                && crate::sync::spinlock::irq_disable_depth() == 0
+            {
+                crate::net::wait_brief();
+            } else {
+                for _ in 0..64 {
+                    core::hint::spin_loop();
+                }
             }
         }
-
-        write_volatile(&mut (*desc).length, total_len as u16);
-        write_volatile(&mut (*desc).cso, 0);
-        write_volatile(&mut (*desc).cmd, TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS);
-        write_volatile(&mut (*desc).status, 0);
-        write_volatile(&mut (*desc).css, 0);
-        write_volatile(&mut (*desc).special, 0);
-        fence(Ordering::SeqCst);
-
-        st.tx_tail = (idx + 1) % TX_RING_LEN;
-        mmio_write(st.mmio_base, REG_TDT, st.tx_tail as u32);
     }
 
-    TX_PACKETS.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    Err("e1000 TX ring full")
 }
 
 /// 从 RX 描述符环非阻塞取出单帧数据并立即归还描述符；持锁极短，释放锁后再交由协议栈处理。
@@ -599,10 +628,17 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
             let errors = read_volatile(&(*desc).errors);
             let length = read_volatile(&(*desc).length) as usize;
 
+            let is_eop = (status & RX_STATUS_EOP) != 0;
             let mut copied: Option<usize> = None;
-            if (status & RX_STATUS_EOP) != 0
-                && errors == 0
-                && length > 0
+            if st.dropping_frag {
+                // 持续丢弃超长/多分片残余描述符直至 EOP，防止碎片泄漏到下一有效帧
+                if is_eop {
+                    st.dropping_frag = false;
+                }
+            } else if !is_eop {
+                st.dropping_frag = true;
+            } else if errors == 0
+                && (14..=1518).contains(&length)
                 && length <= DMA_BUF_SIZE
                 && length <= out.len()
             {

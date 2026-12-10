@@ -1509,15 +1509,35 @@ fn cmd_ping(arg: Option<&str>) {
 
 const PI_CHECKOUT_NAME: &str = "pi-agent";
 
+struct PiSession {
+    wt_id: u64,
+    owner_pid: u32,
+    name: String,
+}
+
+static ACTIVE_PI_SESSION: crate::sync::TaskMutex<Option<PiSession>> =
+    crate::sync::TaskMutex::new(None);
+
+fn get_active_pi_session() -> Option<(u64, u32, String)> {
+    let mut guard = ACTIVE_PI_SESSION.lock();
+    let sess = guard.as_ref()?;
+    if checkout::verify_id_and_owner(sess.wt_id, sess.owner_pid).is_ok() {
+        Some((sess.wt_id, sess.owner_pid, sess.name.clone()))
+    } else {
+        *guard = None;
+        None
+    }
+}
+
 fn cmd_pi(cmdline: &str) {
     let rest = cmdline.strip_prefix("pi").unwrap_or("").trim();
 
     match rest {
         "diff" => {
             console::with_batch(|| {
-                let Some(wt_id) = checkout::find_id_by_name(PI_CHECKOUT_NAME) else {
+                let Some((wt_id, _, name)) = get_active_pi_session() else {
                     kprintln!(
-                        "\x1b[33m[PI DIFF]\x1b[0m No active '{}' Checkout found (run 'pi [prompt]' first).",
+                        "\x1b[33m[PI DIFF]\x1b[0m No active '{}' session Checkout found (run 'pi [prompt]' first).",
                         PI_CHECKOUT_NAME
                     );
                     return;
@@ -1525,8 +1545,9 @@ fn cmd_pi(cmdline: &str) {
                 match checkout::diff_checkout(wt_id) {
                     Ok(entries) => {
                         kprintln!(
-                            "\x1b[1;36m=== Checkout Diff (/wt/{}, {} Source changes) ===\x1b[0m",
-                            PI_CHECKOUT_NAME,
+                            "\x1b[1;36m=== Checkout Diff (/wt/{}, wt_id={:#x}, {} Source changes) ===\x1b[0m",
+                            name,
+                            wt_id,
                             entries.len()
                         );
                         if entries.is_empty() {
@@ -1545,30 +1566,40 @@ fn cmd_pi(cmdline: &str) {
             return;
         }
         "apply" => {
-            let Some(wt_id) = checkout::find_id_by_name(PI_CHECKOUT_NAME) else {
+            let Some((wt_id, owner_pid, name)) = get_active_pi_session() else {
                 kprintln!(
-                    "\x1b[33m[PI APPLY]\x1b[0m No active '{}' Checkout found (run 'pi [prompt]' first).",
+                    "\x1b[33m[PI APPLY]\x1b[0m No active '{}' session Checkout found (run 'pi [prompt]' first).",
                     PI_CHECKOUT_NAME
                 );
                 return;
             };
+            if let Err(e) = checkout::verify_id_and_owner(wt_id, owner_pid) {
+                *ACTIVE_PI_SESSION.lock() = None;
+                kprintln!(
+                    "\x1b[31m[PI APPLY] Failed:\x1b[0m tracked session stale ({:?}).",
+                    e
+                );
+                return;
+            }
             match checkout::apply_checkout(wt_id) {
                 Ok(committed) => {
                     if let Err(e) = vfs::sync_all() {
                         kprintln!(
-                            "\x1b[33m[PI APPLY]\x1b[0m Applied {} file(s), but vfs::sync_all reported {:?}",
-                            committed,
-                            e
+                            "\x1b[31m[PI APPLY] Failed:\x1b[0m vfs::sync_all failed ({:?}) — Checkout '{}' preserved (NOT discarded).",
+                            e,
+                            name
                         );
+                        return;
                     }
                     let discard_res = checkout::discard_checkout(wt_id, None, false);
                     checkout::gc_drain();
+                    *ACTIVE_PI_SESSION.lock() = None;
                     match discard_res {
                         Ok(()) => {
                             kprintln!(
                                 "\x1b[32m[PI APPLY]\x1b[0m Committed {} Source file(s) via ext4 JBD2 WAL and reclaimed '{}' Checkout (IDLE_GC drained).",
                                 committed,
-                                PI_CHECKOUT_NAME
+                                name
                             );
                         }
                         Err(e) => {
@@ -1583,27 +1614,27 @@ fn cmd_pi(cmdline: &str) {
                 Err(CheckoutError::Conflict) => {
                     kprintln!(
                         "\x1b[31m[PI APPLY] ECONFLICT:\x1b[0m 3-way hash conflict detected — base workspace was modified concurrently since '{}' was created.",
-                        PI_CHECKOUT_NAME
+                        name
                     );
                     kprintln!(
                         "  Checkout '{}' was preserved (NOT discarded). Use 'pi diff' to review or 'pi discard' to roll back.",
-                        PI_CHECKOUT_NAME
+                        name
                     );
                 }
                 Err(e) => {
                     kprintln!(
                         "\x1b[31m[PI APPLY] Failed:\x1b[0m {:?} (Checkout '{}' preserved).",
                         e,
-                        PI_CHECKOUT_NAME
+                        name
                     );
                 }
             }
             return;
         }
         "discard" => {
-            let Some(wt_id) = checkout::find_id_by_name(PI_CHECKOUT_NAME) else {
+            let Some((wt_id, _, name)) = get_active_pi_session() else {
                 kprintln!(
-                    "\x1b[33m[PI DISCARD]\x1b[0m No active '{}' Checkout found.",
+                    "\x1b[33m[PI DISCARD]\x1b[0m No active '{}' session Checkout found.",
                     PI_CHECKOUT_NAME
                 );
                 return;
@@ -1611,9 +1642,10 @@ fn cmd_pi(cmdline: &str) {
             match checkout::discard_checkout(wt_id, None, false) {
                 Ok(()) => {
                     checkout::gc_drain();
+                    *ACTIVE_PI_SESSION.lock() = None;
                     kprintln!(
                         "\x1b[32m[PI DISCARD]\x1b[0m Discarded '{}' Checkout and drained IDLE_GC trash.",
-                        PI_CHECKOUT_NAME
+                        name
                     );
                 }
                 Err(e) => {
@@ -1625,6 +1657,14 @@ fn cmd_pi(cmdline: &str) {
         _ => {}
     }
 
+    let (force_rerun, prompt_str) = if rest == "--force" {
+        (true, "")
+    } else if let Some(after) = rest.strip_prefix("--force ") {
+        (true, after.trim())
+    } else {
+        (false, rest)
+    };
+
     // Launch `/bin/mini_pi.elf` with optional caller-supplied prompt
     if !e1000::is_present() || !e1000::link_up() || !net::config().configured {
         kprintln!(
@@ -1633,20 +1673,44 @@ fn cmd_pi(cmdline: &str) {
         return;
     }
 
-    if let Some(stale_id) = checkout::find_id_by_name(PI_CHECKOUT_NAME) {
+    if let Some((stale_id, _, stale_name)) = get_active_pi_session() {
+        if !force_rerun {
+            kprintln!(
+                "\x1b[33m[PI]\x1b[0m Pending staged checkout '{}' (wt_id={:#x}) exists; run 'pi diff', 'pi apply', 'pi discard', or 'pi --force [prompt]' to discard and re-run.",
+                stale_name,
+                stale_id
+            );
+            return;
+        }
         kprintln!(
-            "\x1b[33m[PI]\x1b[0m Discarding stale '{}' Checkout (wt_id={:#x}) before launching /bin/mini_pi.elf.",
-            PI_CHECKOUT_NAME,
+            "\x1b[33m[PI]\x1b[0m --force specified: discarding pending '{}' Checkout (wt_id={:#x}) before launching /bin/mini_pi.elf.",
+            stale_name,
             stale_id
         );
         let _ = checkout::discard_checkout(stale_id, None, false);
         checkout::gc_drain();
+        *ACTIVE_PI_SESSION.lock() = None;
+    }
+
+    if prompt_str.as_bytes().len() > user::MAX_AGENT_PROMPT_LEN {
+        kprintln!(
+            "\x1b[33m[PI]\x1b[0m Warning: prompt length ({} bytes) exceeds {} bytes; truncating cleanly at UTF-8 boundary.",
+            prompt_str.as_bytes().len(),
+            user::MAX_AGENT_PROMPT_LEN
+        );
     }
 
     kprintln!("\x1b[1;36m=== M8c Mini-Pi Ring 3 Coding Agent (/bin/mini_pi.elf) ===\x1b[0m");
     let aud_before = user::cap::audit_stats();
-    match user::run_elf_with_prompt_and_wait("/bin/mini_pi.elf", rest) {
+    match user::run_elf_with_prompt_and_wait("/bin/mini_pi.elf", prompt_str) {
         Ok((pid, code)) => {
+            if let Some(wt_id) = checkout::find_id_by_name_and_owner(PI_CHECKOUT_NAME, pid) {
+                *ACTIVE_PI_SESSION.lock() = Some(PiSession {
+                    wt_id,
+                    owner_pid: pid,
+                    name: String::from(PI_CHECKOUT_NAME),
+                });
+            }
             let aud_after = user::cap::audit_stats();
             let secret_delta = aud_after
                 .secret_denials

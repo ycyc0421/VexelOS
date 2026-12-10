@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::arch::pit;
-use crate::net::{self, ipv4};
+use crate::net::{self, NetDeadline, ipv4};
 use crate::sync::IrqSpinLock;
 
 const ICMP_HDR_LEN: usize = 8;
@@ -61,7 +61,8 @@ pub fn handle_rx(src_ip: u32, payload: &[u8]) {
         let sum = ipv4::checksum_add(ipv4::checksum_add(0, &hdr), body);
         let csum = ipv4::checksum_finish(sum);
         hdr[2..4].copy_from_slice(&csum.to_be_bytes());
-        let _ = ipv4::send_parts(src_ip, ipv4::PROTO_ICMP, &[&hdr, body]);
+        // RX 回调路径严禁阻塞 ARP，统一走非阻塞 try_send_parts
+        let _ = ipv4::try_send_parts(src_ip, ipv4::PROTO_ICMP, &[&hdr, body]);
     } else if icmp_type == ICMP_TYPE_ECHO_REPLY && icmp_code == 0 {
         let mut st = PENDING_PING.lock();
         if st.active && st.target_ip == src_ip && st.ident == ident && st.seq == seq {
@@ -114,7 +115,7 @@ pub fn ping(target_ip_be: u32, timeout_ms: u64) -> Result<u64, &'static str> {
         return Err(e);
     }
 
-    let max_ticks = (timeout_ms.max(100) + 9) / 10;
+    let mut deadline = NetDeadline::new(timeout_ms.max(100));
     loop {
         net::poll();
         {
@@ -125,7 +126,7 @@ pub fn ping(target_ip_be: u32, timeout_ms: u64) -> Result<u64, &'static str> {
                 return Ok(rtt_ticks * 10);
             }
         }
-        if pit::ticks().saturating_sub(start_tick) >= max_ticks {
+        if deadline.expired() {
             PENDING_PING.lock().active = false;
             return Err("ping timed out");
         }

@@ -167,8 +167,8 @@ pub extern "C" fn _start() -> ! {
         if sys_open(b"/etc/hostname\0", O_RDONLY, 0) != ECAPMODE {
             sys_exit(25);
         }
-        // 尝试越权打开兄弟沙箱 wt_b -> 必须被拦截 EACCES
-        if sys_wt_open(wt_b, b"src/app.rs\0", O_RDONLY, 0) != EACCES {
+        // 尝试越权打开兄弟沙箱 wt_b -> 必须被拦截 ECAPMODE (-94)
+        if sys_wt_open(wt_b, b"src/app.rs\0", O_RDONLY, 0) != ECAPMODE {
             sys_exit(26);
         }
         // 尝试自我提权回 COORDINATOR -> 必须被拦截 EPERM (-1) 并写入 F4 AUDIT_RING
@@ -215,7 +215,7 @@ pub extern "C" fn _start() -> ! {
     if wh != pid_hijack || st_hj != 0 {
         fail("step2:cap_mode unbound bind_wt expected ECAPMODE", st_hj as i64);
     }
-    print("[agent_demo] Step 2 PASS: cap_enter + Secret(.env)=EACCES + /etc/hostname=ECAPMODE + unbound_bind=ECAPMODE + cross_wt=EACCES + role_up=EPERM\n");
+    print("[agent_demo] Step 2 PASS: cap_enter + Secret(.env)=EACCES + /etc/hostname=ECAPMODE + unbound_bind=ECAPMODE + cross_wt=ECAPMODE + role_up=EPERM\n");
 
     // ------------------------------------------------------------------
     // Step 3: 宿主更新 cache/app.o 推进 fence_epoch -> 旧 agent-a 屏蔽 (ENOENT)，新开 agent-c 可见

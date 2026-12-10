@@ -239,6 +239,7 @@ fn checkout_err_to_errno(e: CheckoutError) -> i64 {
         CheckoutError::NotFound => ENOENT,
         CheckoutError::AlreadyExists => EEXIST,
         CheckoutError::InvalidPath | CheckoutError::NotEmpty => EINVAL,
+        CheckoutError::IsDir => EISDIR,
         CheckoutError::AccessDenied => EACCES,
         CheckoutError::QuotaExceeded | CheckoutError::SlotsFull => ENOMEM,
         CheckoutError::Stale => ESTALE,
@@ -383,10 +384,14 @@ fn sys_tcp_read(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usize
         return e;
     }
     let mut kbuf = [0u8; NET_BOUNCE_SIZE];
-    match tcp::recv(sock.handle, &mut kbuf[..chunk], 15_000) {
+    // 先窥视再拷贝到用户态，仅在 copy_to_user 成功后推进 TCP RX 游标，杜绝 EFAULT 丢字节
+    match tcp::peek_recv(sock.handle, &mut kbuf[..chunk], 15_000) {
         Ok(0) => 0,
         Ok(n) => match uaccess::copy_to_user(&proc.address_space, buf_ptr, &kbuf[..n]) {
-            Ok(()) => n as i64,
+            Ok(()) => {
+                tcp::consume_recv(sock.handle, n);
+                n as i64
+            }
             Err(e) => e,
         },
         Err(e) => net_err_to_errno(e),
@@ -696,10 +701,13 @@ fn sys_close(proc: &UserProcess, fd_raw: u64) -> i64 {
     let Ok(fd) = usize::try_from(fd_raw) else {
         return EBADF;
     };
-    match proc.cap_table.lock().close(fd) {
-        Ok(()) => 0,
-        Err(e) => cap_err_to_errno(e),
-    }
+    // 严格在释放 cap_table IrqSpinLock 恢复 IF=1 之后再析构 CapFdEntry（避免 TcpSocketFd::drop 在 IF=0 下阻塞）
+    let entry = match proc.cap_table.lock().close(fd) {
+        Ok(e) => e,
+        Err(e) => return cap_err_to_errno(e),
+    };
+    drop(entry);
+    0
 }
 
 fn sys_stat(proc: &UserProcess, fd_raw: u64, stat_buf_ptr: u64) -> i64 {
@@ -796,6 +804,7 @@ fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64) -> i64 {
     }
 }
 
+#[inline(never)]
 fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     let child_as = match parent.address_space.lock().clone_cow() {
         Ok(a) => a,
@@ -1090,6 +1099,7 @@ fn validate_wt_rel_path(rel: &str) -> Result<alloc::string::String, i64> {
 }
 
 /// M7 + M8a 沙箱统一控制入口：三级 Agent QoS 单调降权、硬内存配额、2M 共享模板、Zero-on-Free、绑定 Checkout、网络白名单与任务 Prompt 读取。
+#[inline(never)]
 fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
     match op {
         SANDBOX_OP_SET_ROLE => {
@@ -1231,25 +1241,17 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
         }
         SANDBOX_OP_ALLOW_NET_ENDPOINT => {
             if proc.in_cap_mode() {
-                // Capsicum 红线（先于参数合法性校验）：进入 cap_mode 后只要目标与现有允许端点不同（含未设置或传 0）
-                // 必须无条件记录 CapModeDenied 并返回 ECAPMODE
-                let matches_existing = match proc.allowed_net_endpoint() {
-                    Some((ip, p)) => arg1 == (ip as u64) && arg2 == (p as u64),
-                    None => false,
-                };
-                if !matches_existing {
-                    cap::record_cap_event(
-                        proc.pid(),
-                        AuditEventKind::CapModeDenied,
-                        -1,
-                        arg1,
-                        CapRights::EMPTY,
-                        CapRights::EMPTY,
-                        "CAPMODE_ALLOW_NET",
-                    );
-                    return ECAPMODE;
-                }
-                return 0;
+                // Capsicum 红线：进入 cap_mode 后无条件拒绝一切白名单配置调用（含同端点、异端点与 (0,0)）
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    arg1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "CAPMODE_ALLOW_NET",
+                );
+                return ECAPMODE;
             }
             if arg1 == 0 || arg1 > u32::MAX as u64 || !(1..=65535).contains(&arg2) {
                 return EINVAL;
@@ -1265,7 +1267,7 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
                 }
             }
             let mut kbuf = [0u8; MAX_AGENT_PROMPT_LEN];
-            let plen = user::read_agent_prompt(&mut kbuf);
+            let plen = proc.read_prompt(&mut kbuf);
             let copy_len = plen.min(max_len);
             if copy_len > 0 {
                 if let Err(e) = uaccess::copy_to_user(&proc.address_space, arg1, &kbuf[..copy_len])
@@ -1289,6 +1291,19 @@ pub fn test_sandbox_bind_wt(proc: &UserProcess, wt_id: u64) -> i64 {
 #[cfg(feature = "qemu-test")]
 pub fn test_sandbox_allow_net(proc: &UserProcess, ipv4_be: u64, port: u64) -> i64 {
     sys_sandbox_ctl(proc, SANDBOX_OP_ALLOW_NET_ENDPOINT, ipv4_be, port)
+}
+
+/// 仅限 `qemu-test`：直接验证 `SYS_WT_CTL` 在 `cap_mode` 跨 Checkout 隔离与指针预校验逻辑。
+#[cfg(feature = "qemu-test")]
+pub fn test_wt_ctl(
+    proc: &UserProcess,
+    wt_id: u64,
+    op: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+) -> i64 {
+    sys_wt_ctl(proc, wt_id, op, arg1, arg2, arg3)
 }
 
 /// M7 创建内核原生 AI-Native Checkout（能力模式下拒绝，返回 `wt_id`）。
@@ -1327,6 +1342,7 @@ fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u64, _flags: 
 }
 
 /// M7 Checkout 统一控制入口（复用单系统调用实现 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`）。
+#[inline(never)]
 fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
     // 能力模式严格权限边界：仅允许对绑定到本沙箱的 `wt_id` 执行受限文件操作与只读 Source 差异自省，禁止跨沙箱越权与全局写回
     if proc.in_cap_mode() {
@@ -1350,14 +1366,14 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
         if bound == 0 || bound != wt_id {
             cap::record_cap_event(
                 proc.pid(),
-                AuditEventKind::CapDenied,
+                AuditEventKind::CapModeDenied,
                 -1,
                 wt_id,
                 CapRights::EMPTY,
                 CapRights::READ,
-                "wt cross-sandbox denied",
+                "CAPMODE_WT_CROSS_SANDBOX",
             );
-            return EACCES;
+            return ECAPMODE;
         }
     } else if !matches!(op, WT_OP_FENCE_BUMP | WT_OP_GC_DRAIN) {
         // 非 cap_mode 下同样校验属主/血缘，防止无关进程仅凭猜数字 wt_id 控制他人 Checkout
@@ -1401,21 +1417,52 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
             }
         }
         WT_OP_DIFF => {
-            let diffs = match checkout::diff_checkout(wt_id) {
+            // 即使差异为空也无条件预校验非空用户缓冲区指针（防绕过地址检查）
+            let out_cap = if arg1 != 0 && arg2 > 0 {
+                let cap = (arg2 as usize).min(MAX_IO_CHUNK);
+                if let Err(e) = uaccess::validate_user_range(arg1, cap) {
+                    return e;
+                }
+                cap
+            } else {
+                0
+            };
+            let diffs = match checkout::compute_diff_summary_by_id(wt_id, 512) {
                 Ok(d) => d,
                 Err(e) => return checkout_err_to_errno(e),
             };
-            if arg1 != 0 && arg2 > 0 {
-                let mut text = alloc::string::String::new();
+            if out_cap > 0 {
+                let fmt_cap = out_cap.min(16 * 1024);
+                let mut text = alloc::vec::Vec::new();
                 for (tag, path) in &diffs {
-                    text.push(*tag);
-                    text.push(' ');
-                    text.push_str(path);
-                    text.push('\n');
+                    let rem = fmt_cap.saturating_sub(text.len());
+                    if rem == 0 {
+                        break;
+                    }
+                    let line_len = 2 + path.len() + 1;
+                    let need = line_len.min(rem);
+                    if text.try_reserve(need).is_err() {
+                        return ENOMEM;
+                    }
+                    let mut pushed = 0usize;
+                    for &b in &[*tag as u8, b' '] {
+                        if pushed < need {
+                            text.push(b);
+                            pushed += 1;
+                        }
+                    }
+                    for &b in path.as_bytes() {
+                        if pushed < need {
+                            text.push(b);
+                            pushed += 1;
+                        }
+                    }
+                    if pushed < need {
+                        text.push(b'\n');
+                    }
                 }
-                let max_copy = (arg2 as usize).min(text.len());
-                if let Err(e) =
-                    uaccess::copy_to_user(&proc.address_space, arg1, &text.as_bytes()[..max_copy])
+                if !text.is_empty()
+                    && let Err(e) = uaccess::copy_to_user(&proc.address_space, arg1, &text)
                 {
                     return e;
                 }
@@ -1529,31 +1576,21 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
                     return e;
                 }
             }
-            let entries = match checkout::list_in_checkout(wt_id, &raw_dir, proc.in_cap_mode()) {
-                Ok(list) => list,
+            let text = match checkout::list_formatted_in_checkout(
+                wt_id,
+                &raw_dir,
+                proc.in_cap_mode(),
+                out_cap,
+            ) {
+                Ok(buf) => buf,
                 Err(e) => return checkout_err_to_errno(e),
             };
-            let mut text = alloc::string::String::new();
-            for entry in &entries {
-                let tag = if entry.file_type == FileType::Dir {
-                    'D'
-                } else {
-                    'F'
-                };
-                text.push(tag);
-                text.push(' ');
-                text.push_str(&entry.name);
-                text.push('\n');
-            }
-            let copy_len = text.len().min(out_cap);
-            if copy_len > 0 {
-                if let Err(e) =
-                    uaccess::copy_to_user(&proc.address_space, arg2, &text.as_bytes()[..copy_len])
-                {
+            if !text.is_empty() {
+                if let Err(e) = uaccess::copy_to_user(&proc.address_space, arg2, &text) {
                     return e;
                 }
             }
-            copy_len as i64
+            text.len() as i64
         }
         _ => EINVAL,
     }
@@ -1680,7 +1717,7 @@ fn sys_net_info(proc: &UserProcess, out_info_ptr: u64) -> i64 {
     }
 }
 
-/// 在指定 Checkout 内打开相对路径文件并返回 Capsicum 能力 FD（内核强制执行 Hidden/Secret/Fence 策略）。
+/// 在指定 Checkout 内按 `(slot, generation)` 单锁原子打开相对路径文件并返回 Capsicum 能力 FD（消除名称重解析 TOCTOU）。
 fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u16) -> i64 {
     let acc = flags & O_ACCMODE;
     if acc == 3 || (flags & !(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC)) != 0 {
@@ -1700,44 +1737,6 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
     let rel = match validate_wt_rel_path(&raw_rel) {
         Ok(s) => s,
         Err(e) => return e,
-    };
-
-    // 内核强制路径分类策略：Hidden 彻底隐身，cap_mode 沙箱严格拒读/拒写 Secret 凭据并记入 F4 审计环
-    let class = checkout::classify_path(&rel);
-    if class.is_hidden() {
-        return ENOENT;
-    }
-    if class.is_secret() && proc.in_cap_mode() {
-        cap::record_cap_event(
-            proc.pid(),
-            AuditEventKind::SecretDenied,
-            -1,
-            wt_id,
-            CapRights::EMPTY,
-            if want_write {
-                CapRights::WRITE
-            } else {
-                CapRights::READ
-            },
-            "SECRET_PATH_BLOCKED",
-        );
-        // 同步通过 Checkout lookup 递增该实例的 secret_denials 统计
-        let wt_name = match checkout::name_for_id(wt_id) {
-            Ok(n) => n,
-            Err(e) => return checkout_err_to_errno(e),
-        };
-        let _ = vfs::stat(&alloc::format!("/wt/{}/{}", wt_name, rel));
-        return EACCES;
-    }
-
-    let wt_name = match checkout::name_for_id(wt_id) {
-        Ok(n) => n,
-        Err(e) => return checkout_err_to_errno(e),
-    };
-    let wt_root = alloc::format!("/wt/{}", wt_name);
-    let resolved = match vfs::resolve_from(&wt_root, &rel) {
-        Ok(r) => r,
-        Err(e) => return vfs_err_to_errno(e),
     };
 
     let mut rights = CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE;
@@ -1760,52 +1759,48 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
         }
     };
 
-    let meta = match resolved.fs.lookup(&resolved.rel_path) {
-        Ok(m) => {
-            if want_creat && want_excl {
-                cap::release_token(token_id);
-                proc.cap_table.lock().cancel_reserved_fd(fd);
-                return EEXIST;
-            }
-            if m.file_type == FileType::Dir {
-                cap::release_token(token_id);
-                proc.cap_table.lock().cancel_reserved_fd(fd);
-                return EISDIR;
-            }
-            if want_write
-                && want_trunc
-                && let Err(e) = resolved.fs.truncate(&resolved.rel_path, 0)
-            {
-                cap::release_token(token_id);
-                proc.cap_table.lock().cancel_reserved_fd(fd);
-                return vfs_err_to_errno(e);
-            }
-            m
-        }
-        Err(VfsError::NotFound) if want_creat => {
-            let create_mode = if mode == 0 { 0o644 } else { mode & 0o777 };
-            match resolved.fs.create(&resolved.rel_path, create_mode) {
-                Ok(m) => m,
-                Err(e) => {
-                    cap::release_token(token_id);
-                    proc.cap_table.lock().cancel_reserved_fd(fd);
-                    return vfs_err_to_errno(e);
-                }
-            }
-        }
+    let opened = match checkout::open_file_by_id(
+        wt_id,
+        &rel,
+        want_write,
+        want_creat,
+        want_excl,
+        want_trunc,
+        mode,
+        proc.in_cap_mode(),
+    ) {
+        Ok(f) => f,
         Err(e) => {
             cap::release_token(token_id);
             proc.cap_table.lock().cancel_reserved_fd(fd);
-            return vfs_err_to_errno(e);
+            if e == CheckoutError::AccessDenied
+                && proc.in_cap_mode()
+                && checkout::classify_path(&rel).is_secret()
+            {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::SecretDenied,
+                    -1,
+                    wt_id,
+                    CapRights::EMPTY,
+                    if want_write {
+                        CapRights::WRITE
+                    } else {
+                        CapRights::READ
+                    },
+                    "SECRET_PATH_BLOCKED",
+                );
+            }
+            return checkout_err_to_errno(e);
         }
     };
 
     let target = FdTarget::VfsFile(Arc::new(TaskMutex::new(OpenFileInner {
-        fs: resolved.fs,
-        mountpoint: resolved.mountpoint,
-        rel_path: resolved.rel_path,
-        ino: meta.ino,
-        file_type: meta.file_type,
+        fs: opened.fs,
+        mountpoint: alloc::string::String::from("/wt"),
+        rel_path: opened.rel_path,
+        ino: opened.meta.ino,
+        file_type: opened.meta.file_type,
         offset: 0,
         open_flags: flags,
     })));

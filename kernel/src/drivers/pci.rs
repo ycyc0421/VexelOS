@@ -5,7 +5,8 @@
 //! VMware 默认 `82545EM` `0x100F`、`82574L` `0x10D3`、`82543GC` `0x1004`），
 //! 解析 32/64-bit MMIO BAR0 基址与大小，并置位 Memory Space + Bus Master Enable。
 
-use crate::arch::{inl, outl};
+use crate::arch::{inl, inw, outl, outw};
+use crate::mm::buddy;
 use crate::sync::IrqSpinLock;
 
 const PCI_CONFIG_ADDRESS: u16 = 0x0CF8;
@@ -26,6 +27,14 @@ pub const INTEL_E1000_DEVICE_IDS: &[u16] = &[
 const PCI_CMD_IO_SPACE: u16 = 1 << 0;
 const PCI_CMD_MEM_SPACE: u16 = 1 << 1;
 const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
+
+/// Intel e1000 BAR0 最小合法 MMIO 窗口大小（128 KiB，覆盖全部寄存器）及合理上限（64 MiB）。
+const E1000_MIN_BAR0_SIZE: u64 = 0x2_0000;
+const E1000_MAX_BAR0_SIZE: u64 = 64 * 1024 * 1024;
+/// x86-64 48-bit 物理地址上界。
+const MAX_PHYS_ADDR_48B: u64 = 1u64 << 48;
+/// 单次 PCI 桥接总线枚举最大队列容量（防畸形桥接环路）。
+const MAX_PCI_BUSES_SCAN: usize = 32;
 
 /// 串行化 `0xCF8`/`0xCFC` 索引-数据端口访问，杜绝并发竞态。
 static PCI_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
@@ -69,6 +78,23 @@ unsafe fn write_u32_unlocked(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     }
 }
 
+#[inline]
+unsafe fn read_u16_unlocked(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
+    unsafe {
+        outl(PCI_CONFIG_ADDRESS, config_addr(bus, dev, func, offset));
+        inw(PCI_CONFIG_DATA + ((offset & 2) as u16))
+    }
+}
+
+/// 真正的 16-bit PCI Configuration Space 写入（使用 `outw` 直写目标半字，绝不误清相邻 16-bit Status W1C 位）。
+#[inline]
+unsafe fn write_u16_unlocked(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
+    unsafe {
+        outl(PCI_CONFIG_ADDRESS, config_addr(bus, dev, func, offset));
+        outw(PCI_CONFIG_DATA + ((offset & 2) as u16), val);
+    }
+}
+
 /// 读取 PCI Configuration Space 32-bit 寄存器（4 字节对齐）。
 pub fn read_u32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     let _g = PCI_LOCK.lock();
@@ -77,8 +103,8 @@ pub fn read_u32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
 
 /// 读取 PCI Configuration Space 16-bit 寄存器。
 pub fn read_u16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
-    let shift = ((offset & 2) as u32) * 8;
-    ((read_u32(bus, dev, func, offset & !3) >> shift) & 0xFFFF) as u16
+    let _g = PCI_LOCK.lock();
+    unsafe { read_u16_unlocked(bus, dev, func, offset) }
 }
 
 /// 读取 PCI Configuration Space 8-bit 寄存器。
@@ -87,134 +113,205 @@ pub fn read_u8(bus: u8, dev: u8, func: u8, offset: u8) -> u8 {
     ((read_u32(bus, dev, func, offset & !3) >> shift) & 0xFF) as u8
 }
 
-/// 写入 PCI Configuration Space 16-bit 寄存器（RMW 保持同双字另一半不变）。
+/// 写入 PCI Configuration Space 16-bit 寄存器（真正 16-bit I/O 写入，不触碰同双字高 16 位 W1C Status）。
 pub fn write_u16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
     let _g = PCI_LOCK.lock();
-    let aligned = offset & !3;
-    let shift = ((offset & 2) as u32) * 8;
     unsafe {
-        let cur = read_u32_unlocked(bus, dev, func, aligned);
-        let mask = !(0xFFFFu32 << shift);
-        let next = (cur & mask) | ((val as u32) << shift);
-        write_u32_unlocked(bus, dev, func, aligned, next);
+        write_u16_unlocked(bus, dev, func, offset, val);
     }
 }
 
-/// 在关闭地址解码期间安全探测 BAR0（32/64-bit MMIO）物理基址与长度。
+/// 在关闭地址解码期间严格探测并校验 BAR0（仅接受合法 32/64-bit MMIO BAR，校验 2 的幂大小、自然对齐、48-bit 范围与不重叠可用 RAM）。
 fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
-    let _g = PCI_LOCK.lock();
-    unsafe {
-        let bar0 = read_u32_unlocked(bus, dev, func, 0x10);
-        // Bit 0 == 1 表示 I/O BAR，非 MMIO BAR
-        if (bar0 & 0x1) != 0 {
-            return None;
-        }
-        let bar_type = (bar0 >> 1) & 0x3;
-        let is_64bit = bar_type == 0x2;
-        let bar1 = if is_64bit {
-            read_u32_unlocked(bus, dev, func, 0x14)
-        } else {
-            0
-        };
-
-        let base_lo = (bar0 & !0xFu32) as u64;
-        let base_phys = if is_64bit {
-            base_lo | ((bar1 as u64) << 32)
-        } else {
-            base_lo
-        };
-        if base_phys == 0 {
-            return None;
-        }
-
-        // 暂关 IO/MEM 解码再写全 1 探测 BAR0 长度，随后立即恢复原始 BAR 与 Command
-        let cmd_reg = read_u32_unlocked(bus, dev, func, 0x04);
-        let cmd_lo = (cmd_reg & 0xFFFF) as u16;
-        let disabled_cmd = cmd_lo & !(PCI_CMD_IO_SPACE | PCI_CMD_MEM_SPACE);
-        write_u32_unlocked(bus, dev, func, 0x04, (cmd_reg & 0xFFFF_0000) | (disabled_cmd as u32));
-
-        write_u32_unlocked(bus, dev, func, 0x10, 0xFFFF_FFFF);
-        let mask_lo = read_u32_unlocked(bus, dev, func, 0x10);
-        write_u32_unlocked(bus, dev, func, 0x10, bar0);
-
-        let size = if is_64bit {
-            write_u32_unlocked(bus, dev, func, 0x14, 0xFFFF_FFFF);
-            let mask_hi = read_u32_unlocked(bus, dev, func, 0x14);
-            write_u32_unlocked(bus, dev, func, 0x14, bar1);
-            let mask64 = ((mask_hi as u64) << 32) | ((mask_lo & !0xFu32) as u64);
-            if mask64 == 0 {
-                128 * 1024
-            } else {
-                (!mask64).wrapping_add(1)
+    let (base_phys, size) = {
+        let _g = PCI_LOCK.lock();
+        unsafe {
+            let bar0 = read_u32_unlocked(bus, dev, func, 0x10);
+            // Bit 0 == 1 表示 I/O BAR，严格拒绝
+            if (bar0 & 0x1) != 0 {
+                return None;
             }
-        } else {
-            let m = mask_lo & !0xFu32;
-            if m == 0 {
-                128 * 1024
+            // Bits 2:1 为 MMIO 类型：仅允许 0x0 (32-bit) 或 0x2 (64-bit)，拒绝保留类型 0x1 / 0x3
+            let bar_type = (bar0 >> 1) & 0x3;
+            let is_64bit = match bar_type {
+                0x0 => false,
+                0x2 => true,
+                _ => return None,
+            };
+            let bar1 = if is_64bit {
+                read_u32_unlocked(bus, dev, func, 0x14)
             } else {
-                ((!m).wrapping_add(1)) as u64
+                0
+            };
+
+            let base_lo = (bar0 & !0xFu32) as u64;
+            let base_phys = if is_64bit {
+                base_lo | ((bar1 as u64) << 32)
+            } else {
+                base_lo
+            };
+            // 拒绝 0 基址与低 1 MiB 常规内存/BIOS 区间
+            if base_phys < 0x10_0000 {
+                return None;
             }
-        };
 
-        // 恢复 Command 寄存器
-        write_u32_unlocked(bus, dev, func, 0x04, cmd_reg);
+            // 仅通过 16-bit 写 Command 暂关 IO/MEM 解码（绝不破坏 Status W1C 位）
+            let cmd_orig = read_u16_unlocked(bus, dev, func, 0x04);
+            let cmd_disabled = cmd_orig & !(PCI_CMD_IO_SPACE | PCI_CMD_MEM_SPACE);
+            write_u16_unlocked(bus, dev, func, 0x04, cmd_disabled);
 
-        Some((base_phys, size))
+            write_u32_unlocked(bus, dev, func, 0x10, 0xFFFF_FFFF);
+            let mask_lo = read_u32_unlocked(bus, dev, func, 0x10);
+            write_u32_unlocked(bus, dev, func, 0x10, bar0);
+
+            let size_opt = if is_64bit {
+                write_u32_unlocked(bus, dev, func, 0x14, 0xFFFF_FFFF);
+                let mask_hi = read_u32_unlocked(bus, dev, func, 0x14);
+                write_u32_unlocked(bus, dev, func, 0x14, bar1);
+                let mask64 = ((mask_hi as u64) << 32) | ((mask_lo & !0xFu32) as u64);
+                if mask64 == 0 {
+                    None
+                } else {
+                    let sz = (!mask64).wrapping_add(1);
+                    if sz != 0 && sz.is_power_of_two() && mask64 == !(sz - 1) {
+                        Some(sz)
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                let m = mask_lo & !0xFu32;
+                if m == 0 {
+                    None
+                } else {
+                    let sz32 = (!m).wrapping_add(1);
+                    if sz32 != 0 && sz32.is_power_of_two() && m == !(sz32 - 1) {
+                        Some(sz32 as u64)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            // 立即恢复原始 16-bit Command 寄存器
+            write_u16_unlocked(bus, dev, func, 0x04, cmd_orig);
+
+            let size = size_opt?;
+            (base_phys, size)
+        }
+    };
+
+    // 严格校验 BAR0 大小、对齐、48-bit 物理上限与禁止重叠常规 RAM
+    if !(E1000_MIN_BAR0_SIZE..=E1000_MAX_BAR0_SIZE).contains(&size) {
+        return None;
     }
+    if (base_phys & (size - 1)) != 0 {
+        return None;
+    }
+    let end_phys = base_phys.checked_add(size)?;
+    if end_phys > MAX_PHYS_ADDR_48B {
+        return None;
+    }
+    if buddy::overlaps_usable_ram(base_phys, size) {
+        return None;
+    }
+
+    Some((base_phys, size))
 }
 
-/// 枚举 PCI Bus 0，查找首个支持的 Intel `e1000` 网卡并启用 Memory Space + Bus Master。
+/// 枚举 PCI Bus 0 及 PCI-to-PCI 桥接二级总线，查找首个通过严格 BAR0 校验的 Intel `e1000` 网卡并启用 Memory Space + Bus Master。
 pub fn find_intel_e1000() -> Option<PciDevice> {
-    let bus: u8 = 0;
-    for dev in 0..32u8 {
-        let id0 = read_u32(bus, dev, 0, 0x00);
-        let vendor0 = (id0 & 0xFFFF) as u16;
-        if vendor0 == 0xFFFF {
-            continue;
-        }
-        let header_type = read_u8(bus, dev, 0, 0x0E);
-        let max_func: u8 = if (header_type & 0x80) != 0 { 8 } else { 1 };
+    let mut visited = [false; 256];
+    let mut queue = [0u8; MAX_PCI_BUSES_SCAN];
+    let mut q_head = 0usize;
+    let mut q_tail = 0usize;
 
-        for func in 0..max_func {
-            let id = if func == 0 {
-                id0
-            } else {
-                read_u32(bus, dev, func, 0x00)
-            };
-            let vendor_id = (id & 0xFFFF) as u16;
-            if vendor_id != PCI_VENDOR_INTEL {
+    visited[0] = true;
+    queue[q_tail] = 0;
+    q_tail += 1;
+
+    while q_head < q_tail {
+        let bus = queue[q_head];
+        q_head += 1;
+
+        for dev in 0..32u8 {
+            let id0 = read_u32(bus, dev, 0, 0x00);
+            let vendor0 = (id0 & 0xFFFF) as u16;
+            if vendor0 == 0xFFFF {
                 continue;
             }
-            let device_id = ((id >> 16) & 0xFFFF) as u16;
-            if !INTEL_E1000_DEVICE_IDS.contains(&device_id) {
-                continue;
+            let header_type0 = read_u8(bus, dev, 0, 0x0E);
+            let max_func: u8 = if (header_type0 & 0x80) != 0 { 8 } else { 1 };
+
+            for func in 0..max_func {
+                let id = if func == 0 {
+                    id0
+                } else {
+                    read_u32(bus, dev, func, 0x00)
+                };
+                let vendor_id = (id & 0xFFFF) as u16;
+                if vendor_id == 0xFFFF {
+                    continue;
+                }
+                let device_id = ((id >> 16) & 0xFFFF) as u16;
+
+                // 发现 PCI-to-PCI Bridge (class 0x06, subclass 0x04, header type 0x01) 时入队扫描其 Secondary Bus
+                let hdr_type = read_u8(bus, dev, func, 0x0E) & 0x7F;
+                let class_code = read_u8(bus, dev, func, 0x0B);
+                let subclass = read_u8(bus, dev, func, 0x0A);
+                if hdr_type == 0x01 && class_code == 0x06 && subclass == 0x04 {
+                    let sec_bus = read_u8(bus, dev, func, 0x19);
+                    if sec_bus != 0 && !visited[sec_bus as usize] && q_tail < MAX_PCI_BUSES_SCAN {
+                        visited[sec_bus as usize] = true;
+                        queue[q_tail] = sec_bus;
+                        q_tail += 1;
+                    }
+                    continue;
+                }
+                // 多根总线 Host Bridge (bus 0, dev 0, func > 0)
+                if bus == 0
+                    && dev == 0
+                    && func > 0
+                    && class_code == 0x06
+                    && subclass == 0x00
+                    && !visited[func as usize]
+                    && q_tail < MAX_PCI_BUSES_SCAN
+                {
+                    visited[func as usize] = true;
+                    queue[q_tail] = func;
+                    q_tail += 1;
+                }
+
+                if vendor_id != PCI_VENDOR_INTEL || !INTEL_E1000_DEVICE_IDS.contains(&device_id) {
+                    continue;
+                }
+
+                // 严格先校验 BAR0，校验通过后才启用 MEM_SPACE + BUS_MASTER
+                let Some((bar0_phys, bar0_size)) = probe_mmio_bar0(bus, dev, func) else {
+                    continue;
+                };
+
+                let cmd = read_u16(bus, dev, func, 0x04);
+                write_u16(
+                    bus,
+                    dev,
+                    func,
+                    0x04,
+                    cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER,
+                );
+
+                let irq_line = read_u8(bus, dev, func, 0x3C);
+                return Some(PciDevice {
+                    bus,
+                    dev,
+                    func,
+                    vendor_id,
+                    device_id,
+                    bar0_phys,
+                    bar0_size,
+                    irq_line,
+                });
             }
-
-            let Some((bar0_phys, bar0_size)) = probe_mmio_bar0(bus, dev, func) else {
-                continue;
-            };
-
-            // 置位 Memory Space Enable (bit 1) 与 Bus Master Enable (bit 2)
-            let cmd = read_u16(bus, dev, func, 0x04);
-            write_u16(
-                bus,
-                dev,
-                func,
-                0x04,
-                cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER,
-            );
-
-            let irq_line = read_u8(bus, dev, func, 0x3C);
-            return Some(PciDevice {
-                bus,
-                dev,
-                func,
-                vendor_id,
-                device_id,
-                bar0_phys,
-                bar0_size,
-                irq_line,
-            });
         }
     }
     None

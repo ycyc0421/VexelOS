@@ -2,8 +2,7 @@
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
-use crate::arch::pit;
-use crate::net::{self, eth, ipv4};
+use crate::net::{self, NetDeadline, eth, ipv4};
 use crate::sync::IrqSpinLock;
 
 pub const UDP_HDR_LEN: usize = 8;
@@ -193,16 +192,15 @@ pub fn handle_rx(src_ip: u32, dst_ip: u32, raw: &[u8]) {
     }
 }
 
-/// 阻塞等待指定目的端口的下一条 UDP 数据报（带超时上限）。
+/// 阻塞等待指定目的端口的下一条 UDP 数据报（带 PIT 停滞安全超时上限），返回 `(src_ip, src_port, len)`。
 pub fn recv_for_port(dst_port: u16, out: &mut [u8], timeout_ms: u64) -> Option<(u32, u16, usize)> {
-    let start = pit::ticks();
-    let max_ticks = (timeout_ms.max(50) + 9) / 10;
+    let mut deadline = NetDeadline::new(timeout_ms.max(50));
     loop {
         net::poll();
         if let Some(pkt) = UDP_INBOX.lock().pop_for_port(dst_port, out) {
             return Some(pkt);
         }
-        if pit::ticks().saturating_sub(start) >= max_ticks {
+        if deadline.expired() {
             return None;
         }
         net::wait_brief();

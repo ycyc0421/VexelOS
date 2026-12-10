@@ -1306,3 +1306,29 @@ pub fn dec_2m_subframes_refcount_and_free(base_pa: PhysAddr) {
         }
     }
 }
+
+/// 检查物理地址区间 `[phys_start, phys_start + len)` 是否与 Buddy 管理的常规可用 RAM 重叠（供 PCI MMIO BAR 校验）。
+pub fn overlaps_usable_ram(phys_start: u64, len: u64) -> bool {
+    let Some(phys_end) = phys_start.checked_add(len) else {
+        return true;
+    };
+    if len == 0 {
+        return false;
+    }
+    let guard = BUDDY.lock();
+    if !guard.initialized || guard.total_pfn_slots == 0 {
+        return false;
+    }
+    let start_pfn = (phys_start >> PAGE_SHIFT_4K) as usize;
+    let end_pfn = (phys_end.saturating_sub(1) >> PAGE_SHIFT_4K) as usize;
+    if start_pfn >= guard.total_pfn_slots {
+        return false;
+    }
+    let last_pfn = end_pfn.min(guard.total_pfn_slots - 1);
+    for pfn in start_pfn..=last_pfn {
+        if (guard.meta(pfn).flags & PG_USABLE) != 0 {
+            return true;
+        }
+    }
+    false
+}

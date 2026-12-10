@@ -119,49 +119,52 @@ impl ExitTable {
 
 static EXIT_TABLE: IrqSpinLock<ExitTable> = IrqSpinLock::new(ExitTable::new());
 
-/// Shell 预设任务 Prompt 最大长度（512 字节 UTF-8，固定静态缓冲零堆泄漏）。
+/// 每进程私有任务 Prompt 最大长度（512 字节 UTF-8，退出或析构时确定性 `write_volatile` 清零，不跨进程共享且不被 `fork()` 继承）。
 pub const MAX_AGENT_PROMPT_LEN: usize = 512;
 
-struct AgentPromptBuf {
+struct ProcessPrompt {
     len: usize,
     data: [u8; MAX_AGENT_PROMPT_LEN],
 }
 
-impl AgentPromptBuf {
+impl ProcessPrompt {
     const fn empty() -> Self {
         Self {
             len: 0,
             data: [0; MAX_AGENT_PROMPT_LEN],
         }
     }
-}
 
-static AGENT_PROMPT: IrqSpinLock<AgentPromptBuf> = IrqSpinLock::new(AgentPromptBuf::empty());
-
-/// 设置当前任务 Prompt（供 Shell / M8c Agent 启动前注入，最长 512 字节 UTF-8）。
-pub fn set_agent_prompt(prompt: &str) {
-    let bytes = prompt.as_bytes();
-    let mut cut = bytes.len().min(MAX_AGENT_PROMPT_LEN);
-    // 确保截断不劈裂 UTF-8 多字节字符边界
-    while cut > 0 && !prompt.is_char_boundary(cut) {
-        cut -= 1;
+    fn set_str(&mut self, prompt: &str) -> bool {
+        self.scrub();
+        let bytes = prompt.as_bytes();
+        let truncated = bytes.len() > MAX_AGENT_PROMPT_LEN;
+        let mut cut = bytes.len().min(MAX_AGENT_PROMPT_LEN);
+        // 确保截断不劈裂 UTF-8 多字节字符边界
+        while cut > 0 && !prompt.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        self.data[..cut].copy_from_slice(&bytes[..cut]);
+        self.len = cut;
+        truncated
     }
-    let mut g = AGENT_PROMPT.lock();
-    g.data[..cut].copy_from_slice(&bytes[..cut]);
-    g.len = cut;
+
+    fn scrub(&mut self) {
+        for b in &mut self.data {
+            unsafe {
+                core::ptr::write_volatile(b as *mut u8, 0);
+            }
+        }
+        unsafe {
+            core::ptr::write_volatile(&mut self.len as *mut usize, 0);
+        }
+    }
 }
 
-/// 清空当前任务 Prompt。
-pub fn clear_agent_prompt() {
-    AGENT_PROMPT.lock().len = 0;
-}
-
-/// 拷贝当前任务 Prompt 到指定缓冲区并返回实际字节数。
-pub fn read_agent_prompt(out: &mut [u8; MAX_AGENT_PROMPT_LEN]) -> usize {
-    let g = AGENT_PROMPT.lock();
-    let n = g.len.min(MAX_AGENT_PROMPT_LEN);
-    out[..n].copy_from_slice(&g.data[..n]);
-    n
+impl Drop for ProcessPrompt {
+    fn drop(&mut self) {
+        self.scrub();
+    }
 }
 
 /// Ring 3 用户进程控制块（绑定于 `Task::user_proc`）。
@@ -174,6 +177,8 @@ pub struct UserProcess {
     bound_wt_id: AtomicU64,
     /// M8a Capsicum 能力模式下唯一允许外连的 `(ipv4_be, port)` 白名单端点（`fork()` 强制继承，进入 `cap_mode` 后不可篡改）。
     allowed_net_endpoint: IrqSpinLock<Option<(u32, u16)>>,
+    /// 每进程隔离的私有任务 Prompt（不被 `fork()` 继承，退出或 `Drop` 时确定性清零）。
+    prompt: IrqSpinLock<ProcessPrompt>,
     /// `fork()` 继承血缘祖先 PID 链（按创建顺序，用于校验 Checkout 属主血缘，防无关进程凭数字 `wt_id` 越权劫持）。
     lineage_pids: Vec<Tid>,
     /// 与 `AddressSpace` 共享的无锁统一沙箱内存配额账本（虚存按需/CoW 页 + Checkout Memory Tier 写缓冲页合一记账）。
@@ -223,6 +228,7 @@ impl UserProcess {
             cap_mode: AtomicBool::new(cap_mode),
             bound_wt_id: AtomicU64::new(bound_wt_id),
             allowed_net_endpoint: IrqSpinLock::new(allowed_net_endpoint),
+            prompt: IrqSpinLock::new(ProcessPrompt::empty()),
             lineage_pids,
             mem_account,
             address_space: IrqSpinLock::new(address_space),
@@ -241,6 +247,24 @@ impl UserProcess {
     #[inline]
     pub fn set_allowed_net_endpoint(&self, endpoint: Option<(u32, u16)>) {
         *self.allowed_net_endpoint.lock() = endpoint;
+    }
+
+    /// 写入本进程私有任务 Prompt（返回 `true` 表示超出 512 字节已按 UTF-8 边界截断）。
+    pub fn set_prompt(&self, prompt: &str) -> bool {
+        self.prompt.lock().set_str(prompt)
+    }
+
+    /// 读取本进程私有任务 Prompt 到目标缓冲区并返回字节数。
+    pub fn read_prompt(&self, out: &mut [u8; MAX_AGENT_PROMPT_LEN]) -> usize {
+        let g = self.prompt.lock();
+        let n = g.len.min(MAX_AGENT_PROMPT_LEN);
+        out[..n].copy_from_slice(&g.data[..n]);
+        n
+    }
+
+    /// 显式清零本进程私有任务 Prompt（进程退出时立即擦除）。
+    pub fn scrub_prompt(&self) {
+        self.prompt.lock().scrub();
     }
 
     /// 为 `fork()` 子进程构造继承血缘祖先列表（父祖先链 + 父进程自身 PID）。
@@ -329,6 +353,9 @@ pub fn terminate_current_user_task(exit_code: i32) -> ! {
     let pid = sched::current_tid_lockfree();
     let parent_pid = {
         let p = sched::current_user_proc();
+        if let Some(ref proc) = p {
+            proc.scrub_prompt();
+        }
         p.as_ref().map_or(0, |proc| proc.parent_pid())
     };
     // 孤儿化尚存直系子进程，防止父进程退出后子进程成为永久僵尸
@@ -346,8 +373,12 @@ pub fn terminate_current_user_task(exit_code: i32) -> ! {
     sched::exit_current();
 }
 
-/// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（内联 TCB 入口帧，零 128B 堆闭包），返回新进程 PID。
-pub fn exec_elf_from_bytes(name: &str, raw: &[u8]) -> Result<Tid, &'static str> {
+/// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（可选注入进程私有 Prompt），返回新进程 PID。
+pub fn exec_elf_from_bytes_with_prompt(
+    name: &str,
+    raw: &[u8],
+    prompt: Option<&str>,
+) -> Result<Tid, &'static str> {
     let loaded = elf::load_elf64(raw).map_err(|e| e.as_str())?;
 
     let pml4_phys = loaded.address_space.pml4_phys();
@@ -359,6 +390,11 @@ pub fn exec_elf_from_bytes(name: &str, raw: &[u8]) -> Result<Tid, &'static str> 
     let cap_table =
         CapTable::new_with_stdio().map_err(|_| "failed to allocate stdio capability table")?;
     let proc = Arc::new(UserProcess::new(parent_pid, loaded.address_space, cap_table));
+    if let Some(p) = prompt
+        && !p.is_empty()
+    {
+        let _ = proc.set_prompt(p);
+    }
 
     let mut initial_frame = UserEntryFrame::default();
     initial_frame.rcx = entry_rip;
@@ -371,13 +407,24 @@ pub fn exec_elf_from_bytes(name: &str, raw: &[u8]) -> Result<Tid, &'static str> 
     Ok(tid)
 }
 
-/// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务，返回新进程 PID。
-pub fn exec_elf_from_vfs(path: &str) -> Result<Tid, &'static str> {
+/// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（内联 TCB 入口帧，零 128B 堆闭包），返回新进程 PID。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+pub fn exec_elf_from_bytes(name: &str, raw: &[u8]) -> Result<Tid, &'static str> {
+    exec_elf_from_bytes_with_prompt(name, raw, None)
+}
+
+/// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务（可选注入私有 Prompt），返回新进程 PID。
+pub fn exec_elf_from_vfs_with_prompt(path: &str, prompt: Option<&str>) -> Result<Tid, &'static str> {
     let raw = vfs::read_to_vec(path).map_err(|_| "failed to read ELF binary from VFS")?;
     let short_name = path.rsplit('/').next().unwrap_or("user-elf");
-    let res = exec_elf_from_bytes(short_name, &raw);
+    let res = exec_elf_from_bytes_with_prompt(short_name, &raw, prompt);
     drop(raw);
     res
+}
+
+/// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务，返回新进程 PID。
+pub fn exec_elf_from_vfs(path: &str) -> Result<Tid, &'static str> {
+    exec_elf_from_vfs_with_prompt(path, None)
 }
 
 /// 阻塞等待指定直系子进程（`target_pid > 0`，严禁 `u64->u32` 静默截断）或任意直系子进程（`target_pid == -1`），
@@ -449,16 +496,14 @@ pub fn run_elf_and_wait(path: &str) -> Result<(Tid, i32), &'static str> {
     Ok((waited_pid, exit_code))
 }
 
-/// 前台运行指定 VFS 路径的 Ring 3 ELF64 程序并在运行期间注入任务 Prompt（退出后确定性清空，零堆泄漏）。
+/// 前台运行指定 VFS 路径的 Ring 3 ELF64 程序并在进入 Ring 3 前将私有 Prompt 仅注入该进程（退出后随进程确定性擦除）。
 pub fn run_elf_with_prompt_and_wait(path: &str, prompt: &str) -> Result<(Tid, i32), &'static str> {
-    if prompt.is_empty() {
-        clear_agent_prompt();
-    } else {
-        set_agent_prompt(prompt);
-    }
-    let res = run_elf_and_wait(path);
-    clear_agent_prompt();
-    res
+    let parent_pid = sched::current_tid();
+    let pid = exec_elf_from_vfs_with_prompt(path, Some(prompt))?;
+    let (waited_pid, exit_code) = waitpid_peek_for_parent(parent_pid, pid as i64, None)
+        .map_err(|_| "waitpid failed for spawned Ring 3 process")?;
+    consume_zombie(parent_pid, waited_pid, None);
+    Ok((waited_pid, exit_code))
 }
 
 /// 仅限 `qemu-test`：运行内存构造的合成 ELF64 探测程序并等待其退出与彻底回收。

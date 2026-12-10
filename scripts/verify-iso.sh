@@ -258,8 +258,57 @@ for elf_name in hello.elf cow_demo.elf cap_demo.elf fault_demo.elf bench_syscall
         echo "FAIL [verify-iso]: /bin/${elf_name} contains disallowed INTERP/DYNAMIC segment" >&2
         exit 1
     fi
-    if echo "${PHDRS}" | grep -E 'LOAD' | grep -Eq 'RWE'; then
-        echo "FAIL [verify-iso]: /bin/${elf_name} violates W^X (RWE PT_LOAD)" >&2
+    if ! echo "${PHDRS}" | awk '
+        function parse_hex(s,    i, c, v, n) {
+            gsub(/^0[xX]/, "", s);
+            n = length(s);
+            v = 0;
+            for (i = 1; i <= n; i++) {
+                c = tolower(substr(s, i, 1));
+                v = v * 16 + index("0123456789abcdef", c) - 1;
+            }
+            return v;
+        }
+        $1 == "LOAD" {
+            vaddr = parse_hex($3);
+            memsz = parse_hex($6);
+            flg = "";
+            for (k = 7; k < NF; k++) {
+                flg = flg $k;
+            }
+            has_w = (index(flg, "W") > 0) ? 1 : 0;
+            has_e = (index(flg, "E") > 0) ? 1 : 0;
+            if (has_w && has_e) {
+                printf "W^X segment violation: flags=%s vaddr=%s\n", flg, $3 > "/dev/stderr";
+                bad = 1;
+            }
+            if (memsz > 0) {
+                idx++;
+                sp[idx] = int(vaddr / 4096);
+                ep[idx] = int((vaddr + memsz - 1) / 4096);
+                sw[idx] = has_w;
+                se[idx] = has_e;
+            }
+        }
+        END {
+            if (idx == 0) {
+                printf "No PT_LOAD segments found\n" > "/dev/stderr";
+                exit 1;
+            }
+            for (i = 1; i <= idx; i++) {
+                for (j = i + 1; j <= idx; j++) {
+                    if ((sw[i] && se[j]) || (se[i] && sw[j])) {
+                        if (sp[i] <= ep[j] && sp[j] <= ep[i]) {
+                            printf "W^X 4 KiB page overlap between PT_LOAD %d and %d\n", i, j > "/dev/stderr";
+                            bad = 1;
+                        }
+                    }
+                }
+            }
+            if (bad) exit 1;
+        }
+    '; then
+        echo "FAIL [verify-iso]: /bin/${elf_name} violates W^X (segment or shared 4 KiB page)" >&2
         exit 1
     fi
     UDISASM="${WORK_DIR}/${elf_name}.asm"

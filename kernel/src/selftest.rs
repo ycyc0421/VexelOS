@@ -3838,17 +3838,162 @@ pub fn run_all_m4_selftests(kernel_virt_base: u64) {
     test_m5_vmware_console_and_serial();
 }
 
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+fn m8a_test_allow_net_and_prompt() {
+    use crate::mm::address_space::AddressSpace;
+    use crate::user::cap::{self, CapTable};
+    use crate::user::syscall::{self, ECAPMODE, EINVAL};
+    use crate::user::{MAX_AGENT_PROMPT_LEN, UserProcess};
+
+    let aud0 = cap::audit_stats().cap_mode_denials;
+    {
+        let proc_unset = UserProcess::new_with_lineage_and_net(
+            0,
+            AddressSpace::new_user().expect("cap_unset AddressSpace"),
+            CapTable::new_with_stdio().expect("cap_unset CapTable"),
+            true,
+            0,
+            None,
+            alloc::vec::Vec::new(),
+        );
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_unset, 0, 0),
+            ECAPMODE,
+            "cap_mode unset process passing (0,0) must return ECAPMODE before EINVAL"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 1);
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_unset, 0x0A00_0202, 18080),
+            ECAPMODE,
+            "cap_mode unset process passing endpoint must return ECAPMODE"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 2);
+    }
+
+    {
+        let proc_set = UserProcess::new_with_lineage_and_net(
+            0,
+            AddressSpace::new_user().expect("cap_set AddressSpace"),
+            CapTable::new_with_stdio().expect("cap_set CapTable"),
+            true,
+            0,
+            Some((0x0A00_0202, 18080)),
+            alloc::vec::Vec::new(),
+        );
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_set, 0, 0),
+            ECAPMODE,
+            "cap_mode set process passing (0,0) must return ECAPMODE"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 3);
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_set, 0x0101_0101, 80),
+            ECAPMODE,
+            "cap_mode set process passing different endpoint must return ECAPMODE"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 4);
+        assert_eq!(
+            syscall::test_sandbox_allow_net(&proc_set, 0x0A00_0202, 18080),
+            ECAPMODE,
+            "cap_mode set process passing identical endpoint must unconditionally return ECAPMODE"
+        );
+        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 5);
+
+        // 验证每进程私有 Prompt 隔离（不同进程间完全不可见、显式擦除归零）
+        let proc_plain = UserProcess::new(
+            0,
+            AddressSpace::new_user().expect("plain AddressSpace"),
+            CapTable::new_with_stdio().expect("plain CapTable"),
+        );
+        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0, 80), EINVAL);
+        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 0), EINVAL);
+        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 70000), EINVAL);
+        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 18080), 0);
+        assert_eq!(proc_plain.allowed_net_endpoint(), Some((0x0A00_0202, 18080)));
+
+        assert!(!proc_plain.set_prompt("vexel-m8a-prompt-test"));
+        let mut pbuf = [0u8; MAX_AGENT_PROMPT_LEN];
+        let plen = proc_plain.read_prompt(&mut pbuf);
+        assert_eq!(&pbuf[..plen], b"vexel-m8a-prompt-test");
+        assert_eq!(
+            proc_set.read_prompt(&mut pbuf),
+            0,
+            "per-process prompt must NOT leak to another UserProcess"
+        );
+        proc_plain.scrub_prompt();
+        assert_eq!(proc_plain.read_prompt(&mut pbuf), 0);
+    }
+}
+
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+fn m8a_test_cross_checkout_and_diff_ptr(wt_id: u64, wt_id_b: u64) {
+    use crate::mm::address_space::AddressSpace;
+    use crate::user::UserProcess;
+    use crate::user::cap::CapTable;
+    use crate::user::syscall::{self, ECAPMODE, EFAULT, WT_OP_DIFF, WT_OP_LIST};
+
+    // 跨 Checkout 隔离：绑定到 Checkout A 的 cap_mode 沙箱访问 Checkout B 的 WT_OP_LIST / WT_OP_DIFF 返回 ECAPMODE
+    {
+        let proc_cross = UserProcess::new_with_lineage_and_net(
+            0,
+            AddressSpace::new_user().expect("cross AddressSpace"),
+            CapTable::new_with_stdio().expect("cross CapTable"),
+            true,
+            wt_id,
+            None,
+            alloc::vec::Vec::new(),
+        );
+        assert_eq!(
+            syscall::test_wt_ctl(&proc_cross, wt_id_b, WT_OP_LIST, 0, 0, 0),
+            ECAPMODE,
+            "cap_mode sandbox bound to Checkout A must get ECAPMODE on Checkout B WT_OP_LIST"
+        );
+        assert_eq!(
+            syscall::test_wt_ctl(&proc_cross, wt_id_b, WT_OP_DIFF, 0, 0, 0),
+            ECAPMODE,
+            "cap_mode sandbox bound to Checkout A must get ECAPMODE on Checkout B WT_OP_DIFF"
+        );
+    }
+
+    // 空差异 Checkout B 上传入内核非法指针 arg1 != 0 && arg2 > 0 必须无条件预校验返回 EFAULT
+    {
+        let proc_diff_ptr = UserProcess::new_with_lineage_and_net(
+            0,
+            AddressSpace::new_user().expect("diff_ptr AddressSpace"),
+            CapTable::new_with_stdio().expect("diff_ptr CapTable"),
+            true,
+            wt_id_b,
+            None,
+            alloc::vec::Vec::new(),
+        );
+        assert_eq!(
+            syscall::test_wt_ctl(
+                &proc_diff_ptr,
+                wt_id_b,
+                WT_OP_DIFF,
+                0xffff_ffff_8000_0000,
+                64,
+                0
+            ),
+            EFAULT,
+            "WT_OP_DIFF with invalid non-zero user ptr must return EFAULT even when diff is empty"
+        );
+    }
+}
+
 /// 仅限 `qemu-test`：M8a 裸机 PCI Intel `e1000` + 原生 L2–L4 TCP/IP + Capsicum `CAP_NET` 全栈自检与无网卡安全降级验证。
 #[cfg(feature = "qemu-test")]
+#[inline(never)]
 pub fn run_all_m8a_selftests() {
+    use crate::arch::{self, pit};
     use crate::drivers::e1000;
     use crate::fs::checkout;
     use crate::fs::vfs::{self, FileType};
-    use crate::mm::address_space::AddressSpace;
     use crate::net::{self, Ipv4Fmt};
-    use crate::user::cap::{self, CapTable};
-    use crate::user::syscall::{self, ECAPMODE, EINVAL};
-    use crate::user::{self, MAX_AGENT_PROMPT_LEN, UserProcess};
+    use crate::user;
+    use crate::user::cap;
 
     kprintln!("\x1b[1;36m--- VexelOS M8a Bare-Metal e1000 TCP/IP & Capsicum CAP_NET Self-Tests ---\x1b[0m");
 
@@ -3870,80 +4015,13 @@ pub fn run_all_m8a_selftests() {
         let b_before = buddy::stats();
         let s_before = slub::snapshot();
 
-        let as_cap_unset = AddressSpace::new_user().expect("cap_unset AddressSpace");
-        let ct_cap_unset = CapTable::new_with_stdio().expect("cap_unset CapTable");
-        let proc_unset = UserProcess::new_with_lineage_and_net(
-            0,
-            as_cap_unset,
-            ct_cap_unset,
-            true,
-            0,
-            None,
-            alloc::vec::Vec::new(),
-        );
-        let aud0 = cap::audit_stats().cap_mode_denials;
-        assert_eq!(
-            syscall::test_sandbox_allow_net(&proc_unset, 0, 0),
-            ECAPMODE,
-            "cap_mode unset process passing (0,0) must return ECAPMODE before EINVAL"
-        );
-        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 1);
-        assert_eq!(
-            syscall::test_sandbox_allow_net(&proc_unset, 0x0A00_0202, 18080),
-            ECAPMODE,
-            "cap_mode unset process passing endpoint must return ECAPMODE"
-        );
-        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 2);
+        m8a_test_allow_net_and_prompt();
 
-        let as_cap_set = AddressSpace::new_user().expect("cap_set AddressSpace");
-        let ct_cap_set = CapTable::new_with_stdio().expect("cap_set CapTable");
-        let proc_set = UserProcess::new_with_lineage_and_net(
-            0,
-            as_cap_set,
-            ct_cap_set,
-            true,
-            0,
-            Some((0x0A00_0202, 18080)),
-            alloc::vec::Vec::new(),
-        );
-        assert_eq!(
-            syscall::test_sandbox_allow_net(&proc_set, 0, 0),
-            ECAPMODE,
-            "cap_mode set process passing (0,0) must return ECAPMODE"
-        );
-        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 3);
-        assert_eq!(
-            syscall::test_sandbox_allow_net(&proc_set, 0x0101_0101, 80),
-            ECAPMODE,
-            "cap_mode set process passing different endpoint must return ECAPMODE"
-        );
-        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 4);
-        assert_eq!(
-            syscall::test_sandbox_allow_net(&proc_set, 0x0A00_0202, 18080),
-            0,
-            "cap_mode set process passing identical endpoint must remain idempotent Ok(0)"
-        );
-        assert_eq!(cap::audit_stats().cap_mode_denials, aud0 + 4);
-
-        let as_plain = AddressSpace::new_user().expect("plain AddressSpace");
-        let ct_plain = CapTable::new_with_stdio().expect("plain CapTable");
-        let proc_plain = UserProcess::new(0, as_plain, ct_plain);
-        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0, 80), EINVAL);
-        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 0), EINVAL);
-        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 70000), EINVAL);
-        assert_eq!(syscall::test_sandbox_allow_net(&proc_plain, 0x0A00_0202, 18080), 0);
-        assert_eq!(proc_plain.allowed_net_endpoint(), Some((0x0A00_0202, 18080)));
-
-        // 验证 Prompt 静态存取与清空
-        user::set_agent_prompt("vexel-m8a-prompt-test");
-        let mut pbuf = [0u8; MAX_AGENT_PROMPT_LEN];
-        let plen = user::read_agent_prompt(&mut pbuf);
-        assert_eq!(&pbuf[..plen], b"vexel-m8a-prompt-test");
-        user::clear_agent_prompt();
-        assert_eq!(user::read_agent_prompt(&mut pbuf), 0);
-
-        // 验证 WT_OP_LIST 底层 list_in_checkout 支持 "" 与 "."、过滤 Hidden/Whiteout 且有序稳定
+        // 验证 WT_OP_LIST 底层 list_in_checkout 支持 "" 与 "."、过滤 Hidden/Whiteout 且有序稳定，
+        // 以及 cap_mode 跨 Checkout 隔离（对 Checkout B 调用 WT_OP_LIST/WT_OP_DIFF 必须返回 ECAPMODE）与 WT_OP_DIFF 空差异指针预校验（EFAULT）
         let wt_id = checkout::create_checkout("m8a_list", wt_base, None).expect("create m8a_list");
+        let wt_id_b =
+            checkout::create_checkout("m8a_list_b", wt_base, None).expect("create m8a_list_b");
         checkout::unlink_in_checkout(wt_id, "b.txt", false).expect("whiteout b.txt");
 
         let root_empty = checkout::list_in_checkout(wt_id, "", true).expect("list root ''");
@@ -3957,10 +4035,42 @@ pub fn run_all_m8a_selftests() {
         drop(root_empty);
         drop(root_dot);
 
+        m8a_test_cross_checkout_and_diff_ptr(wt_id, wt_id_b);
+
+        // 静默对端 + 关中断 (IF=0) tcp::close 有界非挂死与槽位确定性归零验证
+        {
+            let h1 = net::tcp::test_alloc_silent_established_slot(0x0A00_02FE, 54321)
+                .expect("alloc synthetic silent TCP slot 1");
+            assert_eq!(net::tcp::active_count(), 1);
+            let t0 = pit::ticks();
+            net::tcp::close(h1);
+            let elapsed_ticks = pit::ticks().saturating_sub(t0);
+            assert!(
+                elapsed_ticks <= 40,
+                "silent-peer tcp::close must return in bounded time, took {} ticks",
+                elapsed_ticks
+            );
+            assert_eq!(
+                net::tcp::active_count(),
+                0,
+                "silent-peer tcp::close must reclaim TCP slot"
+            );
+
+            let h2 = net::tcp::test_alloc_silent_established_slot(0x0A00_02FD, 54322)
+                .expect("alloc synthetic silent TCP slot 2");
+            assert_eq!(net::tcp::active_count(), 1);
+            let irq_was_on = arch::save_and_disable_irq();
+            net::tcp::close(h2);
+            arch::restore_irq(irq_was_on);
+            assert_eq!(
+                net::tcp::active_count(),
+                0,
+                "IF=0 tcp::close must complete without deadlock and reclaim TCP slot"
+            );
+        }
+
         checkout::discard_checkout(wt_id, None, true).expect("discard m8a_list");
-        drop(proc_unset);
-        drop(proc_set);
-        drop(proc_plain);
+        checkout::discard_checkout(wt_id_b, None, true).expect("discard m8a_list_b");
         checkout::gc_drain();
         sched::reap_exited();
         buddy::drain_deferred_refcount_releases();
@@ -4142,9 +4252,9 @@ pub fn run_all_m8a_selftests() {
             );
         }
 
-        // 3e. 协调者审批闭环：apply_checkout -> sync_all -> discard_checkout -> IDLE_GC drain -> 回读校验
-        let wt_id = checkout::find_id_by_name("pi-agent")
-            .expect("M8c Checkout 'pi-agent' must remain staged for coordinator approval");
+        // 3e. 协调者审批闭环：按 (name, owner_pid) 绑定验证 -> apply_checkout -> sync_all -> discard_checkout -> IDLE_GC drain -> 回读校验
+        let wt_id = checkout::find_id_by_name_and_owner("pi-agent", pi_pid)
+            .expect("M8c Checkout 'pi-agent' owned by mini_pi pid must remain staged for coordinator approval");
         let applied = checkout::apply_checkout(wt_id)
             .expect("M8c coordinator apply_checkout('pi-agent') must succeed");
         assert!(
@@ -4215,7 +4325,8 @@ pub fn run_all_m8a_selftests() {
         );
 
         kprintln!(
-            "\x1b[32m[PASS]\x1b[0m M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf): turns=4 secret_deny=+{} net_deny=+{} wt_apply=ok active_tcp=0 buddy_leaked=0 slub_leaked=0",
+            "\x1b[32m[PASS]\x1b[0m M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf): applied={} secret_deny=+{} net_deny=+{} wt_apply=ok active_tcp=0 buddy_leaked=0 slub_leaked=0",
+            applied,
             secret_denies_delta,
             net_denies_delta,
         );

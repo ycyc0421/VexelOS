@@ -288,6 +288,7 @@ pub enum CheckoutError {
     NotFound,
     AlreadyExists,
     InvalidPath,
+    IsDir,
     NotEmpty,
     AccessDenied,
     QuotaExceeded,
@@ -304,7 +305,8 @@ impl From<VfsError> for CheckoutError {
             VfsError::NotFound => Self::NotFound,
             VfsError::AlreadyExists => Self::AlreadyExists,
             VfsError::NotEmpty => Self::NotEmpty,
-            VfsError::InvalidPath | VfsError::NotDir | VfsError::IsDir => Self::InvalidPath,
+            VfsError::IsDir => Self::IsDir,
+            VfsError::InvalidPath | VfsError::NotDir => Self::InvalidPath,
             VfsError::ReadOnly => Self::ReadOnly,
             VfsError::NoSpace | VfsError::QuotaExceeded => Self::QuotaExceeded,
             VfsError::PermissionDenied => Self::AccessDenied,
@@ -610,6 +612,28 @@ impl MemTierFile {
         out
     }
 
+    /// 零堆分配逐页流式计算 `(fnv1a_64, crc32c)` 内容双指纹（用于 `diff` / `stat`，绝不克隆整文件 `Vec<u8>`）。
+    fn fingerprint_streaming(&self) -> (u64, u32) {
+        let mut fnv = FNV1A_OFFSET;
+        let mut crc = 0xFFFF_FFFFu32;
+        let mut remain = self.size;
+        for &pa in &self.pages {
+            if remain == 0 {
+                break;
+            }
+            let chunk = remain.min(PAGE_SIZE_4K as usize);
+            let slice =
+                unsafe { core::slice::from_raw_parts(pa.as_mut_ptr::<u8>() as *const u8, chunk) };
+            for &b in slice {
+                fnv ^= b as u64;
+                fnv = fnv.wrapping_mul(FNV1A_PRIME);
+            }
+            crc = crc32c::crc32c_raw(crc, slice);
+            remain -= chunk;
+        }
+        (fnv, crc ^ 0xFFFF_FFFF)
+    }
+
     fn truncate(&mut self, new_size: usize) -> Result<(), CheckoutError> {
         if new_size > self.size {
             let needed = new_size.div_ceil(PAGE_SIZE_4K as usize);
@@ -811,6 +835,32 @@ struct Checkout {
     shared_frozen_charge: SharedFrozenCharge,
     cache_fence_masks: u64,
     secret_denials: u64,
+}
+
+/// 以固定 512 B 栈上中转缓冲逐块流式计算基线 VFS 文件双指纹（`inline(never)` 隔离栈帧，绝不为 `diff` 分配多 MiB 临时缓冲）。
+#[inline(never)]
+fn vfs_file_fingerprint_streaming(abs: &str) -> Result<(u64, u32), CheckoutError> {
+    let mut fnv = FNV1A_OFFSET;
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut buf = [0u8; 512];
+    let mut offset = 0u64;
+    loop {
+        let n = vfs::read_at(abs, offset, &mut buf).map_err(CheckoutError::from)?;
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n];
+        for &b in slice {
+            fnv ^= b as u64;
+            fnv = fnv.wrapping_mul(FNV1A_PRIME);
+        }
+        crc = crc32c::crc32c_raw(crc, slice);
+        offset = offset.saturating_add(n as u64);
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok((fnv, crc ^ 0xFFFF_FFFF))
 }
 
 impl Checkout {
@@ -1677,6 +1727,98 @@ impl Checkout {
         changes
     }
 
+    /// 零拷贝流式汇总 `Source` 变更标签列表（不克隆任何 `MemTierFile` 字节内容，结果受 `max_entries` 硬上限保护）。
+    fn collect_source_diff_summary(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<(char, String)>, CheckoutError> {
+        let mut known_paths: BTreeSet<String> = self.base.sources.keys().cloned().collect();
+
+        for layer in &self.frozen_layers {
+            let projected = Self::project_paths_through_redirects(&known_paths, &layer.redirects);
+            for p in projected {
+                known_paths.insert(p);
+            }
+            for k in layer.entries.keys() {
+                known_paths.insert(k.clone());
+            }
+        }
+        let projected_upper =
+            Self::project_paths_through_redirects(&known_paths, &self.upper.redirects);
+        for p in projected_upper {
+            known_paths.insert(p);
+        }
+        for k in self.upper.entries.keys() {
+            known_paths.insert(k.clone());
+        }
+
+        let mut summary: Vec<(char, String)> = Vec::new();
+        for rel in known_paths {
+            if summary.len() >= max_entries {
+                break;
+            }
+            if !classify_path(&rel).is_source() {
+                continue;
+            }
+            match self.resolve_view(&rel) {
+                ResolvedEntry::UpperFile(f) | ResolvedEntry::FrozenFile(f) => {
+                    let (fnv, crc) = f.fingerprint_streaming();
+                    let unchanged = self
+                        .base
+                        .sources
+                        .get(&rel)
+                        .is_some_and(|b| b.fnv64 == fnv && b.crc32c == crc);
+                    if !unchanged {
+                        let tag = if self.base.sources.contains_key(&rel) {
+                            'M'
+                        } else {
+                            'A'
+                        };
+                        summary
+                            .try_reserve(1)
+                            .map_err(|_| CheckoutError::QuotaExceeded)?;
+                        summary.push((tag, rel));
+                    }
+                }
+                ResolvedEntry::Base(base_rel) => {
+                    if base_rel != rel
+                        && let Ok(abs) = self.safe_base_abs_path(&base_rel)
+                        && let Ok(meta) = vfs::stat(&abs)
+                        && meta.file_type == FileType::File
+                        && let Ok((fnv, crc)) = vfs_file_fingerprint_streaming(&abs)
+                    {
+                        let unchanged = self
+                            .base
+                            .sources
+                            .get(&rel)
+                            .is_some_and(|b| b.fnv64 == fnv && b.crc32c == crc);
+                        if !unchanged {
+                            let tag = if self.base.sources.contains_key(&rel) {
+                                'M'
+                            } else {
+                                'A'
+                            };
+                            summary
+                                .try_reserve(1)
+                                .map_err(|_| CheckoutError::QuotaExceeded)?;
+                            summary.push((tag, rel));
+                        }
+                    }
+                }
+                ResolvedEntry::Missing => {
+                    if self.base.sources.contains_key(&rel) {
+                        summary
+                            .try_reserve(1)
+                            .map_err(|_| CheckoutError::QuotaExceeded)?;
+                        summary.push(('D', rel));
+                    }
+                }
+                ResolvedEntry::LayerDir { .. } => {}
+            }
+        }
+        Ok(summary)
+    }
+
     /// $O(1)$ 冻结当前 Upper 为不可变层并开启新空 Upper。
     fn snap(&mut self, next_snap_id: &mut u64) -> u64 {
         let snap_id = *next_snap_id;
@@ -1935,6 +2077,20 @@ impl CheckoutRegistry {
 /// 全局 `apply` 串行化互斥锁（锁序严格在 `REGISTRY` 之前，消除并发 `apply` 的三路校验与落盘 TOCTOU）。
 static APPLY_LOCK: TaskMutex<()> = TaskMutex::new(());
 static REGISTRY: TaskMutex<CheckoutRegistry> = TaskMutex::new(CheckoutRegistry::new());
+static MOUNTED_WORKTREE_FS: IrqSpinLock<Option<Arc<WorktreeFs>>> = IrqSpinLock::new(None);
+
+/// 注册挂载于 `/wt` 的 [`WorktreeFs`] 单例，供 [`open_file_by_id`] 零分配复用。
+pub fn register_mounted_fs(fs: Arc<WorktreeFs>) {
+    *MOUNTED_WORKTREE_FS.lock() = Some(fs);
+}
+
+fn mounted_worktree_fs() -> Arc<dyn Filesystem> {
+    if let Some(ref fs) = *MOUNTED_WORKTREE_FS.lock() {
+        Arc::clone(fs) as Arc<dyn Filesystem>
+    } else {
+        Arc::new(WorktreeFs) as Arc<dyn Filesystem>
+    }
+}
 
 /// 校验 Checkout 名称合法性（禁止 `/`、`..`、`.`、空串或超长名称）。
 fn validate_checkout_name(name: &str) -> Result<(), CheckoutError> {
@@ -2320,26 +2476,19 @@ pub fn fork_checkout_owned(
     Ok(wt_id)
 }
 
-/// 统计指定 Checkout 中 `Source` 类的改动路径列表（绝不包含 `Cache`、`Local`/`Secret` 或 `Hidden`）。
-pub fn diff_checkout(wt_id: u64) -> Result<Vec<(char, String)>, CheckoutError> {
+/// 统计指定 Checkout 中 `Source` 类的改动路径列表（零拷贝逐页哈希、受 `max_entries` 硬上限保护，绝不包含 `Cache`、`Local`/`Secret` 或 `Hidden`）。
+pub fn compute_diff_summary_by_id(
+    wt_id: u64,
+    max_entries: usize,
+) -> Result<Vec<(char, String)>, CheckoutError> {
     let mut reg = REGISTRY.lock();
     let wt = reg.get_by_id_mut(wt_id)?;
-    let changes = wt.collect_source_changes();
-    let mut out = Vec::with_capacity(changes.len());
-    for ch in changes {
-        let tag = match ch.kind {
-            SourceChangeKind::ModifyOrCreate { .. } => {
-                if wt.base.sources.contains_key(&ch.rel_path) {
-                    'M'
-                } else {
-                    'A'
-                }
-            }
-            SourceChangeKind::Delete => 'D',
-        };
-        out.push((tag, ch.rel_path));
-    }
-    Ok(out)
+    wt.collect_source_diff_summary(max_entries.max(1))
+}
+
+/// 统计指定 Checkout 中 `Source` 类的改动路径列表（默认上限 512 条，绝不包含 `Cache`、`Local`/`Secret` 或 `Hidden`）。
+pub fn diff_checkout(wt_id: u64) -> Result<Vec<(char, String)>, CheckoutError> {
+    compute_diff_summary_by_id(wt_id, 512)
 }
 
 /// 三路哈希冲突检测原子 Compare-and-Apply：
@@ -2498,11 +2647,17 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
         for dir in created_dirs.iter().rev() {
             let _ = vfs::unlink(dir);
         }
-        let _ = vfs::sync_all();
+        // 必须将 vfs::sync_all() 错误向上传播，确保刷盘失败绝不返回 Ok 或误删 Checkout
+    if let Err(e) = vfs::sync_all() {
+        return Err(CheckoutError::from(e));
+    }
         return Err(err);
     }
 
-    let _ = vfs::sync_all();
+    // 必须将 vfs::sync_all() 错误向上传播，确保刷盘失败绝不返回 Ok 或误删 Checkout
+    if let Err(e) = vfs::sync_all() {
+        return Err(CheckoutError::from(e));
+    }
 
     // 落盘成功后同步推进本 Checkout 的 base 指纹映射（不影响其他 Checkout 持有的旧 Arc<BaseCapture>）
     let mut deleted_set: BTreeSet<String> = BTreeSet::new();
@@ -2646,11 +2801,11 @@ pub fn discard_by_name_prefix(prefix: &str) {
     }
 }
 
-/// 查询指定 Checkout 的统计与元数据（用于 `WT_OP_STAT`）。
+/// 查询指定 Checkout 的统计与元数据（用于 `WT_OP_STAT`，采用零拷贝流式哈希计算 `source_dirty`）。
 pub fn stat_checkout(wt_id: u64) -> Result<CheckoutStat, CheckoutError> {
     let mut reg = REGISTRY.lock();
     let wt = reg.get_by_id_mut(wt_id)?;
-    let source_dirty = wt.collect_source_changes().len() as u32;
+    let source_dirty = wt.collect_source_diff_summary(512)?.len() as u32;
     Ok(CheckoutStat {
         wt_id: wt.wt_id,
         slot: wt.slot as u32,
@@ -2665,7 +2820,70 @@ pub fn stat_checkout(wt_id: u64) -> Result<CheckoutStat, CheckoutError> {
     })
 }
 
-/// 根据 `wt_id` 解析当前 Checkout 名称（供 `SYS_WT_CTL(WT_OP_OPEN)` 构造 `/wt/<name>/<rel>` 稳定句柄）。
+/// 单锁原子按 `(slot, generation)` 打开 Checkout 内文件的绑定句柄结果。
+pub struct OpenedCheckoutFile {
+    pub fs: Arc<dyn Filesystem>,
+    pub rel_path: String,
+    pub meta: Metadata,
+}
+
+/// 单锁原子按 `(slot, generation)` 直接在目标 Checkout 内打开/创建/截断文件（零名称重解析 TOCTOU）。
+#[allow(clippy::too_many_arguments)]
+pub fn open_file_by_id(
+    wt_id: u64,
+    rel_path: &str,
+    want_write: bool,
+    want_creat: bool,
+    want_excl: bool,
+    want_trunc: bool,
+    mode: u16,
+    enforce_secret: bool,
+) -> Result<OpenedCheckoutFile, CheckoutError> {
+    let norm = normalize_rel_path(rel_path)?;
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+
+    let class = classify_path(&norm);
+    if class.is_hidden() {
+        return Err(CheckoutError::NotFound);
+    }
+    if class.is_secret() && enforce_secret {
+        wt.secret_denials = wt.secret_denials.saturating_add(1);
+        STAT_SECRET_DENIALS.fetch_add(1, Ordering::AcqRel);
+        return Err(CheckoutError::AccessDenied);
+    }
+
+    let meta = match wt.lookup(&norm, enforce_secret) {
+        Ok(mut m) => {
+            if want_creat && want_excl {
+                return Err(CheckoutError::AlreadyExists);
+            }
+            if m.file_type == FileType::Dir {
+                return Err(CheckoutError::IsDir);
+            }
+            if want_write && want_trunc {
+                wt.truncate(&norm, 0, enforce_secret)?;
+                m.size = 0;
+            }
+            m
+        }
+        Err(CheckoutError::NotFound) if want_creat => {
+            let create_mode = if mode == 0 { 0o644 } else { mode & 0o777 };
+            wt.create(&norm, create_mode, enforce_secret)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    let vfs_rel = alloc::format!("{}/{}", wt.name, norm);
+    Ok(OpenedCheckoutFile {
+        fs: mounted_worktree_fs(),
+        rel_path: vfs_rel,
+        meta,
+    })
+}
+
+/// 根据 `wt_id` 解析当前 Checkout 名称。
+#[allow(dead_code)]
 pub fn name_for_id(wt_id: u64) -> Result<String, CheckoutError> {
     let mut reg = REGISTRY.lock();
     let wt = reg.get_by_id_mut(wt_id)?;
@@ -2673,6 +2891,7 @@ pub fn name_for_id(wt_id: u64) -> Result<String, CheckoutError> {
 }
 
 /// 按名称查找当前活跃的 Checkout 句柄 `wt_id`（不存在时返回 `None`）。
+#[allow(dead_code)]
 pub fn find_id_by_name(name: &str) -> Option<u64> {
     let mut reg = REGISTRY.lock();
     reg.ensure_init();
@@ -2681,6 +2900,28 @@ pub fn find_id_by_name(name: &str) -> Option<u64> {
         .get(slot as usize)
         .and_then(|s| s.checkout.as_ref())
         .map(|wt| wt.wt_id)
+}
+
+/// 按名称与精确属主 PID 查找活跃 Checkout 句柄 `wt_id`（防止 Shell 误匹配无关进程的同名 Checkout）。
+pub fn find_id_by_name_and_owner(name: &str, expected_owner_pid: u32) -> Option<u64> {
+    let mut reg = REGISTRY.lock();
+    reg.ensure_init();
+    let &slot = reg.by_name.get(name)?;
+    reg.slots
+        .get(slot as usize)
+        .and_then(|s| s.checkout.as_ref())
+        .filter(|wt| wt.owner_pid == expected_owner_pid)
+        .map(|wt| wt.wt_id)
+}
+
+/// 校验 `wt_id` 的 `(slot, generation)` 仍活跃且属主 PID 严格匹配。
+pub fn verify_id_and_owner(wt_id: u64, expected_owner_pid: u32) -> Result<(), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    if wt.owner_pid != expected_owner_pid {
+        return Err(CheckoutError::Stale);
+    }
+    Ok(())
 }
 
 /// 直接在指定 `wt_id` 内执行文件/目录重命名（$O(1)$ 目录逻辑重定向）。
@@ -2707,6 +2948,7 @@ pub fn unlink_in_checkout(
 }
 
 /// 直接列出指定 `wt_id` 内相对目录的可见目录项（严格过滤 `Hidden` / `Whiteout` / `opaque` / 过期 `Fence` 并应用 `Redirect`，按字典序稳定排序）。
+#[allow(dead_code)]
 pub fn list_in_checkout(
     wt_id: u64,
     rel_dir: &str,
@@ -2715,6 +2957,53 @@ pub fn list_in_checkout(
     let mut reg = REGISTRY.lock();
     let wt = reg.get_by_id_mut(wt_id)?;
     wt.readdir(rel_dir, enforce_secret)
+}
+
+/// 有界格式化输出指定 `wt_id` 内目录项列表（输出上限受 `max_bytes <= 16 KiB` 与 `try_reserve` 保护，杜绝大目录触发内核 OOM）。
+pub fn list_formatted_in_checkout(
+    wt_id: u64,
+    rel_dir: &str,
+    enforce_secret: bool,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CheckoutError> {
+    let entries = list_in_checkout(wt_id, rel_dir, enforce_secret)?;
+    let cap = max_bytes.min(16 * 1024);
+    let mut out = Vec::new();
+    if cap == 0 {
+        return Ok(out);
+    }
+    for entry in &entries {
+        let line_len = 2 + entry.name.len() + 1;
+        let rem = cap.saturating_sub(out.len());
+        if rem == 0 {
+            break;
+        }
+        let need = line_len.min(rem);
+        out.try_reserve(need)
+            .map_err(|_| CheckoutError::QuotaExceeded)?;
+        let tag = if entry.file_type == FileType::Dir {
+            b'D'
+        } else {
+            b'F'
+        };
+        let mut pushed = 0usize;
+        for &b in &[tag, b' '] {
+            if pushed < need {
+                out.push(b);
+                pushed += 1;
+            }
+        }
+        for &b in entry.name.as_bytes() {
+            if pushed < need {
+                out.push(b);
+                pushed += 1;
+            }
+        }
+        if pushed < need {
+            out.push(b'\n');
+        }
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -2773,6 +3062,7 @@ fn checkout_err_to_vfs(e: CheckoutError) -> VfsError {
         CheckoutError::Stale => VfsError::Stale,
         CheckoutError::AlreadyExists => VfsError::AlreadyExists,
         CheckoutError::InvalidPath => VfsError::InvalidPath,
+        CheckoutError::IsDir => VfsError::IsDir,
         CheckoutError::NotEmpty => VfsError::NotEmpty,
         CheckoutError::AccessDenied => VfsError::PermissionDenied,
         CheckoutError::ReadOnly => VfsError::ReadOnly,

@@ -23,8 +23,13 @@ DOCKER_RUN_KVM = docker run --rm \
 
 QEMU_HOST := $(shell command -v qemu-system-x86_64 2>/dev/null)
 KVM_FLAG := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-enable-kvm")
-QEMU_NET ?= 1
-QEMU_NET_ARGS := $(if $(filter 1 true yes on,$(QEMU_NET)),-netdev user,id=n0 -device e1000,netdev=n0,-net none)
+NET ?= 1
+QEMU_NET ?= $(NET)
+ifneq ($(filter 1 true yes on,$(QEMU_NET)),)
+QEMU_NET_ARGS := -netdev user,id=n0 -device e1000,netdev=n0
+else
+QEMU_NET_ARGS := -net none
+endif
 OVMF_HOST := $(firstword $(wildcard \
 	/usr/share/OVMF/OVMF_CODE_4M.fd \
 	/usr/share/OVMF/OVMF_CODE.fd \

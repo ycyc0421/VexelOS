@@ -169,6 +169,22 @@ pub fn send_raw_parts(
     eth::send_parts(dst_mac, eth::ETHERTYPE_IPV4, &slices[..parts.len() + 1])
 }
 
+/// 非阻塞按路由表 + 仅查询 ARP 缓存零栈拷贝发送多段 IPv4 数据报（供 RX 回包、RTO 重传与 `close` 路径使用，绝不递归进入 `arp::resolve` 或 `net::poll`）。
+pub fn try_send_parts(dst_ip: u32, proto: u8, parts: &[&[u8]]) -> Result<(), &'static str> {
+    let cfg = net::config();
+    let src_ip = cfg.ipv4_be;
+    let hop = next_hop(dst_ip).ok_or("network unreachable")?;
+    let dst_mac = if hop == 0xFFFF_FFFF {
+        eth::BROADCAST_MAC
+    } else if let Some(mac) = arp::lookup(hop) {
+        mac
+    } else {
+        let _ = arp::send_request(hop);
+        return Err("ARP pending");
+    };
+    send_raw_parts(src_ip, dst_ip, dst_mac, proto, parts)
+}
+
 /// 按路由表 + ARP 解析零栈拷贝发送多段 IPv4 数据报。
 pub fn send_parts(dst_ip: u32, proto: u8, parts: &[&[u8]]) -> Result<(), &'static str> {
     let cfg = net::config();
@@ -184,32 +200,45 @@ pub fn send(dst_ip: u32, proto: u8, payload: &[u8]) -> Result<(), &'static str> 
     send_parts(dst_ip, proto, &[payload])
 }
 
-/// 分发收到的 IPv4 报文至 ICMP / UDP / TCP 层。
+/// 分发收到的 IPv4 报文至 ICMP / UDP / TCP 层（严格先过滤目的地址再学习 ARP，TCP/ICMP 仅接受单播本机报文）。
 pub fn handle_rx(eth_src_mac: [u8; 6], raw: &[u8]) {
     let Some(pkt) = parse(raw) else {
         return;
     };
     let cfg = net::config();
 
-    // 学习来自同子网源主机的 ARP 映射，加速回包
+    let is_unicast_for_us = cfg.ipv4_be != 0 && pkt.dst_ip == cfg.ipv4_be;
+    let is_broadcast = pkt.dst_ip == 0xFFFF_FFFF;
+    let is_dhcp_rx = cfg.ipv4_be == 0 && pkt.proto == PROTO_UDP;
+    if !(is_unicast_for_us || is_broadcast || is_dhcp_rx) {
+        return;
+    }
+
+    // 仅在通过目的地址过滤后，学习来自同子网有效单播源主机的 ARP 映射
     if pkt.src_ip != 0
+        && pkt.src_ip != 0xFFFF_FFFF
+        && cfg.ipv4_be != 0
         && cfg.netmask_be != 0
         && (pkt.src_ip & cfg.netmask_be) == (cfg.ipv4_be & cfg.netmask_be)
+        && eth_src_mac != [0; 6]
+        && eth_src_mac != eth::BROADCAST_MAC
+        && (eth_src_mac[0] & 1) == 0
     {
         arp::insert(pkt.src_ip, eth_src_mac);
     }
 
-    let is_for_us = pkt.dst_ip == 0xFFFF_FFFF
-        || (cfg.ipv4_be != 0 && pkt.dst_ip == cfg.ipv4_be)
-        || (cfg.ipv4_be == 0 && pkt.proto == PROTO_UDP);
-    if !is_for_us {
-        return;
-    }
-
     match pkt.proto {
-        PROTO_ICMP => icmp::handle_rx(pkt.src_ip, pkt.payload),
+        PROTO_ICMP => {
+            if is_unicast_for_us {
+                icmp::handle_rx(pkt.src_ip, pkt.payload);
+            }
+        }
         PROTO_UDP => udp::handle_rx(pkt.src_ip, pkt.dst_ip, pkt.payload),
-        PROTO_TCP => tcp::handle_rx(pkt.src_ip, pkt.dst_ip, pkt.payload),
+        PROTO_TCP => {
+            if is_unicast_for_us {
+                tcp::handle_rx(pkt.src_ip, pkt.dst_ip, pkt.payload);
+            }
+        }
         _ => {}
     }
 }

@@ -1,9 +1,9 @@
 //! L2.5 ARP (RFC 826) 协议与固定 16 槽位 ARP 缓存表。
 
-use crate::arch::pit;
+use crate::arch::{self, pit};
 use crate::drivers::e1000;
-use crate::net::{self, eth};
-use crate::sync::IrqSpinLock;
+use crate::net::{self, NetDeadline, eth};
+use crate::sync::{IrqSpinLock, spinlock};
 
 const ARP_PKT_LEN: usize = 28;
 const ARP_HTYPE_ETH: u16 = 1;
@@ -129,7 +129,7 @@ pub fn send_request(target_ip_be: u32) -> Result<(), &'static str> {
     eth::send(eth::BROADCAST_MAC, eth::ETHERTYPE_ARP, &pkt)
 }
 
-/// 处理收到的 ARP 报文（自动更新缓存并对查询本机 IP 的 Request 发送 Reply）。
+/// 处理收到的 ARP 报文（先校验操作码与硬件/协议字段再更新缓存，并对查询本机 IP 的 Request 发送 Reply）。
 pub fn handle_rx(payload: &[u8]) {
     if payload.len() < ARP_PKT_LEN {
         return;
@@ -143,17 +143,28 @@ pub fn handle_rx(payload: &[u8]) {
     }
 
     let op = u16::from_be_bytes([payload[6], payload[7]]);
+    if op != ARP_OP_REQUEST && op != ARP_OP_REPLY {
+        return;
+    }
+
     let mut sha = [0u8; 6];
     sha.copy_from_slice(&payload[8..14]);
     let spa = u32::from_be_bytes([payload[14], payload[15], payload[16], payload[17]]);
     let tpa = u32::from_be_bytes([payload[24], payload[25], payload[26], payload[27]]);
 
-    // 无论 Request 还是 Reply，先学习对端 (SPA -> SHA)
-    insert(spa, sha);
+    // 仅在校验操作码、单播 MAC 与有效源 IPv4 后学习对端 (SPA -> SHA)
+    if spa != 0
+        && spa != 0xFFFF_FFFF
+        && sha != [0; 6]
+        && sha != eth::BROADCAST_MAC
+        && (sha[0] & 1) == 0
+    {
+        insert(spa, sha);
+    }
 
     if op == ARP_OP_REQUEST {
         let my_ip = net::config().ipv4_be;
-        if my_ip != 0 && tpa == my_ip {
+        if my_ip != 0 && tpa == my_ip && sha != [0; 6] && (sha[0] & 1) == 0 {
             let my_mac = e1000::mac_addr();
             let reply = build_arp_packet(ARP_OP_REPLY, my_mac, my_ip, sha, spa);
             let _ = eth::send(sha, eth::ETHERTYPE_ARP, &reply);
@@ -161,7 +172,7 @@ pub fn handle_rx(payload: &[u8]) {
     }
 }
 
-/// 阻塞解析下一跳 IPv4 对应的 MAC 地址（带重试与超时上限）。
+/// 阻塞解析下一跳 IPv4 对应的 MAC 地址（带重试、PIT 停滞保护与防重入/防关中断死锁守卫）。
 pub fn resolve(target_ip_be: u32, timeout_ms: u64) -> Option<[u8; 6]> {
     if target_ip_be == 0xFFFF_FFFF {
         return Some(eth::BROADCAST_MAC);
@@ -170,8 +181,16 @@ pub fn resolve(target_ip_be: u32, timeout_ms: u64) -> Option<[u8; 6]> {
         return Some(mac);
     }
 
-    let start = pit::ticks();
-    let max_ticks = (timeout_ms.max(100) + 9) / 10;
+    // 处于关中断、持自旋锁或 `net::poll()` 重入上下文时绝不阻塞轮询，仅发单次 ARP Request 并返回 None
+    if !arch::are_interrupts_enabled()
+        || spinlock::irq_disable_depth() > 0
+        || net::is_in_net_poll()
+    {
+        let _ = send_request(target_ip_be);
+        return None;
+    }
+
+    let mut deadline = NetDeadline::new(timeout_ms.max(100));
     let mut last_send = 0u64;
     let mut sent = false;
 
@@ -188,7 +207,7 @@ pub fn resolve(target_ip_be: u32, timeout_ms: u64) -> Option<[u8; 6]> {
             return Some(mac);
         }
 
-        if pit::ticks().saturating_sub(start) >= max_ticks {
+        if deadline.expired() {
             return None;
         }
         net::wait_brief();

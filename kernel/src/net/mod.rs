@@ -20,11 +20,14 @@ pub mod tcp;
 pub mod udp;
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::arch::{self, cpu, pit};
 use crate::drivers::e1000;
 use crate::sched;
 use crate::serial_println;
 use crate::sync::IrqSpinLock;
+use crate::sync::spinlock;
 
 /// 网络栈统一错误码。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,11 +118,120 @@ pub fn wait_brief() {
     }
 }
 
-/// 驱动网卡收包队列并运行 TCP RTO 重传定时器。
+/// 标记当前 CPU 是否正处于 `net::poll()` 内部（防止 RX 回包 / RTO 重传递归重入 `net::poll()`）。
+static IN_NET_POLL: AtomicBool = AtomicBool::new(false);
+
+/// 返回当前是否正处于 `net::poll()` 执行栈内部。
+#[inline]
+pub fn is_in_net_poll() -> bool {
+    IN_NET_POLL.load(Ordering::Acquire)
+}
+
+struct NetPollGuard;
+
+impl Drop for NetPollGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_NET_POLL.store(false, Ordering::Release);
+    }
+}
+
+/// PIT 停滞安全网络超时计时器：结合 100 Hz `pit::ticks()` 与有界 RDTSC/迭代停滞预算，
+/// 即使 IRQ0 缺失或中断受阻也绝不死循环。
+pub struct NetDeadline {
+    start_tick: u64,
+    max_ticks: u64,
+    last_tick: u64,
+    prev_tsc: u64,
+    stall_tsc: u64,
+    stall_iters: u64,
+    max_stall_tsc: u64,
+    max_stall_iters: u64,
+}
+
+impl NetDeadline {
+    /// 单次 RDTSC 采样增量上限（过滤跨核 TSC 跳变）。
+    const MAX_TSC_STEP: u64 = 10_000_000;
+    /// 无新 PIT 滴答推进时的默认最大迭代停滞预算。
+    const DEFAULT_MAX_STALL_ITERS: u64 = 200_000;
+
+    /// 创建指定毫秒超时的 PIT 停滞安全截止计时器。
+    pub fn new(timeout_ms: u64) -> Self {
+        let max_ticks = (timeout_ms.max(10) + 9) / 10;
+        Self::from_ticks(max_ticks)
+    }
+
+    /// 创建指定 PIT 滴答数（10 ms/tick）超时的停滞安全截止计时器。
+    pub fn from_ticks(max_ticks: u64) -> Self {
+        let now = pit::ticks();
+        let tsc_per_tick = pit::tsc_per_tick().clamp(10_000_000, 100_000_000);
+        // 连续 8 个 tick 等效周期无任何新 PIT 滴答即判定时钟停滞并干净超时
+        let max_stall_tsc = tsc_per_tick.saturating_mul(8);
+        Self {
+            start_tick: now,
+            max_ticks: max_ticks.max(1),
+            last_tick: now,
+            prev_tsc: cpu::rdtsc(),
+            stall_tsc: 0,
+            stall_iters: 0,
+            max_stall_tsc,
+            max_stall_iters: Self::DEFAULT_MAX_STALL_ITERS,
+        }
+    }
+
+    /// 检查是否已超时或时钟/中断已退化（绝不死等）。
+    pub fn expired(&mut self) -> bool {
+        if !arch::are_interrupts_enabled() || spinlock::irq_disable_depth() > 0 {
+            return true;
+        }
+        let now = pit::ticks();
+        if now.saturating_sub(self.start_tick) >= self.max_ticks {
+            return true;
+        }
+        if now != self.last_tick {
+            self.last_tick = now;
+            self.stall_iters = 0;
+            self.stall_tsc = 0;
+            self.prev_tsc = cpu::rdtsc();
+            return false;
+        }
+        self.stall_iters = self.stall_iters.saturating_add(1);
+        if self.stall_iters >= self.max_stall_iters {
+            return true;
+        }
+        if (self.stall_iters & 0x1F) == 0 || sched::is_active() {
+            let now_tsc = cpu::rdtsc();
+            let step = now_tsc.saturating_sub(self.prev_tsc).min(Self::MAX_TSC_STEP);
+            self.prev_tsc = now_tsc;
+            self.stall_tsc = self.stall_tsc.saturating_add(step);
+            if self.stall_tsc >= self.max_stall_tsc {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 返回按 PIT 滴答估算的剩余毫秒数。
+    #[inline]
+    pub fn remaining_ms(&self) -> u64 {
+        let elapsed = pit::ticks().saturating_sub(self.start_tick);
+        self.max_ticks.saturating_sub(elapsed).saturating_mul(10)
+    }
+}
+
+/// 驱动网卡收包队列并运行 TCP RTO 重传定时器（带不可重入守卫杜绝递归栈溢出）。
 pub fn poll() {
     if !e1000::is_present() {
         return;
     }
+    if IN_NET_POLL
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _guard = NetPollGuard;
+
     e1000::poll_rx(|raw| {
         let Some(frame) = eth::parse(raw) else {
             return;
@@ -145,13 +257,17 @@ pub fn poll_if_ready() {
     }
 }
 
-/// 启动期初始化网络子系统：探测 Intel `e1000`，若链路 UP 则尝试一次轻量 DHCP（总超时 <= 2.2s，失败不阻断）。
+/// 启动期初始化网络子系统：探测 Intel `e1000`，若链路 UP 且 PIT 健康则尝试一次轻量 DHCP（总超时 <= 2.2s，失败不阻断）。
 pub fn init() {
     if !e1000::init() {
         return;
     }
     if !e1000::link_up() {
         serial_println!("[VexelOS] NET: e1000 link DOWN; skipping boot DHCP");
+        return;
+    }
+    if !pit::is_healthy() {
+        serial_println!("[VexelOS] NET: PIT timer degraded; skipping boot DHCP");
         return;
     }
     match dhcp::acquire(2200) {

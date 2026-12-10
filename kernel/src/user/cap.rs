@@ -546,8 +546,8 @@ impl CapTable {
         }
     }
 
-    /// 关闭指定 FD 并释放其能力令牌引用。
-    pub fn close(&mut self, fd: usize) -> Result<(), CapError> {
+    /// 关闭指定 FD、释放能力令牌引用并返回被移除的 [`CapFdEntry`]（由调用方在释放锁恢复 `IF=1` 后析构，杜绝锁内 `TcpSocketFd::drop` 死锁）。
+    pub fn close(&mut self, fd: usize) -> Result<CapFdEntry, CapError> {
         let Some(slot) = self.entries.get_mut(fd) else {
             return Err(CapError::BadFd);
         };
@@ -555,7 +555,7 @@ impl CapTable {
         match prev {
             CapSlot::Occupied(entry) => {
                 release_token(entry.token_id);
-                Ok(())
+                Ok(entry)
             }
             CapSlot::Reserved => {
                 // 还原并发预留槽位并拒绝关闭未就绪 FD

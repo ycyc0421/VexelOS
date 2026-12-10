@@ -5,7 +5,7 @@
 
 use crate::arch::{cpu, pit};
 use crate::drivers::e1000;
-use crate::net::{self, NetConfig, arp, udp};
+use crate::net::{self, NetConfig, NetDeadline, arp, udp};
 
 const DHCP_CLIENT_PORT: u16 = 68;
 const DHCP_SERVER_PORT: u16 = 67;
@@ -70,27 +70,45 @@ fn parse_dhcp_reply(pkt: &[u8], expected_xid: u32, my_mac: [u8; 6]) -> Option<Dh
         if code == OPT_END {
             break;
         }
+        // 严格拒绝截断的 TLV 选项（缺少长度字节或载荷越界即返回 None）
         if i >= pkt.len() {
-            break;
+            return None;
         }
         let len = pkt[i] as usize;
         i += 1;
-        if i + len > pkt.len() {
-            break;
+        if i.checked_add(len).is_none_or(|end| end > pkt.len()) {
+            return None;
         }
         let val = &pkt[i..i + len];
         match code {
-            OPT_MSG_TYPE if len >= 1 => reply.msg_type = val[0],
-            OPT_SUBNET_MASK if len >= 4 => {
+            OPT_MSG_TYPE => {
+                if len != 1 {
+                    return None;
+                }
+                reply.msg_type = val[0];
+            }
+            OPT_SUBNET_MASK => {
+                if len != 4 {
+                    return None;
+                }
                 reply.netmask = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
             }
-            OPT_ROUTER if len >= 4 => {
+            OPT_ROUTER => {
+                if len < 4 || (len % 4) != 0 {
+                    return None;
+                }
                 reply.gateway = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
             }
-            OPT_DNS if len >= 4 => {
+            OPT_DNS => {
+                if len < 4 || (len % 4) != 0 {
+                    return None;
+                }
                 reply.dns = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
             }
-            OPT_SERVER_ID if len >= 4 => {
+            OPT_SERVER_ID => {
+                if len != 4 {
+                    return None;
+                }
                 reply.server_id = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
             }
             _ => {}
@@ -165,9 +183,12 @@ pub fn acquire(total_timeout_ms: u64) -> Result<NetConfig, &'static str> {
     if !e1000::link_up() {
         return Err("NIC link is down");
     }
+    if !pit::is_healthy() {
+        return Err("PIT timer degraded");
+    }
 
     let mac = e1000::mac_addr();
-    let deadline_ticks = pit::ticks().saturating_add((total_timeout_ms.max(200) + 9) / 10);
+    let mut total_deadline = NetDeadline::new(total_timeout_ms.max(200));
     let mut rx_buf = [0u8; udp::UDP_MAX_PAYLOAD];
 
     // 临时清空当前 IP 以确保 IPv4 层接收广播/未配置目的地址的 DHCP 响应
@@ -179,49 +200,79 @@ pub fn acquire(total_timeout_ms: u64) -> Result<NetConfig, &'static str> {
 
     // 最多两轮 DISCOVER -> OFFER -> REQUEST -> ACK
     for _attempt in 0..2 {
-        let now = pit::ticks();
-        if now >= deadline_ticks {
+        if total_deadline.expired() {
             break;
         }
-        let rem_ms = deadline_ticks.saturating_sub(now) * 10;
+        let rem_ms = total_deadline.remaining_ms();
         let phase_ms = (rem_ms / 2).clamp(250, 1000);
 
         send_dhcp_discover(xid, mac)?;
 
-        // 等待 DHCPOFFER
-        let offer_deadline = pit::ticks().saturating_add((phase_ms + 9) / 10);
-        let mut offer: Option<DhcpReply> = None;
-        while pit::ticks() < offer_deadline {
-            let wait_ms = offer_deadline.saturating_sub(pit::ticks()).max(1) * 10;
-            if let Some((_, _, n)) = udp::recv_for_port(DHCP_CLIENT_PORT, &mut rx_buf, wait_ms.min(200)) {
+        // 等待来自服务端 67 端口的 DHCPOFFER
+        let mut offer_deadline = NetDeadline::new(phase_ms);
+        let mut offer: Option<(u32, DhcpReply)> = None;
+        while !offer_deadline.expired() && !total_deadline.expired() {
+            let wait_ms = offer_deadline
+                .remaining_ms()
+                .min(total_deadline.remaining_ms())
+                .clamp(10, 200);
+            if let Some((src_ip, src_port, n)) =
+                udp::recv_for_port(DHCP_CLIENT_PORT, &mut rx_buf, wait_ms)
+            {
+                if src_port != DHCP_SERVER_PORT {
+                    continue;
+                }
                 if let Some(r) = parse_dhcp_reply(&rx_buf[..n], xid, mac)
                     && r.msg_type == DHCP_MSG_OFFER
                 {
-                    offer = Some(r);
+                    offer = Some((src_ip, r));
                     break;
                 }
             }
         }
 
-        let Some(off) = offer else {
+        let Some((offer_src_ip, off)) = offer else {
             continue;
         };
 
         let server_id = if off.server_id != 0 {
             off.server_id
-        } else {
+        } else if off.siaddr != 0 {
             off.siaddr
+        } else {
+            offer_src_ip
         };
         send_dhcp_request(xid, mac, off.yiaddr, server_id)?;
 
-        // 等待 DHCPACK
-        let ack_deadline = deadline_ticks.min(pit::ticks().saturating_add((phase_ms + 9) / 10));
-        while pit::ticks() < ack_deadline {
-            let wait_ms = ack_deadline.saturating_sub(pit::ticks()).max(1) * 10;
-            if let Some((_, _, n)) = udp::recv_for_port(DHCP_CLIENT_PORT, &mut rx_buf, wait_ms.min(200)) {
+        // 等待来自选定服务端 67 端口的 DHCPACK（严格核验 yiaddr 与 server_id 一致）
+        let mut ack_deadline = NetDeadline::new(phase_ms.min(total_deadline.remaining_ms().max(100)));
+        while !ack_deadline.expired() && !total_deadline.expired() {
+            let wait_ms = ack_deadline
+                .remaining_ms()
+                .min(total_deadline.remaining_ms())
+                .clamp(10, 200);
+            if let Some((src_ip, src_port, n)) =
+                udp::recv_for_port(DHCP_CLIENT_PORT, &mut rx_buf, wait_ms)
+            {
+                if src_port != DHCP_SERVER_PORT {
+                    continue;
+                }
                 if let Some(ack) = parse_dhcp_reply(&rx_buf[..n], xid, mac)
                     && ack.msg_type == DHCP_MSG_ACK
                 {
+                    if ack.yiaddr != off.yiaddr {
+                        continue;
+                    }
+                    let ack_server = if ack.server_id != 0 {
+                        ack.server_id
+                    } else if ack.siaddr != 0 {
+                        ack.siaddr
+                    } else {
+                        src_ip
+                    };
+                    if server_id != 0 && ack_server != 0 && ack_server != server_id {
+                        continue;
+                    }
                     let cfg = NetConfig {
                         ipv4_be: ack.yiaddr,
                         netmask_be: if ack.netmask != 0 {

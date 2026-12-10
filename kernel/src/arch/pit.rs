@@ -230,6 +230,12 @@ pub fn is_calibrated() -> bool {
     CALIBRATION_OK.load(Ordering::Acquire)
 }
 
+/// 返回 PIT 时钟中断是否健康可用（标定成功且当前中断已开启）。
+#[inline]
+pub fn is_healthy() -> bool {
+    is_calibrated() && arch::are_interrupts_enabled()
+}
+
 /// 返回已标定的每 tick（10 ms）TSC 周期数。
 #[inline]
 pub fn tsc_per_tick() -> u64 {
