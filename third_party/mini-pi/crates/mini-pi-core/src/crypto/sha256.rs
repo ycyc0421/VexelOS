@@ -1,7 +1,7 @@
 //! FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, RFC 5869 HKDF-SHA256,
 //! and RFC 8446 §7.1 TLS 1.3 `HKDF-Expand-Label` / `Derive-Secret`.
 
-use crate::crypto::zeroize;
+use crate::crypto::{zeroize, zeroize_u32};
 use core::fmt;
 use core::hint::black_box;
 
@@ -38,6 +38,13 @@ pub struct Sha256 {
 impl Default for Sha256 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        zeroize_u32(&mut self.state);
+        zeroize(&mut self.buf);
     }
 }
 
@@ -201,8 +208,9 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; SHA256_LEN] {
     let mut k_pad = [0u8; BLOCK_LEN];
     if key.len() > BLOCK_LEN {
-        let hashed = sha256(key);
+        let mut hashed = sha256(key);
         k_pad[..SHA256_LEN].copy_from_slice(&hashed);
+        zeroize(&mut hashed);
     } else {
         k_pad[..key.len()].copy_from_slice(key);
     }
@@ -217,13 +225,14 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; SHA256_LEN] {
     let mut inner = Sha256::new();
     inner.update(&ipad);
     inner.update(msg);
-    let inner_hash = inner.finalize();
+    let mut inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_hash);
     let out = outer.finalize();
 
+    zeroize(&mut inner_hash);
     zeroize(&mut k_pad);
     zeroize(&mut ipad);
     zeroize(&mut opad);
@@ -289,7 +298,7 @@ pub fn hkdf_expand(prk: &[u8; SHA256_LEN], info: &[u8], out: &mut [u8]) -> Resul
         }
         inner.update(info);
         inner.update(&[counter]);
-        let inner_hash = inner.finalize();
+        let mut inner_hash = inner.finalize();
 
         let mut outer = Sha256::new();
         outer.update(&opad);
@@ -297,6 +306,7 @@ pub fn hkdf_expand(prk: &[u8; SHA256_LEN], info: &[u8], out: &mut [u8]) -> Resul
         prev = outer.finalize();
         prev_len = SHA256_LEN;
 
+        zeroize(&mut inner_hash);
         zeroize(&mut k_pad);
         zeroize(&mut ipad);
         zeroize(&mut opad);

@@ -237,7 +237,8 @@ pub fn run_agent(
             &config.endpoint_path,
             req_body.as_bytes(),
             &safe_headers,
-        );
+        )
+        .map_err(AgentError::Http)?;
 
         let raw_http_resp = env
             .http_post(&raw_http_req)

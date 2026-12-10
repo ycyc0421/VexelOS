@@ -32,14 +32,14 @@ impl fmt::Display for X25519Error {
 
 /// Element of GF(2^255 - 19) stored as 5 base-2^51 limbs.
 #[derive(Clone, Copy)]
-struct Fe([u64; 5]);
+pub(crate) struct Fe(pub(crate) [u64; 5]);
 
 impl Fe {
-    const ZERO: Self = Self([0, 0, 0, 0, 0]);
-    const ONE: Self = Self([1, 0, 0, 0, 0]);
+    pub(crate) const ZERO: Self = Self([0, 0, 0, 0, 0]);
+    pub(crate) const ONE: Self = Self([1, 0, 0, 0, 0]);
 
     #[inline]
-    fn from_bytes(bytes: &[u8; 32]) -> Self {
+    pub(crate) const fn from_bytes(bytes: &[u8; 32]) -> Self {
         let w0 = u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]);
@@ -86,7 +86,7 @@ impl Fe {
     }
 
     #[inline]
-    fn to_bytes(self) -> [u8; 32] {
+    pub(crate) fn to_bytes(self) -> [u8; 32] {
         let mut h = Self::reduce(self.0).0;
 
         // Constant-time canonical reduction modulo p = 2^255 - 19
@@ -124,7 +124,7 @@ impl Fe {
     }
 
     #[inline]
-    fn add(self, rhs: Self) -> Self {
+    pub(crate) fn add(self, rhs: Self) -> Self {
         Self::reduce([
             self.0[0] + rhs.0[0],
             self.0[1] + rhs.0[1],
@@ -135,7 +135,7 @@ impl Fe {
     }
 
     #[inline]
-    fn sub(self, rhs: Self) -> Self {
+    pub(crate) fn sub(self, rhs: Self) -> Self {
         // Add 4*p so subtraction never underflows even for slightly unreduced inputs (< 2^52).
         const P4_0: u64 = 4 * ((1u64 << 51) - 19);
         const P4_I: u64 = 4 * ((1u64 << 51) - 1);
@@ -149,7 +149,7 @@ impl Fe {
     }
 
     #[inline]
-    fn mul(self, rhs: Self) -> Self {
+    pub(crate) fn mul(self, rhs: Self) -> Self {
         let a0 = u128::from(self.0[0]);
         let a1 = u128::from(self.0[1]);
         let a2 = u128::from(self.0[2]);
@@ -197,8 +197,13 @@ impl Fe {
     }
 
     #[inline]
-    fn square(self) -> Self {
+    pub(crate) fn square(self) -> Self {
         self.mul(self)
+    }
+
+    #[inline]
+    pub(crate) fn neg(self) -> Self {
+        Self::ZERO.sub(self)
     }
 
     #[inline]
@@ -233,11 +238,27 @@ impl Fe {
         Self([h0, h1, h2, h3, h4])
     }
 
-    fn pow2k(mut self, k: usize) -> Self {
+    pub(crate) fn pow2k(mut self, k: usize) -> Self {
         for _ in 0..k {
             self = self.square();
         }
         self
+    }
+
+    /// Compute `self^((p - 5) / 8) = self^(2^252 - 3)` for Ed25519 square root decoding.
+    pub(crate) fn pow22523(self) -> Self {
+        let z2 = self.square(); // 2^1
+        let z9 = z2.pow2k(2).mul(self); // 9
+        let z11 = z9.mul(z2); // 11
+        let z_5_0 = z11.square().mul(z9); // 2^5 - 1
+        let z_10_0 = z_5_0.pow2k(5).mul(z_5_0); // 2^10 - 1
+        let z_20_0 = z_10_0.pow2k(10).mul(z_10_0); // 2^20 - 1
+        let z_40_0 = z_20_0.pow2k(20).mul(z_20_0); // 2^40 - 1
+        let z_50_0 = z_40_0.pow2k(10).mul(z_10_0); // 2^50 - 1
+        let z_100_0 = z_50_0.pow2k(50).mul(z_50_0); // 2^100 - 1
+        let z_200_0 = z_100_0.pow2k(100).mul(z_100_0); // 2^200 - 1
+        let z_250_0 = z_200_0.pow2k(50).mul(z_50_0); // 2^250 - 1
+        z_250_0.pow2k(2).mul(self) // (2^250 - 1)*4 + 1 = 2^252 - 3
     }
 
     /// Compute `self^(p - 2) = self^(2^255 - 21)` via the standard Curve25519 addition chain.

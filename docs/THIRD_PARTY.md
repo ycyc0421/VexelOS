@@ -10,7 +10,7 @@
 | **Spleen 8x16 Font** | `2.3.0` (`spleen-8x16.bdf`) | <https://github.com/fcambus/spleen> | BSD-2-Clause | 提取 ASCII `0x20..=0x7E`（95 个 8x16 点阵字形）静态嵌入 `kernel/src/font.rs` 用于 GOP Framebuffer 文本绘制 |
 | **`limine` (Rust Crate)** | `0.5.0` | <https://crates.io/crates/limine> | MIT OR Apache-2.0 | Limine 启动协议（Base Revision 3）Rust `no_std` 请求/响应结构体绑定 |
 | **`bitflags` (Rust Crate)** | `2.13.2` | <https://crates.io/crates/bitflags> | MIT OR Apache-2.0 | `limine 0.5.0` 的传递依赖，用于类型安全的位标志宏（纯 `no_std`） |
-| **`mini-pi` (Companion Coding Agent)** | `780ec43957d5211cf90642ec7aa2aa4fd4ad8e35` | <https://github.com/ycyc0421/mini-pi> | MIT | 伴生独立开源仓库的锁定源码快照（`third_party/mini-pi/`，零外部 Crate 依赖，内置纯整数 RFC 8446 TLS 1.3 客户端：`X25519` + `ChaCha20-Poly1305` + `SHA-256`/`HKDF` + X.509 SPKI SHA-256 指纹钉扎），用于 100% 离线复现构建 `/bin/mini_pi.elf` 与运行零依赖 HTTP/TLS 1.3 Mock/Proxy LLM 桥接器 |
+| **`mini-pi` (Companion Coding Agent)** | `b7af7e18ee1a3eea28dd50a946396b537e665c15` | <https://github.com/ycyc0421/mini-pi> | MIT | 伴生独立开源仓库的锁定源码快照（`third_party/mini-pi/`，零外部 Crate 依赖，内置纯整数 RFC 8446 TLS 1.3 客户端：`X25519` + `ChaCha20-Poly1305` + `SHA-256`/`SHA-512`/`HKDF` + 纯整数 ECDSA P-256 / Ed25519 / RSA-PSS-SHA256 `CertificateVerify` 验签 + X.509 SPKI SHA-256 指纹钉扎），用于 100% 离线复现构建 `/bin/mini_pi.elf` 与运行零依赖 HTTP/TLS 1.3 Mock/Proxy LLM 桥接器 |
 
 ---
 
@@ -152,7 +152,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### 5. `mini-pi` Companion Coding Agent (`780ec43957d5211cf90642ec7aa2aa4fd4ad8e35`, MIT License)
+### 5. `mini-pi` Companion Coding Agent (`b7af7e18ee1a3eea28dd50a946396b537e665c15`, MIT License)
 
 ```text
 MIT License

@@ -36,6 +36,19 @@ impl fmt::Display for X509Error {
     }
 }
 
+/// Typed leaf certificate public key extracted from `SubjectPublicKeyInfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicKey {
+    /// SEC1 uncompressed NIST P-256 (`prime256v1`) point (`0x04 || X || Y`).
+    EcP256([u8; 65]),
+    /// RFC 8410 Ed25519 32-byte compressed public key.
+    Ed25519([u8; 32]),
+    /// PKCS#1 `RSAPublicKey` big-endian unsigned modulus `n` and public exponent `e`.
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    /// Any other key type or malformed inner key encoding.
+    Unsupported,
+}
+
 /// Parsed fields from a leaf X.509 DER certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertificateInfo<'a> {
@@ -43,6 +56,8 @@ pub struct CertificateInfo<'a> {
     pub spki_der: &'a [u8],
     /// SHA-256 digest of `spki_der` (matches `openssl x509 -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256`).
     pub spki_sha256: [u8; 32],
+    /// Parsed public key from `SubjectPublicKeyInfo` for TLS 1.3 `CertificateVerify`.
+    pub public_key: PublicKey,
     /// Subject `CN` (`2.5.4.3`), if present and valid UTF-8/ASCII.
     pub subject_cn: Option<&'a str>,
     /// `SubjectAlternativeName` (`2.5.29.17`) `dNSName` entries.
@@ -191,6 +206,7 @@ const TAG_BOOLEAN: u8 = 0x01;
 const TAG_INTEGER: u8 = 0x02;
 const TAG_BIT_STRING: u8 = 0x03;
 const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_NULL: u8 = 0x05;
 const TAG_OID: u8 = 0x06;
 const TAG_SEQUENCE: u8 = 0x30;
 const TAG_SET: u8 = 0x31;
@@ -201,6 +217,14 @@ const TAG_CTX_3_EXPLICIT: u8 = 0xa3;
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 /// OID `2.5.29.17` (subjectAltName) in DER value form.
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+/// OID `1.2.840.10045.2.1` (`id-ecPublicKey`) in DER value form.
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+/// OID `1.2.840.10045.3.1.7` (`prime256v1` / `secp256r1`) in DER value form.
+const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+/// OID `1.3.101.112` (`id-Ed25519`) in DER value form.
+const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+/// OID `1.2.840.113549.1.1.1` (`rsaEncryption`) in DER value form.
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 
 /// Parse a DER-encoded X.509 certificate without panicking on any malformed or truncated input.
 pub fn parse_certificate(der: &[u8]) -> Result<CertificateInfo<'_>, X509Error> {
@@ -237,8 +261,9 @@ pub fn parse_certificate(der: &[u8]) -> Result<CertificateInfo<'_>, X509Error> {
     let (_, subject_val) = tbs.read_expected(TAG_SEQUENCE)?;
     let subject_cn = parse_subject_cn(subject_val)?;
     // subjectPublicKeyInfo (SubjectPublicKeyInfo SEQUENCE) -> capture full TLV slice!
-    let (spki_der, _) = tbs.read_expected(TAG_SEQUENCE)?;
+    let (spki_der, spki_val) = tbs.read_expected(TAG_SEQUENCE)?;
     let spki_sha256 = sha256(spki_der);
+    let public_key = parse_spki_public_key(spki_val)?;
 
     let mut san_dns = Vec::new();
     let mut san_ips = Vec::new();
@@ -255,10 +280,109 @@ pub fn parse_certificate(der: &[u8]) -> Result<CertificateInfo<'_>, X509Error> {
     Ok(CertificateInfo {
         spki_der,
         spki_sha256,
+        public_key,
         subject_cn,
         san_dns,
         san_ips,
     })
+}
+
+/// Extract a canonical positive DER `INTEGER` as unsigned big-endian magnitude (no leading `0x00`).
+fn parse_positive_der_uint<'a>(reader: &mut DerReader<'a>) -> Option<&'a [u8]> {
+    let (_, val) = reader.read_expected(TAG_INTEGER).ok()?;
+    if val.is_empty() || (val[0] & 0x80) != 0 {
+        return None;
+    }
+    let mag = if val[0] == 0x00 {
+        if val.len() == 1 || (val[1] & 0x80) == 0 {
+            return None;
+        }
+        &val[1..]
+    } else {
+        val
+    };
+    if mag.is_empty() {
+        return None;
+    }
+    Some(mag)
+}
+
+/// Parse `SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }`.
+fn parse_spki_public_key(spki_val: &[u8]) -> Result<PublicKey, X509Error> {
+    let mut spki = DerReader::new(spki_val);
+    let (_, alg_val) = spki.read_expected(TAG_SEQUENCE)?;
+    let (_, spk_bits) = spki.read_expected(TAG_BIT_STRING)?;
+    if !spki.is_empty() {
+        return Err(X509Error::TrailingData);
+    }
+    // BIT STRING requires leading unused-bits count octet == 0
+    if spk_bits.is_empty() || spk_bits[0] != 0 {
+        return Ok(PublicKey::Unsupported);
+    }
+    let key_bytes = &spk_bits[1..];
+
+    let mut alg = DerReader::new(alg_val);
+    let (_, alg_oid) = alg.read_expected(TAG_OID)?;
+
+    if alg_oid == OID_EC_PUBLIC_KEY {
+        let Ok((_, param_oid)) = alg.read_expected(TAG_OID) else {
+            return Ok(PublicKey::Unsupported);
+        };
+        if !alg.is_empty() || param_oid != OID_PRIME256V1 {
+            return Ok(PublicKey::Unsupported);
+        }
+        if key_bytes.len() == 65 && key_bytes[0] == 0x04 {
+            let mut pk = [0u8; 65];
+            pk.copy_from_slice(key_bytes);
+            return Ok(PublicKey::EcP256(pk));
+        }
+        return Ok(PublicKey::Unsupported);
+    }
+
+    if alg_oid == OID_ED25519 {
+        // RFC 8410 §3: parameters MUST be absent for id-Ed25519
+        if !alg.is_empty() || key_bytes.len() != 32 {
+            return Ok(PublicKey::Unsupported);
+        }
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(key_bytes);
+        return Ok(PublicKey::Ed25519(pk));
+    }
+
+    if alg_oid == OID_RSA_ENCRYPTION {
+        // RFC 3279 §2.3.1: parameters are NULL (or omitted)
+        if !alg.is_empty() {
+            let Ok((_, null_val)) = alg.read_expected(TAG_NULL) else {
+                return Ok(PublicKey::Unsupported);
+            };
+            if !null_val.is_empty() || !alg.is_empty() {
+                return Ok(PublicKey::Unsupported);
+            }
+        }
+        let mut rsa_outer = DerReader::new(key_bytes);
+        let Ok((_, rsa_seq_val)) = rsa_outer.read_expected(TAG_SEQUENCE) else {
+            return Ok(PublicKey::Unsupported);
+        };
+        if !rsa_outer.is_empty() {
+            return Ok(PublicKey::Unsupported);
+        }
+        let mut rsa_seq = DerReader::new(rsa_seq_val);
+        let Some(n) = parse_positive_der_uint(&mut rsa_seq) else {
+            return Ok(PublicKey::Unsupported);
+        };
+        let Some(e) = parse_positive_der_uint(&mut rsa_seq) else {
+            return Ok(PublicKey::Unsupported);
+        };
+        if !rsa_seq.is_empty() {
+            return Ok(PublicKey::Unsupported);
+        }
+        return Ok(PublicKey::Rsa {
+            n: n.to_vec(),
+            e: e.to_vec(),
+        });
+    }
+
+    Ok(PublicKey::Unsupported)
 }
 
 fn parse_subject_cn<'a>(subject_val: &'a [u8]) -> Result<Option<&'a str>, X509Error> {

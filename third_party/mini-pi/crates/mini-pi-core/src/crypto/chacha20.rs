@@ -2,7 +2,7 @@
 //! and AEAD `ChaCha20Poly1305`.
 
 use crate::crypto::sha256::ct_eq;
-use crate::crypto::zeroize;
+use crate::crypto::{zeroize, zeroize_u32};
 use core::fmt;
 
 /// ChaCha20-Poly1305 key length in bytes.
@@ -12,11 +12,15 @@ pub const NONCE_LEN: usize = 12;
 /// Poly1305 authentication tag length in bytes.
 pub const TAG_LEN: usize = 16;
 
+/// Maximum RFC 8439 §2.8 AEAD plaintext length: `(2^32 - 1) * 64` bytes (block 0 is Poly1305 OTK).
+const MAX_AEAD_PLAINTEXT_LEN: u64 = (u32::MAX as u64) * 64;
+
 /// AEAD encryption/decryption error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AeadError {
     BufferTooShort,
     TagMismatch,
+    CounterOverflow,
 }
 
 impl fmt::Display for AeadError {
@@ -24,6 +28,7 @@ impl fmt::Display for AeadError {
         match self {
             Self::BufferTooShort => write!(f, "AEAD buffer shorter than 16-byte tag"),
             Self::TagMismatch => write!(f, "AEAD Poly1305 authentication tag mismatch"),
+            Self::CounterOverflow => write!(f, "ChaCha20 32-bit block counter overflow"),
         }
     }
 }
@@ -55,7 +60,7 @@ fn read_le_u32(b: &[u8]) -> u32 {
 
 /// RFC 8439 §2.3 ChaCha20 block function producing 64 keystream bytes.
 pub fn chacha20_block(key: &[u8; KEY_LEN], counter: u32, nonce: &[u8; NONCE_LEN]) -> [u8; 64] {
-    let initial: [u32; 16] = [
+    let mut initial: [u32; 16] = [
         0x6170_7865,
         0x3320_646e,
         0x7962_2d32,
@@ -93,16 +98,25 @@ pub fn chacha20_block(key: &[u8; KEY_LEN], counter: u32, nonce: &[u8; NONCE_LEN]
         let word = working[i].wrapping_add(initial[i]);
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
+    zeroize_u32(&mut initial);
+    zeroize_u32(&mut working);
     out
 }
 
 /// RFC 8439 §2.4 XOR `data` in place with ChaCha20 keystream starting at `initial_counter`.
+///
+/// Rejects any `(initial_counter, data.len())` pair that would overflow the 32-bit block counter.
 pub fn chacha20_xor(
     key: &[u8; KEY_LEN],
     initial_counter: u32,
     nonce: &[u8; NONCE_LEN],
     data: &mut [u8],
-) {
+) -> Result<(), AeadError> {
+    let blocks = (data.len() as u64).div_ceil(64);
+    if u64::from(initial_counter) + blocks > u64::from(u32::MAX) + 1 {
+        return Err(AeadError::CounterOverflow);
+    }
+
     let mut counter = initial_counter;
     let mut offset = 0usize;
     while offset < data.len() {
@@ -115,6 +129,7 @@ pub fn chacha20_xor(
         offset += chunk_len;
         counter = counter.wrapping_add(1);
     }
+    Ok(())
 }
 
 /// RFC 8439 §2.5 streaming Poly1305 authenticator using pure-integer 5x26-bit limbs.
@@ -125,6 +140,17 @@ pub struct Poly1305 {
     pad: [u32; 4],
     buf: [u8; 16],
     buf_len: usize,
+}
+
+impl Drop for Poly1305 {
+    fn drop(&mut self) {
+        zeroize_u32(&mut self.r);
+        zeroize_u32(&mut self.s);
+        zeroize_u32(&mut self.h);
+        zeroize_u32(&mut self.pad);
+        zeroize(&mut self.buf);
+        self.buf_len = 0;
+    }
 }
 
 impl Poly1305 {
@@ -387,9 +413,12 @@ impl ChaCha20Poly1305 {
         nonce: &[u8; NONCE_LEN],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> [u8; TAG_LEN] {
-        chacha20_xor(&self.key, 1, nonce, buffer);
-        self.compute_tag(nonce, aad, buffer)
+    ) -> Result<[u8; TAG_LEN], AeadError> {
+        if (buffer.len() as u64) > MAX_AEAD_PLAINTEXT_LEN {
+            return Err(AeadError::CounterOverflow);
+        }
+        chacha20_xor(&self.key, 1, nonce, buffer)?;
+        Ok(self.compute_tag(nonce, aad, buffer))
     }
 
     /// Verify detached `tag` in constant time BEFORE decrypting `buffer` in place.
@@ -401,11 +430,14 @@ impl ChaCha20Poly1305 {
         buffer: &mut [u8],
         tag: &[u8; TAG_LEN],
     ) -> Result<(), AeadError> {
+        if (buffer.len() as u64) > MAX_AEAD_PLAINTEXT_LEN {
+            return Err(AeadError::CounterOverflow);
+        }
         let expected = self.compute_tag(nonce, aad, buffer);
         if !ct_eq(&expected, tag) {
             return Err(AeadError::TagMismatch);
         }
-        chacha20_xor(&self.key, 1, nonce, buffer);
+        chacha20_xor(&self.key, 1, nonce, buffer)?;
         Ok(())
     }
 
@@ -422,7 +454,7 @@ impl ChaCha20Poly1305 {
         }
         let ct_len = buf.len() - TAG_LEN;
         let (pt_ct, tag_slot) = buf.split_at_mut(ct_len);
-        let tag = self.seal_in_place_detached(nonce, aad, pt_ct);
+        let tag = self.seal_in_place_detached(nonce, aad, pt_ct)?;
         tag_slot.copy_from_slice(&tag);
         Ok(buf.len())
     }
@@ -506,7 +538,7 @@ mod tests {
                          If I could offer you only one tip for the future, \
                          sunscreen would be it."
             .to_vec();
-        chacha20_xor(&key, 1, &nonce, &mut data);
+        chacha20_xor(&key, 1, &nonce, &mut data).unwrap();
         let expected = decode_hex(
             "6e2e359a 2568f980 41ba0728 dd0d6981 \
              e97e7aec 1d4360c2 0a27afcc fd9fae0b \
@@ -620,5 +652,30 @@ mod tests {
         let pt_len = aead.open_in_place(&nonce, &aad, &mut buf).unwrap();
         assert_eq!(pt_len, plaintext.len());
         assert_eq!(&buf[..pt_len], plaintext.as_slice());
+    }
+
+    #[test]
+    fn rejects_chacha20_32bit_counter_overflow() {
+        let key = [0x11u8; KEY_LEN];
+        let nonce = [0x22u8; NONCE_LEN];
+
+        // Exact last single block at counter = u32::MAX (64 bytes) is permitted
+        let mut exact_64 = [0xaa; 64];
+        assert_eq!(chacha20_xor(&key, u32::MAX, &nonce, &mut exact_64), Ok(()));
+
+        // 65 bytes and 128 bytes at counter = u32::MAX would wrap to 0 -> must fail closed
+        let mut overflow_65 = [0xbb; 65];
+        assert_eq!(
+            chacha20_xor(&key, u32::MAX, &nonce, &mut overflow_65),
+            Err(AeadError::CounterOverflow)
+        );
+        assert_eq!(overflow_65, [0xbb; 65]);
+
+        let mut overflow_128 = [0xcc; 128];
+        assert_eq!(
+            chacha20_xor(&key, u32::MAX, &nonce, &mut overflow_128),
+            Err(AeadError::CounterOverflow)
+        );
+        assert_eq!(overflow_128, [0xcc; 128]);
     }
 }

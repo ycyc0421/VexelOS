@@ -4,7 +4,7 @@
 //! in `--mode mock --tls-cert ... --tls-key ...` (backed by system OpenSSL 3.0.13 TLS 1.3), then
 //! drives our zero-dependency pure-integer `mini_pi_core::tls13::Tls13Client` over real loopback TCP.
 
-use mini_pi_core::crypto::x509::parse_certificate;
+use mini_pi_core::crypto::x509::{PublicKey, parse_certificate};
 use mini_pi_core::{
     AgentConfig, AgentEnv, Tls13Client, TlsConfig, TlsError, TlsTransport, ToolError,
     build_get_request, format_ipv4, parse_http_response, run_agent,
@@ -80,33 +80,51 @@ fn read_os_seed() -> [u8; 64] {
     seed
 }
 
-fn generate_openssl_cert(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>, [u8; 32]) {
+#[derive(Clone, Copy)]
+enum CertKeyType {
+    EcP256,
+    Ed25519,
+    Rsa2048,
+}
+
+fn generate_openssl_cert_with_type(
+    dir: &Path,
+    key_type: CertKeyType,
+) -> (PathBuf, PathBuf, Vec<u8>, [u8; 32]) {
     let cert_pem = dir.join("cert.pem");
     let key_pem = dir.join("key.pem");
     let cert_der = dir.join("cert.der");
     let pub_pem = dir.join("pub.pem");
     let spki_der = dir.join("spki.der");
 
+    let mut args = vec!["req", "-x509"];
+    match key_type {
+        CertKeyType::EcP256 => {
+            args.extend_from_slice(&["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]);
+        }
+        CertKeyType::Ed25519 => {
+            args.extend_from_slice(&["-newkey", "ed25519"]);
+        }
+        CertKeyType::Rsa2048 => {
+            args.extend_from_slice(&["-newkey", "rsa:2048"]);
+        }
+    }
+    args.extend_from_slice(&[
+        "-nodes",
+        "-keyout",
+        key_pem.to_str().unwrap(),
+        "-out",
+        cert_pem.to_str().unwrap(),
+        "-days",
+        "1",
+        "-subj",
+        "/CN=mini-pi-test.local",
+        "-addext",
+        "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:10.0.2.2",
+    ]);
+
     let status = Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-nodes",
-            "-keyout",
-            key_pem.to_str().unwrap(),
-            "-out",
-            cert_pem.to_str().unwrap(),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=mini-pi-test.local",
-            "-addext",
-            "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:10.0.2.2",
-        ])
+        .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -177,6 +195,10 @@ fn generate_openssl_cert(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>, [u8; 32]) {
     (cert_pem, key_pem, cert_der_bytes, spki_sha256)
 }
 
+fn generate_openssl_cert(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>, [u8; 32]) {
+    generate_openssl_cert_with_type(dir, CertKeyType::EcP256)
+}
+
 fn tls_http_exchange(
     port: u16,
     cfg: &TlsConfig<'_>,
@@ -215,6 +237,7 @@ fn x509_parser_matches_real_openssl_cert_spki_cn_and_sans() {
 
     let parsed = parse_certificate(&cert_der).expect("parse real OpenSSL DER certificate");
     assert_eq!(parsed.spki_sha256, openssl_spki_sha256);
+    assert!(matches!(parsed.public_key, PublicKey::EcP256(_)));
     assert_eq!(parsed.subject_cn, Some("mini-pi-test.local"));
     assert!(parsed.san_dns.contains(&"localhost"));
     assert!(parsed.san_ips.contains(&[127, 0, 0, 1]));
@@ -286,7 +309,7 @@ fn live_openssl_tls13_interop_health_four_turn_agent_and_pin_enforcement() {
         pinned_spki_sha256: Some(spki_pin),
         allow_unpinned: false,
     };
-    let health_req = build_get_request(&host_header, "/health", &[]);
+    let health_req = build_get_request(&host_header, "/health", &[]).expect("valid GET request");
     let (raw_health, observed_pin) =
         tls_http_exchange(port, &pinned_cfg, &health_req).expect("TLS 1.3 GET /health failed");
     assert_eq!(observed_pin, spki_pin);
@@ -442,7 +465,7 @@ fn live_openssl_tls13_interop_health_four_turn_agent_and_pin_enforcement() {
     let err = tls_http_exchange(port, &unpinned_fail_closed, &health_req).unwrap_err();
     assert_eq!(err, TlsError::PinRequired);
 
-    // 5. Explicit allow_unpinned=true completes handshake and reports server SPKI digest
+    // 5. Explicit allow_unpinned=true completes handshake when server_name matches SAN/CN
     let unpinned_opt_in = TlsConfig {
         server_name: Some("localhost"),
         pinned_spki_sha256: None,
@@ -452,4 +475,91 @@ fn live_openssl_tls13_interop_health_four_turn_agent_and_pin_enforcement() {
         tls_http_exchange(port, &unpinned_opt_in, &health_req).expect("unpinned opt-in ok");
     assert_eq!(observed_unpinned, spki_pin);
     assert_eq!(parse_http_response(&raw_unpinned).unwrap().status_code, 200);
+
+    // 6. Explicit allow_unpinned=true with mismatched server_name MUST fail closed (P2-1)
+    let unpinned_bad_host = TlsConfig {
+        server_name: Some("wrong-host.example.com"),
+        pinned_spki_sha256: None,
+        allow_unpinned: true,
+    };
+    let err = tls_http_exchange(port, &unpinned_bad_host, &health_req).unwrap_err();
+    assert_eq!(err, TlsError::Protocol("certificate SAN/CN mismatch"));
+}
+
+fn run_key_type_interop(prefix: &str, key_type: CertKeyType) {
+    let tmp = TempDirGuard::new(prefix);
+    let (cert_pem, key_pem, cert_der, spki_pin) = generate_openssl_cert_with_type(tmp.path(), key_type);
+
+    let parsed = parse_certificate(&cert_der).expect("parse real OpenSSL cert");
+    assert_eq!(parsed.spki_sha256, spki_pin);
+    match key_type {
+        CertKeyType::EcP256 => assert!(matches!(parsed.public_key, PublicKey::EcP256(_))),
+        CertKeyType::Ed25519 => assert!(matches!(parsed.public_key, PublicKey::Ed25519(_))),
+        CertKeyType::Rsa2048 => assert!(matches!(parsed.public_key, PublicKey::Rsa { .. })),
+    }
+
+    let probe_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let bridge_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("bridge/llm_bridge.py");
+
+    let child = Command::new("python3")
+        .arg(&bridge_script)
+        .args([
+            "--mode",
+            "mock",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--tls-cert",
+            cert_pem.to_str().unwrap(),
+            "--tls-key",
+            key_pem.to_str().unwrap(),
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn llm_bridge.py with TLS 1.3");
+    let _bridge_guard = ChildGuard { child };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "llm_bridge.py TLS 1.3 server failed to bind port {port}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let host_header = format!("127.0.0.1:{port}");
+    let health_req = build_get_request(&host_header, "/health", &[]).expect("valid GET request");
+    let pinned_cfg = TlsConfig {
+        server_name: Some("localhost"),
+        pinned_spki_sha256: Some(spki_pin),
+        allow_unpinned: false,
+    };
+    let (raw_health, observed_pin) =
+        tls_http_exchange(port, &pinned_cfg, &health_req).expect("TLS 1.3 handshake + GET /health");
+    assert_eq!(observed_pin, spki_pin);
+    let health_resp = parse_http_response(&raw_health).expect("parse /health");
+    assert_eq!(health_resp.status_code, 200);
+    assert!(health_resp.body_str().unwrap().contains("\"mock\""));
+}
+
+#[test]
+fn live_openssl_tls13_interop_ed25519_certificate_verify() {
+    run_key_type_interop("mini_pi_tls13_ed25519", CertKeyType::Ed25519);
+}
+
+#[test]
+fn live_openssl_tls13_interop_rsa2048_pss_sha256_certificate_verify() {
+    run_key_type_interop("mini_pi_tls13_rsa2048", CertKeyType::Rsa2048);
 }

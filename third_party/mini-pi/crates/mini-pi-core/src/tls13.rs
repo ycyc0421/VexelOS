@@ -5,11 +5,14 @@
 //! ephemeral and handshake key material.
 
 use crate::crypto::chacha20::{ChaCha20Poly1305, KEY_LEN, NONCE_LEN, TAG_LEN};
+use crate::crypto::ed25519;
+use crate::crypto::p256;
+use crate::crypto::rsa_pss;
 use crate::crypto::sha256::{
     SHA256_LEN, Sha256, ct_eq, derive_secret, hkdf_expand_label, hkdf_extract, hmac_sha256, sha256,
 };
 use crate::crypto::x25519::{x25519, x25519_public_key};
-use crate::crypto::x509::{X509Error, parse_certificate};
+use crate::crypto::x509::{PublicKey, X509Error, parse_certificate};
 use crate::crypto::zeroize;
 use crate::protocol::parse_ipv4;
 use alloc::string::String;
@@ -56,6 +59,11 @@ const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_KEY_SHARE: u16 = 0x0033;
 
+// TLS 1.3 SignatureScheme identifiers (RFC 8446 §4.2.3)
+const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+const SIG_ED25519: u16 = 0x0807;
+
 // Alert descriptions
 const ALERT_WARNING: u8 = 1;
 const ALERT_CLOSE_NOTIFY: u8 = 0;
@@ -100,6 +108,7 @@ pub enum TlsError {
     Transport(String),
     PinRequired,
     CertificatePinMismatch { expected: [u8; 32], actual: [u8; 32] },
+    BadCertificateVerify,
     BadFinished,
     HelloRetryRequestUnsupported,
     UnsupportedVersion(u16),
@@ -123,6 +132,9 @@ impl fmt::Display for TlsError {
             Self::PinRequired => write!(f, "TLS SPKI pin required (allow_unpinned is false)"),
             Self::CertificatePinMismatch { .. } => {
                 write!(f, "TLS server certificate SPKI SHA-256 pin mismatch")
+            }
+            Self::BadCertificateVerify => {
+                write!(f, "TLS server CertificateVerify cryptographic signature verification failed")
             }
             Self::BadFinished => write!(f, "TLS server Finished verify_data mismatch"),
             Self::HelloRetryRequestUnsupported => {
@@ -244,7 +256,7 @@ impl TrafficCipher {
 
 /// Stateful RFC 8446 TLS 1.3 client over any [`TlsTransport`].
 pub struct Tls13Client<T: TlsTransport> {
-    transport: T,
+    transport: Option<T>,
     tx: TrafficCipher,
     rx: TrafficCipher,
     peer_spki_sha256: [u8; 32],
@@ -254,6 +266,14 @@ pub struct Tls13Client<T: TlsTransport> {
     post_hs_buf: Vec<u8>,
     eof: bool,
     closed_tx: bool,
+}
+
+impl<T: TlsTransport> Drop for Tls13Client<T> {
+    fn drop(&mut self) {
+        zeroize(&mut self.record_buf);
+        zeroize(&mut self.app_rx_buf);
+        zeroize(&mut self.post_hs_buf);
+    }
 }
 
 impl<T: TlsTransport> Tls13Client<T> {
@@ -281,7 +301,7 @@ impl<T: TlsTransport> Tls13Client<T> {
         let mut record_buf = Vec::new();
 
         // 1. Build and transmit ClientHello
-        let ch_msg = build_client_hello(&client_random, &client_pk, config.server_name);
+        let (ch_msg, offered_sni) = build_client_hello(&client_random, &client_pk, config.server_name);
         transcript.update(&ch_msg);
 
         let mut ch_record = Vec::with_capacity(5 + ch_msg.len());
@@ -355,6 +375,7 @@ impl<T: TlsTransport> Tls13Client<T> {
         let hs_res = complete_encrypted_handshake(
             &mut transport,
             config,
+            offered_sni,
             &mut transcript,
             &mut hs_buf,
             &mut record_buf,
@@ -366,11 +387,18 @@ impl<T: TlsTransport> Tls13Client<T> {
         zeroize(&mut c_hs_traffic);
         zeroize(&mut s_hs_traffic);
         zeroize(&mut master_secret);
+        zeroize(&mut hs_buf);
 
-        let (tx, rx, peer_spki_sha256) = hs_res?;
+        let (tx, rx, peer_spki_sha256) = match hs_res {
+            Ok(v) => v,
+            Err(e) => {
+                zeroize(&mut record_buf);
+                return Err(e);
+            }
+        };
 
         Ok(Self {
-            transport,
+            transport: Some(transport),
             tx,
             rx,
             peer_spki_sha256,
@@ -396,7 +424,10 @@ impl<T: TlsTransport> Tls13Client<T> {
         for chunk in data.chunks(MAX_PLAINTEXT_RECORD) {
             self.tx
                 .encrypt_record(CT_APPLICATION_DATA, chunk, &mut self.record_buf)?;
-            self.transport.write_all(&self.record_buf)?;
+            self.transport
+                .as_mut()
+                .expect("Tls13Client transport present")
+                .write_all(&self.record_buf)?;
         }
         Ok(())
     }
@@ -428,30 +459,20 @@ impl<T: TlsTransport> Tls13Client<T> {
 
         let mut skipped = 0usize;
         loop {
-            let Some((outer_ct, header, body_len)) =
-                read_raw_record(&mut self.transport, &mut self.record_buf, true)?
+            let Some((outer_ct, header, body_len)) = read_raw_record(
+                self.transport
+                    .as_mut()
+                    .expect("Tls13Client transport present"),
+                &mut self.record_buf,
+                true,
+            )?
             else {
                 self.eof = true;
                 return Ok(0);
             };
 
-            if outer_ct == CT_ALERT {
-                // Plaintext alert at app phase (rare; parse and report)
-                if body_len == 2 {
-                    let level = self.record_buf[0];
-                    let desc = self.record_buf[1];
-                    if desc == ALERT_CLOSE_NOTIFY {
-                        self.eof = true;
-                        return Ok(0);
-                    }
-                    return Err(TlsError::Alert {
-                        level,
-                        description: desc,
-                    });
-                }
-                return Err(TlsError::Protocol("malformed plaintext alert record"));
-            }
-
+            // RFC 8446 §5: all records in the encrypted application phase MUST be AEAD-protected
+            // (outer_ct == CT_APPLICATION_DATA). Unauthenticated plaintext alerts are rejected.
             if outer_ct != CT_APPLICATION_DATA {
                 return Err(TlsError::UnexpectedMessage);
             }
@@ -479,6 +500,10 @@ impl<T: TlsTransport> Tls13Client<T> {
                     return Ok(take);
                 }
                 CT_HANDSHAKE => {
+                    // RFC 8446 §5.4: zero-length Handshake fragments MUST NOT be sent.
+                    if pt_len == 0 {
+                        return Err(TlsError::Protocol("zero-length handshake record fragment"));
+                    }
                     // Consume post-handshake NewSessionTicket (4) messages cleanly
                     self.post_hs_buf.extend_from_slice(&self.record_buf[..pt_len]);
                     drain_post_handshake_messages(&mut self.post_hs_buf)?;
@@ -515,12 +540,18 @@ impl<T: TlsTransport> Tls13Client<T> {
         self.closed_tx = true;
         let alert = [ALERT_WARNING, ALERT_CLOSE_NOTIFY];
         self.tx.encrypt_record(CT_ALERT, &alert, &mut self.record_buf)?;
-        self.transport.write_all(&self.record_buf)
+        let record_buf = &self.record_buf;
+        self.transport
+            .as_mut()
+            .expect("Tls13Client transport present")
+            .write_all(record_buf)
     }
 
     /// Consume the client and return the underlying transport.
-    pub fn into_inner(self) -> T {
+    pub fn into_inner(mut self) -> T {
         self.transport
+            .take()
+            .expect("Tls13Client transport present")
     }
 }
 
@@ -528,6 +559,7 @@ impl<T: TlsTransport> Tls13Client<T> {
 fn complete_encrypted_handshake<T: TlsTransport>(
     transport: &mut T,
     config: &TlsConfig<'_>,
+    offered_sni: bool,
     transcript: &mut Sha256,
     hs_buf: &mut Vec<u8>,
     record_buf: &mut Vec<u8>,
@@ -543,7 +575,7 @@ fn complete_encrypted_handshake<T: TlsTransport>(
     if ee_raw[0] != HS_ENCRYPTED_EXTENSIONS {
         return Err(TlsError::UnexpectedMessage);
     }
-    validate_encrypted_extensions(&ee_raw[4..])?;
+    validate_encrypted_extensions(&ee_raw[4..], offered_sni)?;
     transcript.update(&ee_raw);
 
     // 4b. Certificate (11)
@@ -564,15 +596,20 @@ fn complete_encrypted_handshake<T: TlsTransport>(
         }
     } else if !config.allow_unpinned {
         return Err(TlsError::PinRequired);
+    } else if let Some(host) = config.server_name {
+        if !cert_info.matches_host(host) {
+            return Err(TlsError::Protocol("certificate SAN/CN mismatch"));
+        }
     }
     transcript.update(&cert_raw);
 
-    // 4c. CertificateVerify (15)
+    // 4c. CertificateVerify (15) — cryptographic verification over Transcript-Hash(CH..Certificate)
     let cv_raw = read_next_handshake_msg(transport, Some(&mut rx_hs), hs_buf, record_buf)?;
     if cv_raw[0] != HS_CERTIFICATE_VERIFY {
         return Err(TlsError::UnexpectedMessage);
     }
-    validate_certificate_verify(&cv_raw[4..])?;
+    let cv_transcript_hash = transcript.clone().finalize();
+    verify_certificate_verify(&cv_raw[4..], &cv_transcript_hash, &cert_info.public_key)?;
     transcript.update(&cv_raw);
 
     // 4d. Server Finished (20)
@@ -774,8 +811,9 @@ fn read_next_handshake_msg<T: TlsTransport>(
                 let (inner_ct, pt_len) = cipher.decrypt_record(&header, &mut record_buf[..body_len])?;
                 match inner_ct {
                     CT_HANDSHAKE => {
+                        // RFC 8446 §5.4: zero-length Handshake fragments MUST NOT be sent.
                         if pt_len == 0 {
-                            continue;
+                            return Err(TlsError::Protocol("zero-length handshake record fragment"));
                         }
                         if hs_buf.len() + pt_len > MAX_HANDSHAKE_MSG_LEN + 4 {
                             return Err(TlsError::RecordTooLarge);
@@ -806,8 +844,9 @@ fn build_client_hello(
     client_random: &[u8; 32],
     client_pk: &[u8; 32],
     server_name: Option<&str>,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     let mut exts = Vec::with_capacity(128);
+    let mut offered_sni = false;
 
     // 1. Optional SNI extension (RFC 6066 §3: ONLY for DNS hostnames, never literal IPv4/IPv6)
     if let Some(name) = server_name {
@@ -826,6 +865,7 @@ fn build_client_hello(
             exts.push(0x00); // host_name
             push_u16(&mut exts, name_bytes.len() as u16);
             exts.extend_from_slice(name_bytes);
+            offered_sni = true;
         }
     }
 
@@ -849,15 +889,11 @@ fn build_client_hello(
     push_u16(&mut exts, 32);
     exts.extend_from_slice(client_pk);
 
-    // 5. signature_algorithms (0x000d)
+    // 5. signature_algorithms (0x000d) — strictly restricted to cryptographically verified schemes
     const SIG_ALGS: &[u16] = &[
-        0x0403, // ecdsa_secp256r1_sha256
-        0x0804, // rsa_pss_rsae_sha256
-        0x0807, // ed25519
-        0x0401, // rsa_pkcs1_sha256
-        0x0503, // ecdsa_secp384r1_sha384
-        0x0805, // rsa_pss_rsae_sha384
-        0x0806, // rsa_pss_rsae_sha512
+        SIG_ECDSA_SECP256R1_SHA256, // 0x0403
+        SIG_ED25519,                // 0x0807
+        SIG_RSA_PSS_RSAE_SHA256,    // 0x0804
     ];
     let sig_list_len = (SIG_ALGS.len() * 2) as u16;
     push_u16(&mut exts, EXT_SIGNATURE_ALGORITHMS);
@@ -885,7 +921,7 @@ fn build_client_hello(
     msg.push((body_len >> 8) as u8);
     msg.push(body_len as u8);
     msg.extend_from_slice(&body);
-    msg
+    (msg, offered_sni)
 }
 
 fn parse_server_hello(body: &[u8]) -> Result<[u8; 32], TlsError> {
@@ -945,12 +981,18 @@ fn parse_server_hello(body: &[u8]) -> Result<[u8; 32], TlsError> {
 
         match ext_type {
             EXT_SUPPORTED_VERSIONS => {
+                if selected_version.is_some() {
+                    return Err(TlsError::Protocol("duplicate supported_versions extension"));
+                }
                 if ext_data.len() != 2 {
                     return Err(TlsError::Protocol("invalid supported_versions extension"));
                 }
                 selected_version = Some(u16::from_be_bytes([ext_data[0], ext_data[1]]));
             }
             EXT_KEY_SHARE => {
+                if server_x25519_pk.is_some() {
+                    return Err(TlsError::Protocol("duplicate key_share extension"));
+                }
                 if ext_data.len() != 36 {
                     return Err(TlsError::InvalidKeyShare);
                 }
@@ -963,7 +1005,9 @@ fn parse_server_hello(body: &[u8]) -> Result<[u8; 32], TlsError> {
                 pk.copy_from_slice(&ext_data[4..36]);
                 server_x25519_pk = Some(pk);
             }
-            _ => {}
+            _ => {
+                return Err(TlsError::Protocol("unsolicited ServerHello extension"));
+            }
         }
     }
 
@@ -976,7 +1020,7 @@ fn parse_server_hello(body: &[u8]) -> Result<[u8; 32], TlsError> {
     server_x25519_pk.ok_or(TlsError::InvalidKeyShare)
 }
 
-fn validate_encrypted_extensions(body: &[u8]) -> Result<(), TlsError> {
+fn validate_encrypted_extensions(body: &[u8], offered_sni: bool) -> Result<(), TlsError> {
     if body.len() < 2 {
         return Err(TlsError::Protocol("EncryptedExtensions truncated"));
     }
@@ -984,15 +1028,49 @@ fn validate_encrypted_extensions(body: &[u8]) -> Result<(), TlsError> {
     if 2 + ext_len != body.len() {
         return Err(TlsError::Protocol("EncryptedExtensions length mismatch"));
     }
+    let mut seen_sni = false;
+    let mut seen_supported_groups = false;
     let mut pos = 2;
     while pos < body.len() {
         if pos + 4 > body.len() {
             return Err(TlsError::Protocol("EncryptedExtensions entry truncated"));
         }
+        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
         let item_len = usize::from(u16::from_be_bytes([body[pos + 2], body[pos + 3]]));
         pos += 4;
         if pos + item_len > body.len() {
             return Err(TlsError::Protocol("EncryptedExtensions item truncated"));
+        }
+        match ext_type {
+            EXT_SERVER_NAME => {
+                if !offered_sni {
+                    return Err(TlsError::Protocol(
+                        "unsolicited server_name in EncryptedExtensions",
+                    ));
+                }
+                if seen_sni {
+                    return Err(TlsError::Protocol(
+                        "duplicate server_name in EncryptedExtensions",
+                    ));
+                }
+                if item_len != 0 {
+                    return Err(TlsError::Protocol(
+                        "non-empty server_name in EncryptedExtensions",
+                    ));
+                }
+                seen_sni = true;
+            }
+            EXT_SUPPORTED_GROUPS => {
+                if seen_supported_groups {
+                    return Err(TlsError::Protocol(
+                        "duplicate supported_groups in EncryptedExtensions",
+                    ));
+                }
+                seen_supported_groups = true;
+            }
+            _ => {
+                return Err(TlsError::Protocol("unsolicited EncryptedExtensions extension"));
+            }
         }
         pos += item_len;
     }
@@ -1047,14 +1125,43 @@ fn parse_certificate_message(body: &[u8]) -> Result<&[u8], TlsError> {
     leaf_der.ok_or(TlsError::Protocol("empty server Certificate chain"))
 }
 
-fn validate_certificate_verify(body: &[u8]) -> Result<(), TlsError> {
+/// Cryptographically verify RFC 8446 §4.4.3 `CertificateVerify` against the leaf certificate's
+/// parsed `SubjectPublicKeyInfo` and the pre-`CertificateVerify` handshake transcript hash.
+fn verify_certificate_verify(
+    body: &[u8],
+    cv_transcript_hash: &[u8; SHA256_LEN],
+    public_key: &PublicKey,
+) -> Result<(), TlsError> {
     if body.len() < 4 {
         return Err(TlsError::Protocol("CertificateVerify truncated"));
     }
-    let _sig_alg = u16::from_be_bytes([body[0], body[1]]);
+    let sig_alg = u16::from_be_bytes([body[0], body[1]]);
     let sig_len = usize::from(u16::from_be_bytes([body[2], body[3]]));
     if sig_len == 0 || 4 + sig_len != body.len() {
         return Err(TlsError::Protocol("CertificateVerify signature length mismatch"));
+    }
+    let sig = &body[4..];
+
+    // RFC 8446 §4.4.3 signed content (130 bytes):
+    // 64 * 0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || Transcript-Hash(CH..Cert)
+    const CONTEXT: &[u8] = b"TLS 1.3, server CertificateVerify\0";
+    let mut signed_content = [0x20u8; 64 + CONTEXT.len() + SHA256_LEN];
+    signed_content[64..64 + CONTEXT.len()].copy_from_slice(CONTEXT);
+    signed_content[64 + CONTEXT.len()..].copy_from_slice(cv_transcript_hash);
+
+    let verified = match (sig_alg, public_key) {
+        (SIG_ECDSA_SECP256R1_SHA256, PublicKey::EcP256(pk)) => {
+            p256::verify(pk, &signed_content, sig)
+        }
+        (SIG_ED25519, PublicKey::Ed25519(pk)) => ed25519::verify(pk, &signed_content, sig),
+        (SIG_RSA_PSS_RSAE_SHA256, PublicKey::Rsa { n, e }) => {
+            rsa_pss::verify_sha256(n, e, &signed_content, sig)
+        }
+        _ => false,
+    };
+
+    if !verified {
+        return Err(TlsError::BadCertificateVerify);
     }
     Ok(())
 }
@@ -1085,11 +1192,14 @@ mod tests {
 
     #[test]
     fn client_hello_omits_sni_for_ipv4_and_includes_for_dns() {
-        let ch_ip = build_client_hello(&[1u8; 32], &[2u8; 32], Some("10.0.2.2"));
-        let ch_none = build_client_hello(&[1u8; 32], &[2u8; 32], None);
+        let (ch_ip, sni_ip) = build_client_hello(&[1u8; 32], &[2u8; 32], Some("10.0.2.2"));
+        let (ch_none, sni_none) = build_client_hello(&[1u8; 32], &[2u8; 32], None);
+        assert!(!sni_ip);
+        assert!(!sni_none);
         assert_eq!(ch_ip, ch_none);
 
-        let ch_dns = build_client_hello(&[1u8; 32], &[2u8; 32], Some("api.openai.com"));
+        let (ch_dns, sni_dns) = build_client_hello(&[1u8; 32], &[2u8; 32], Some("api.openai.com"));
+        assert!(sni_dns);
         assert!(ch_dns.len() > ch_none.len());
         assert!(
             ch_dns
@@ -1132,6 +1242,361 @@ mod tests {
         assert_eq!(
             tx.encrypt_record(CT_APPLICATION_DATA, b"overflow", &mut wire),
             Err(TlsError::SequenceOverflow)
+        );
+    }
+
+    #[test]
+    fn server_hello_and_encrypted_extensions_reject_duplicates_and_unsolicited() {
+        let valid_key_share = {
+            let mut ext = Vec::new();
+            push_u16(&mut ext, EXT_KEY_SHARE);
+            push_u16(&mut ext, 36);
+            push_u16(&mut ext, NAMED_GROUP_X25519);
+            push_u16(&mut ext, 32);
+            ext.extend_from_slice(&[0x33u8; 32]);
+            ext
+        };
+        let valid_sv = {
+            let mut ext = Vec::new();
+            push_u16(&mut ext, EXT_SUPPORTED_VERSIONS);
+            push_u16(&mut ext, 2);
+            push_u16(&mut ext, TLS_VERSION_1_3);
+            ext
+        };
+        let make_sh = |exts: &[u8]| {
+            let mut sh = Vec::new();
+            push_u16(&mut sh, TLS_VERSION_1_2);
+            sh.extend_from_slice(&[0x11u8; 32]);
+            sh.push(0); // sid
+            push_u16(&mut sh, CIPHER_SUITE_CHACHA20_POLY1305_SHA256);
+            sh.push(0);
+            push_u16(&mut sh, exts.len() as u16);
+            sh.extend_from_slice(exts);
+            sh
+        };
+
+        // Duplicate supported_versions rejected
+        let mut dup_sv = Vec::new();
+        dup_sv.extend_from_slice(&valid_sv);
+        dup_sv.extend_from_slice(&valid_sv);
+        dup_sv.extend_from_slice(&valid_key_share);
+        assert!(matches!(
+            parse_server_hello(&make_sh(&dup_sv)),
+            Err(TlsError::Protocol(_))
+        ));
+
+        // Duplicate key_share rejected
+        let mut dup_ks = Vec::new();
+        dup_ks.extend_from_slice(&valid_sv);
+        dup_ks.extend_from_slice(&valid_key_share);
+        dup_ks.extend_from_slice(&valid_key_share);
+        assert!(matches!(
+            parse_server_hello(&make_sh(&dup_ks)),
+            Err(TlsError::Protocol(_))
+        ));
+
+        // Unsolicited extension in ServerHello rejected
+        let mut unsol_sh = Vec::new();
+        unsol_sh.extend_from_slice(&valid_sv);
+        unsol_sh.extend_from_slice(&valid_key_share);
+        push_u16(&mut unsol_sh, 0x0010); // ALPN (not offered)
+        push_u16(&mut unsol_sh, 0);
+        assert!(matches!(
+            parse_server_hello(&make_sh(&unsol_sh)),
+            Err(TlsError::Protocol(_))
+        ));
+
+        // EncryptedExtensions: server_name allowed only when offered, never duplicated
+        let ee_sni = [0x00, 0x04, 0x00, 0x00, 0x00, 0x00];
+        assert!(validate_encrypted_extensions(&ee_sni, true).is_ok());
+        assert!(matches!(
+            validate_encrypted_extensions(&ee_sni, false),
+            Err(TlsError::Protocol(_))
+        ));
+
+        let ee_dup_sni = [0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert!(matches!(
+            validate_encrypted_extensions(&ee_dup_sni, true),
+            Err(TlsError::Protocol(_))
+        ));
+
+        // Unsolicited extension (ALPN 0x0010) in EncryptedExtensions rejected
+        let ee_unsol = [0x00, 0x04, 0x00, 0x10, 0x00, 0x00];
+        assert!(matches!(
+            validate_encrypted_extensions(&ee_unsol, true),
+            Err(TlsError::Protocol(_))
+        ));
+    }
+
+    struct VecTransport {
+        rx_data: Vec<u8>,
+        rx_pos: usize,
+        tx_data: Vec<u8>,
+    }
+
+    impl VecTransport {
+        fn new(rx_data: Vec<u8>) -> Self {
+            Self {
+                rx_data,
+                rx_pos: 0,
+                tx_data: Vec::new(),
+            }
+        }
+    }
+
+    impl TlsTransport for VecTransport {
+        fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
+            self.tx_data.extend_from_slice(data);
+            Ok(())
+        }
+        fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
+            let rem = self.rx_data.len().saturating_sub(self.rx_pos);
+            if rem == 0 {
+                return Ok(0);
+            }
+            let take = rem.min(buf.len());
+            buf[..take].copy_from_slice(&self.rx_data[self.rx_pos..self.rx_pos + take]);
+            self.rx_pos += take;
+            Ok(take)
+        }
+    }
+
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(tag);
+        if val.len() < 0x80 {
+            out.push(val.len() as u8);
+        } else if val.len() <= 0xff {
+            out.push(0x81);
+            out.push(val.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((val.len() >> 8) as u8);
+            out.push(val.len() as u8);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    fn build_synthetic_ed25519_cert(ed25519_pk: &[u8; 32]) -> Vec<u8> {
+        let ver = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
+        let serial = der_tlv(0x02, &[0x01]);
+        let sig_alg = der_tlv(0x30, &der_tlv(0x06, &[0x2b, 0x65, 0x70]));
+        let issuer = der_tlv(0x30, &[]);
+        let validity = der_tlv(0x30, &[]);
+        let subject = der_tlv(0x30, &[]);
+
+        let mut spki_body = Vec::new();
+        spki_body.extend_from_slice(&der_tlv(0x30, &der_tlv(0x06, &[0x2b, 0x65, 0x70])));
+        let mut bit_val = Vec::with_capacity(33);
+        bit_val.push(0x00);
+        bit_val.extend_from_slice(ed25519_pk);
+        spki_body.extend_from_slice(&der_tlv(0x03, &bit_val));
+        let spki = der_tlv(0x30, &spki_body);
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&ver);
+        tbs_body.extend_from_slice(&serial);
+        tbs_body.extend_from_slice(&sig_alg);
+        tbs_body.extend_from_slice(&issuer);
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&subject);
+        tbs_body.extend_from_slice(&spki);
+        let tbs = der_tlv(0x30, &tbs_body);
+
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&sig_alg);
+        cert_body.extend_from_slice(&der_tlv(0x03, &[0x00, 0x01, 0x02]));
+        der_tlv(0x30, &cert_body)
+    }
+
+    fn wrap_hs_msg(hs_type: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.push(hs_type);
+        out.push((body.len() >> 16) as u8);
+        out.push((body.len() >> 8) as u8);
+        out.push(body.len() as u8);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn active_mitm_forged_certificate_verify_with_valid_pin_and_finished_is_rejected() {
+        // Real RFC 8032 Ed25519 public key embedded in a pinned leaf certificate
+        let leaf_ed25519_pk: [u8; 32] = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ];
+        let leaf_cert = build_synthetic_ed25519_cert(&leaf_ed25519_pk);
+        let cert_info = parse_certificate(&leaf_cert).expect("valid synthetic Ed25519 cert");
+        let expected_pin = cert_info.spki_sha256;
+
+        // Deterministic client seed and MITM ephemeral X25519 key
+        let mut seed = [0x42u8; 64];
+        seed[32..64].copy_from_slice(&[0x11u8; 32]);
+        let mut client_random = [0u8; 32];
+        client_random.copy_from_slice(&seed[..32]);
+        let mut client_sk = [0u8; 32];
+        client_sk.copy_from_slice(&seed[32..64]);
+        let client_pk = x25519_public_key(&client_sk);
+
+        let mitm_sk = [0x22u8; 32];
+        let mitm_pk = x25519_public_key(&mitm_sk);
+
+        // Compute identical ClientHello transcript and MITM-known handshake traffic secrets
+        let (ch_msg, _) = build_client_hello(&client_random, &client_pk, None);
+        let mut transcript = Sha256::new();
+        transcript.update(&ch_msg);
+
+        // ServerHello with MITM key_share
+        let mut sh_exts = Vec::new();
+        push_u16(&mut sh_exts, EXT_SUPPORTED_VERSIONS);
+        push_u16(&mut sh_exts, 2);
+        push_u16(&mut sh_exts, TLS_VERSION_1_3);
+        push_u16(&mut sh_exts, EXT_KEY_SHARE);
+        push_u16(&mut sh_exts, 36);
+        push_u16(&mut sh_exts, NAMED_GROUP_X25519);
+        push_u16(&mut sh_exts, 32);
+        sh_exts.extend_from_slice(&mitm_pk);
+
+        let mut sh_body = Vec::new();
+        push_u16(&mut sh_body, TLS_VERSION_1_2);
+        sh_body.extend_from_slice(&[0x99u8; 32]);
+        sh_body.push(0);
+        push_u16(&mut sh_body, CIPHER_SUITE_CHACHA20_POLY1305_SHA256);
+        sh_body.push(0);
+        push_u16(&mut sh_body, sh_exts.len() as u16);
+        sh_body.extend_from_slice(&sh_exts);
+        let sh_msg = wrap_hs_msg(HS_SERVER_HELLO, &sh_body);
+        transcript.update(&sh_msg);
+
+        let ch_sh_hash = transcript.clone().finalize();
+        let shared = x25519(&mitm_sk, &client_pk).unwrap();
+        let empty_hash = sha256(b"");
+        let early = hkdf_extract(&[0u8; 32], &[0u8; 32]);
+        let derived_early = derive_secret(&early, b"derived", &empty_hash);
+        let hs_secret = hkdf_extract(&derived_early, &shared);
+        let s_hs_traffic = derive_secret(&hs_secret, b"s hs traffic", &ch_sh_hash);
+        let mut server_tx = TrafficCipher::from_traffic_secret(&s_hs_traffic).unwrap();
+
+        // Build wire stream: plaintext ServerHello + encrypted EE + Certificate + forged CV + valid Finished
+        let mut wire = Vec::new();
+        wire.push(CT_HANDSHAKE);
+        wire.push(0x03);
+        wire.push(0x03);
+        push_u16(&mut wire, sh_msg.len() as u16);
+        wire.extend_from_slice(&sh_msg);
+
+        let ee_msg = wrap_hs_msg(HS_ENCRYPTED_EXTENSIONS, &[0x00, 0x00]);
+        transcript.update(&ee_msg);
+
+        // Certificate message carrying the real pinned leaf cert
+        let mut cert_body = Vec::new();
+        cert_body.push(0); // context len = 0
+        let entry_len = 3 + leaf_cert.len() + 2;
+        cert_body.push((entry_len >> 16) as u8);
+        cert_body.push((entry_len >> 8) as u8);
+        cert_body.push(entry_len as u8);
+        cert_body.push((leaf_cert.len() >> 16) as u8);
+        cert_body.push((leaf_cert.len() >> 8) as u8);
+        cert_body.push(leaf_cert.len() as u8);
+        cert_body.extend_from_slice(&leaf_cert);
+        push_u16(&mut cert_body, 0); // entry extensions len = 0
+        let cert_msg = wrap_hs_msg(HS_CERTIFICATE, &cert_body);
+        transcript.update(&cert_msg);
+
+        // Forged CertificateVerify (correct algorithm 0x0807, valid 64-byte length, bogus signature!)
+        let mut cv_body = Vec::new();
+        push_u16(&mut cv_body, SIG_ED25519);
+        push_u16(&mut cv_body, 64);
+        cv_body.extend_from_slice(&[0xaau8; 64]);
+        let cv_msg = wrap_hs_msg(HS_CERTIFICATE_VERIFY, &cv_body);
+        transcript.update(&cv_msg);
+
+        // Valid Server Finished HMAC computed with MITM's s_hs_traffic
+        let pre_fin_hash = transcript.clone().finalize();
+        let mut s_fin_key = [0u8; 32];
+        hkdf_expand_label(&s_hs_traffic, b"finished", b"", &mut s_fin_key).unwrap();
+        let fin_mac = hmac_sha256(&s_fin_key, &pre_fin_hash);
+        let fin_msg = wrap_hs_msg(HS_FINISHED, &fin_mac);
+
+        let mut hs_flight = Vec::new();
+        hs_flight.extend_from_slice(&ee_msg);
+        hs_flight.extend_from_slice(&cert_msg);
+        hs_flight.extend_from_slice(&cv_msg);
+        hs_flight.extend_from_slice(&fin_msg);
+        let mut rec = Vec::new();
+        server_tx
+            .encrypt_record(CT_HANDSHAKE, &hs_flight, &mut rec)
+            .unwrap();
+        wire.extend_from_slice(&rec);
+
+        let cfg = TlsConfig {
+            server_name: None,
+            pinned_spki_sha256: Some(expected_pin),
+            allow_unpinned: false,
+        };
+        let err = Tls13Client::connect(VecTransport::new(wire), &cfg, seed)
+            .err()
+            .expect("MITM forged CertificateVerify MUST be rejected");
+        assert_eq!(err, TlsError::BadCertificateVerify);
+    }
+
+    #[test]
+    fn encrypted_app_phase_rejects_plaintext_alert_and_zero_length_handshake() {
+        let tx_secret = [0x33u8; 32];
+        let rx_secret = [0x44u8; 32];
+
+        // 1. Plaintext CT_ALERT(close_notify) injected in encrypted app phase MUST fail closed
+        let plaintext_close_notify = alloc::vec![CT_ALERT, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00];
+        let mut client = Tls13Client {
+            transport: Some(VecTransport::new(plaintext_close_notify)),
+            tx: TrafficCipher::from_traffic_secret(&tx_secret).unwrap(),
+            rx: TrafficCipher::from_traffic_secret(&rx_secret).unwrap(),
+            peer_spki_sha256: [0u8; 32],
+            record_buf: Vec::new(),
+            app_rx_buf: Vec::new(),
+            app_rx_pos: 0,
+            post_hs_buf: Vec::new(),
+            eof: false,
+            closed_tx: false,
+        };
+        let mut out = [0u8; 64];
+        assert_eq!(client.read_app_data(&mut out), Err(TlsError::UnexpectedMessage));
+
+        // 2. Zero-length encrypted CT_HANDSHAKE record in app phase MUST fail immediately
+        let mut peer_tx = TrafficCipher::from_traffic_secret(&rx_secret).unwrap();
+        let mut empty_hs_rec = Vec::new();
+        peer_tx
+            .encrypt_record(CT_HANDSHAKE, &[], &mut empty_hs_rec)
+            .unwrap();
+        let mut client2 = Tls13Client {
+            transport: Some(VecTransport::new(empty_hs_rec.clone())),
+            tx: TrafficCipher::from_traffic_secret(&tx_secret).unwrap(),
+            rx: TrafficCipher::from_traffic_secret(&rx_secret).unwrap(),
+            peer_spki_sha256: [0u8; 32],
+            record_buf: Vec::new(),
+            app_rx_buf: Vec::new(),
+            app_rx_pos: 0,
+            post_hs_buf: Vec::new(),
+            eof: false,
+            closed_tx: false,
+        };
+        assert_eq!(
+            client2.read_app_data(&mut out),
+            Err(TlsError::Protocol("zero-length handshake record fragment"))
+        );
+
+        // 3. Zero-length encrypted CT_HANDSHAKE record during handshake MUST also fail immediately
+        let mut transport = VecTransport::new(empty_hs_rec);
+        let mut rx_hs = TrafficCipher::from_traffic_secret(&rx_secret).unwrap();
+        let mut hs_buf = Vec::new();
+        let mut rec_buf = Vec::new();
+        assert_eq!(
+            read_next_handshake_msg(&mut transport, Some(&mut rx_hs), &mut hs_buf, &mut rec_buf),
+            Err(TlsError::Protocol("zero-length handshake record fragment"))
         );
     }
 }

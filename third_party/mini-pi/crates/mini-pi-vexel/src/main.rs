@@ -37,6 +37,7 @@ use crate::sys::{
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::arch::naked_asm;
 use core::panic::PanicInfo;
 use mini_pi_core::crypto::{parse_hex_32, zeroize};
 use mini_pi_core::{
@@ -93,15 +94,17 @@ fn read_small_text_file(path_nul: &[u8]) -> Option<String> {
         total += n as usize;
     }
     let _ = sys_close(fd as u64);
-    if total == 0 {
-        return None;
-    }
-    let s = core::str::from_utf8(&buf[..total]).ok()?.trim();
-    if s.is_empty() {
+    let result = if total == 0 {
         None
     } else {
-        Some(s.to_string())
-    }
+        core::str::from_utf8(&buf[..total])
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    zeroize(&mut buf);
+    result
 }
 
 struct ResolvedEndpoint {
@@ -270,8 +273,10 @@ impl TlsTransport for VexelTcpTransport {
             let n = sys_read(self.sock, buf);
             if n > 0 {
                 return Ok(n as usize);
-            } else if n == 0 || n == ECONNRESET {
+            } else if n == 0 {
                 return Ok(0);
+            } else if n == ECONNRESET {
+                return Err(TlsError::Transport(String::from("connection reset by peer")));
             } else if n == EAGAIN && retries < 500 {
                 retries += 1;
                 let _ = sys_sleep(1);
@@ -565,9 +570,22 @@ impl AgentEnv for VexelAgentEnv {
     }
 }
 
+/// System V AMD64 process entry trampoline: aligns `rsp` to 16 bytes before `call rust_main`
+/// so `rust_main` enters with `rsp % 16 == 8` per ABI.
+#[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start() -> ! {
+pub unsafe extern "C" fn _start() -> ! {
+    naked_asm!(
+        "and rsp, -16",
+        "xor rbp, rbp",
+        "call {main}",
+        "ud2",
+        main = sym rust_main,
+    );
+}
+
+extern "C" fn rust_main() -> ! {
     print("[mini-pi] === VexelOS Ring 3 Coding Agent (no_std + alloc, static W^X) ===\n");
 
     // 1. Inspect kernel network stack via SYS_NET_INFO

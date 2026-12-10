@@ -4,7 +4,11 @@
 //! instructions (`xmm=0 x87=0 crc32=0`).
 
 pub mod chacha20;
+pub mod ed25519;
+pub mod p256;
+pub mod rsa_pss;
 pub mod sha256;
+pub mod sha512;
 pub mod x25519;
 pub mod x509;
 
@@ -18,6 +22,28 @@ pub fn zeroize(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe {
             write_volatile(b as *mut u8, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Wipe sensitive `u32` state arrays using volatile writes and a compiler fence.
+#[inline(never)]
+pub fn zeroize_u32(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        unsafe {
+            write_volatile(w as *mut u32, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Wipe sensitive `u64` state arrays using volatile writes and a compiler fence.
+#[inline(never)]
+pub fn zeroize_u64(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        unsafe {
+            write_volatile(w as *mut u64, 0);
         }
     }
     compiler_fence(Ordering::SeqCst);

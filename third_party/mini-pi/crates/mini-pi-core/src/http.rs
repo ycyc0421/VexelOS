@@ -58,8 +58,45 @@ impl HttpResponse {
     }
 }
 
+#[inline]
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+#[inline]
+fn has_ctrl_or_space(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+fn validate_request_parts(
+    host: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(), HttpError> {
+    if host.is_empty() || has_ctrl_or_space(host) {
+        return Err(HttpError::InvalidHeader);
+    }
+    if path.is_empty() || !path.starts_with('/') || has_ctrl_or_space(path) {
+        return Err(HttpError::InvalidHeader);
+    }
+    for (k, v) in extra_headers {
+        if k.is_empty() || has_ctrl_or_space(k) || k.contains(':') {
+            return Err(HttpError::InvalidHeader);
+        }
+        if has_crlf_or_nul(v) {
+            return Err(HttpError::InvalidHeader);
+        }
+    }
+    Ok(())
+}
+
 /// Build a canonical HTTP/1.1 `GET` request with `Connection: close`.
-pub fn build_get_request(host: &str, path: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
+pub fn build_get_request(
+    host: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<Vec<u8>, HttpError> {
+    validate_request_parts(host, path, extra_headers)?;
     let mut head = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
@@ -74,7 +111,7 @@ pub fn build_get_request(host: &str, path: &str, extra_headers: &[(&str, &str)])
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    head.into_bytes()
+    Ok(head.into_bytes())
 }
 
 /// Parsed LLM endpoint specification (`http://`, `https://`, or legacy `host[:port]`).
@@ -138,14 +175,18 @@ pub fn parse_endpoint_spec(raw: &str, default_legacy_port: u16) -> Option<Parsed
         }
         None => (authority, default_port),
     };
-    if host.is_empty() || host.contains(char::is_whitespace) {
+    if host.is_empty() || has_ctrl_or_space(host) {
         return None;
     }
 
     let path = if path_raw.is_empty() || path_raw == "/" {
         String::from("/v1/chat/completions")
     } else {
-        path_raw.trim().to_string()
+        let p = path_raw.trim();
+        if has_ctrl_or_space(p) {
+            return None;
+        }
+        p.to_string()
     };
 
     Some(ParsedEndpoint {
@@ -163,7 +204,8 @@ pub fn build_post_request(
     path: &str,
     body: &[u8],
     extra_headers: &[(&str, &str)],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, HttpError> {
+    validate_request_parts(host, path, extra_headers)?;
     let mut head = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
@@ -185,7 +227,7 @@ pub fn build_post_request(
     let mut out = Vec::with_capacity(head.len() + body.len());
     out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(body);
-    out
+    Ok(out)
 }
 
 /// Parse a complete HTTP/1.x response supporting both `Content-Length` and
@@ -346,7 +388,8 @@ mod tests {
             "/v1/chat/completions",
             body,
             &[("X-Trace", "m8")],
-        );
+        )
+        .expect("valid request");
         let text = core::str::from_utf8(&req).expect("utf8");
         assert!(text.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
         assert!(text.contains("Host: 10.0.2.2:18080\r\n"));
@@ -447,5 +490,36 @@ mod tests {
         assert!(parse_endpoint_spec("ftp://example.com", 18080).is_none());
         assert!(parse_endpoint_spec("https://10.0.2.2:0", 18080).is_none());
         assert!(parse_endpoint_spec("", 18080).is_none());
+
+        // Reject whitespace and control bytes in path or host (P2-4)
+        assert!(parse_endpoint_spec("https://10.0.2.2:18443/v1/chat completions", 18080).is_none());
+        assert!(parse_endpoint_spec("https://10.0.2.2:18443/v1\r\nX-Inject: 1", 18080).is_none());
+        assert!(parse_endpoint_spec("https://10.0.2.2:18443/v1\x7f", 18080).is_none());
+        assert!(parse_endpoint_spec("https://10.0.2.2\x00:18443/v1", 18080).is_none());
+    }
+
+    #[test]
+    fn request_builders_reject_crlf_and_control_injection() {
+        assert!(build_get_request("example.com", "/health", &[]).is_ok());
+        assert_eq!(
+            build_get_request("example.com\r\nX-Evil: 1", "/health", &[]),
+            Err(HttpError::InvalidHeader)
+        );
+        assert_eq!(
+            build_get_request("example.com", "/health HTTP/1.1\r\n", &[]),
+            Err(HttpError::InvalidHeader)
+        );
+        assert_eq!(
+            build_post_request("example.com", "/v1", b"{}", &[("X-Ok", "val\r\nEvil: 1")]),
+            Err(HttpError::InvalidHeader)
+        );
+        assert_eq!(
+            build_post_request("example.com", "/v1", b"{}", &[("Bad\nName", "val")]),
+            Err(HttpError::InvalidHeader)
+        );
+        assert_eq!(
+            build_post_request("example.com", "/v1", b"{}", &[("X-Nul", "a\0b")]),
+            Err(HttpError::InvalidHeader)
+        );
     }
 }
