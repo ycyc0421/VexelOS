@@ -54,7 +54,12 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
 fi
 
 WORK_DIR="$(mktemp -d /tmp/vexel-smoke-m3a.XXXXXX)"
+HTTP_SERVER_PID=""
 cleanup() {
+    if [[ -n "${HTTP_SERVER_PID}" ]]; then
+        kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+        wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+    fi
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
@@ -108,6 +113,7 @@ run_case() {
         -monitor none \
         -no-reboot \
         -no-shutdown \
+        -net none \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         "${KVM_ARGS[@]}" \
         "${ata_args[@]}" \
@@ -218,7 +224,7 @@ run_case() {
         debugfs -R "stat /m3a_smoke/extent_depth1_a.bin" "${ext4_work}" | grep -Fq "Size: 24576"
         debugfs -R "stat /m3a_smoke/unwritten.bin" "${ext4_work}" | grep -Fq "Size: 12288"
         debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}" | grep -Fq "Size: 2777096"
-        if debugfs -R "ls /" "${ext4_work}" | grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b4_base)'; then
+        if debugfs -R "ls /" "${ext4_work}" | grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b4_base|m8a_list_base)'; then
             echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
             return 1
         fi
@@ -226,6 +232,124 @@ run_case() {
     fi
 
     echo "PASS [${mode^^}]: exit code ${rc}, all ${#required_markers[@]} serial markers verified."
+}
+
+run_net_case() {
+    local mode="uefi-e1000-net"
+    local log_file="${WORK_DIR}/smoke-${mode}.log"
+    local ext4_work="${WORK_DIR}/ext4-${mode}.img"
+    cp "${WORK_DIR}/base/ext4.img" "${ext4_work}"
+
+    echo "============================================================"
+    echo "==> [smoke-test] Starting local Python http.server on 127.0.0.1:18080 for M8a SLIRP test..."
+    echo "============================================================"
+    python3 -u -c '
+import http.server, socketserver
+class ReuseTCPServer(socketserver.TCPServer):
+    allow_reuse_address = True
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            body = b"vexel-m8a-health-ok\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, fmt, *args):
+        pass
+with ReuseTCPServer(("127.0.0.1", 18080), Handler) as httpd:
+    httpd.serve_forever()
+' >/dev/null 2>&1 &
+    HTTP_SERVER_PID=$!
+
+    # Wait until 127.0.0.1:18080 is accepting connections
+    python3 -c '
+import socket, sys, time
+for _ in range(50):
+    try:
+        with socket.create_connection(("127.0.0.1", 18080), timeout=0.1):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.05)
+sys.exit(1)
+' || {
+        echo "FAIL [${mode}]: local HTTP test server failed to bind 127.0.0.1:18080" >&2
+        return 1
+    }
+
+    echo "============================================================"
+    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + ATA + Intel e1000 SLIRP, iso=${ISO_PATH})"
+    echo "============================================================"
+
+    set +e
+    timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
+        -M q35 \
+        -m 256M \
+        -vga std \
+        -cdrom "${ISO_PATH}" \
+        -display none \
+        -serial stdio \
+        -monitor none \
+        -no-reboot \
+        -no-shutdown \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        "${KVM_ARGS[@]}" \
+        -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on" \
+        -device isa-ide,id=ide0 \
+        -drive "id=ataext4,file=${ext4_work},format=raw,if=none" \
+        -device ide-hd,drive=ataext4,bus=ide0.0,unit=0 \
+        -drive "id=atabtrfs,file=${WORK_DIR}/base/btrfs.img,format=raw,if=none,snapshot=on" \
+        -device ide-hd,drive=atabtrfs,bus=ide0.0,unit=1 \
+        -netdev user,id=n0 \
+        -device e1000,netdev=n0 >"${log_file}" 2>&1
+    local rc=$?
+    set -e
+
+    kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+    wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+    HTTP_SERVER_PID=""
+
+    cat "${log_file}"
+
+    if [[ "${rc}" -ne "${EXPECTED_EXIT_CODE}" ]]; then
+        echo "FAIL [${mode}]: unexpected QEMU exit code ${rc} (expected ${EXPECTED_EXIT_CODE})" >&2
+        return 1
+    fi
+
+    local net_markers=(
+        "[VexelOS] NET: Intel e1000"
+        "[VexelOS] NET: DHCP ok ip=10.0.2.15"
+        "[PASS] M8a Syscall ABI & CAP_NET Policy:"
+        "[net_demo.elf] CHECK1 ok: DNS resolve('evil.example') blocked with ECAPMODE (-94)"
+        "[net_demo.elf] CHECK2 ok: connect(1.1.1.1:80) blocked with ECAPMODE (-94)"
+        "[net_demo.elf] CHECK3 ok: allow_net_endpoint tamper blocked with ECAPMODE (-94)"
+        "[net_demo.elf] CHECK4 ok: HTTP/1.1 GET /health -> 200 OK"
+        "[net_demo.elf] CHECK5 ok: CAP_REVOKE(sock_fd) -> write/read EREVOKED (-128)"
+        "[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE verified"
+        "[PASS] M8a Intel e1000 + TCP/IP + CAP_NET (/bin/net_demo.elf):"
+        "active_tcp=0 buddy_leaked=0 slub_leaked=0"
+        "[SMOKE] PASS: M4 assertions verified"
+    )
+
+    for marker in "${net_markers[@]}"; do
+        if ! grep -Fq "${marker}" "${log_file}"; then
+            echo "FAIL [${mode}]: missing required M8a network marker '${marker}'" >&2
+            return 1
+        fi
+    done
+
+    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' on disposable ATA ext4 (${mode})..."
+    e2fsck -fn "${ext4_work}"
+    if debugfs -R "ls /" "${ext4_work}" | grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b4_base|m8a_list_base)'; then
+        echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
+        return 1
+    fi
+    echo "PASS [${mode^^}]: exit code ${rc}, all ${#net_markers[@]} M8a e1000/DHCP/ping/HTTP/CAP_NET markers + e2fsck -fn=0 verified!"
 }
 
 run_serial_none_case() {
@@ -248,6 +372,7 @@ run_serial_none_case() {
         -monitor none \
         -no-reboot \
         -no-shutdown \
+        -net none \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         "${KVM_ARGS[@]}" \
         "${extra_args[@]}" >/dev/null 2>&1
@@ -266,10 +391,11 @@ run_case "uefi" "UEFI" "ata" -drive "if=pflash,unit=0,format=raw,file=${OVMF_COD
 run_case "uefi-iso-only" "UEFI" "iso-only" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
 run_serial_none_case "bios" -boot d
 run_serial_none_case "uefi" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
+run_net_case
 
 # Confirm clean baseline ext4 fixture remained untouched
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL SMOKE TESTS PASSED: 3 full-serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 78/78 markers + exit 33, mutated ATA ext4 e2fsck -fn=0, zero scratch residue, base-fixture RO btrfs check=0) + 2 -serial none modes (BIOS, UEFI: exit 33 / no-hang)"
+echo "==> ALL SMOKE TESTS PASSED: 3 no-NIC serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 78/78 markers + exit 33) + 2 -serial none modes (BIOS, UEFI: exit 33) + 1 M8a UEFI+ATA+e1000 SLIRP network mode (DHCP+ping+HTTP200+CAP_NET+zero-leak + e2fsck=0 + RO btrfs check=0)"
 echo "============================================================"

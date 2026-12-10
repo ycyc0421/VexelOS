@@ -37,4 +37,8 @@ path = "src/bin/sandbox_pipeline.rs"
 name = "agent_demo"
 path = "src/bin/agent_demo.rs"
 
+[[bin]]
+name = "net_demo"
+path = "src/bin/net_demo.rs"
+
 [dependencies]

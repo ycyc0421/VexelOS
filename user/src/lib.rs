@@ -26,6 +26,9 @@ pub const SYS_CAP_ENTER: u64 = 203;
 pub const SYS_SANDBOX_CTL: u64 = 204;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
+pub const SYS_NET_CONNECT: u64 = 220;
+pub const SYS_NET_RESOLVE: u64 = 221;
+pub const SYS_NET_INFO: u64 = 222;
 
 // `SYS_SANDBOX_CTL` 子操作码
 pub const SANDBOX_OP_SET_ROLE: u64 = 1;
@@ -35,6 +38,8 @@ pub const SANDBOX_OP_GET_MEM_STAT: u64 = 4;
 pub const SANDBOX_OP_MAP_TEMPLATE_2M: u64 = 5;
 pub const SANDBOX_OP_ENABLE_ZERO_ON_FREE: u64 = 6;
 pub const SANDBOX_OP_BIND_WT: u64 = 7;
+pub const SANDBOX_OP_ALLOW_NET_ENDPOINT: u64 = 8;
+pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
 
 // 三级 AI Agent QoS 角色
 pub const AGENT_ROLE_COORDINATOR: u64 = 0;
@@ -53,6 +58,7 @@ pub const WT_OP_FENCE_BUMP: u64 = 8;
 pub const WT_OP_RENAME: u64 = 9;
 pub const WT_OP_UNLINK: u64 = 10;
 pub const WT_OP_GC_DRAIN: u64 = 11;
+pub const WT_OP_LIST: u64 = 12;
 
 // `WT_OP_DISCARD` 标志位
 pub const WT_DISCARD_IF_TOUCHED: u64 = 1 << 0;
@@ -61,11 +67,16 @@ pub const WT_DISCARD_SYNC_FREE: u64 = 1 << 1;
 // 错误码常量
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
+pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EEXIST: i64 = -17;
 pub const EINVAL: i64 = -22;
 pub const ECAPMODE: i64 = -94;
+pub const ENETUNREACH: i64 = -101;
+pub const ECONNRESET: i64 = -104;
+pub const ETIMEDOUT: i64 = -110;
+pub const ECONNREFUSED: i64 = -111;
 pub const ESTALE: i64 = -116;
 pub const ECONFLICT: i64 = -117;
 pub const EREVOKED: i64 = -128;
@@ -131,6 +142,24 @@ pub struct UserWtStat {
     pub source_dirty: u32,
     pub _pad: u32,
 }
+
+/// 与内核 `UserNetInfo` 严格对齐的 48 字节网络接口与统计快照。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UserNetInfo {
+    pub nic_present: u32,
+    pub link_up: u32,
+    pub ipv4_be: u32,
+    pub netmask_be: u32,
+    pub gateway_be: u32,
+    pub dns_be: u32,
+    pub mac: [u8; 6],
+    pub _pad: [u8; 2],
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<UserNetInfo>() == 48);
 
 #[inline(always)]
 pub unsafe fn syscall0(nr: u64) -> i64 {
@@ -359,6 +388,30 @@ pub fn sys_sandbox_bind_wt(wt_id: u64) -> i64 {
 }
 
 #[inline]
+pub fn sys_sandbox_allow_net_endpoint(ipv4_be: u32, port: u16) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_SANDBOX_CTL,
+            SANDBOX_OP_ALLOW_NET_ENDPOINT,
+            ipv4_be as u64,
+            port as u64,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_sandbox_get_prompt(buf: &mut [u8]) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_SANDBOX_CTL,
+            SANDBOX_OP_GET_PROMPT,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )
+    }
+}
+
+#[inline]
 pub fn sys_wt_create(name_nul: &[u8], base_path_nul: &[u8]) -> i64 {
     unsafe {
         syscall3(
@@ -486,6 +539,42 @@ pub fn sys_wt_unlink(wt_id: u64, rel_nul: &[u8]) -> i64 {
 #[inline]
 pub fn sys_wt_gc_drain() -> i64 {
     unsafe { syscall5(SYS_WT_CTL, 0, WT_OP_GC_DRAIN, 0, 0, 0) }
+}
+
+#[inline]
+pub fn sys_wt_list(wt_id: u64, rel_dir_nul: &[u8], out_buf: &mut [u8]) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            wt_id,
+            WT_OP_LIST,
+            rel_dir_nul.as_ptr() as u64,
+            out_buf.as_mut_ptr() as u64,
+            out_buf.len() as u64,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_net_connect(ipv4_be: u32, port: u16, timeout_ms: u64) -> i64 {
+    unsafe { syscall3(SYS_NET_CONNECT, ipv4_be as u64, port as u64, timeout_ms) }
+}
+
+#[inline]
+pub fn sys_net_resolve(hostname_nul: &[u8], out_ipv4_be: &mut u32, timeout_ms: u64) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_NET_RESOLVE,
+            hostname_nul.as_ptr() as u64,
+            (out_ipv4_be as *mut u32) as u64,
+            timeout_ms,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_net_info(out_info: &mut UserNetInfo) -> i64 {
+    unsafe { syscall1(SYS_NET_INFO, (out_info as *mut UserNetInfo) as u64) }
 }
 
 /// 在 Ring 3 读取串行化硬件时间戳起始边界 (`lfence; rdtsc; lfence`，无 `nomem`，零 XMM/x87)。

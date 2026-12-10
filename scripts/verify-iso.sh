@@ -242,7 +242,7 @@ fi
 tar -xf "${WORK_DIR}/boot/initrd.tar" -C "${WORK_DIR}/initrd"
 
 USER_COUNT=0
-for elf_name in hello.elf cow_demo.elf cap_demo.elf fault_demo.elf bench_syscall.elf sandbox_pipeline.elf agent_demo.elf; do
+for elf_name in hello.elf cow_demo.elf cap_demo.elf fault_demo.elf bench_syscall.elf sandbox_pipeline.elf agent_demo.elf net_demo.elf; do
     USER_ELF="${WORK_DIR}/initrd/bin/${elf_name}"
     if [[ ! -f "${USER_ELF}" ]]; then
         echo "FAIL [verify-iso]: Missing /bin/${elf_name} inside initrd.tar" >&2
