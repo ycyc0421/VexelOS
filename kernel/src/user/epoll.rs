@@ -117,20 +117,23 @@ impl EpollEntry {
     }
 
     fn compute_readiness(&self) -> u32 {
+        if self.is_stale() {
+            return 0;
+        }
         match cap::query_rights(self.token_id) {
             Ok(_) => {}
             Err(CapError::Revoked) => return EPOLLERR | EPOLLHUP,
-            Err(_) => return EPOLLHUP,
+            Err(_) => return 0,
         }
 
         let raw = match &self.target {
             EpollTarget::Pipe { core, is_write } => match core.upgrade() {
                 Some(c) => c.epoll_readiness(*is_write),
-                None => EPOLLHUP,
+                None => return 0,
             },
             EpollTarget::Ipc { core, side } => match core.upgrade() {
                 Some(c) => c.epoll_readiness(*side),
-                None => EPOLLHUP,
+                None => return 0,
             },
             EpollTarget::Tcp { handle } => tcp::epoll_readiness(*handle),
         };
@@ -150,17 +153,18 @@ impl EventPoll {
         }
     }
 
-    /// 供 `SYS_STAT` 查询当前已注册的监视目标数。
+    /// 供 `SYS_STAT` 查询当前已注册的活跃监视目标数（自动过滤已关闭/弱引用失效的陈旧条目）。
     pub fn watch_count(&self) -> usize {
-        self.entries.lock().len()
+        self.entries.lock().iter().filter(|e| !e.is_stale()).count()
     }
 
-    /// 执行 `EPOLL_CTL_ADD` / `EPOLL_CTL_DEL` / `EPOLL_CTL_MOD`。
+    /// 执行 `EPOLL_CTL_ADD` / `EPOLL_CTL_DEL` / `EPOLL_CTL_MOD`（严格按 `(target_fd, cur_token_id)` 匹配并在操作前清理陈旧槽位）。
     pub fn ctl(
         &self,
         op: u64,
         target_fd: usize,
-        token_and_target: Option<(CapTokenId, FdTarget)>,
+        cur_token_id: CapTokenId,
+        target_opt: Option<FdTarget>,
         events_mask: u64,
         user_data: u64,
     ) -> i64 {
@@ -172,7 +176,7 @@ impl EventPoll {
                 if (mask_u32 & !EPOLL_ALLOWED_MASK) != 0 {
                     return EINVAL;
                 }
-                let Some((token_id, fd_target)) = token_and_target else {
+                let Some(fd_target) = target_opt else {
                     return EINVAL;
                 };
                 let target = match fd_target {
@@ -195,9 +199,11 @@ impl EventPoll {
                     | FdTarget::ConsoleStderr => return EINVAL,
                 };
                 let mut g = self.entries.lock();
-                // M12 P2-2: 清理所有已关闭/弱引用失效的陈旧监视槽，避免未调用 EPOLL_CTL_DEL 的 FD 阻塞复用或误报 EEXIST/ENOSPC
+                // M12 P2-2 / M13 P1-4: 清理所有已关闭/弱引用失效的陈旧监视槽，避免未调用 EPOLL_CTL_DEL 的 FD 阻塞复用或误报 EEXIST/ENOSPC
                 g.retain(|e| !e.is_stale());
-                if g.iter().any(|e| e.fd == target_fd) {
+                if g.iter()
+                    .any(|e| e.fd == target_fd && e.token_id == cur_token_id)
+                {
                     return EEXIST;
                 }
                 if g.len() >= MAX_EPOLL_TARGETS {
@@ -205,7 +211,7 @@ impl EventPoll {
                 }
                 g.push(EpollEntry {
                     fd: target_fd,
-                    token_id,
+                    token_id: cur_token_id,
                     target,
                     interest: mask_u32,
                     user_data,
@@ -214,7 +220,11 @@ impl EventPoll {
             }
             EPOLL_CTL_DEL => {
                 let mut g = self.entries.lock();
-                let Some(pos) = g.iter().position(|e| e.fd == target_fd) else {
+                g.retain(|e| !e.is_stale());
+                let Some(pos) = g
+                    .iter()
+                    .position(|e| e.fd == target_fd && e.token_id == cur_token_id)
+                else {
                     return ENOENT;
                 };
                 g.swap_remove(pos);
@@ -228,7 +238,11 @@ impl EventPoll {
                     return EINVAL;
                 }
                 let mut g = self.entries.lock();
-                let Some(entry) = g.iter_mut().find(|e| e.fd == target_fd) else {
+                g.retain(|e| !e.is_stale());
+                let Some(entry) = g
+                    .iter_mut()
+                    .find(|e| e.fd == target_fd && e.token_id == cur_token_id)
+                else {
                     return ENOENT;
                 };
                 entry.interest = mask_u32;
@@ -276,7 +290,8 @@ impl EventPoll {
             let seq_before = EPOLL_WAKE_SEQ.load(Ordering::SeqCst);
 
             let (count, has_tcp) = {
-                let g = self.entries.lock();
+                let mut g = self.entries.lock();
+                g.retain(|e| !e.is_stale());
                 let mut n = 0usize;
                 let mut any_tcp = false;
                 for entry in g.iter() {
@@ -313,7 +328,8 @@ impl EventPoll {
             if has_tcp {
                 net::poll_if_ready();
                 let count_after_poll = {
-                    let g = self.entries.lock();
+                    let mut g = self.entries.lock();
+                    g.retain(|e| !e.is_stale());
                     let mut n = 0usize;
                     for entry in g.iter() {
                         let revents = entry.compute_readiness();

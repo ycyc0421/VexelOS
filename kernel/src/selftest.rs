@@ -5715,9 +5715,11 @@ pub fn test_m13b_getrandom_and_m12_p2() {
     use crate::arch::random;
     use crate::user;
     use crate::user::cap::{self, CapRights, FdTarget};
-    use crate::user::epoll::{EPOLL_CTL_ADD, EPOLLIN, EventPoll, MAX_EPOLL_TARGETS};
+    use crate::user::epoll::{
+        EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLIN, EventPoll, MAX_EPOLL_TARGETS,
+    };
     use crate::user::ipc::PipeEnd;
-    use crate::user::syscall::ENOSPC;
+    use crate::user::syscall::{ENOENT, ENOSPC};
 
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
@@ -5809,6 +5811,20 @@ pub fn test_m13b_getrandom_and_m12_p2() {
     probe.extend_from_slice(&[0xB8, 59, 0, 0, 0, 0x0F, 0x05]); // SYS_EXECVE
     probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF3]);       // cmp rax, -13 (EACCES)
     emit_fail_if_ne(&mut probe, 1);
+
+    // Step 13 (M13 P2-6): SYS_OPEN("/bin/README.txt", O_RDONLY | O_EXEC, 0) == EACCES (-13 = 0xF3)
+    probe.extend_from_slice(&[0x48, 0xB8]);
+    probe.extend_from_slice(b"/bin/REA");
+    probe.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp+0x40], rax
+    probe.extend_from_slice(&[0x48, 0xB8]);
+    probe.extend_from_slice(b"DME.txt\0");
+    probe.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x48]); // mov [rsp+0x48], rax
+    probe.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x40]); // lea rdi, [rsp+0x40]
+    probe.extend_from_slice(&[0xBE, 0x00, 0x00, 0x01, 0x00]); // mov esi, O_RDONLY | O_EXEC (0x10000)
+    probe.extend_from_slice(&[0x31, 0xD2]);                   // xor edx, edx
+    probe.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]); // SYS_OPEN
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF3]);       // cmp rax, -13 (EACCES)
+    emit_fail_if_ne(&mut probe, 13);
 
     // Step 2: SYS_CAP_ENTER (203) == 0
     probe.extend_from_slice(&[0xB8, 203, 0, 0, 0, 0x0F, 0x05]);
@@ -5907,6 +5923,137 @@ pub fn test_m13b_getrandom_and_m12_p2() {
     probe.extend_from_slice(&[0x48, 0x3D, 0x00, 0x10, 0x00, 0x00]); // cmp rax, 4096
     emit_fail_if_ne(&mut probe, 12);
 
+    // Step 14 (M13 P1-4): SYS_EPOLL_CREATE(0) -> epfd (r12 = 3)
+    probe.extend_from_slice(&[0x31, 0xFF]);                         // xor edi, edi
+    probe.extend_from_slice(&[0xB8, 233, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_CREATE
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x03]);             // cmp rax, 3
+    emit_fail_if_ne(&mut probe, 14);
+    probe.extend_from_slice(&[0x49, 0x89, 0xC4]);                   // mov r12, rax
+
+    // Step 15: SYS_PIPE([rsp+0x00]) == 0 -> r13 = p1_r (fd 4), p1_w = fd 5 (kept open)
+    probe.extend_from_slice(&[0x48, 0x89, 0xE7]);                   // mov rdi, rsp
+    probe.extend_from_slice(&[0xB8, 22, 0, 0, 0, 0x0F, 0x05]);      // SYS_PIPE
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 15);
+    probe.extend_from_slice(&[0x4C, 0x8B, 0x2C, 0x24]);             // mov r13, [rsp+0x00]
+
+    // Step 16: SYS_EPOLL_CTL(epfd, EPOLL_CTL_ADD, p1_r, EPOLLIN, 0x1111) == 0
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0xBE, 1, 0, 0, 0]);                   // mov esi, EPOLL_CTL_ADD
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEA]);                   // mov rdx, r13
+    probe.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0]);             // mov r10d, EPOLLIN
+    probe.extend_from_slice(&[0x41, 0xB8, 0x11, 0x11, 0, 0]);       // mov r8d, 0x1111
+    probe.extend_from_slice(&[0xB8, 234, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_CTL
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 16);
+
+    // Step 17: SYS_CLOSE(p1_r) == 0 WITHOUT EPOLL_CTL_DEL
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEF]);                   // mov rdi, r13
+    probe.extend_from_slice(&[0xB8, 3, 0, 0, 0, 0x0F, 0x05]);       // SYS_CLOSE
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 17);
+
+    // Step 18: SYS_EPOLL_WAIT(epfd, [rsp+0x20], 2, 0) == 0 (NO phantom EPOLLHUP!)
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0x48, 0x8D, 0x74, 0x24, 0x20]);       // lea rsi, [rsp+0x20]
+    probe.extend_from_slice(&[0xBA, 2, 0, 0, 0]);                   // mov edx, 2
+    probe.extend_from_slice(&[0x45, 0x31, 0xD2]);                   // xor r10d, r10d (timeout=0)
+    probe.extend_from_slice(&[0xB8, 235, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_WAIT
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 18);
+
+    // Step 19: SYS_STAT(epfd, [rsp+0x40]) == 0 && UserStat.size (watch_count) == 0
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0x48, 0x8D, 0x74, 0x24, 0x40]);       // lea rsi, [rsp+0x40]
+    probe.extend_from_slice(&[0xB8, 4, 0, 0, 0, 0x0F, 0x05]);       // SYS_STAT
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 19);
+    probe.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x48]);       // mov rax, [rsp+0x48]
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 20);
+
+    // Step 21: SYS_EPOLL_CTL(epfd, EPOLL_CTL_DEL, closed p1_r, 0, 0) == EBADF (-9 = 0xF7)
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0xBE, 2, 0, 0, 0]);                   // mov esi, EPOLL_CTL_DEL
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEA]);                   // mov rdx, r13
+    probe.extend_from_slice(&[0x45, 0x31, 0xD2]);                   // xor r10d, r10d
+    probe.extend_from_slice(&[0x45, 0x31, 0xC0]);                   // xor r8d, r8d
+    probe.extend_from_slice(&[0xB8, 234, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_CTL
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF7]);             // cmp rax, -9 (EBADF)
+    emit_fail_if_ne(&mut probe, 21);
+
+    // Step 22: Open pipe #2 reusing the exact same FD number r13
+    probe.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x10]);       // lea rdi, [rsp+0x10]
+    probe.extend_from_slice(&[0xB8, 22, 0, 0, 0, 0x0F, 0x05]);      // SYS_PIPE
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 22);
+    probe.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x10]);       // mov rax, [rsp+0x10]
+    probe.extend_from_slice(&[0x4C, 0x39, 0xE8]);                   // cmp rax, r13
+    emit_fail_if_ne(&mut probe, 23);
+
+    // Step 24: EPOLL_CTL_MOD on reused FD -> ENOENT (-2 = 0xFE)
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0xBE, 3, 0, 0, 0]);                   // mov esi, EPOLL_CTL_MOD
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEA]);                   // mov rdx, r13
+    probe.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0]);             // mov r10d, EPOLLIN
+    probe.extend_from_slice(&[0x41, 0xB8, 0x22, 0x22, 0, 0]);       // mov r8d, 0x2222
+    probe.extend_from_slice(&[0xB8, 234, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_CTL
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFE]);             // cmp rax, -2 (ENOENT)
+    emit_fail_if_ne(&mut probe, 24);
+
+    // Step 25: EPOLL_CTL_ADD on reused FD -> 0
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0xBE, 1, 0, 0, 0]);                   // mov esi, EPOLL_CTL_ADD
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEA]);                   // mov rdx, r13
+    probe.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0]);             // mov r10d, EPOLLIN
+    probe.extend_from_slice(&[0x41, 0xB8, 0x22, 0x22, 0, 0]);       // mov r8d, 0x2222
+    probe.extend_from_slice(&[0xB8, 234, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_CTL
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 25);
+
+    // Step 26: Close p2_r WITHOUT EPOLL_CTL_DEL and WITHOUT epoll_wait, then reuse same FD with pipe #3
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEF]);                   // mov rdi, r13
+    probe.extend_from_slice(&[0xB8, 3, 0, 0, 0, 0x0F, 0x05]);       // SYS_CLOSE
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 26);
+    probe.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x10]);       // lea rdi, [rsp+0x10]
+    probe.extend_from_slice(&[0xB8, 22, 0, 0, 0, 0x0F, 0x05]);      // SYS_PIPE
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 27);
+    probe.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x10]);       // mov rax, [rsp+0x10]
+    probe.extend_from_slice(&[0x4C, 0x39, 0xE8]);                   // cmp rax, r13
+    emit_fail_if_ne(&mut probe, 28);
+
+    // Step 29: EPOLL_CTL_MOD directly on reused FD (while stale p2_r entry is still in Vec) -> MUST prune & return ENOENT
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0xBE, 3, 0, 0, 0]);                   // mov esi, EPOLL_CTL_MOD
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEA]);                   // mov rdx, r13
+    probe.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0]);             // mov r10d, EPOLLIN
+    probe.extend_from_slice(&[0x41, 0xB8, 0x33, 0x33, 0, 0]);       // mov r8d, 0x3333
+    probe.extend_from_slice(&[0xB8, 234, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_CTL
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFE]);             // cmp rax, -2 (ENOENT)
+    emit_fail_if_ne(&mut probe, 29);
+
+    // Step 30: EPOLL_CTL_DEL directly on reused FD -> ENOENT
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0xBE, 2, 0, 0, 0]);                   // mov esi, EPOLL_CTL_DEL
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEA]);                   // mov rdx, r13
+    probe.extend_from_slice(&[0x45, 0x31, 0xD2]);                   // xor r10d, r10d
+    probe.extend_from_slice(&[0x45, 0x31, 0xC0]);                   // xor r8d, r8d
+    probe.extend_from_slice(&[0xB8, 234, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_CTL
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFE]);             // cmp rax, -2 (ENOENT)
+    emit_fail_if_ne(&mut probe, 30);
+
+    // Step 31: EPOLL_CTL_ADD on reused FD p3_r -> 0
+    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);                   // mov rdi, r12
+    probe.extend_from_slice(&[0xBE, 1, 0, 0, 0]);                   // mov esi, EPOLL_CTL_ADD
+    probe.extend_from_slice(&[0x4C, 0x89, 0xEA]);                   // mov rdx, r13
+    probe.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0]);             // mov r10d, EPOLLIN
+    probe.extend_from_slice(&[0x41, 0xB8, 0x33, 0x33, 0, 0]);       // mov r8d, 0x3333
+    probe.extend_from_slice(&[0xB8, 234, 0, 0, 0, 0x0F, 0x05]);     // SYS_EPOLL_CTL
+    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);             // cmp rax, 0
+    emit_fail_if_ne(&mut probe, 31);
+
     // exit(0)
     probe.extend_from_slice(&[0xBF, 0, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
 
@@ -5933,7 +6080,8 @@ pub fn test_m13b_getrandom_and_m12_p2() {
             let rc = ep.ctl(
                 EPOLL_CTL_ADD,
                 10 + i,
-                Some((tok, FdTarget::Pipe(r.clone()))),
+                tok,
+                Some(FdTarget::Pipe(r.clone())),
                 EPOLLIN as u64,
                 i as u64,
             );
@@ -5947,7 +6095,26 @@ pub fn test_m13b_getrandom_and_m12_p2() {
         for tok in stale_tokens {
             cap::release_token(tok);
         }
-        assert_eq!(ep.watch_count(), MAX_EPOLL_TARGETS);
+        // M13 P1-4: watch_count() 必须实时过滤全部陈旧条目并归零
+        assert_eq!(ep.watch_count(), 0);
+
+        // 模拟新管道复用 fd=10：EPOLL_CTL_MOD / EPOLL_CTL_DEL 必须清理陈旧槽位并返回 ENOENT
+        let (r_reuse, w_reuse) = PipeEnd::new_pair();
+        let tok_reuse = cap::create_root_token(CapRights::READ | CapRights::STAT)
+            .expect("M13b epoll reuse pipe token");
+        assert_eq!(
+            ep.ctl(EPOLL_CTL_MOD, 10, tok_reuse, None, EPOLLIN as u64, 777),
+            ENOENT,
+            "M13b epoll MOD on reused FD must prune stale slot and return ENOENT"
+        );
+        assert_eq!(
+            ep.ctl(EPOLL_CTL_DEL, 10, tok_reuse, None, 0, 0),
+            ENOENT,
+            "M13b epoll DEL on reused unregistered FD must return ENOENT"
+        );
+        drop(r_reuse);
+        drop(w_reuse);
+        cap::release_token(tok_reuse);
 
         // 此时 32 个旧槽位全部陈旧；新增 32 个活跃目标（含复用原 fd=10）必须全部自动回收并成功
         let mut live_pipes = Vec::with_capacity(MAX_EPOLL_TARGETS);
@@ -5959,7 +6126,8 @@ pub fn test_m13b_getrandom_and_m12_p2() {
             let rc = ep.ctl(
                 EPOLL_CTL_ADD,
                 10 + i,
-                Some((tok, FdTarget::Pipe(r.clone()))),
+                tok,
+                Some(FdTarget::Pipe(r.clone())),
                 EPOLLIN as u64,
                 (100 + i) as u64,
             );
@@ -5980,7 +6148,8 @@ pub fn test_m13b_getrandom_and_m12_p2() {
             ep.ctl(
                 EPOLL_CTL_ADD,
                 99,
-                Some((tok_extra, FdTarget::Pipe(r_extra))),
+                tok_extra,
+                Some(FdTarget::Pipe(r_extra)),
                 EPOLLIN as u64,
                 999,
             ),

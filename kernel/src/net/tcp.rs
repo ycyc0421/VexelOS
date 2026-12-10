@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
-use crate::arch::{self, cpu, pit};
+use crate::arch::{self, pit};
 use crate::drivers::e1000;
 use crate::net::{self, NetDeadline, NetError, arp, ipv4};
 use crate::sync::{IrqSpinLock, spinlock};
@@ -645,6 +645,11 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
         return Err(NetError::NetUnreach);
     }
 
+    // RFC 6528: 在获取 TCP_TABLE.lock() 之前从内核 CSPRNG 采样 32 位密码学初始序列号（严守锁序）
+    let mut isn_bytes = [0u8; 4];
+    crate::arch::random::fill_bytes(&mut isn_bytes);
+    let isn = u32::from_ne_bytes(isn_bytes);
+
     let (handle, syn_seg) = {
         let mut tbl = TCP_TABLE.lock();
         let slot_idx = tbl
@@ -657,10 +662,6 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
         if generation == 0 {
             generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed).max(1);
         }
-        let isn = (cpu::rdtsc() as u32)
-            .wrapping_add((pit::ticks() as u32) << 12)
-            .wrapping_add((slot_idx as u32) << 8)
-            ^ 0x2605_88A1;
 
         let conn = &mut tbl.conns[slot_idx];
         conn.reset_slot();

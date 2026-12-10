@@ -750,7 +750,7 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
                 proc.cap_table.lock().cancel_reserved_fd(fd);
                 return ENOTDIR;
             }
-            if grant_exec && (m.mode & 0o111) == 0 && !resolved.abs_path.starts_with("/bin/") {
+            if grant_exec && (m.mode & 0o111) == 0 {
                 cap::release_token(token_id);
                 proc.cap_table.lock().cancel_reserved_fd(fd);
                 return EACCES;
@@ -2608,23 +2608,25 @@ fn sys_epoll_ctl(
         return EBADF;
     };
 
-    let token_and_target = if op == epoll::EPOLL_CTL_ADD {
-        let pair = {
-            let tbl = proc.cap_table.lock();
-            let Some(entry) = tbl.get(target_fd) else {
-                return EBADF;
-            };
-            (entry.token_id, entry.target.clone())
+    let (cur_token_id, target_opt) = {
+        let tbl = proc.cap_table.lock();
+        let Some(entry) = tbl.get(target_fd) else {
+            return EBADF;
         };
-        if let Err(CapError::Revoked) = cap::query_rights(pair.0) {
+        let target_opt = if op == epoll::EPOLL_CTL_ADD {
+            Some(entry.target.clone())
+        } else {
+            None
+        };
+        (entry.token_id, target_opt)
+    };
+    if op == epoll::EPOLL_CTL_ADD {
+        if let Err(CapError::Revoked) = cap::query_rights(cur_token_id) {
             return EREVOKED;
         }
-        Some(pair)
-    } else {
-        None
-    };
+    }
 
-    ep.ctl(op, target_fd, token_and_target, events_mask, user_data)
+    ep.ctl(op, target_fd, cur_token_id, target_opt, events_mask, user_data)
 }
 
 /// M12 `SYS_EPOLL_WAIT(epfd, events_out_ptr, max_events, timeout_ms) -> n_events | -errno`。
