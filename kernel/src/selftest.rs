@@ -4099,6 +4099,161 @@ pub fn test_m9a_audit_regressions() {
         assert_eq!(strict_acct.wt_mem_pages(), 0);
     }
 
+    // 6. M9c [Astra P1-7]: EXIT_TABLE 3-state Reserved/Exited 原子预留生命周期与零槽位泄漏回归校验
+    {
+        use crate::user;
+        let free_before = user::debug_exit_table_free_slots();
+        let (res_before, ex_before) = user::debug_exit_table_counts();
+
+        // (a) Drop 守卫在 fork 失败时自动回滚 Reserved 槽位
+        {
+            let guard = user::reserve_exit_slot(7777, true)
+                .expect("M9c reserve_exit_slot for rollback test");
+            assert_eq!(user::debug_exit_table_free_slots(), free_before - 1);
+            assert_eq!(user::debug_exit_table_counts(), (res_before + 1, ex_before));
+            drop(guard);
+        }
+        assert_eq!(
+            user::debug_exit_table_free_slots(),
+            free_before,
+            "ExitSlotReservation::drop must release uncommitted Reserved slot"
+        );
+        assert_eq!(user::debug_exit_table_counts(), (res_before, ex_before));
+
+        // (b) bind_and_commit -> waitpid 绝不提前匹配 Reserved -> record 就地转为 Exited -> consume 归还 Empty
+        let guard = user::reserve_exit_slot(7777, true)
+            .expect("M9c reserve_exit_slot for lifecycle test");
+        guard.bind_and_commit(8888, 7777);
+        assert_eq!(
+            user::debug_exit_table_peek(7777, Some(8888)),
+            None,
+            "waitpid peek must NEVER match a Reserved slot"
+        );
+        assert_eq!(
+            user::debug_exit_table_peek(7777, None),
+            None,
+            "wildcard waitpid peek must NEVER match a Reserved slot"
+        );
+        user::debug_exit_table_record(8888, 7777, 42);
+        assert_eq!(
+            user::debug_exit_table_free_slots(),
+            free_before - 1,
+            "Reserved -> Exited transition must reuse reserved slot in-place"
+        );
+        assert_eq!(user::debug_exit_table_counts(), (res_before, ex_before + 1));
+        assert_eq!(user::debug_exit_table_peek(7777, Some(8888)), Some((8888, 42)));
+        assert!(user::debug_exit_table_consume(7777, 8888));
+        assert_eq!(user::debug_exit_table_free_slots(), free_before);
+        assert_eq!(user::debug_exit_table_counts(), (res_before, ex_before));
+
+        // (c) 父退出 reap_children_of 同时回收 Exited 与已孤儿化 Reserved；孤儿退出 release_orphaned_slot 零泄漏
+        let g1 = user::reserve_exit_slot(7777, true).expect("M9c reserve child 1");
+        g1.bind_and_commit(8889, 7777);
+        let g2 = user::reserve_exit_slot(7777, true).expect("M9c reserve child 2");
+        g2.bind_and_commit(8890, 7777);
+        user::debug_exit_table_record(8890, 7777, 7);
+        user::debug_exit_table_reap_children(7777);
+        assert_eq!(
+            user::debug_exit_table_free_slots(),
+            free_before,
+            "reap_children_of must release both Exited and orphaned Reserved slots"
+        );
+        let g3 = user::reserve_exit_slot(7778, true).expect("M9c reserve orphan child");
+        g3.bind_and_commit(8891, 7778);
+        user::debug_exit_table_release_orphaned(8891);
+        assert_eq!(
+            user::debug_exit_table_free_slots(),
+            free_before,
+            "release_orphaned_slot must leave 0 leaked EXIT_TABLE slots"
+        );
+        assert_eq!(user::debug_exit_table_counts(), (res_before, ex_before));
+    }
+
+    // 7. M9c [Astra P1-6]: 单锁原子 tighten_quota_and_bind_account 失败不遗留半收紧状态，成功同步收紧并迁移记账
+    {
+        let atomic_acc = Arc::new(SandboxMemAccount::new_unlimited());
+        let wt_id = checkout::create_checkout("m9c_atomic_q", "/etc", None)
+            .expect("M9c create checkout");
+        let two_pages = alloc::vec![0x3Cu8; 2 * (PAGE_SIZE_4K as usize)];
+        vfs::write_all("/wt/m9c_atomic_q/blob.bin", &two_pages).expect("M9c write 2 pages");
+        checkout::snap_checkout(wt_id).expect("M9c snap checkout");
+
+        assert_eq!(
+            checkout::tighten_quota_and_bind_account(wt_id, Arc::clone(&atomic_acc), 1),
+            Err(checkout::CheckoutError::QuotaExceeded),
+            "tighten_quota_and_bind_account must reject when wt pages exceed new_limit"
+        );
+        assert_eq!(
+            atomic_acc.quota_pages(),
+            None,
+            "failed tighten_quota_and_bind_account must NOT leave account half-tightened"
+        );
+        assert_eq!(atomic_acc.wt_mem_pages(), 0);
+        assert_eq!(atomic_acc.used_pages(), 0);
+
+        assert_eq!(
+            checkout::tighten_quota_and_bind_account(wt_id, Arc::clone(&atomic_acc), 4),
+            Ok(4),
+            "tighten_quota_and_bind_account within quota must atomically tighten and charge"
+        );
+        assert_eq!(atomic_acc.quota_pages(), Some(4));
+        assert_eq!(atomic_acc.wt_mem_pages(), 2);
+        assert_eq!(atomic_acc.used_pages(), 2);
+
+        checkout::discard_checkout(wt_id, None, true).expect("M9c discard atomic checkout");
+        checkout::gc_drain();
+        assert_eq!(atomic_acc.wt_mem_pages(), 0);
+        assert_eq!(atomic_acc.used_pages(), 0);
+    }
+
+    // 8. M9c [Carbon P2-New-1]: 跨账本 PG_VM_QUOTA_CHARGED 帧归零释放精准回冲原归属账本（零漂移 + 零注册表泄漏）
+    {
+        let reg_before = SandboxMemAccount::registered_count();
+        let parent_acc = Arc::new(SandboxMemAccount::new_unlimited());
+        let mut parent_as = AddressSpace::new_user_with_account(Arc::clone(&parent_acc), false)
+            .expect("M9c cross-acct parent AddressSpace");
+        let base_va = parent_as
+            .alloc_anon_vma(2 * PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "m9c.xacct")
+            .expect("M9c cross-acct alloc_anon_vma");
+        let _ = parent_as
+            .resolve_user_page_for_uaccess(base_va, true)
+            .expect("M9c touch page 0");
+        let _ = parent_as
+            .resolve_user_page_for_uaccess(base_va + PAGE_SIZE_4K, true)
+            .expect("M9c touch page 1");
+        assert_eq!(parent_acc.vm_pages(), 2);
+        assert_eq!(parent_acc.used_pages(), 2);
+
+        // 无限配额父进程 fork() 派生独立 account_id 的子地址空间
+        let child_as = parent_as.clone_cow().expect("M9c cross-acct clone_cow");
+        assert_ne!(child_as.mem_account().id(), parent_acc.id());
+
+        // 父进程写入页 0 触发 CoW（父得新帧 +1，原页 0 仅剩子进程持有 refcount=1）
+        let _ = parent_as
+            .resolve_user_page_for_uaccess(base_va, true)
+            .expect("M9c parent CoW page 0");
+        assert_eq!(parent_acc.vm_pages(), 3);
+
+        // 子进程退出销毁时，原页 0 (tagged parent_acc.id()) refcount 1->0 必须跨账本归还给 parent_acc！
+        drop(child_as);
+        assert_eq!(
+            parent_acc.vm_pages(),
+            2,
+            "child exit releasing parent-tagged CoW frame must credit parent vm_pages back"
+        );
+        assert_eq!(parent_acc.used_pages(), 2);
+
+        drop(parent_as);
+        assert_eq!(parent_acc.vm_pages(), 0);
+        assert_eq!(parent_acc.used_pages(), 0);
+        drop(parent_acc);
+        assert_eq!(
+            SandboxMemAccount::registered_count(),
+            reg_before,
+            "ACCOUNT_REGISTRY must leak 0 entries after AddressSpace/SandboxMemAccount drop"
+        );
+    }
+
     checkout::gc_drain();
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();

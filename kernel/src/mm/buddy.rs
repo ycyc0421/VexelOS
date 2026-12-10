@@ -1078,6 +1078,7 @@ pub fn dec_page_refcount_and_free_tagged(phys: PhysAddr) -> (u32, Option<u32>) {
 
 /// 原子递减单页引用计数；若引用计数归零则在同一把 Buddy 锁内立即回收至 Buddy（用于 CoW 与地址空间销毁）。
 #[inline]
+#[allow(dead_code)]
 pub fn dec_page_refcount_and_free(phys: PhysAddr) -> u32 {
     dec_page_refcount_and_free_tagged(phys).0
 }
@@ -1270,12 +1271,17 @@ pub fn defer_page_refcount_release(phys: PhysAddr) -> bool {
     false
 }
 
-/// 在任务上下文中排空所有延迟的 CoW 页引用递减请求。
+/// 在任务上下文中排空所有延迟的 CoW 页引用递减请求（若帧归零释放且携带 `PG_VM_QUOTA_CHARGED`，精确归还原属账本）。
 pub fn drain_deferred_refcount_releases() {
     for slot in &DEFERRED_REF_RELEASES {
         let raw = slot.swap(0, Ordering::AcqRel);
         if raw != 0 {
-            let _ = dec_page_refcount_and_free(PhysAddr::new(raw));
+            let (new_rc, freed_acct) = dec_page_refcount_and_free_tagged(PhysAddr::new(raw));
+            if new_rc == 0
+                && let Some(acct_id) = freed_acct
+            {
+                crate::mm::address_space::SandboxMemAccount::release_vm_by_id(acct_id, 1);
+            }
         }
     }
 }

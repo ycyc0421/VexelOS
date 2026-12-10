@@ -133,8 +133,9 @@ pub fn run(bootloader_name: &str, bootloader_ver: &str, firmware_name: &str, ker
                 {
                     crate::arch::cli();
                     if !ps2::has_pending_event() {
+                        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                         unsafe {
-                            core::arch::asm!("sti; hlt", options(nomem, nostack));
+                            core::arch::asm!("sti; hlt", options(nostack));
                         }
                     } else {
                         crate::arch::sti();

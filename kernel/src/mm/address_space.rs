@@ -8,7 +8,7 @@
 //! - 支持 Copy-on-Write [`AddressSpace::clone_cow`]（父子可写页降级只读 + `PageMeta.refcount += 1` + 刷新父 TLB）
 //!   及无泄露安全销毁（仅遍历 `0..256` 递减引用计数、归零释放叶帧、先失效 PCID/TLB 再回收页表与 PML4）。
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::cpu;
@@ -79,6 +79,107 @@ pub fn active_quota_sandboxes() -> u64 {
     ACTIVE_QUOTA_SANDBOXES.load(Ordering::Acquire)
 }
 
+/// 轻量零堆分配全局账本注册表（`account_id -> Weak<SandboxMemAccount>`），
+/// 供跨地址空间物理帧归零释放（如无限配额父进程 `fork()` + CoW 后子进程退出）精准扣减原归属账本 `vm_pages`/`used_pages`。
+const ACCOUNT_REGISTRY_CAP: usize = 512;
+
+struct AccountRegistry {
+    slots: [Option<(u32, Weak<SandboxMemAccount>)>; ACCOUNT_REGISTRY_CAP],
+}
+
+impl AccountRegistry {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; ACCOUNT_REGISTRY_CAP],
+        }
+    }
+
+    fn register(
+        &mut self,
+        id: u32,
+        weak: Weak<SandboxMemAccount>,
+    ) -> Option<Weak<SandboxMemAccount>> {
+        if id == 0 || id == buddy::PFN_NONE {
+            return Some(weak);
+        }
+        let mut free_idx: Option<usize> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            match slot {
+                Some((slot_id, w)) if *slot_id == id => {
+                    if w.strong_count() > 0 {
+                        return Some(weak);
+                    }
+                    free_idx = Some(idx);
+                    break;
+                }
+                Some((_, w)) if w.strong_count() == 0 => {
+                    if free_idx.is_none() {
+                        free_idx = Some(idx);
+                    }
+                }
+                None => {
+                    if free_idx.is_none() {
+                        free_idx = Some(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(idx) = free_idx {
+            self.slots[idx].replace((id, weak)).map(|(_, old_w)| old_w)
+        } else {
+            Some(weak)
+        }
+    }
+
+    fn unregister(&mut self, id: u32) -> Option<Weak<SandboxMemAccount>> {
+        if id == 0 || id == buddy::PFN_NONE {
+            return None;
+        }
+        for slot in &mut self.slots {
+            if let Some((slot_id, _)) = slot
+                && *slot_id == id
+            {
+                return slot.take().map(|(_, w)| w);
+            }
+        }
+        None
+    }
+
+    fn upgrade(&self, id: u32) -> Option<Arc<SandboxMemAccount>> {
+        if id == 0 || id == buddy::PFN_NONE {
+            return None;
+        }
+        for slot in &self.slots {
+            if let Some((slot_id, weak)) = slot
+                && *slot_id == id
+            {
+                return weak.upgrade();
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "qemu-test")]
+    fn active_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| matches!(s, Some((_, w)) if w.strong_count() > 0))
+            .count()
+    }
+}
+
+static ACCOUNT_REGISTRY: IrqSpinLock<AccountRegistry> = IrqSpinLock::new(AccountRegistry::new());
+
+/// 单调收紧配额并原子预扣绑定 Checkout 额外页数时的错误分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TightenChargeError {
+    /// 企图设为 0、解除限制或放宽既有有限配额。
+    InvalidOrLoosening,
+    /// `used_pages + extra_wt_pages > new_limit`（已记录 `quota_hits`）。
+    QuotaExceeded,
+}
+
 /// 每沙箱无锁统一内存配额账本（将虚拟内存匿名页/CoW 私有页与 Checkout Memory Tier 写缓冲页纳入同一笔硬账）。
 ///
 /// 全程采用原子 CAS/FetchAdd，支持在 `#PF` 关中断路径、系统调用与 VFS Checkout 写入路径中零锁争用校验。
@@ -122,6 +223,47 @@ impl SandboxMemAccount {
     #[inline]
     pub fn id(&self) -> u32 {
         self.account_id
+    }
+
+    /// 将 `Arc<SandboxMemAccount>` 幂等登记至全局弱引用表，支持跨进程释放 `PG_VM_QUOTA_CHARGED` 页帧时精准归还。
+    pub fn register(account: &Arc<Self>) {
+        let id = account.account_id;
+        let weak = Arc::downgrade(account);
+        let old = ACCOUNT_REGISTRY.lock().register(id, weak);
+        drop(old);
+    }
+
+    /// 按原始 `account_id` 跨进程归还已释放的 `PG_VM_QUOTA_CHARGED` 虚存页（若目标账本已销毁则静默忽略）。
+    pub fn release_vm_by_id(account_id: u32, pages: u32) {
+        if account_id == 0 || account_id == buddy::PFN_NONE || pages == 0 {
+            return;
+        }
+        let target = ACCOUNT_REGISTRY.lock().upgrade(account_id);
+        if let Some(acct) = target {
+            acct.release_vm(pages);
+        }
+    }
+
+    /// 非阻塞版本（供 `#PF` 路径使用）：仅在未发生锁争用时查找并归还跨账本虚存页。
+    pub fn try_release_vm_by_id(account_id: u32, pages: u32) -> bool {
+        if account_id == 0 || account_id == buddy::PFN_NONE || pages == 0 {
+            return true;
+        }
+        let target = {
+            let Some(guard) = ACCOUNT_REGISTRY.try_lock() else {
+                return false;
+            };
+            guard.upgrade(account_id)
+        };
+        if let Some(acct) = target {
+            acct.release_vm(pages);
+        }
+        true
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub fn registered_count() -> usize {
+        ACCOUNT_REGISTRY.lock().active_count()
     }
 
     /// 同步递增本账本与全局沙箱硬配额拦截计数（用于预检拦截路径保持账本/全局遥测一致）。
@@ -178,6 +320,78 @@ impl SandboxMemAccount {
             {
                 if cur == MEM_QUOTA_UNLIMITED {
                     ACTIVE_QUOTA_SANDBOXES.fetch_add(1, Ordering::AcqRel);
+                }
+                return Ok(new_limit);
+            }
+        }
+    }
+
+    /// 原子校验 `used_pages + extra_wt_pages <= new_limit`、预扣 `extra_wt_pages` 并将配额单调收紧至 `new_limit`；
+    /// 任意条件失败时完整回滚，绝不遗留半收紧或半扣费状态（供 `checkout::tighten_quota_and_bind_account` 在单锁内调用）。
+    pub fn try_tighten_quota_with_wt_charge(
+        &self,
+        new_limit: u32,
+        extra_wt_pages: u32,
+    ) -> Result<u32, TightenChargeError> {
+        if new_limit == 0 || new_limit == MEM_QUOTA_UNLIMITED {
+            return Err(TightenChargeError::InvalidOrLoosening);
+        }
+
+        let charged = if extra_wt_pages > 0 {
+            loop {
+                let cur_q = self.quota_pages.load(Ordering::Acquire);
+                if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
+                    return Err(TightenChargeError::InvalidOrLoosening);
+                }
+                let cur_used = self.used_pages.load(Ordering::Acquire);
+                let Some(next_used) = cur_used.checked_add(extra_wt_pages) else {
+                    self.record_quota_hit();
+                    return Err(TightenChargeError::QuotaExceeded);
+                };
+                if next_used > new_limit {
+                    self.record_quota_hit();
+                    return Err(TightenChargeError::QuotaExceeded);
+                }
+                if self
+                    .used_pages
+                    .compare_exchange(cur_used, next_used, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break true;
+                }
+            }
+        } else {
+            let cur_q = self.quota_pages.load(Ordering::Acquire);
+            if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
+                return Err(TightenChargeError::InvalidOrLoosening);
+            }
+            if self.used_pages.load(Ordering::Acquire) > new_limit {
+                self.record_quota_hit();
+                return Err(TightenChargeError::QuotaExceeded);
+            }
+            false
+        };
+
+        loop {
+            let cur_q = self.quota_pages.load(Ordering::Acquire);
+            if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
+                if charged {
+                    let _ = self.used_pages.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                        Some(v.saturating_sub(extra_wt_pages))
+                    });
+                }
+                return Err(TightenChargeError::InvalidOrLoosening);
+            }
+            if self
+                .quota_pages
+                .compare_exchange(cur_q, new_limit, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if cur_q == MEM_QUOTA_UNLIMITED {
+                    ACTIVE_QUOTA_SANDBOXES.fetch_add(1, Ordering::AcqRel);
+                }
+                if charged {
+                    self.wt_mem_pages.fetch_add(extra_wt_pages, Ordering::AcqRel);
                 }
                 return Ok(new_limit);
             }
@@ -269,6 +483,8 @@ impl SandboxMemAccount {
 
 impl Drop for SandboxMemAccount {
     fn drop(&mut self) {
+        let old = ACCOUNT_REGISTRY.lock().unregister(self.account_id);
+        drop(old);
         if self.quota_pages.load(Ordering::Acquire) != MEM_QUOTA_UNLIMITED {
             ACTIVE_QUOTA_SANDBOXES.fetch_sub(1, Ordering::AcqRel);
         }
@@ -366,6 +582,7 @@ impl AddressSpace {
             .ok_or(VmmError::OutOfMemory)?;
         vmm::clone_higher_half_into(pml4_phys);
         let pcid = PCID_ALLOC.lock().alloc();
+        SandboxMemAccount::register(&mem_account);
         Ok(Self {
             pml4_phys,
             pcid,
@@ -814,8 +1031,14 @@ impl AddressSpace {
             }
             self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
             let (rem_rc, freed_acct) = buddy::dec_page_refcount_and_free_tagged(cur_pa);
-            if rem_rc == 0 && freed_acct == Some(self.mem_account.id()) {
-                self.mem_account.release_vm(1);
+            if rem_rc == 0
+                && let Some(acct_id) = freed_acct
+            {
+                if acct_id == self.mem_account.id() {
+                    self.mem_account.release_vm(1);
+                } else {
+                    SandboxMemAccount::release_vm_by_id(acct_id, 1);
+                }
             }
             inc_cow_fault_count();
             return Ok(new_pa);
@@ -1004,10 +1227,9 @@ impl AddressSpace {
             if let Err(err) =
                 vmm::try_remap_cow_4k_in_from_pf(self.pml4_phys, page_va, Some(new_pa), new_flags)
             {
-                if !buddy::try_free_frame(new_pa) {
-                    let _ = buddy::defer_page_refcount_release(new_pa);
+                if buddy::try_free_frame(new_pa) || !buddy::defer_page_refcount_release(new_pa) {
+                    self.mem_account.release_vm(1);
                 }
-                self.mem_account.release_vm(1);
                 return match err {
                     VmmError::LockContended => Err("VMM lock contended during CoW remap"),
                     _ => Ok(UserPfOutcome::Denied("CoW remap failed")),
@@ -1018,8 +1240,12 @@ impl AddressSpace {
             }
             self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
             match buddy::try_dec_page_refcount_and_free_tagged(old_pa) {
-                Ok((0, Some(acct))) if acct == self.mem_account.id() => {
-                    self.mem_account.release_vm(1);
+                Ok((0, Some(acct))) => {
+                    if acct == self.mem_account.id() {
+                        self.mem_account.release_vm(1);
+                    } else {
+                        let _ = SandboxMemAccount::try_release_vm_by_id(acct, 1);
+                    }
                 }
                 Ok(_) => {}
                 Err(()) => {
@@ -1062,10 +1288,9 @@ impl AddressSpace {
             if let Err(err) =
                 vmm::try_map_4k_in_from_pf(self.pml4_phys, page_va, frame_pa, page_flags)
             {
-                if !buddy::try_free_frame(frame_pa) {
-                    let _ = buddy::defer_page_refcount_release(frame_pa);
+                if buddy::try_free_frame(frame_pa) || !buddy::defer_page_refcount_release(frame_pa) {
+                    self.mem_account.release_vm(1);
                 }
-                self.mem_account.release_vm(1);
                 return match err {
                     VmmError::LockContended => Err("VMM/Buddy lock contended during user demand #PF"),
                     VmmError::OutOfMemory => Err("OOM allocating user page table during demand #PF"),

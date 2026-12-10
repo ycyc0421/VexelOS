@@ -1068,6 +1068,7 @@ where
 }
 
 /// 派生绑定独立用户地址空间、Ring 3 进程控制块 (`UserProcess`) 与内联初始入口帧的用户态任务（零 128B 闭包堆分配，全程可失败分配零 OOM Panic）。
+#[allow(dead_code)]
 pub fn spawn_user_task(
     name: &str,
     pml4_phys: PhysAddr,
@@ -1086,6 +1087,7 @@ pub fn spawn_user_task(
 }
 
 /// 按指定 AI Agent QoS 角色派生 Ring 3 用户态任务（`fork()` 用于继承父进程角色，防止提权）。
+#[allow(dead_code)]
 pub fn spawn_user_task_with_role(
     name: &str,
     pml4_phys: PhysAddr,
@@ -1094,6 +1096,23 @@ pub fn spawn_user_task_with_role(
     initial_frame: arch::syscall::UserEntryFrame,
     role: task::AgentRole,
 ) -> Result<Tid, VmmError> {
+    spawn_user_task_with_role_and_hook(name, pml4_phys, pcid, user_proc, initial_frame, role, |_| {})
+}
+
+/// 按指定 AI Agent QoS 角色派生 Ring 3 用户态任务，并在持有 `SCHED` 锁、分配 `tid` 之后、
+/// 入队调度之前执行零堆分配的原子回调 `on_tid_assigned(tid)`（例如将预留 `EXIT_TABLE` 槽位绑定至真实 `tid`）。
+pub fn spawn_user_task_with_role_and_hook<F>(
+    name: &str,
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Arc<crate::user::UserProcess>,
+    initial_frame: arch::syscall::UserEntryFrame,
+    role: task::AgentRole,
+    on_tid_assigned: F,
+) -> Result<Tid, VmmError>
+where
+    F: FnOnce(Tid),
+{
     reap_exited();
     let cfg = SpawnConfig::for_role(role);
     let task_slot = RawTaskSlot::alloc()?;
@@ -1135,6 +1154,8 @@ pub fn spawn_user_task_with_role(
         };
 
         user_proc.bind_pid(tid);
+        // 在子任务入队可运行队列之前，严格在 `SCHED -> EXIT_TABLE` 锁序下提交真实 TID 绑定
+        on_tid_assigned(tid);
         let task = task_slot.into_box(Task::new_user(
             tid,
             name,

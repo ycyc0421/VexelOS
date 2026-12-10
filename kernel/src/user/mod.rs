@@ -30,9 +30,16 @@ const EXIT_TABLE_CAP: usize = sched::MAX_TASKS;
 /// 单进程允许同时持有的最大活跃与未回收子进程上限（防单进程无限 `fork()` 耗尽全局 `EXIT_TABLE` 或撑爆 `children` 堆向量）。
 pub const MAX_CHILDREN_PER_PROC: usize = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitSlotState {
+    Empty,
+    Reserved,
+    Exited,
+}
+
 #[derive(Clone, Copy)]
 struct ExitRecord {
-    used: bool,
+    state: ExitSlotState,
     pid: Tid,
     parent_pid: Tid,
     exit_code: i32,
@@ -41,7 +48,7 @@ struct ExitRecord {
 impl ExitRecord {
     const fn empty() -> Self {
         Self {
-            used: false,
+            state: ExitSlotState::Empty,
             pid: 0,
             parent_pid: 0,
             exit_code: 0,
@@ -60,16 +67,65 @@ impl ExitTable {
         }
     }
 
-    fn record(&mut self, pid: Tid, parent_pid: Tid, exit_code: i32) {
-        // 孤儿进程（parent_pid == 0）自动立即回收，不留僵尸记录
-        if parent_pid == 0 {
+    fn reserve(&mut self, parent_pid: Tid, require_headroom: bool) -> Option<usize> {
+        if require_headroom && self.free_slots() <= 4 {
+            return None;
+        }
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.state == ExitSlotState::Empty {
+                *slot = ExitRecord {
+                    state: ExitSlotState::Reserved,
+                    pid: 0,
+                    parent_pid,
+                    exit_code: 0,
+                };
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn bind_reserved(&mut self, slot_idx: usize, pid: Tid, parent_pid: Tid) {
+        if let Some(slot) = self.slots.get_mut(slot_idx)
+            && slot.state == ExitSlotState::Reserved
+            && slot.pid == 0
+        {
+            slot.pid = pid;
+            slot.parent_pid = parent_pid;
+        }
+    }
+
+    fn cancel_reserved(&mut self, slot_idx: usize) {
+        if let Some(slot) = self.slots.get_mut(slot_idx)
+            && slot.state == ExitSlotState::Reserved
+            && slot.pid == 0
+        {
+            *slot = ExitRecord::empty();
+        }
+    }
+
+    fn release_orphaned_slot(&mut self, pid: Tid) {
+        if pid == 0 {
             return;
         }
-        // 第一趟先匹配同 PID 既有槽位（防止产生重复 PID 条目）
         for slot in &mut self.slots {
-            if slot.used && slot.pid == pid {
+            if slot.state != ExitSlotState::Empty && slot.pid == pid {
+                *slot = ExitRecord::empty();
+            }
+        }
+    }
+
+    fn record(&mut self, pid: Tid, parent_pid: Tid, exit_code: i32) {
+        // 孤儿进程（parent_pid == 0）自动立即回收，并释放其既有预留槽位
+        if parent_pid == 0 {
+            self.release_orphaned_slot(pid);
+            return;
+        }
+        // 第一趟优先就地将 `Reserved`（或同 PID 既有槽位）转为 `Exited`，保证预留子进程退出码绝不丢失
+        for slot in &mut self.slots {
+            if slot.state != ExitSlotState::Empty && slot.pid == pid {
                 *slot = ExitRecord {
-                    used: true,
+                    state: ExitSlotState::Exited,
                     pid,
                     parent_pid,
                     exit_code,
@@ -77,11 +133,11 @@ impl ExitTable {
                 return;
             }
         }
-        // 第二趟寻找首个空闲槽位
+        // 第二趟兜底寻找首个空闲槽位
         for slot in &mut self.slots {
-            if !slot.used {
+            if slot.state == ExitSlotState::Empty {
                 *slot = ExitRecord {
-                    used: true,
+                    state: ExitSlotState::Exited,
                     pid,
                     parent_pid,
                     exit_code,
@@ -92,13 +148,30 @@ impl ExitTable {
     }
 
     fn free_slots(&self) -> usize {
-        self.slots.iter().filter(|s| !s.used).count()
+        self.slots
+            .iter()
+            .filter(|s| s.state == ExitSlotState::Empty)
+            .count()
     }
 
-    /// 严格按 `parent_pid` 校验直系父子归属并只读查看匹配僵尸记录（不移除，待 `copy_to_user` 成功后消费）。
+    #[cfg(feature = "qemu-test")]
+    fn counts(&self) -> (usize, usize) {
+        let mut reserved = 0usize;
+        let mut exited = 0usize;
+        for s in &self.slots {
+            match s.state {
+                ExitSlotState::Empty => {}
+                ExitSlotState::Reserved => reserved += 1,
+                ExitSlotState::Exited => exited += 1,
+            }
+        }
+        (reserved, exited)
+    }
+
+    /// 严格按 `parent_pid` 校验直系父子归属并只读查看已退出（`Exited`）僵尸记录（绝不匹配 `Reserved` 槽位）。
     fn peek(&self, parent_pid: Tid, exact_child: Option<Tid>) -> Option<(Tid, i32)> {
         for slot in &self.slots {
-            if !slot.used || slot.parent_pid != parent_pid {
+            if slot.state != ExitSlotState::Exited || slot.parent_pid != parent_pid {
                 continue;
             }
             if let Some(target) = exact_child {
@@ -112,10 +185,13 @@ impl ExitTable {
         None
     }
 
-    /// 消费并移除指定父进程拥有的僵尸记录。
+    /// 消费并移除指定父进程拥有的 `Exited` 僵尸记录（清空为 `Empty`）。
     fn consume(&mut self, parent_pid: Tid, child_pid: Tid) -> bool {
         for slot in &mut self.slots {
-            if slot.used && slot.parent_pid == parent_pid && slot.pid == child_pid {
+            if slot.state == ExitSlotState::Exited
+                && slot.parent_pid == parent_pid
+                && slot.pid == child_pid
+            {
                 *slot = ExitRecord::empty();
                 return true;
             }
@@ -123,13 +199,14 @@ impl ExitTable {
         false
     }
 
-    /// 当父进程退出时，清理其名下所有尚未被 `waitpid` 回收的孤儿僵尸记录。
+    /// 当父进程退出时，清理其名下所有尚未被 `waitpid` 回收的 `Exited` 僵尸记录，
+    /// 并同步释放已孤儿化直系子进程的 `Reserved` 槽位（孤儿退出时不再留僵尸，彻底杜绝槽位泄漏）。
     fn reap_children_of(&mut self, dying_parent_pid: Tid) {
         if dying_parent_pid == 0 {
             return;
         }
         for slot in &mut self.slots {
-            if slot.used && slot.parent_pid == dying_parent_pid {
+            if slot.state != ExitSlotState::Empty && slot.parent_pid == dying_parent_pid {
                 *slot = ExitRecord::empty();
             }
         }
@@ -138,9 +215,74 @@ impl ExitTable {
 
 static EXIT_TABLE: IrqSpinLock<ExitTable> = IrqSpinLock::new(ExitTable::new());
 
-/// 校验全局 `EXIT_TABLE` 仍保留安全余量（防止 `fork()` 在全局僵尸表将满时盲目创建无法记录退出码的子进程）。
-pub fn exit_table_has_headroom() -> bool {
-    EXIT_TABLE.lock().free_slots() > 4
+/// `EXIT_TABLE` 原子预留守卫：在 `fork()` / `exec()` 派生子进程前锁定一个 `Reserved` 槽位，
+/// 若中途任何步骤失败则由 `Drop` 自动归还为 `Empty`；成功分配 `child_tid` 后在子进程入队调度前
+/// 通过 [`ExitSlotReservation::bind_and_commit`] 绑定真实 `pid`。
+pub struct ExitSlotReservation {
+    slot_idx: usize,
+    committed: bool,
+}
+
+impl ExitSlotReservation {
+    /// 将预留槽位绑定到子进程真实 `child_tid` 并提交（须在子进程入队调度前调用）。
+    pub fn bind_and_commit(mut self, child_tid: Tid, parent_pid: Tid) {
+        EXIT_TABLE
+            .lock()
+            .bind_reserved(self.slot_idx, child_tid, parent_pid);
+        self.committed = true;
+    }
+}
+
+impl Drop for ExitSlotReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            EXIT_TABLE.lock().cancel_reserved(self.slot_idx);
+        }
+    }
+}
+
+/// 在 `EXIT_TABLE` 中原子预留一个 `Reserved` 槽位（`require_headroom == true` 时保留 4 个内核余量槽位）。
+pub fn reserve_exit_slot(parent_pid: Tid, require_headroom: bool) -> Option<ExitSlotReservation> {
+    let slot_idx = EXIT_TABLE.lock().reserve(parent_pid, require_headroom)?;
+    Some(ExitSlotReservation {
+        slot_idx,
+        committed: false,
+    })
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_exit_table_free_slots() -> usize {
+    EXIT_TABLE.lock().free_slots()
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_exit_table_counts() -> (usize, usize) {
+    EXIT_TABLE.lock().counts()
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_exit_table_peek(parent_pid: Tid, exact_child: Option<Tid>) -> Option<(Tid, i32)> {
+    EXIT_TABLE.lock().peek(parent_pid, exact_child)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_exit_table_record(pid: Tid, parent_pid: Tid, exit_code: i32) {
+    EXIT_TABLE.lock().record(pid, parent_pid, exit_code);
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_exit_table_consume(parent_pid: Tid, child_pid: Tid) -> bool {
+    EXIT_TABLE.lock().consume(parent_pid, child_pid)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_exit_table_reap_children(parent_pid: Tid) {
+    EXIT_TABLE.lock().reap_children_of(parent_pid);
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_exit_table_release_orphaned(pid: Tid) {
+    EXIT_TABLE.lock().release_orphaned_slot(pid);
 }
 
 struct ChildSlots {
@@ -418,6 +560,8 @@ pub fn terminate_current_user_task(exit_code: i32) -> ! {
         tbl.reap_children_of(pid);
         if let Some(ppid) = live_parent {
             tbl.record(pid, ppid, exit_code);
+        } else {
+            tbl.release_orphaned_slot(pid);
         }
     });
 }
@@ -450,8 +594,26 @@ pub fn exec_elf_from_bytes_with_prompt(
     initial_frame.r11 = 0x0202; // IF=1, reserved bit1=1, IOPL=0
     initial_frame.user_rsp = user_rsp;
 
-    let tid = sched::spawn_user_task(name, pml4_phys, pcid, proc, initial_frame)
-        .map_err(|_| "failed to spawn Ring 3 task (out of stack slots or memory)")?;
+    let mut exit_res = if parent_pid != 0 {
+        Some(reserve_exit_slot(parent_pid, false).ok_or("EXIT_TABLE full")?)
+    } else {
+        None
+    };
+
+    let tid = sched::spawn_user_task_with_role_and_hook(
+        name,
+        pml4_phys,
+        pcid,
+        proc,
+        initial_frame,
+        crate::sched::task::AgentRole::Coordinator,
+        |tid| {
+            if let Some(res) = exit_res.take() {
+                res.bind_and_commit(tid, parent_pid);
+            }
+        },
+    )
+    .map_err(|_| "failed to spawn Ring 3 task (out of stack slots or memory)")?;
 
     Ok(tid)
 }

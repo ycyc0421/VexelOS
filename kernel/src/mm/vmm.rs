@@ -1139,8 +1139,16 @@ fn destroy_user_half_locked(
                         pt.entries[pt_idx] = 0;
                         let leaf_pa = PhysAddr::new(pte & PHYS_ADDR_MASK_4K);
                         let (new_rc, freed_acct) = buddy::dec_page_refcount_and_free_tagged(leaf_pa);
-                        if new_rc == 0 && account_id != 0 && freed_acct == Some(account_id) {
-                            freed_for_account = freed_for_account.saturating_add(1);
+                        if new_rc == 0
+                            && let Some(acct_id) = freed_acct
+                        {
+                            if account_id != 0 && acct_id == account_id {
+                                freed_for_account = freed_for_account.saturating_add(1);
+                            } else if acct_id != 0 {
+                                crate::mm::address_space::SandboxMemAccount::release_vm_by_id(
+                                    acct_id, 1,
+                                );
+                            }
                         }
                     }
                     buddy::free_frame(pt_phys);

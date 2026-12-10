@@ -2892,95 +2892,25 @@ pub fn owner_pid(wt_id: u64) -> Result<u32, CheckoutError> {
     Ok(wt.owner_pid)
 }
 
-/// 预检将指定 Checkout 绑定到 `account`（按目标新配额 `new_limit`）是否合法：
-/// 1. 严禁将已绑定到更严格有限配额账本的 Checkout 重绑到更宽松账本（返回 `AccessDenied`）；
-/// 2. 校验既有未计费 Memory Tier 页数叠加 `account.used_pages()` 不超过 `new_limit`（否则记审计并返回 `QuotaExceeded`）。
-pub fn preview_bind_for_quota(
+/// 在单次 `REGISTRY.lock()` 临界区内原子完成 Checkout 配额账本迁移（可选同步单调收紧 `account` 配额上限）：
+/// 1. 严禁将已绑定到更严格有限配额账本的 Checkout 重绑到更宽松或无配额账本（返回 `AccessDenied`）；
+/// 2. 统计 `upper.entries` 与全部 `frozen_layers`（独占层与共享层）中尚未记在 `account` 名下的额外页数；
+/// 3. 原子校验并预扣额外页数（若指定 `tighten_limit` 则同步原子收紧配额，任意失败完整回滚，绝不遗留半提交状态）；
+/// 4. 不可失败地迁移 `upper.entries`、独占 `frozen_layers`、`shared_frozen_charge` 与 `wt.owner_account`。
+fn bind_account_locked(
+    wt: &mut Checkout,
     wt_id: u64,
-    account: &Arc<SandboxMemAccount>,
-    new_limit: u32,
-) -> Result<(), CheckoutError> {
-    let mut reg = REGISTRY.lock();
-    let wt = reg.get_by_id_mut(wt_id)?;
-
-    if let Some(ref old_acc) = wt.owner_account
-        && !Arc::ptr_eq(old_acc, account)
-        && let Some(old_q) = old_acc.quota_pages()
-        && new_limit > old_q
-    {
-        return Err(CheckoutError::AccessDenied);
-    }
-
-    let mut upper_pages: usize = 0;
-    for entry in wt.upper.entries.values() {
-        if let LayerEntry::File(mf) = entry {
-            let already_same = mf
-                .account
-                .as_ref()
-                .is_some_and(|old| Arc::ptr_eq(old, account));
-            if !already_same {
-                upper_pages = upper_pages.saturating_add(mf.page_count());
-            }
-        }
-    }
-    let mut frozen_pages: usize = 0;
-    for layer in wt.frozen_layers.iter() {
-        for entry in layer.entries.values() {
-            if let LayerEntry::File(mf) = entry {
-                let already_same = mf
-                    .account
-                    .as_ref()
-                    .is_some_and(|old| Arc::ptr_eq(old, account));
-                if !already_same {
-                    frozen_pages = frozen_pages.saturating_add(mf.page_count());
-                }
-            }
-        }
-    }
-    let desired_total = upper_pages.saturating_add(frozen_pages);
-    let old_shared_same = wt
-        .shared_frozen_charge
-        .account
-        .as_ref()
-        .is_some_and(|old| Arc::ptr_eq(old, account));
-    let old_shared_pages = wt.shared_frozen_charge.pages as usize;
-    let net_charge = if old_shared_same {
-        desired_total.saturating_sub(old_shared_pages)
-    } else {
-        desired_total
-    };
-
-    let projected = (account.used_pages() as usize).saturating_add(net_charge);
-    if projected > new_limit as usize {
-        account.record_quota_hit();
-        let pid = sched::current_tid_lockfree();
-        cap::record_cap_event(
-            pid,
-            AuditEventKind::MemQuotaDenied,
-            -1,
-            wt_id,
-            CapRights::EMPTY,
-            CapRights::WRITE,
-            "set_mem_quota bound wt exceeds limit",
-        );
-        return Err(CheckoutError::QuotaExceeded);
-    }
-    Ok(())
-}
-
-/// 将指定 Checkout 绑定到调用方沙箱的统一内存配额账本，并原子迁移 `upper.entries` 与全部 `frozen_layers` 中
-/// 既有 `MemTierFile` 配额记账。若新账本配额不足以承接既有页数，直接拒绝绑定并返回 `CheckoutError::QuotaExceeded`；
-/// 严禁将已绑定到更严格有限配额账本的 Checkout 重绑到更宽松或无配额账本（防兄弟进程解绑逃逸）。
-pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), CheckoutError> {
-    let mut reg = REGISTRY.lock();
-    let wt = reg.get_by_id_mut(wt_id)?;
+    account: Arc<SandboxMemAccount>,
+    tighten_limit: Option<u32>,
+) -> Result<u32, CheckoutError> {
+    let effective_limit = tighten_limit.or_else(|| account.quota_pages());
 
     // 单调收紧保护：禁止用无配额或更宽松配额的账本覆写已绑定有限配额的 Checkout
     if let Some(ref old_acc) = wt.owner_account
         && !Arc::ptr_eq(old_acc, &account)
         && let Some(old_q) = old_acc.quota_pages()
     {
-        match account.quota_pages() {
+        match effective_limit {
             None => return Err(CheckoutError::AccessDenied),
             Some(new_q) if new_q > old_q => return Err(CheckoutError::AccessDenied),
             _ => {}
@@ -3003,7 +2933,10 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
 
     // 2. 统计 frozen_layers 中尚未记在 `account` 名下的既有物理页数，并锁定本轮各层是否独占
     //    （持有 REGISTRY.lock() 期间独占层强引用数不可能增长，保证阶段 1 与阶段 2 严格一致）
-    let mut layer_exclusive: Vec<bool> = Vec::with_capacity(wt.frozen_layers.len());
+    let mut layer_exclusive: Vec<bool> = Vec::new();
+    layer_exclusive
+        .try_reserve_exact(wt.frozen_layers.len())
+        .map_err(|_| CheckoutError::QuotaExceeded)?;
     let mut excl_frozen_pages: usize = 0;
     let mut shared_frozen_pages: usize = 0;
     for layer in wt.frozen_layers.iter_mut() {
@@ -3043,9 +2976,30 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
         desired_total
     };
 
-    if net_charge > 0 {
-        let charge_u32 = u32::try_from(net_charge).unwrap_or(u32::MAX);
-        if account.try_charge_wt(charge_u32).is_err() {
+    // 3. 单点提交：原子校验/收紧配额并预扣净增 Memory Tier 页数（失败时对 account 与 wt 均零副作用）
+    let charge_u32 = u32::try_from(net_charge).unwrap_or(u32::MAX);
+    let final_limit = if let Some(new_limit) = tighten_limit {
+        match account.try_tighten_quota_with_wt_charge(new_limit, charge_u32) {
+            Ok(q) => q,
+            Err(crate::mm::address_space::TightenChargeError::InvalidOrLoosening) => {
+                return Err(CheckoutError::AccessDenied);
+            }
+            Err(crate::mm::address_space::TightenChargeError::QuotaExceeded) => {
+                let pid = sched::current_tid_lockfree();
+                cap::record_cap_event(
+                    pid,
+                    AuditEventKind::MemQuotaDenied,
+                    -1,
+                    wt_id,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "set_mem_quota bound wt exceeds limit",
+                );
+                return Err(CheckoutError::QuotaExceeded);
+            }
+        }
+    } else {
+        if net_charge > 0 && account.try_charge_wt(charge_u32).is_err() {
             let pid = sched::current_tid_lockfree();
             cap::record_cap_event(
                 pid,
@@ -3058,9 +3012,12 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
             );
             return Err(CheckoutError::QuotaExceeded);
         }
-    }
+        account
+            .quota_pages()
+            .unwrap_or(crate::mm::address_space::MEM_QUOTA_UNLIMITED)
+    };
 
-    // 3. 原子扣费成功后，逐文件迁移 upper.entries 归属
+    // 4. 原子扣费/收紧成功后，逐文件迁移 upper.entries 归属
     for entry in wt.upper.entries.values_mut() {
         if let LayerEntry::File(mf) = entry {
             let already_same = mf
@@ -3079,7 +3036,7 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
         }
     }
 
-    // 4. 迁移独占 frozen_layers 内部 MemTierFile 归属；跨 fork() 共享层由 shared_frozen_charge 精准追踪
+    // 5. 迁移独占 frozen_layers 内部 MemTierFile 归属；跨 fork() 共享层由 shared_frozen_charge 精准追踪
     for (layer, is_excl) in wt.frozen_layers.iter_mut().zip(layer_exclusive.into_iter()) {
         if !is_excl {
             continue;
@@ -3105,7 +3062,7 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
         }
     }
 
-    // 5. 更新共享层配额守卫（同账本重绑归还多扣差额，跨账本重绑释放旧账本记账）
+    // 6. 更新共享层配额守卫（同账本重绑归还多扣差额，跨账本重绑释放旧账本记账）
     let new_shared_u32 = u32::try_from(shared_frozen_pages).unwrap_or(u32::MAX);
     if old_shared_same {
         if old_shared_pages > desired_total {
@@ -3126,6 +3083,28 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
     }
 
     wt.owner_account = Some(account);
+    Ok(final_limit)
+}
+
+/// 单锁原子事务：在单次 `REGISTRY.lock()` 临界区内校验、将 `account` 配额单调收紧至 `new_limit_pages`、
+/// 并同步迁移指定 Checkout 的全部既有 Memory Tier 页记账（彻底消除 `SET_MEM_QUOTA` 与 `bind_account` 间的 TOCTOU）。
+pub fn tighten_quota_and_bind_account(
+    wt_id: u64,
+    account: Arc<SandboxMemAccount>,
+    new_limit_pages: u32,
+) -> Result<u32, CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    bind_account_locked(wt, wt_id, account, Some(new_limit_pages))
+}
+
+/// 将指定 Checkout 绑定到调用方沙箱的统一内存配额账本，并原子迁移 `upper.entries` 与全部 `frozen_layers` 中
+/// 既有 `MemTierFile` 配额记账。若新账本配额不足以承接既有页数，直接拒绝绑定并返回 `CheckoutError::QuotaExceeded`；
+/// 严禁将已绑定到更严格有限配额账本的 Checkout 重绑到更宽松或无配额账本（防兄弟进程解绑逃逸）。
+pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    let _ = bind_account_locked(wt, wt_id, account, None)?;
     Ok(())
 }
 

@@ -834,8 +834,12 @@ fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64) -> i64 {
 
 #[inline(never)]
 fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
-    // 严格在克隆地址空间前校验单进程子进程配额与全局 EXIT_TABLE 余量（防 EXIT_TABLE DoS 与 children 堆 OOM）
-    if !user::exit_table_has_headroom() || !parent.try_reserve_child_slot() {
+    let parent_pid = parent.pid();
+    // 严格在克隆地址空间前原子预留全局 EXIT_TABLE 槽位与单进程子进程配额（中途任意失败由 Drop 守卫自动归还）
+    let Some(exit_reservation) = user::reserve_exit_slot(parent_pid, true) else {
+        return EAGAIN;
+    };
+    if !parent.try_reserve_child_slot() {
         return EAGAIN;
     }
     let child_as = match parent.address_space.lock().clone_cow() {
@@ -850,7 +854,7 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     let child_caps = parent.cap_table.lock().clone_for_fork();
 
     let child_proc = Arc::new(UserProcess::new_with_lineage_and_net(
-        parent.pid(),
+        parent_pid,
         child_as,
         child_caps,
         parent.in_cap_mode(),
@@ -862,13 +866,19 @@ fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     child_frame.rax = 0; // fork() 在子进程中返回 0
 
     let parent_role = sched::current_agent_role();
-    let child_tid = match sched::spawn_user_task_with_role(
+    let mut exit_res = Some(exit_reservation);
+    let child_tid = match sched::spawn_user_task_with_role_and_hook(
         "user-fork",
         child_pml4,
         child_pcid,
         Arc::clone(&child_proc),
         child_frame,
         parent_role,
+        |tid| {
+            if let Some(res) = exit_res.take() {
+                res.bind_and_commit(tid, parent_pid);
+            }
+        },
     ) {
         Ok(tid) => tid,
         Err(_) => {
@@ -1195,20 +1205,21 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
                 return EPERM;
             }
             let bound_wt = proc.bound_wt_id();
-            if bound_wt != 0 {
-                match checkout::preview_bind_for_quota(bound_wt, &proc.mem_account, limit) {
-                    Ok(()) | Err(CheckoutError::Stale) => {}
+            let tightened = if bound_wt != 0 {
+                match checkout::tighten_quota_and_bind_account(
+                    bound_wt,
+                    Arc::clone(&proc.mem_account),
+                    limit,
+                ) {
+                    Ok(q) => Ok(q),
+                    Err(CheckoutError::Stale) => proc.mem_account.tighten_quota(limit),
                     Err(e) => return checkout_err_to_errno(e),
                 }
-            }
-            match proc.mem_account.tighten_quota(limit) {
+            } else {
+                proc.mem_account.tighten_quota(limit)
+            };
+            match tightened {
                 Ok(q) => {
-                    if bound_wt != 0 {
-                        match checkout::bind_account(bound_wt, Arc::clone(&proc.mem_account)) {
-                            Ok(()) | Err(CheckoutError::Stale) => {}
-                            Err(e) => return checkout_err_to_errno(e),
-                        }
-                    }
                     proc.address_space.lock().enable_zero_on_free();
                     q as i64
                 }
