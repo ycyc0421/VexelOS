@@ -2877,11 +2877,16 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
             Err(VfsError::NotFound) => (None, 0o644),
             Err(e) => return Err(CheckoutError::from(e)),
         };
-        let live_fp = live_bytes.as_deref().map(content_fingerprint);
+        let live_fp = live_bytes
+            .as_deref()
+            .map(|v| (v.len() as u64, content_fingerprint(v)));
 
         let conflict = match (base_cap, live_fp) {
-            (Some(b), Some((l_fnv, l_crc))) => {
-                b.fnv64 != l_fnv || b.crc32c != l_crc || b.mode != (live_mode & 0o7777)
+            (Some(b), Some((live_len, (l_fnv, l_crc)))) => {
+                b.size != live_len
+                    || b.fnv64 != l_fnv
+                    || b.crc32c != l_crc
+                    || b.mode != (live_mode & 0o7777)
             }
             (Some(_), None) => true,  // 主树已删除该文件
             (None, Some(_)) => true,  // 主树已并发创建同名文件
