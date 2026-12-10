@@ -20,7 +20,7 @@ pub mod tcp;
 pub mod udp;
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::{self, cpu, pit};
 use crate::drivers::e1000;
@@ -106,9 +106,48 @@ pub fn clear_config() {
     *NET_CONFIG.lock() = NetConfig::default();
 }
 
-/// 在网络等待循环中短暂让出 CPU（若调度器已激活则协作 `yield_now`，否则短自旋）。
+/// M11 硬件 RX/Link 中断事件代际号（由 `e1000::on_irq()` 原子递增，用于无锁失唤醒检测）。
+static NET_IRQ_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 最多 4 个并发网络等待槽位（支持多核任务同时等待网络报文，IRQ 到达即时全部唤醒）。
+static NET_WAITERS: [AtomicU32; 4] = [const { AtomicU32::new(sched::IO_WAITER_NONE) }; 4];
+
+/// 读取当前网络硬件中断事件序号（供等待循环在 `net::poll()` 之前采样，防丢失唤醒）。
 #[inline]
-pub fn wait_brief() {
+pub fn irq_event_seq() -> u64 {
+    NET_IRQ_EVENT_SEQ.load(Ordering::SeqCst)
+}
+
+/// 供 `e1000::on_irq()` 上半部调用：推进网络中断事件代际号。
+#[inline]
+pub fn notify_rx_irq() {
+    NET_IRQ_EVENT_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+/// 供 `arch/idt.rs` 向量 `0x45` 在 `apic::eoi()` 之后调用：即时唤醒所有正在等待 RX/Link 事件的任务。
+pub fn wake_rx_waiters() {
+    for slot in &NET_WAITERS {
+        sched::wake_io_waiter(slot);
+    }
+}
+
+/// 中断驱动的网络事件等待原语：当 `e1000` 硬件中断启用、调度器活跃且开中断时，
+/// 在 `NET_IRQ_EVENT_SEQ` 上按 Dekker 序原子休眠至多 `max_ticks` 个 PIT 滴答（硬件 RX IRQ 到达微秒级即时唤醒）；
+/// 否则自动回退协作 `yield_now()` 或短自旋，严守 PIT 停滞安全与零死锁不变式。
+pub fn wait_for_rx_or_timeout(seq_before: u64, max_ticks: u64) {
+    if e1000::irq_enabled()
+        && sched::is_active()
+        && arch::are_interrupts_enabled()
+        && spinlock::irq_disable_depth() == 0
+    {
+        if irq_event_seq() != seq_before {
+            return;
+        }
+        let slot_idx = (sched::current_tid_lockfree() as usize) % NET_WAITERS.len();
+        sched::sleep_on_waiter_if(&NET_WAITERS[slot_idx], max_ticks.clamp(1, 5), || {
+            irq_event_seq() != seq_before
+        });
+        return;
+    }
     if sched::is_active() {
         sched::yield_now();
     } else {
@@ -116,6 +155,13 @@ pub fn wait_brief() {
             core::hint::spin_loop();
         }
     }
+}
+
+/// 在网络等待循环中短暂让出 CPU（若 `e1000` 硬件中断启用且处于开中断任务上下文则中断睡眠等待 1 tick，否则协作 `yield_now` 或短自旋）。
+#[inline]
+pub fn wait_brief() {
+    let seq = irq_event_seq();
+    wait_for_rx_or_timeout(seq, 1);
 }
 
 /// 标记当前 CPU 是否正处于 `net::poll()` 内部（防止 RX 回包 / RTO 重传递归重入 `net::poll()`）。

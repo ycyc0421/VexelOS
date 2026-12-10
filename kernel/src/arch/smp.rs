@@ -161,15 +161,9 @@ pub fn poll_pending_tlb_shootdown() {
     if !SMP_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let cur_seq = SHOOTDOWN_SEQ.load(Ordering::Acquire);
-    let cpu = percpu::current();
-    let acked = cpu.tlb_ack_seq.load(Ordering::Relaxed);
-    if cur_seq <= acked {
-        return;
-    }
-
+    // 严格先关中断再读取 percpu::current()，杜绝关中断前抢占迁移导致读取陈旧 CPU 的 PerCpu
     let was_irq = arch::save_and_disable_irq();
-    // 关中断后再次检查，防止被 0xF0 IPI 抢先完成后的重复刷新
+    let cpu = percpu::current();
     let seq_now = SHOOTDOWN_SEQ.load(Ordering::Acquire);
     let ack_now = cpu.tlb_ack_seq.load(Ordering::Relaxed);
     if seq_now > ack_now {

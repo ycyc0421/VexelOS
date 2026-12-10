@@ -17,6 +17,7 @@ pub mod procfs;
 pub mod vfs;
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::drivers::block;
 use crate::fs::btrfs::BtrfsFs;
@@ -30,6 +31,26 @@ use crate::sync::IrqSpinLock;
 /// 全局保存已挂载的 `ext4` 与 `btrfs` 实例句柄（供 `ext4-journal-demo` 与 `btrfs info/subvols/inspect` 直接调用）。
 static MOUNTED_EXT4: IrqSpinLock<Option<Arc<Ext4Fs>>> = IrqSpinLock::new(None);
 static MOUNTED_BTRFS: IrqSpinLock<Option<Arc<BtrfsFs>>> = IrqSpinLock::new(None);
+static EXT4_SOURCE_CODE: AtomicU8 = AtomicU8::new(0);
+
+fn encode_source_kind(kind: &str) -> u8 {
+    match kind {
+        "ahci-dma" => 1,
+        "ata-pio" => 2,
+        "limine-ramdisk" => 3,
+        _ => 0,
+    }
+}
+
+/// 返回当前已挂载 `/mnt/ext4` 底层存储后端标签（`"ahci-dma"` / `"ata-pio"` / `"limine-ramdisk"` / `"none"`）。
+pub fn ext4_source_kind() -> &'static str {
+    match EXT4_SOURCE_CODE.load(Ordering::Acquire) {
+        1 => "ahci-dma",
+        2 => "ata-pio",
+        3 => "limine-ramdisk",
+        _ => "none",
+    }
+}
 
 /// 启动阶段挂载摘要（用于启动横幅与冒烟校验）。
 #[derive(Clone, Copy, Debug)]
@@ -235,6 +256,8 @@ pub fn init() -> FsInitSummary {
     checkout::register_mounted_fs(Arc::clone(&wt_fs));
     let _ = vfs::mount("/wt", "checkout", wt_fs);
     serial_println!("[VexelOS] VFS: mounted AI-Native Checkout engine at /wt");
+
+    EXT4_SOURCE_CODE.store(encode_source_kind(ext4_source_kind), Ordering::Release);
 
     FsInitSummary {
         initrd_entries,

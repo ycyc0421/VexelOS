@@ -694,6 +694,7 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
     }
 
     loop {
+        let rx_seq = net::irq_event_seq();
         net::poll();
         {
             let mut tbl = TCP_TABLE.lock();
@@ -722,7 +723,7 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
             }
             return Err(NetError::TimedOut);
         }
-        net::wait_brief();
+        net::wait_for_rx_or_timeout(rx_seq, 2);
     }
 }
 
@@ -798,6 +799,7 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
 
         // 若已发完、TX 缓冲已满或对端接收窗口已满，等待对端 ACK / 窗口更新
         loop {
+            let rx_seq = net::irq_event_seq();
             net::poll();
             let done = {
                 let tbl = TCP_TABLE.lock();
@@ -832,7 +834,7 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
             if deadline.expired() {
                 return Err(NetError::TimedOut);
             }
-            net::wait_brief();
+            net::wait_for_rx_or_timeout(rx_seq, 2);
         }
     }
 
@@ -847,6 +849,7 @@ pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<u
     let mut deadline = NetDeadline::new(timeout_ms.clamp(100, 30_000));
 
     loop {
+        let rx_seq = net::irq_event_seq();
         net::poll();
         let res = {
             let tbl = TCP_TABLE.lock();
@@ -875,7 +878,7 @@ pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<u
         if deadline.expired() {
             return Err(NetError::TimedOut);
         }
-        net::wait_brief();
+        net::wait_for_rx_or_timeout(rx_seq, 2);
     }
 }
 
@@ -968,6 +971,7 @@ pub fn close(handle: TcpHandle) {
             // 仅在开中断且无锁嵌套时执行严格有界（<= 10 ticks = 100 ms + RDTSC 停滞预算）挥手等待
             let mut deadline = NetDeadline::from_ticks(10);
             while !deadline.expired() {
+                let rx_seq = net::irq_event_seq();
                 net::poll();
                 let closed = {
                     let tbl = TCP_TABLE.lock();
@@ -977,7 +981,7 @@ pub fn close(handle: TcpHandle) {
                 if closed {
                     break;
                 }
-                net::wait_brief();
+                net::wait_for_rx_or_timeout(rx_seq, 1);
             }
         }
     }

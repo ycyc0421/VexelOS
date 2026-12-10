@@ -1,11 +1,15 @@
-//! x86_64 PCI Configuration Space 枚举驱动（Mechanism #1：`0xCF8` / `0xCFC`）。
+//! x86_64 PCI Configuration Space 枚举、通用 MMIO BAR 校验与 MSI / IOAPIC INTx 中断配置驱动（Mechanism #1：`0xCF8` / `0xCFC`）。
 //!
-//! 扫描 PCI Bus 0（Device `0..32`、Function `0..8`，支持多功能设备头标志），
-//! 识别 Intel `e1000` 系列千兆网卡（Vendor `0x8086`：QEMU 默认 `82540EM` `0x100E`、
-//! VMware 默认 `82545EM` `0x100F`、`82574L` `0x10D3`、`82543GC` `0x1004`），
-//! 解析 32/64-bit MMIO BAR0 基址与大小，并置位 Memory Space + Bus Master Enable。
+//! 关键能力：
+//! - BFS 枚举 PCI Bus 0、PCI-to-PCI Bridge 二级总线及多根 Host Bridge；
+//! - 通用严格 [`probe_mmio_bar`]（覆盖 `BAR0..BAR5`，含 `e1000` `BAR0` 与 AHCI `BAR5/ABAR`）：
+//!   32/64-bit MMIO 类型检查、非零 2 的幂大小与自然对齐校验、48-bit 物理上限及 Limine 内存图非重叠校验，
+//!   仅在校验全部通过后以纯 16-bit Command 写启用 `MEM_SPACE | BUS_MASTER`，任一失败均显式清零；
+//! - 支持 Intel `e1000` 网卡与标准 PCI AHCI 1.0 SATA 控制器（Class `0x01`, Subclass `0x06`, ProgIF `0x01`）发现；
+//! - 双模硬件中断配置：优先扫描 PCI Capability List 启用 **PCI MSI (`cap_id == 0x05`)**，
+//!   缺失 MSI 时优雅回退至 **IOAPIC Level-Triggered Active-Low Legacy INTx**。
 
-use crate::arch::{inl, inw, outl, outw};
+use crate::arch::{apic, inl, inw, outl, outw};
 use crate::mm::buddy;
 use crate::sync::IrqSpinLock;
 
@@ -23,14 +27,33 @@ pub const INTEL_E1000_DEVICE_IDS: &[u16] = &[
     0x1004, // 82543GC
 ];
 
-/// PCI Command 寄存器位定义。
+/// PCI Command 寄存器位定义（偏移 `0x04`）。
 const PCI_CMD_IO_SPACE: u16 = 1 << 0;
 const PCI_CMD_MEM_SPACE: u16 = 1 << 1;
 const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
+const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
+
+/// PCI Status 寄存器 Capabilities List 标志位（偏移 `0x06`, bit 4）。
+const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
+/// PCI MSI Capability ID。
+const PCI_CAP_ID_MSI: u8 = 0x05;
+/// PCI Capability 链表遍历最大跳数上限（256B 配置空间内 4B 对齐最多 48 项）。
+const MAX_PCI_CAP_HOPS: usize = 48;
+
+/// MSI Message Control 位定义（`cap_offset + 2`）。
+const MSI_CTRL_ENABLE: u16 = 1 << 0;
+const MSI_CTRL_MME_MASK: u16 = 0b111 << 4;
+const MSI_CTRL_64BIT: u16 = 1 << 7;
+const MSI_CTRL_PER_VECTOR_MASK: u16 = 1 << 8;
+
+/// x86 xAPIC MSI Message Address 固定物理基址。
+const LAPIC_MSI_ADDR_BASE: u32 = 0xFEE0_0000;
 
 /// Intel e1000 BAR0 最小合法 MMIO 窗口大小（128 KiB，覆盖全部寄存器）及合理上限（64 MiB）。
 const E1000_MIN_BAR0_SIZE: u64 = 0x2_0000;
-const E1000_MAX_BAR0_SIZE: u64 = 64 * 1024 * 1024;
+/// AHCI ABAR (BAR5) 最小合法 MMIO 窗口大小（4 KiB）及合理上限（64 MiB）。
+const AHCI_MIN_BAR5_SIZE: u64 = 0x1000;
+const MAX_MMIO_BAR_SIZE: u64 = 64 * 1024 * 1024;
 /// x86-64 48-bit 物理地址上界。
 const MAX_PHYS_ADDR_48B: u64 = 1u64 << 48;
 /// 单次 PCI 桥接总线枚举最大队列容量（防畸形桥接环路）。
@@ -45,12 +68,38 @@ pub struct PciDevice {
     pub bus: u8,
     pub dev: u8,
     pub func: u8,
-    #[allow(dead_code)]
     pub vendor_id: u16,
     pub device_id: u16,
-    pub bar0_phys: u64,
-    pub bar0_size: u64,
+    /// 已校验的主 MMIO BAR 物理基址（`e1000` 为 BAR0，AHCI 为 BAR5/ABAR）。
+    pub bar_phys: u64,
+    /// 已校验的主 MMIO BAR 字节长度。
+    pub bar_size: u64,
     pub irq_line: u8,
+    pub irq_pin: u8,
+}
+
+/// PCI 设备中断投递模式（MSI 优先 -> IOAPIC Level-Triggered INTx 回退 -> Poll 降级）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciIrqMode {
+    Poll,
+    Msi { vector: u8, cap_offset: u8 },
+    IoapicIntx { gsi: u32, vector: u8 },
+}
+
+impl PciIrqMode {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Poll => "Poll",
+            Self::Msi { .. } => "MSI",
+            Self::IoapicIntx { .. } => "IOAPIC-INTx",
+        }
+    }
+
+    #[inline]
+    pub const fn is_irq_enabled(self) -> bool {
+        !matches!(self, Self::Poll)
+    }
 }
 
 #[inline]
@@ -101,6 +150,15 @@ pub fn read_u32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     unsafe { read_u32_unlocked(bus, dev, func, offset) }
 }
 
+/// 写入 PCI Configuration Space 32-bit 寄存器（4 字节对齐）。
+#[allow(dead_code)]
+pub fn write_u32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+    let _g = PCI_LOCK.lock();
+    unsafe {
+        write_u32_unlocked(bus, dev, func, offset, val);
+    }
+}
+
 /// 读取 PCI Configuration Space 16-bit 寄存器。
 pub fn read_u16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
     let _g = PCI_LOCK.lock();
@@ -143,37 +201,57 @@ pub fn disable_mem_and_bus_master(dev: &PciDevice) {
     }
 }
 
-/// 在关闭地址解码期间严格探测并校验 BAR0（仅接受合法 32/64-bit MMIO BAR，校验 2 的幂大小、自然对齐、48-bit 范围与不重叠 RAM/系统内存图）。
-/// 任一校验失败均通过 16-bit Command 写显式清零 `MEM_SPACE | BUS_MASTER`，绝不恢复或遗留开启态。
-fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
+/// 通用严格 MMIO BAR 探测与校验（覆盖 `bar_idx = 0..6`，适用于 `e1000` BAR0 与 AHCI BAR5/ABAR）：
+/// - 校验 MMIO 类型（仅接受 `32-bit 0x0` 或 `64-bit 0x2` 且 `64-bit` 要求 `bar_idx < 5`）；
+/// - 关闭地址解码期间探测非零 2 的幂大小 `>= min_size` 且 `<= max_size`；
+/// - 校验自然对齐、48-bit 物理上限及全量 Limine 内存图非重叠（`buddy::overlaps_ram_or_reserved`）；
+/// - 校验未通过前绝不开启 `MEM_SPACE | BUS_MASTER`，任一失败返回 `None` 均保持安全禁用态。
+fn probe_mmio_bar_bdf(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    bar_idx: u8,
+    min_size: u64,
+    max_size: u64,
+) -> Option<(u64, u64)> {
+    if bar_idx >= 6 {
+        return None;
+    }
+    let bar_off = 0x10u8 + bar_idx * 4;
     let (base_phys, size) = {
         let _g = PCI_LOCK.lock();
         unsafe {
-            let bar0 = read_u32_unlocked(bus, dev, func, 0x10);
+            let bar_lo = read_u32_unlocked(bus, dev, func, bar_off);
             // Bit 0 == 1 表示 I/O BAR，严格拒绝并显式关闭 MEM_SPACE + BUS_MASTER
-            if (bar0 & 0x1) != 0 {
+            if (bar_lo & 0x1) != 0 {
                 disable_mem_and_bus_master_unlocked(bus, dev, func);
                 return None;
             }
             // Bits 2:1 为 MMIO 类型：仅允许 0x0 (32-bit) 或 0x2 (64-bit)，拒绝保留类型 0x1 / 0x3
-            let bar_type = (bar0 >> 1) & 0x3;
+            let bar_type = (bar_lo >> 1) & 0x3;
             let is_64bit = match bar_type {
                 0x0 => false,
-                0x2 => true,
+                0x2 => {
+                    if bar_idx >= 5 {
+                        disable_mem_and_bus_master_unlocked(bus, dev, func);
+                        return None;
+                    }
+                    true
+                }
                 _ => {
                     disable_mem_and_bus_master_unlocked(bus, dev, func);
                     return None;
                 }
             };
-            let bar1 = if is_64bit {
-                read_u32_unlocked(bus, dev, func, 0x14)
+            let bar_hi = if is_64bit {
+                read_u32_unlocked(bus, dev, func, bar_off + 4)
             } else {
                 0
             };
 
-            let base_lo = (bar0 & !0xFu32) as u64;
+            let base_lo = (bar_lo & !0xFu32) as u64;
             let base_phys = if is_64bit {
-                base_lo | ((bar1 as u64) << 32)
+                base_lo | ((bar_hi as u64) << 32)
             } else {
                 base_lo
             };
@@ -189,14 +267,14 @@ fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
                 cmd_orig & !(PCI_CMD_IO_SPACE | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
             write_u16_unlocked(bus, dev, func, 0x04, cmd_probe_disabled);
 
-            write_u32_unlocked(bus, dev, func, 0x10, 0xFFFF_FFFF);
-            let mask_lo = read_u32_unlocked(bus, dev, func, 0x10);
-            write_u32_unlocked(bus, dev, func, 0x10, bar0);
+            write_u32_unlocked(bus, dev, func, bar_off, 0xFFFF_FFFF);
+            let mask_lo = read_u32_unlocked(bus, dev, func, bar_off);
+            write_u32_unlocked(bus, dev, func, bar_off, bar_lo);
 
             let size_opt = if is_64bit {
-                write_u32_unlocked(bus, dev, func, 0x14, 0xFFFF_FFFF);
-                let mask_hi = read_u32_unlocked(bus, dev, func, 0x14);
-                write_u32_unlocked(bus, dev, func, 0x14, bar1);
+                write_u32_unlocked(bus, dev, func, bar_off + 4, 0xFFFF_FFFF);
+                let mask_hi = read_u32_unlocked(bus, dev, func, bar_off + 4);
+                write_u32_unlocked(bus, dev, func, bar_off + 4, bar_hi);
                 let mask64 = ((mask_hi as u64) << 32) | ((mask_lo & !0xFu32) as u64);
                 if mask64 == 0 {
                     None
@@ -236,9 +314,7 @@ fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
         }
     };
 
-    // 严格校验 BAR0 大小、对齐、48-bit 物理上限与禁止重叠任意 Limine 物理 RAM/系统保留区间
-    // （此时 MEM_SPACE 与 BUS_MASTER 已显式保持关闭状态，任一失败返回 None 均处于安全禁用态）
-    if !(E1000_MIN_BAR0_SIZE..=E1000_MAX_BAR0_SIZE).contains(&size) {
+    if !(min_size..=max_size).contains(&size) {
         return None;
     }
     if (base_phys & (size - 1)) != 0 {
@@ -255,8 +331,33 @@ fn probe_mmio_bar0(bus: u8, dev: u8, func: u8) -> Option<(u64, u64)> {
     Some((base_phys, size))
 }
 
-/// 枚举 PCI Bus 0 及 PCI-to-PCI 桥接二级总线，查找首个通过严格 BAR0 校验的 Intel `e1000` 网卡并启用 Memory Space + Bus Master。
-pub fn find_intel_e1000() -> Option<PciDevice> {
+/// 面向已发现设备的通用 MMIO BAR 探测接口（验证 `bar_idx = 0..6` 并在通过后启用 `MEM_SPACE | BUS_MASTER`）。
+#[allow(dead_code)]
+pub fn probe_mmio_bar(dev: &PciDevice, bar_idx: u8, min_size: u64) -> Option<(u64, u64)> {
+    let (phys, size) = probe_mmio_bar_bdf(
+        dev.bus,
+        dev.dev,
+        dev.func,
+        bar_idx,
+        min_size,
+        MAX_MMIO_BAR_SIZE,
+    )?;
+    let cmd = read_u16(dev.bus, dev.dev, dev.func, 0x04);
+    write_u16(
+        dev.bus,
+        dev.dev,
+        dev.func,
+        0x04,
+        cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER,
+    );
+    Some((phys, size))
+}
+
+/// 通用 PCI 总线拓扑 BFS 枚举辅助：对所有非桥接功能执行 `matcher(bus, dev, func, vendor, device, class, subclass, prog_if)`。
+fn scan_pci_devices<F>(mut matcher: F) -> Option<PciDevice>
+where
+    F: FnMut(u8, u8, u8, u16, u16, u8, u8, u8) -> Option<PciDevice>,
+{
     let mut visited = [false; 256];
     let mut queue = [0u8; MAX_PCI_BUSES_SCAN];
     let mut q_head = 0usize;
@@ -291,10 +392,12 @@ pub fn find_intel_e1000() -> Option<PciDevice> {
                 }
                 let device_id = ((id >> 16) & 0xFFFF) as u16;
 
-                // 发现 PCI-to-PCI Bridge (class 0x06, subclass 0x04, header type 0x01) 时入队扫描其 Secondary Bus
                 let hdr_type = read_u8(bus, dev, func, 0x0E) & 0x7F;
                 let class_code = read_u8(bus, dev, func, 0x0B);
                 let subclass = read_u8(bus, dev, func, 0x0A);
+                let prog_if = read_u8(bus, dev, func, 0x09);
+
+                // PCI-to-PCI Bridge (class 0x06, subclass 0x04, header type 0x01) -> 入队二级总线
                 if hdr_type == 0x01 && class_code == 0x06 && subclass == 0x04 {
                     let sec_bus = read_u8(bus, dev, func, 0x19);
                     if sec_bus != 0 && !visited[sec_bus as usize] && q_tail < MAX_PCI_BUSES_SCAN {
@@ -318,37 +421,220 @@ pub fn find_intel_e1000() -> Option<PciDevice> {
                     q_tail += 1;
                 }
 
-                if vendor_id != PCI_VENDOR_INTEL || !INTEL_E1000_DEVICE_IDS.contains(&device_id) {
+                if hdr_type != 0x00 {
                     continue;
                 }
 
-                // 严格先校验 BAR0，校验通过后才启用 MEM_SPACE + BUS_MASTER
-                let Some((bar0_phys, bar0_size)) = probe_mmio_bar0(bus, dev, func) else {
-                    continue;
-                };
-
-                let cmd = read_u16(bus, dev, func, 0x04);
-                write_u16(
-                    bus,
-                    dev,
-                    func,
-                    0x04,
-                    cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER,
-                );
-
-                let irq_line = read_u8(bus, dev, func, 0x3C);
-                return Some(PciDevice {
-                    bus,
-                    dev,
-                    func,
-                    vendor_id,
-                    device_id,
-                    bar0_phys,
-                    bar0_size,
-                    irq_line,
-                });
+                if let Some(found) = matcher(
+                    bus, dev, func, vendor_id, device_id, class_code, subclass, prog_if,
+                ) {
+                    return Some(found);
+                }
             }
         }
     }
     None
+}
+
+/// 枚举 PCI 总线，查找首个通过严格 BAR0 校验的 Intel `e1000` 网卡并启用 `MEM_SPACE | BUS_MASTER`。
+pub fn find_intel_e1000() -> Option<PciDevice> {
+    scan_pci_devices(|bus, dev, func, vendor_id, device_id, _, _, _| {
+        if vendor_id != PCI_VENDOR_INTEL || !INTEL_E1000_DEVICE_IDS.contains(&device_id) {
+            return None;
+        }
+        let (bar_phys, bar_size) =
+            probe_mmio_bar_bdf(bus, dev, func, 0, E1000_MIN_BAR0_SIZE, MAX_MMIO_BAR_SIZE)?;
+
+        let cmd = read_u16(bus, dev, func, 0x04);
+        write_u16(
+            bus,
+            dev,
+            func,
+            0x04,
+            cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER,
+        );
+
+        let irq_line = read_u8(bus, dev, func, 0x3C);
+        let irq_pin = read_u8(bus, dev, func, 0x3D);
+        Some(PciDevice {
+            bus,
+            dev,
+            func,
+            vendor_id,
+            device_id,
+            bar_phys,
+            bar_size,
+            irq_line,
+            irq_pin,
+        })
+    })
+}
+
+/// 枚举 PCI 总线，查找首个通过严格 BAR5 (`ABAR` @ `0x24`) 校验的标准 AHCI 1.0 SATA 控制器
+/// (`class == 0x01 && subclass == 0x06 && prog_if == 0x01`) 并启用 `MEM_SPACE | BUS_MASTER`。
+pub fn find_ahci_controller() -> Option<PciDevice> {
+    scan_pci_devices(
+        |bus, dev, func, vendor_id, device_id, class_code, subclass, prog_if| {
+            if class_code != 0x01 || subclass != 0x06 || prog_if != 0x01 {
+                return None;
+            }
+            let (bar_phys, bar_size) =
+                probe_mmio_bar_bdf(bus, dev, func, 5, AHCI_MIN_BAR5_SIZE, MAX_MMIO_BAR_SIZE)?;
+
+            let cmd = read_u16(bus, dev, func, 0x04);
+            write_u16(
+                bus,
+                dev,
+                func,
+                0x04,
+                cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER,
+            );
+
+            let irq_line = read_u8(bus, dev, func, 0x3C);
+            let irq_pin = read_u8(bus, dev, func, 0x3D);
+            Some(PciDevice {
+                bus,
+                dev,
+                func,
+                vendor_id,
+                device_id,
+                bar_phys,
+                bar_size,
+                irq_line,
+                irq_pin,
+            })
+        },
+    )
+}
+
+/// 在 PCI Capability 链表中查找指定 `target_cap_id`（带 `CAP_LIST` 校验、<=48 跳上限与防环位图）。
+fn find_capability(dev: &PciDevice, target_cap_id: u8) -> Option<u8> {
+    let status = read_u16(dev.bus, dev.dev, dev.func, 0x06);
+    if (status & PCI_STATUS_CAP_LIST) == 0 {
+        return None;
+    }
+
+    let mut ptr = read_u8(dev.bus, dev.dev, dev.func, 0x34) & 0xFC;
+    let mut visited = [false; 64];
+    for _ in 0..MAX_PCI_CAP_HOPS {
+        if ptr < 0x40 {
+            break;
+        }
+        let slot = (ptr >> 2) as usize;
+        if visited[slot] {
+            break;
+        }
+        visited[slot] = true;
+
+        let hdr = read_u16(dev.bus, dev.dev, dev.func, ptr);
+        let cap_id = (hdr & 0xFF) as u8;
+        let next_ptr = ((hdr >> 8) as u8) & 0xFC;
+        if cap_id == target_cap_id {
+            return Some(ptr);
+        }
+        ptr = next_ptr;
+    }
+    None
+}
+
+/// 为指定 PCI 设备配置硬件中断投递至 IDT `vector`：
+/// 1. 优先扫描 Capability List 并启用 **PCI MSI (`cap_id == 0x05`)**（目标 BSP LAPIC ID、边沿触发、并置位 `INTx Disable`）；
+/// 2. 设备无 MSI 能力时，若存在合法 Legacy `Interrupt Pin`/`Interrupt Line` 且 IOAPIC 已启用，
+///    清除 `INTx Disable` 并通过 [`apic::ioapic_route_pci_irq`] 编程 Active-Low Level-Triggered 路由；
+/// 3. 均不可用时返回 [`PciIrqMode::Poll`] 优雅降级。
+pub fn setup_device_irq(dev: &PciDevice, vector: u8) -> PciIrqMode {
+    if !apic::is_enabled() {
+        return PciIrqMode::Poll;
+    }
+    let bsp_lapic_id = apic::bsp_lapic_id();
+
+    // 1. PCI MSI 优先
+    if let Some(cap_ptr) = find_capability(dev, PCI_CAP_ID_MSI) {
+        let _g = PCI_LOCK.lock();
+        unsafe {
+            let msg_ctrl = read_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 2);
+            let is_64bit = (msg_ctrl & MSI_CTRL_64BIT) != 0;
+            let has_mask = (msg_ctrl & MSI_CTRL_PER_VECTOR_MASK) != 0;
+
+            // 先屏蔽 MSI，完成地址/数据编程后再置位 Enable
+            write_u16_unlocked(
+                dev.bus,
+                dev.dev,
+                dev.func,
+                cap_ptr + 2,
+                msg_ctrl & !(MSI_CTRL_ENABLE | MSI_CTRL_MME_MASK),
+            );
+
+            // Physical Destination Mode (DM=0), Redirection Hint=0, Fixed Edge-Triggered Delivery
+            let msg_addr_lo: u32 = LAPIC_MSI_ADDR_BASE | ((bsp_lapic_id & 0xFF) << 12);
+            let msg_data: u16 = vector as u16;
+            write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 4, msg_addr_lo);
+            if is_64bit {
+                write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 8, 0);
+                write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 12, msg_data);
+                if has_mask && (cap_ptr as usize) + 20 <= 256 {
+                    write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 16, 0);
+                }
+            } else {
+                write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 8, msg_data);
+                if has_mask && (cap_ptr as usize) + 16 <= 256 {
+                    write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 12, 0);
+                }
+            }
+
+            // 置位 PCI Command INTx Disable (bit 10) 并开启 MSI Enable (bit 0, 1 vector)
+            let cmd = read_u16_unlocked(dev.bus, dev.dev, dev.func, 0x04);
+            write_u16_unlocked(dev.bus, dev.dev, dev.func, 0x04, cmd | PCI_CMD_INTX_DISABLE);
+
+            let new_ctrl = (msg_ctrl & !MSI_CTRL_MME_MASK) | MSI_CTRL_ENABLE;
+            write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 2, new_ctrl);
+        }
+        return PciIrqMode::Msi {
+            vector,
+            cap_offset: cap_ptr,
+        };
+    }
+
+    // 2. IOAPIC Level-Triggered Legacy INTx 回退
+    if dev.irq_pin != 0 && dev.irq_pin <= 4 && dev.irq_line > 0 && dev.irq_line < 24 {
+        let gsi = dev.irq_line as u32;
+        if apic::ioapic_route_pci_irq(gsi, vector, bsp_lapic_id) {
+            let cmd = read_u16(dev.bus, dev.dev, dev.func, 0x04);
+            write_u16(
+                dev.bus,
+                dev.dev,
+                dev.func,
+                0x04,
+                cmd & !PCI_CMD_INTX_DISABLE,
+            );
+            return PciIrqMode::IoapicIntx { gsi, vector };
+        }
+    }
+
+    PciIrqMode::Poll
+}
+
+/// 关闭已配置的 PCI MSI 或 IOAPIC Legacy INTx（供驱动回滚或无磁盘时干净卸载使用）。
+pub fn teardown_device_irq(dev: &PciDevice, mode: PciIrqMode) {
+    match mode {
+        PciIrqMode::Poll => {}
+        PciIrqMode::Msi { cap_offset, .. } => {
+            let _g = PCI_LOCK.lock();
+            unsafe {
+                let ctrl = read_u16_unlocked(dev.bus, dev.dev, dev.func, cap_offset + 2);
+                write_u16_unlocked(
+                    dev.bus,
+                    dev.dev,
+                    dev.func,
+                    cap_offset + 2,
+                    ctrl & !MSI_CTRL_ENABLE,
+                );
+            }
+        }
+        PciIrqMode::IoapicIntx { gsi, .. } => {
+            let cmd = read_u16(dev.bus, dev.dev, dev.func, 0x04);
+            write_u16(dev.bus, dev.dev, dev.func, 0x04, cmd | PCI_CMD_INTX_DISABLE);
+            apic::ioapic_mask_gsi(gsi);
+        }
+    }
 }

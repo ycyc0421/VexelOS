@@ -17,7 +17,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::boot::BootModule;
-use crate::drivers::ata;
+use crate::drivers::{ahci, ata};
 use crate::mm::addr::PhysAddr;
 use crate::mm::buddy;
 use crate::sync::{IrqSpinLock, TaskMutex};
@@ -446,12 +446,29 @@ pub fn init(boot_modules: &[BootModule]) {
         }
     }
 
-    // 2. 探测物理 ATA PIO 通道（Primary/Secondary Master/Slave），严格防浮空总线挂死
+    // 2. 统一存储探测序：PCI AHCI SATA DMA 优先 -> Legacy ATA PIO 回退 -> Limine RAMDisk 兜底
+    let mut ext4_disk_ids: Vec<u32> = Vec::new();
+    let mut btrfs_disk_ids: Vec<u32> = Vec::new();
+
+    for dev in ahci::probe_all() {
+        let dev_arc: Arc<dyn BlockDevice> = Arc::new(dev);
+        let fs_tag = if probe_ext4_magic(dev_arc.as_ref()) {
+            "ext4"
+        } else if probe_btrfs_magic(dev_arc.as_ref()) {
+            "btrfs"
+        } else {
+            "raw"
+        };
+        let id = register_device(Arc::clone(&dev_arc), "ahci-dma", fs_tag);
+        if fs_tag == "ext4" {
+            ext4_disk_ids.push(id);
+        } else if fs_tag == "btrfs" {
+            btrfs_disk_ids.push(id);
+        }
+    }
+
+    // 3. 探测物理 ATA PIO 通道（Primary/Secondary Master/Slave），严格防浮空总线挂死
     let ata_devs = ata::probe_all();
-
-    let mut ext4_ata_ids: Vec<u32> = Vec::new();
-    let mut btrfs_ata_ids: Vec<u32> = Vec::new();
-
     for dev in ata_devs {
         let dev_arc: Arc<dyn BlockDevice> = Arc::new(dev);
         let fs_tag = if probe_ext4_magic(dev_arc.as_ref()) {
@@ -463,9 +480,9 @@ pub fn init(boot_modules: &[BootModule]) {
         };
         let id = register_device(Arc::clone(&dev_arc), "ata-pio", fs_tag);
         if fs_tag == "ext4" {
-            ext4_ata_ids.push(id);
+            ext4_disk_ids.push(id);
         } else if fs_tag == "btrfs" {
-            btrfs_ata_ids.push(id);
+            btrfs_disk_ids.push(id);
         }
     }
 
@@ -473,8 +490,8 @@ pub fn init(boot_modules: &[BootModule]) {
     reg.initrd_bytes = initrd_slice;
     reg.ext4_fallback_bytes = mod_ext4;
     reg.btrfs_fallback_bytes = mod_btrfs;
-    reg.ext4_ata_ids = ext4_ata_ids;
-    reg.btrfs_ata_ids = btrfs_ata_ids;
+    reg.ext4_ata_ids = ext4_disk_ids;
+    reg.btrfs_ata_ids = btrfs_disk_ids;
 }
 
 /// 返回 Limine 加载的 InitRD 静态字节切片（若存在）。
@@ -505,7 +522,23 @@ pub fn get_device(dev_id: u32) -> Option<Arc<dyn BlockDevice>> {
         .map(|d| Arc::clone(&d.dev))
 }
 
-/// 返回按探测顺序排列的全部物理 ATA `ext4` 候选设备。
+/// 返回当前已挂载根块设备的只读句柄及其存储后端标签（供 `bench-io` 与 M11 自检使用）。
+pub fn primary_ext4_device() -> Option<(u32, Arc<dyn BlockDevice>, &'static str)> {
+    let reg = REGISTRY.lock();
+    for &id in &reg.ext4_ata_ids {
+        if let Some(entry) = reg.devices.iter().find(|d| d.dev_id == id) {
+            return Some((entry.dev_id, Arc::clone(&entry.dev), entry.kind));
+        }
+    }
+    if let Some(id) = reg.ext4_fallback_id
+        && let Some(entry) = reg.devices.iter().find(|d| d.dev_id == id)
+    {
+        return Some((entry.dev_id, Arc::clone(&entry.dev), entry.kind));
+    }
+    None
+}
+
+/// 返回按探测顺序排列的全部物理磁盘 `ext4` 候选设备（AHCI SATA DMA 优先，其次 Legacy ATA PIO）。
 pub fn ext4_ata_candidates() -> Vec<(u32, Arc<dyn BlockDevice>, &'static str)> {
     let reg = REGISTRY.lock();
     let mut out = Vec::with_capacity(reg.ext4_ata_ids.len());

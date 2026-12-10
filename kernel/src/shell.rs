@@ -410,6 +410,9 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "ext4-journal-demo" => cmd_ext4_journal_demo(),
         "hud" => cmd_hud(parts.next(), hud),
         "smp" => cmd_smp(),
+        "irq" => cmd_irq(),
+        "disk" | "ahci" => cmd_disk(),
+        "bench-io" => cmd_bench_io(),
         "net" => cmd_net(&mut parts),
         "ping" => cmd_ping(parts.next()),
         "pi" => cmd_pi(cmdline),
@@ -441,6 +444,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mbench-all\x1b[0m                 Run full RDTSC microbenchmark suite + end-to-end workload closure");
         kprintln!("  \x1b[33msysinfo\x1b[0m                   CPU features, platform, PIT/TSC & interrupt telemetry");
         kprintln!("  \x1b[33msmp\x1b[0m / \x1b[33mdemo smp\x1b[0m            Multi-core SMP status & live parallel worker + Ring 3 demo");
+        kprintln!("  \x1b[33mirq\x1b[0m / \x1b[33mdisk\x1b[0m / \x1b[33mbench-io\x1b[0m     M11 hardware IRQ counters, AHCI SATA DMA status & block I/O bench");
         kprintln!("  \x1b[33mbuddyinfo\x1b[0m / \x1b[33mslabinfo\x1b[0m      Buddy physical allocator & SLUB heap cache stats");
         kprintln!("  \x1b[33mvma\x1b[0m / \x1b[33mwalk <hex_va>\x1b[0m       List kernel VMAs or 4-level page table walk");
         kprintln!("  \x1b[33mtest-hugepage\x1b[0m / \x1b[33mtest-demand\x1b[0m / \x1b[33mbench-mem\x1b[0m  M1 paging & SLUB tests");
@@ -500,6 +504,214 @@ fn cmd_smp() {
                 c.ipi_resched,
             );
         }
+    });
+}
+
+fn cmd_irq() {
+    use crate::arch::{apic, idt, pit};
+    use crate::drivers::{ahci, e1000, ps2};
+
+    let cpus = sched::cpu_snapshots();
+    let total_lapic: u64 = cpus.iter().map(|c| c.lapic_ticks).sum();
+    let total_ipi_tlb: u64 = cpus.iter().map(|c| c.ipi_tlb).sum();
+    let total_ipi_resched: u64 = cpus.iter().map(|c| c.ipi_resched).sum();
+    let ctrl_mode = if apic::ioapic_is_enabled() {
+        "IOAPIC"
+    } else {
+        "8259A-PIC"
+    };
+
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== VexelOS M11 Hardware Interrupt Telemetry ===\x1b[0m");
+        kprintln!("  SOURCE        VEC    DELIVERY      COUNT");
+        kprintln!("  ------------  -----  ------------  ----------------");
+        kprintln!(
+            "  PIT           0x20   {:<12}  {}",
+            ctrl_mode,
+            pit::ticks()
+        );
+        kprintln!(
+            "  PS2           0x21   {:<12}  {}",
+            ctrl_mode,
+            ps2::irq_count()
+        );
+        kprintln!(
+            "  LAPIC_TIMER   0x40   {:<12}  {}",
+            if apic::is_enabled() { "LAPIC-LVT" } else { "Off" },
+            total_lapic
+        );
+        kprintln!(
+            "  AHCI_DMA      0x44   {:<12}  {} (disks={}, rd={}, wr={})",
+            ahci::irq_mode_label(),
+            ahci::irq_count(),
+            ahci::disk_count(),
+            ahci::dma_reads(),
+            ahci::dma_writes()
+        );
+        kprintln!(
+            "  E1000_NET     0x45   {:<12}  {} (tx={}, rx={})",
+            e1000::irq_mode_label(),
+            e1000::irq_count(),
+            e1000::tx_packets(),
+            e1000::rx_packets()
+        );
+        kprintln!("  IPI_TLB       0xF0   xAPIC-IPI     {}", total_ipi_tlb);
+        kprintln!(
+            "  IPI_RESCHED   0xF1   xAPIC-IPI     {}",
+            total_ipi_resched
+        );
+        kprintln!(
+            "  SPURIOUS      0xFF   xAPIC-SVR     {}",
+            idt::apic_spurious_count()
+        );
+    });
+}
+
+fn cmd_disk() {
+    use crate::drivers::ahci;
+    let st = ahci::stats();
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== VexelOS Storage & AHCI SATA DMA Status ===\x1b[0m");
+        kprintln!(
+            "  Active /mnt/ext4 backend: {}",
+            crate::fs::ext4_source_kind()
+        );
+        if st.present {
+            kprintln!(
+                "  AHCI HBA: pci={:04x}:{:04x} ver={}.{} disks={} irq={}({}) gsi={} dma_rd={} dma_wr={} sectors={}",
+                st.vendor_id,
+                st.device_id,
+                (st.version >> 16) & 0xFFFF,
+                st.version & 0xFFFF,
+                st.disks,
+                st.irq_count,
+                st.irq_mode,
+                st.irq_gsi,
+                st.dma_reads,
+                st.dma_writes,
+                st.dma_sectors
+            );
+        } else {
+            kprintln!("  AHCI HBA: no SATA disks attached (ATA PIO / RAMDisk active)");
+        }
+        for d in block::list_devices() {
+            kprintln!(
+                "  dev#{:<2} {:<10} {:<15} fs={:<6} sectors={:<7} ({} KiB) {}",
+                d.dev_id,
+                d.name,
+                d.kind,
+                d.detected_fs,
+                d.sector_count,
+                (d.sector_count * 512) / 1024,
+                if d.read_only { "RO" } else { "RW" }
+            );
+        }
+    });
+}
+
+fn cmd_bench_io() {
+    use alloc::vec;
+    use crate::arch::{cpu, pit};
+    use crate::drivers::ahci;
+    use crate::mm::{buddy, slub};
+
+    let Some((_dev_id, dev, kind)) = block::primary_ext4_device() else {
+        kprintln!("\x1b[33m[WARN]\x1b[0m bench-io: no primary block device available");
+        return;
+    };
+
+    let total_sectors = dev.sector_count();
+    if total_sectors < 64 {
+        kprintln!("\x1b[33m[WARN]\x1b[0m bench-io: device too small ({} sectors)", total_sectors);
+        return;
+    }
+
+    let b_before = buddy::stats();
+    let s_before = slub::snapshot();
+    let tsc_per_sec = pit::tsc_per_tick().max(1_000_000).saturating_mul(100);
+
+    // 1. Sequential 4 KiB (8 sectors) reads: 128 blocks = 512 KiB
+    let blocks_4k: u64 = 128.min(total_sectors / 8);
+    let mut buf_4k = vec![0u8; 4096];
+    let ahci_irqs_4k_before = ahci::irq_count();
+    let t0 = cpu::rdtsc_ordered();
+    let mut ok_4k = true;
+    for i in 0..blocks_4k {
+        if dev.read_sectors(i * 8, &mut buf_4k).is_err() {
+            ok_4k = false;
+            break;
+        }
+    }
+    let cyc_4k = cpu::rdtsc_ordered().saturating_sub(t0).max(1);
+    let ahci_irqs_4k = ahci::irq_count().saturating_sub(ahci_irqs_4k_before);
+    drop(buf_4k);
+
+    // 2. Sequential 32 KiB (64 sectors) reads: 32 blocks = 1024 KiB
+    let blocks_32k: u64 = 32.min(total_sectors / 64);
+    let mut buf_32k = vec![0u8; 32 * 1024];
+    let ahci_irqs_32k_before = ahci::irq_count();
+    let t1 = cpu::rdtsc_ordered();
+    let mut ok_32k = true;
+    for i in 0..blocks_32k {
+        if dev.read_sectors(i * 64, &mut buf_32k).is_err() {
+            ok_32k = false;
+            break;
+        }
+    }
+    let cyc_32k = cpu::rdtsc_ordered().saturating_sub(t1).max(1);
+    let ahci_irqs_32k = ahci::irq_count().saturating_sub(ahci_irqs_32k_before);
+    drop(buf_32k);
+
+    let b_after = buddy::stats();
+    let s_after = slub::snapshot();
+    let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+        - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize));
+    let slub_leaked =
+        (s_after.total_active_objects as isize) - (s_before.total_active_objects as isize);
+
+    let bytes_4k = blocks_4k * 4096;
+    let bps_4k = ((bytes_4k as u128) * (tsc_per_sec as u128)) / (cyc_4k as u128);
+    let mb10_4k = (bps_4k * 10) / (1024 * 1024);
+    let cyc_per_4k_4k = if blocks_4k > 0 { cyc_4k / blocks_4k } else { 0 };
+
+    let bytes_32k = blocks_32k * 32 * 1024;
+    let bps_32k = ((bytes_32k as u128) * (tsc_per_sec as u128)) / (cyc_32k as u128);
+    let mb10_32k = (bps_32k * 10) / (1024 * 1024);
+    let cyc_per_4k_32k = if bytes_32k > 0 {
+        (cyc_32k.saturating_mul(4096)) / bytes_32k
+    } else {
+        0
+    };
+
+    console::with_batch(|| {
+        kprintln!(
+            "\x1b[1;36m=== VexelOS M11 Block I/O Benchmark (dev={}, backend={}) ===\x1b[0m",
+            dev.name(),
+            kind
+        );
+        kprintln!(
+            "  Seq 4 KiB  ({} KiB, ok={}): {}.{} MB/s | {} cyc/4KiB | ahci_irqs=+{}",
+            bytes_4k / 1024,
+            ok_4k,
+            mb10_4k / 10,
+            mb10_4k % 10,
+            cyc_per_4k_4k,
+            ahci_irqs_4k
+        );
+        kprintln!(
+            "  Seq 32 KiB ({} KiB, ok={}): {}.{} MB/s | {} cyc/4KiB | ahci_irqs=+{}",
+            bytes_32k / 1024,
+            ok_32k,
+            mb10_32k / 10,
+            mb10_32k % 10,
+            cyc_per_4k_32k,
+            ahci_irqs_32k
+        );
+        kprintln!(
+            "  Zero-leak check: buddy_leaked={} slub_leaked={}",
+            buddy_leaked,
+            slub_leaked
+        );
     });
 }
 

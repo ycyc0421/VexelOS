@@ -5515,3 +5515,109 @@ pub fn run_all_m8a_selftests() {
         );
     }
 }
+
+/// M11 真实 DMA 与硬件中断驱动 I/O 自检（PCI AHCI SATA DMA + Intel `e1000` MSI/IOAPIC IRQ + 零泄漏校验）。
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+pub fn test_m11_ahci_dma_and_e1000_irq() {
+    use crate::arch::apic;
+    use crate::drivers::{ahci, block, e1000};
+    use crate::fs;
+
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_before = buddy::stats();
+    let s_before = slub::snapshot();
+
+    let storage = match fs::ext4_source_kind() {
+        "limine-ramdisk" => "ramdisk",
+        other => other,
+    };
+
+    // 1. 当探测到 AHCI SATA DMA 磁盘时，断言真实 DMA 读写、硬件中断触发与顺序读取 ext4 超级块魔数 (0xEF53)
+    if ahci::is_present() {
+        assert!(ahci::disk_count() > 0, "M11 AHCI present must have >= 1 SATA disk");
+        assert!(
+            ahci::dma_reads() > 0,
+            "M11 AHCI dma_reads must be > 0 (got {})",
+            ahci::dma_reads()
+        );
+        assert!(
+            ahci::dma_writes() > 0,
+            "M11 AHCI dma_writes must be > 0 (got {})",
+            ahci::dma_writes()
+        );
+        if apic::is_enabled() {
+            assert!(
+                ahci::irq_count() > 0,
+                "M11 AHCI hardware interrupts must have fired (got 0, mode={})",
+                ahci::irq_mode_label()
+            );
+        }
+
+        // 顺序 32 KiB DMA 读取完整性验证：前 64 扇区包含 ext4 超级块（偏移 1024 + 56 = 0xEF53）
+        let (_dev_id, dev, kind) =
+            block::primary_ext4_device().expect("M11 primary ext4 block device must exist");
+        assert_eq!(
+            kind, "ahci-dma",
+            "M11 primary ext4 backend must be ahci-dma when AHCI disks are present"
+        );
+        let irqs_before = ahci::irq_count();
+        let mut buf = alloc::vec![0u8; 32 * 1024];
+        dev.read_sectors(0, &mut buf)
+            .expect("M11 AHCI sequential 32 KiB DMA read must succeed");
+        let magic = u16::from_le_bytes([buf[1024 + 56], buf[1024 + 57]]);
+        assert_eq!(
+            magic, 0xEF53,
+            "M11 AHCI 32 KiB DMA read ext4 superblock magic mismatch: {:#06x}",
+            magic
+        );
+        drop(buf);
+        if apic::is_enabled() && ahci::irq_enabled() {
+            let irqs_delta = ahci::irq_count().saturating_sub(irqs_before);
+            assert!(
+                irqs_delta > 0,
+                "M11 AHCI 32 KiB DMA read must fire >= 1 hardware IRQ (got {})",
+                irqs_delta
+            );
+        }
+    }
+
+    // 2. 当存在 Intel e1000 网卡且 APIC 启用时，断言真实硬件 IRQ 计数 > 0（驱动 DHCP/ping/net_demo/mini_pi 唤醒）
+    if e1000::is_present() && apic::is_enabled() {
+        assert!(
+            e1000::irq_count() > 0,
+            "M11 e1000 hardware IRQ count must be > 0 after network traffic (mode={})",
+            e1000::irq_mode_label()
+        );
+    }
+
+    // 3. 零泄漏校验
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_after = buddy::stats();
+    let s_after = slub::snapshot();
+    let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+        - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize));
+    let slub_leaked =
+        (s_after.total_active_objects as isize) - (s_before.total_active_objects as isize);
+    let slub_large_leaked =
+        (s_after.large_active_pages as isize) - (s_before.large_active_pages as isize);
+    assert_eq!(buddy_leaked, 0, "M11 selftest leaked Buddy frames ({})", buddy_leaked);
+    assert_eq!(slub_leaked, 0, "M11 selftest leaked SLUB objects ({})", slub_leaked);
+    assert_eq!(
+        slub_large_leaked, 0,
+        "M11 selftest leaked SLUB large pages ({})",
+        slub_large_leaked
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M11 DMA & Hardware IRQ I/O: storage={} ahci_disks={} ahci_irq={}({}) e1000_irq={}({}) zero_leak=ok",
+        storage,
+        ahci::disk_count(),
+        ahci::irq_count(),
+        ahci::irq_mode_label(),
+        e1000::irq_count(),
+        e1000::irq_mode_label(),
+    );
+}

@@ -54,6 +54,8 @@ pub const INIT_TID: Tid = 1;
 /// 动态 TID 合法分配区间下界与上界（保留 `0`, `1` 与 `u32::MAX` 哨兵）。
 const MIN_DYNAMIC_TID: Tid = INIT_TID + 1;
 const NO_TID_SENTINEL: Tid = u32::MAX;
+/// 无效/空闲 I/O 等待槽位哨兵值（供 AHCI / e1000 中断唤醒原语使用）。
+pub const IO_WAITER_NONE: u32 = NO_TID_SENTINEL;
 const MAX_DYNAMIC_TID: Tid = NO_TID_SENTINEL - 1;
 /// 传递性优先级继承链最大遍历深度（对齐 `MAX_TASKS` 有界无环上限）。
 const MAX_PI_CHAIN_DEPTH: usize = MAX_TASKS;
@@ -1179,7 +1181,7 @@ unsafe fn switch_or_defer_locked(
 /// 安全回收已退出栈、轮询跨核 TLB Shootdown 并以原子 `sti; hlt` 等待 `IPI_RESCHED` 或时钟中断。
 fn idle_task_loop() {
     loop {
-        reap_exited();
+        reap_idle_nonblocking();
 
         arch::cli();
         smp::poll_pending_tlb_shootdown();
@@ -1198,7 +1200,7 @@ fn idle_task_loop() {
         }
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
 
-        reap_exited();
+        reap_idle_nonblocking();
         let pcpu_after = percpu::current();
         if has_runnable_for_current_cpu() || pcpu_after.need_resched.load(Ordering::Acquire) {
             pcpu_after.need_resched.store(false, Ordering::Release);
@@ -1838,6 +1840,109 @@ pub fn on_input_irq() {
     }
 }
 
+/// 供 AHCI / `e1000` 等硬件 IRQ 驱动使用：在 `SCHED` 锁保护下按 Dekker `SeqCst` 序先发布等待槽位、
+/// 再复核 `is_ready()` 谓词；若事件尚未到达则原子进入有界 `Sleeping` 并切出，杜绝 SMP 丢失唤醒竞态。
+pub fn sleep_on_waiter_if<F>(waiter_slot: &AtomicU32, max_ticks: u64, is_ready: F)
+where
+    F: FnOnce() -> bool,
+{
+    if !is_active()
+        || max_ticks == 0
+        || !arch::are_interrupts_enabled()
+        || spinlock::irq_disable_depth() > 0
+    {
+        return;
+    }
+    if !pit::is_calibrated() {
+        if !is_ready() {
+            yield_now();
+        }
+        return;
+    }
+    let claimed_tid: Option<Tid> = unsafe {
+        let sched_ptr = SCHED.lock_raw();
+        let sched = &mut *sched_ptr;
+        let cpu_id = percpu::current_cpu_id();
+        let cur_tid = sched.current_tid_on(cpu_id);
+        if cur_tid == sched.idle_tid_on(cpu_id) {
+            SCHED.unlock_raw();
+            return;
+        }
+        let claimed = waiter_slot
+            .compare_exchange(
+                NO_TID_SENTINEL,
+                cur_tid,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        if is_ready() {
+            if claimed {
+                let _ = waiter_slot.compare_exchange(
+                    cur_tid,
+                    NO_TID_SENTINEL,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+            SCHED.unlock_raw();
+            return;
+        }
+        let wake_tick = pit::ticks().saturating_add(max_ticks);
+        sched.prepare_fair_block_locked(cur_tid);
+        if let Some(t) = sched.tasks.get_mut(&cur_tid) {
+            t.state = TaskState::Sleeping { wake_tick };
+        }
+        sched.sleepers.push((cur_tid, wake_tick));
+        switch_locked(sched_ptr, SchedReason::Block, false, false, 0);
+        if claimed { Some(cur_tid) } else { None }
+    };
+    if let Some(cur) = claimed_tid {
+        let _ = waiter_slot.compare_exchange(
+            cur,
+            NO_TID_SENTINEL,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// 供硬件设备 IRQ 处理程序（必须在 `apic::eoi()` 之后调用）即时唤醒阻塞在 `waiter_slot` 上的任务。
+pub fn wake_io_waiter(waiter_slot: &AtomicU32) {
+    if !is_active() {
+        return;
+    }
+    if waiter_slot.load(Ordering::SeqCst) == NO_TID_SENTINEL {
+        return;
+    }
+    let entry_depth = spinlock::irq_disable_depth();
+    unsafe {
+        let sched_ptr = SCHED.lock_raw();
+        let sched = &mut *sched_ptr;
+        let cpu_id = percpu::current_cpu_id();
+        let waiter = waiter_slot.swap(NO_TID_SENTINEL, Ordering::SeqCst);
+        if waiter == NO_TID_SENTINEL {
+            SCHED.unlock_raw();
+            return;
+        }
+        sched.sleepers.retain(|&(tid, _)| tid != waiter);
+        let mut kick_mask = 0u16;
+        let woke = sched.wake_task_for_reason_locked(
+            cpu_id,
+            waiter,
+            WakeTarget::Sleeping,
+            &mut kick_mask,
+        );
+        sched.sync_atomic_counters();
+        if woke && sched.should_preempt_for_wakeup_on_cpu(cpu_id, Some(waiter)) {
+            switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake, kick_mask);
+        } else {
+            SCHED.unlock_raw();
+            send_resched_ipis(kick_mask);
+        }
+    }
+}
+
 /// 原子条件阻塞原语（供 [`crate::sync::Semaphore`] 在循环中校验显式授信使用）。
 ///
 /// 在持有 `SCHED` 锁且关中断的状态下执行 `should_block(cur_tid)`：
@@ -2145,6 +2250,36 @@ pub fn join(target_tid: Tid) {
     reap_exited();
 }
 
+/// 空闲循环专用的非阻塞回收路径：清空待回收栈与用户地址空间，但绝不自旋等待他核 `REAP_IN_FLIGHT`
+/// （避免空闲核在 `REAP_IN_FLIGHT > 0` 期间忙等而延迟响应新就绪任务）。
+fn reap_idle_nonblocking() {
+    if !arch::are_interrupts_enabled() || spinlock::irq_disable_depth() != 0 {
+        return;
+    }
+    if REAP_PENDING.load(Ordering::Acquire) > 0 {
+        reap_kernel_only_bounded(4);
+    }
+    if USER_REAP_PENDING.load(Ordering::Acquire) > 0 {
+        let item = {
+            let mut sched = SCHED.lock();
+            let popped = sched.user_reap_queue.pop();
+            if popped.is_some() {
+                REAP_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+            }
+            USER_REAP_PENDING.store(sched.user_reap_queue.len(), Ordering::Release);
+            popped
+        };
+        if let Some((stack, boxed_task)) = item {
+            unsafe {
+                stack.free();
+            }
+            drop(boxed_task);
+            REAP_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    crate::mm::buddy::drain_deferred_refcount_releases();
+}
+
 /// 在安全任务上下文（开中断且未持有任何 `IrqSpinLock`）下彻底释放全部已退出任务的受保护内核栈、TCB 与用户 `AddressSpace`，
 /// 并等待其他 CPU 上已在途的 `REAP_IN_FLIGHT` 释放收尾，确保返回时 Buddy/SLUB 帧与对象 100% 归还。
 pub fn reap_exited() {
@@ -2176,9 +2311,24 @@ pub fn reap_exited() {
                 None => break,
             }
         }
-        // 等待他核已在途的 stack.free()/drop(Task) 彻底归还 Buddy/SLUB 帧，杜绝多核瞬态假泄漏
+        // 等待他核或被抢占任务已在途的 stack.free()/drop(Task) 彻底归还 Buddy/SLUB 帧：
+        // 短自旋快速路径覆盖正常跨核收尾；若持续非零（如低优先级/idle-N 持有期间被抢占），
+        // 主动 sleep_ticks(1) 让出 CPU 彻底杜绝多核优先级反转死锁！
+        let mut spins = 0u32;
         while REAP_IN_FLIGHT.load(Ordering::Acquire) > 0 {
-            core::hint::spin_loop();
+            spins = spins.saturating_add(1);
+            if spins >= 10_000 && is_active() {
+                let cur_pcpu = percpu::current();
+                if cur_pcpu.current_tid.load(Ordering::Acquire)
+                    == cur_pcpu.idle_tid.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                sleep_ticks(1);
+                spins = 0;
+            } else {
+                core::hint::spin_loop();
+            }
         }
         crate::mm::buddy::drain_deferred_refcount_releases();
         if REAP_PENDING.load(Ordering::Acquire) == 0
@@ -3219,27 +3369,42 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
 }
 
 /// 更新当前任务的 CPU 亲和性位图 `mask`（返回旧位图）；若当前执行核不在 `mask` 内，立即安全迁移至目标 CPU。
+/// 严格校验 `mask` 至少包含一个当前在线 CPU（`mask & online_mask != 0`），绝不允许将任务钉扎到离线核。
 pub fn set_current_cpu_mask(mask: u16) -> u16 {
     if !is_active() {
         return u16::MAX;
     }
-    let eff_mask = if mask == 0 { u16::MAX } else { mask };
-    let (prev_mask, need_migrate) = {
+    let requested_mask = if mask == 0 { u16::MAX } else { mask };
+    let (prev_mask, eff_mask, need_migrate) = {
         let mut sched = SCHED.lock();
         let cpu_id = percpu::current_cpu_id();
         let cur_tid = sched.current_tid_on(cpu_id);
-        let prev = if let Some(t) = sched.tasks.get_mut(&cur_tid) {
+
+        let mut online_mask = 0u16;
+        for c in 0..MAX_CPUS.min(16) {
+            if sched.cpu_sched_ready[c]
+                || percpu::get(c).is_some_and(|p| p.online.load(Ordering::Acquire))
+            {
+                online_mask |= 1u16 << c;
+            }
+        }
+        if online_mask == 0 {
+            online_mask = 1;
+        }
+
+        let prev = sched.tasks.get(&cur_tid).map_or(u16::MAX, |t| t.cpu_mask);
+        if (requested_mask & online_mask) == 0 {
+            return prev;
+        }
+
+        if let Some(t) = sched.tasks.get_mut(&cur_tid) {
             if t.is_idle {
                 return t.cpu_mask;
             }
-            let old = t.cpu_mask;
-            t.cpu_mask = eff_mask;
-            old
-        } else {
-            u16::MAX
-        };
-        let on_allowed = cpu_id < 16 && (eff_mask & (1u16 << cpu_id)) != 0;
-        (prev, !on_allowed)
+            t.cpu_mask = requested_mask;
+        }
+        let on_allowed = cpu_id < 16 && (requested_mask & (1u16 << cpu_id)) != 0;
+        (prev, requested_mask, !on_allowed)
     };
     if need_migrate {
         while {

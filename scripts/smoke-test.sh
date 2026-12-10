@@ -421,6 +421,135 @@ run_serial_none_case() {
     echo "PASS [${mode^^} -serial none]: exit code ${rc} / no-hang verified (UART disabled; serial markers not applicable)."
 }
 
+run_ahci_smp4_net_case() {
+    local mode="uefi-smp4-ahci-e1000-irq"
+    local log_file="${WORK_DIR}/smoke-${mode}.log"
+    local ext4_work="${WORK_DIR}/ext4-${mode}.img"
+    cp "${WORK_DIR}/base/ext4.img" "${ext4_work}"
+
+    echo "============================================================"
+    echo "==> [smoke-test] Starting mock llm_bridge.py on 127.0.0.1:18080 for Mode 8 (${mode})..."
+    echo "============================================================"
+    python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18080 --quiet >/dev/null 2>&1 &
+    HTTP_SERVER_PID=$!
+
+    python3 -c '
+import socket, sys, time
+for _ in range(50):
+    try:
+        with socket.create_connection(("127.0.0.1", 18080), timeout=0.1):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.05)
+sys.exit(1)
+' || {
+        echo "FAIL [${mode}]: llm_bridge.py --mode mock failed to bind 127.0.0.1:18080" >&2
+        return 1
+    }
+
+    echo "============================================================"
+    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + -smp 4 + AHCI SATA DMA + Intel e1000 IRQ + Mini-Pi, iso=${ISO_PATH})"
+    echo "============================================================"
+
+    set +e
+    timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
+        -M q35 \
+        -smp 4 \
+        -m 256M \
+        -vga std \
+        -cdrom "${ISO_PATH}" \
+        -display none \
+        -serial stdio \
+        -monitor none \
+        -no-reboot \
+        -no-shutdown \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        "${KVM_ARGS[@]}" \
+        -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on" \
+        -drive "id=sataext4,file=${ext4_work},format=raw,if=none" \
+        -device ide-hd,drive=sataext4,bus=ide.0 \
+        -drive "id=satabtrfs,file=${WORK_DIR}/base/btrfs.img,format=raw,if=none,snapshot=on" \
+        -device ide-hd,drive=satabtrfs,bus=ide.1 \
+        -netdev user,id=n0 \
+        -device e1000,netdev=n0 >"${log_file}" 2>&1
+    local rc=$?
+    set -e
+
+    kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+    wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+    HTTP_SERVER_PID=""
+
+    cat "${log_file}"
+
+    if [[ "${rc}" -ne "${EXPECTED_EXIT_CODE}" ]]; then
+        echo "FAIL [${mode}]: unexpected QEMU exit code ${rc} (expected ${EXPECTED_EXIT_CODE})" >&2
+        return 1
+    fi
+
+    local m11_markers=(
+        "[VexelOS] SMP: online=4/4 cpus"
+        "[VexelOS] AHCI:"
+        "[VexelOS] AHCI SATA DMA detected:"
+        "ext4=ahci-dma, btrfs=ahci-dma"
+        "[VexelOS] NET: Intel e1000"
+        "[VexelOS] NET: DHCP ok ip=10.0.2.15"
+        "[PASS] M10a SMP + xAPIC/IOAPIC + IPI TLB Shootdown: cpus=4 apic=on ioapic=on"
+        "[PASS] M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus=4 distinct_worker_cpus=4 parallel_ring3=ok"
+        "[PASS] M8a Syscall ABI & CAP_NET Policy:"
+        "[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE+FORK_SIGSEGV verified"
+        "[PASS] M8a Intel e1000 + TCP/IP + CAP_NET (/bin/net_demo.elf):"
+        "[mini-pi] Sandbox locked:"
+        "[mini-pi] Stats: turns="
+        "MINI_PI PASS"
+        "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
+        "active_tcp=0 buddy_leaked=0 slub_leaked=0"
+        "[PASS] M11 DMA & Hardware IRQ I/O: storage=ahci-dma"
+        "[SMOKE] PASS: M4 assertions verified"
+    )
+
+    for marker in "${m11_markers[@]}"; do
+        if ! grep -Fq "${marker}" "${log_file}"; then
+            echo "FAIL [${mode}]: missing required Mode 8 M11 marker '${marker}'" >&2
+            return 1
+        fi
+    done
+
+    if ! grep -Eq 'M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus=4 distinct_worker_cpus=4 parallel_ring3=ok resched_ipi=[1-9][0-9]* zero_leak=ok' "${log_file}"; then
+        echo "FAIL [${mode}]: M10b SMP4 marker missing non-zero resched_ipi or zero_leak=ok" >&2
+        return 1
+    fi
+
+    if ! grep -Eq '\[PASS\] M11 DMA & Hardware IRQ I/O: storage=ahci-dma ahci_disks=[1-9][0-9]* ahci_irq=[1-9][0-9]*\([^)]+\) e1000_irq=[1-9][0-9]*\([^)]+\) zero_leak=ok' "${log_file}"; then
+        echo "FAIL [${mode}]: M11 marker missing non-zero ahci_irq or e1000_irq or zero_leak=ok" >&2
+        return 1
+    fi
+
+    if ! grep -Eq '\[mini-pi\] Stats: turns=[1-9][0-9]*' "${log_file}" \
+        || ! grep -Eq 'MINI_PI PASS turns=[1-9][0-9]*' "${log_file}"; then
+        echo "FAIL [${mode}]: missing dynamic '[mini-pi] Stats: turns=<n>' / 'MINI_PI PASS turns=<n>' marker" >&2
+        return 1
+    fi
+
+    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M8c/M11 AHCI DMA persistence verification (${mode})..."
+    e2fsck -fn "${ext4_work}"
+    DBG_APP_RS="$(debugfs -R "cat /.pi_workspace/src/app.rs" "${ext4_work}")"
+    grep -Fq "pub fn add(a: i32, b: i32) -> i32" <<<"${DBG_APP_RS}" || {
+        echo "FAIL [${mode}]: /.pi_workspace/src/app.rs does not contain committed 'pub fn add(a: i32, b: i32) -> i32'!" >&2
+        return 1
+    }
+    DBG_STAT_1="$(debugfs -R "stat /m3a_smoke/verified.txt" "${ext4_work}")"
+    grep -Fq "Type: regular" <<<"${DBG_STAT_1}"
+    DBG_STAT_4="$(debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}")"
+    grep -Fq "Size: 2777096" <<<"${DBG_STAT_4}"
+    btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
+    DBG_AHCI_LS="$(debugfs -R "ls /" "${ext4_work}")"
+    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp' <<<"${DBG_AHCI_LS}"; then
+        echo "FAIL [${mode}]: residual scratch file/dir found on AHCI ext4!" >&2
+        return 1
+    fi
+    echo "PASS [${mode^^}]: exit code ${rc}, SMP4 + AHCI SATA DMA + e1000 IRQ + Mini-Pi + debugfs app.rs + e2fsck -fn=0 + btrfs check=0 verified!"
+}
+
 run_case "bios" "X86BIOS" "ata" -boot d
 run_case "uefi" "UEFI" "ata" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
 run_case "uefi-iso-only" "UEFI" "iso-only" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
@@ -428,10 +557,11 @@ run_serial_none_case "bios" -boot d
 run_serial_none_case "uefi" -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
 run_net_case
 run_case "uefi-smp4" "UEFI" "ata" -smp 4 -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
+run_ahci_smp4_net_case
 
 # Confirm clean baseline ext4 fixture remained untouched
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL 7 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode (online=4/4, 4-core parallel sched, IPI_RESCHED, parallel Ring 3 CoW, e2fsck=0, btrfs check=0, zero-leak)"
+echo "==> ALL 8 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode + 1 M11 UEFI -smp 4 AHCI SATA DMA + Intel e1000 Hardware IRQ + Mini-Pi mode (online=4/4, ahci-dma, ahci_irq>0, e1000_irq>0, e2fsck=0, btrfs check=0, zero-leak)"
 echo "============================================================"

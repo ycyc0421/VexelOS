@@ -11,10 +11,10 @@
 //!   避免上层协议栈回包调用 [`send_frame`] 时发生锁序死锁。
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
-use crate::arch::pit;
-use crate::drivers::pci::{self, PciDevice};
+use crate::arch::{idt, pit};
+use crate::drivers::pci::{self, PciDevice, PciIrqMode};
 use crate::mm::addr::{E1000_MMIO_SIZE, E1000_MMIO_VA, PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use crate::mm::buddy;
 use crate::mm::vma::{self, VmaArea, VmaFlags, VmaKind};
@@ -37,6 +37,7 @@ const REG_CTRL: usize = 0x0000;
 const REG_STATUS: usize = 0x0008;
 const REG_EERD: usize = 0x0014;
 const REG_ICR: usize = 0x00C0;
+const REG_IMS: usize = 0x00D0;
 const REG_IMC: usize = 0x00D8;
 const REG_RCTL: usize = 0x0100;
 const REG_TCTL: usize = 0x0400;
@@ -46,6 +47,17 @@ const REG_RDBAH: usize = 0x2804;
 const REG_RDLEN: usize = 0x2808;
 const REG_RDH: usize = 0x2810;
 const REG_RDT: usize = 0x2818;
+const REG_RDTR: usize = 0x2820;
+
+// IMS 中断掩码位（Link Status Change / RX Overrun / RX Timer）
+const IMS_LSC: u32 = 1 << 2;
+const IMS_RXO: u32 = 1 << 6;
+const IMS_RXT0: u32 = 1 << 7;
+const IMS_ENABLE_MASK: u32 = IMS_RXT0 | IMS_RXO | IMS_LSC;
+
+const IRQ_MODE_POLL: u8 = 0;
+const IRQ_MODE_MSI: u8 = 1;
+const IRQ_MODE_IOAPIC_INTX: u8 = 2;
 const REG_TDBAL: usize = 0x3800;
 const REG_TDBAH: usize = 0x3804;
 const REG_TDLEN: usize = 0x3808;
@@ -134,8 +146,12 @@ struct E1000State {
 unsafe impl Send for E1000State {}
 
 static E1000: IrqSpinLock<Option<E1000State>> = IrqSpinLock::new(None);
+static E1000_MMIO_BASE: AtomicUsize = AtomicUsize::new(0);
 static NIC_PRESENT: AtomicBool = AtomicBool::new(false);
 static NIC_DEVICE_ID: AtomicU16 = AtomicU16::new(0);
+static E1000_IRQ_MODE: AtomicU8 = AtomicU8::new(IRQ_MODE_POLL);
+static E1000_IRQ_GSI: AtomicU32 = AtomicU32::new(0);
+static E1000_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
 
@@ -272,7 +288,7 @@ pub fn init() -> bool {
         return false;
     };
 
-    let mmio_base = match map_mmio_window(pci_dev.bar0_phys, pci_dev.bar0_size) {
+    let mmio_base = match map_mmio_window(pci_dev.bar_phys, pci_dev.bar_size) {
         Ok(base) => base,
         Err(reason) => {
             pci::disable_mem_and_bus_master(&pci_dev);
@@ -284,20 +300,20 @@ pub fn init() -> bool {
     // 分配 RX/TX 描述符环与数据包缓冲（全部物理连续、零碎片、启动期一次分配）
     let Some(rx_desc_pa) = buddy::alloc_frame_zeroed() else {
         pci::disable_mem_and_bus_master(&pci_dev);
-        unmap_mmio_window(pci_dev.bar0_size);
+        unmap_mmio_window(pci_dev.bar_size);
         return false;
     };
     let Some(tx_desc_pa) = buddy::alloc_frame_zeroed() else {
         pci::disable_mem_and_bus_master(&pci_dev);
         buddy::free_frame(rx_desc_pa);
-        unmap_mmio_window(pci_dev.bar0_size);
+        unmap_mmio_window(pci_dev.bar_size);
         return false;
     };
     let Some(rx_bufs_pa) = buddy::alloc_order(DMA_BUF_ORDER) else {
         pci::disable_mem_and_bus_master(&pci_dev);
         buddy::free_frame(tx_desc_pa);
         buddy::free_frame(rx_desc_pa);
-        unmap_mmio_window(pci_dev.bar0_size);
+        unmap_mmio_window(pci_dev.bar_size);
         return false;
     };
     let Some(tx_bufs_pa) = buddy::alloc_order(DMA_BUF_ORDER) else {
@@ -305,7 +321,7 @@ pub fn init() -> bool {
         buddy::free_order(rx_bufs_pa, DMA_BUF_ORDER);
         buddy::free_frame(tx_desc_pa);
         buddy::free_frame(rx_desc_pa);
-        unmap_mmio_window(pci_dev.bar0_size);
+        unmap_mmio_window(pci_dev.bar_size);
         return false;
     };
 
@@ -342,7 +358,7 @@ pub fn init() -> bool {
             buddy::free_order(rx_bufs_pa, DMA_BUF_ORDER);
             buddy::free_frame(tx_desc_pa);
             buddy::free_frame(rx_desc_pa);
-            unmap_mmio_window(pci_dev.bar0_size);
+            unmap_mmio_window(pci_dev.bar_size);
             NIC_PRESENT.store(false, Ordering::Release);
             return false;
         }
@@ -403,6 +419,7 @@ pub fn init() -> bool {
         );
         mmio_write(mmio_base, REG_RDH, 0);
         mmio_write(mmio_base, REG_RDT, (RX_RING_LEN - 1) as u32);
+        mmio_write(mmio_base, REG_RDTR, 0);
         mmio_write(
             mmio_base,
             REG_RCTL,
@@ -465,17 +482,43 @@ pub fn init() -> bool {
             tx_tail: 0,
             dropping_frag: false,
         });
+        E1000_MMIO_BASE.store(mmio_base, Ordering::Release);
         NIC_DEVICE_ID.store(pci_dev.device_id, Ordering::Release);
         NIC_PRESENT.store(true, Ordering::Release);
 
+        // 8. M11: 配置 PCI MSI (0x45) 或 IOAPIC Level-Triggered INTx 回退并开启 RXT0 | RXO | LSC 硬件中断
+        let irq_mode = pci::setup_device_irq(&pci_dev, idt::VEC_IRQ_E1000);
+        match irq_mode {
+            PciIrqMode::Msi { .. } => {
+                E1000_IRQ_MODE.store(IRQ_MODE_MSI, Ordering::Release);
+                E1000_IRQ_GSI.store(0, Ordering::Release);
+            }
+            PciIrqMode::IoapicIntx { gsi, .. } => {
+                E1000_IRQ_MODE.store(IRQ_MODE_IOAPIC_INTX, Ordering::Release);
+                E1000_IRQ_GSI.store(gsi, Ordering::Release);
+            }
+            PciIrqMode::Poll => {
+                E1000_IRQ_MODE.store(IRQ_MODE_POLL, Ordering::Release);
+                E1000_IRQ_GSI.store(0, Ordering::Release);
+            }
+        }
+        if irq_mode.is_irq_enabled() {
+            let _ = mmio_read(mmio_base, REG_ICR);
+            mmio_write(mmio_base, REG_IMS, IMS_ENABLE_MASK);
+            fence(Ordering::SeqCst);
+        }
+
         serial_println!(
-            "[VexelOS] NET: Intel e1000 (dev={:#06x} pci={:02x}:{:02x}.{} bar0={:#x} irq={}) mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+            "[VexelOS] NET: Intel e1000 (dev={:#06x} pci={:02x}:{:02x}.{} bar0={:#x} irq_line={} pin={} irq={}(vec={:#x})) mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
             pci_dev.device_id,
             pci_dev.bus,
             pci_dev.dev,
             pci_dev.func,
-            pci_dev.bar0_phys,
+            pci_dev.bar_phys,
             pci_dev.irq_line,
+            pci_dev.irq_pin,
+            irq_mode.label(),
+            idt::VEC_IRQ_E1000,
             mac[0],
             mac[1],
             mac[2],
@@ -531,6 +574,53 @@ pub fn tx_packets() -> u64 {
 #[inline]
 pub fn rx_packets() -> u64 {
     RX_PACKETS.load(Ordering::Relaxed)
+}
+
+/// 累计处理的 `e1000` 硬件中断次数。
+#[inline]
+pub fn irq_count() -> u64 {
+    E1000_IRQ_COUNT.load(Ordering::Acquire)
+}
+
+/// 返回 `e1000` 中断投递模式标签（`"MSI"` / `"IOAPIC-INTx"` / `"Poll"`）。
+#[inline]
+pub fn irq_mode_label() -> &'static str {
+    match E1000_IRQ_MODE.load(Ordering::Acquire) {
+        IRQ_MODE_MSI => "MSI",
+        IRQ_MODE_IOAPIC_INTX => "IOAPIC-INTx",
+        _ => "Poll",
+    }
+}
+
+/// 返回 `e1000` 是否已启用硬件中断投递。
+#[inline]
+pub fn irq_enabled() -> bool {
+    E1000_IRQ_MODE.load(Ordering::Acquire) != IRQ_MODE_POLL
+}
+
+/// 返回 `e1000` IOAPIC INTx 路由的 GSI 编号（MSI 或 Poll 模式下为 0）。
+#[inline]
+#[allow(dead_code)]
+pub fn irq_gsi() -> u32 {
+    E1000_IRQ_GSI.load(Ordering::Acquire)
+}
+
+/// IDT 向量 `0x45` (`VEC_IRQ_E1000`) 硬件中断上半部（零锁、读 `ICR` 立即清除电平中断源，必须在 `apic::eoi()` 前调用）。
+///
+/// 返回 `true` 表示确实捕获到有效网卡中断事件并已推进 `NET_IRQ_EVENT_SEQ`，需要 `apic::eoi()` 后唤醒等待任务。
+pub fn on_irq() -> bool {
+    let base = E1000_MMIO_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // 读 ICR 自动清除网卡中断状态并释放 Legacy INTx 电平，杜绝电平触发中断风暴
+    let icr = unsafe { mmio_read(base, REG_ICR) };
+    if icr == 0 {
+        return false;
+    }
+    E1000_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+    crate::net::notify_rx_irq();
+    true
 }
 
 /// 发送单帧以太网数据（不含 FCS，硬件自动补齐 60 B 最小帧并附加 CRC）。

@@ -64,6 +64,10 @@ pub const LAPIC_MMIO_VA: u64 = 0xffff_f000_2010_0000;
 pub const IOAPIC_MMIO_VA: u64 = 0xffff_f000_2011_0000;
 /// M10a ACPI 只读临时映射窗口（PML4[480]，最高 256 KiB = 64 页，兼容 BIOS ROM `0xE0000..0xFFFFF` 等未在 HHDM 中映射的物理页）。
 pub const ACPI_TEMP_VA: u64 = 0xffff_f000_2012_0000;
+/// M11 PCI AHCI SATA HBA BAR5 (ABAR) MMIO 专用高半核虚拟地址窗口（PML4[480]，最高 64 KiB = 16 页，强 UC/WT/NX）。
+pub const AHCI_MMIO_VA: u64 = 0xffff_f000_2020_0000;
+/// PCI AHCI ABAR 最大映射长度（64 KiB）。
+pub const AHCI_MMIO_SIZE: u64 = 64 * 1024;
 
 /// M10a AP 核受保护内核栈与 IST1/IST2/IST3 异常栈专用高半核虚拟窗口（PML4[480]，每核 4 槽 × 32 KiB）。
 pub const SMP_AP_STACK_REGION_BASE: u64 = 0xffff_f000_2100_0000;

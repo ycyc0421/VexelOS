@@ -19,6 +19,10 @@ use crate::{drivers, mm, serial_println};
 
 /// APIC 周期定时器向量 (`0x40`)。
 pub const VEC_LAPIC_TIMER: u8 = 0x40;
+/// M11 PCI AHCI SATA DMA 硬件中断向量 (`0x44`，支持 MSI 与 IOAPIC INTx)。
+pub const VEC_IRQ_AHCI: u8 = 0x44;
+/// M11 Intel `e1000` 网卡硬件中断向量 (`0x45`，支持 MSI 与 IOAPIC INTx)。
+pub const VEC_IRQ_E1000: u8 = 0x45;
 /// 跨核 TLB Shootdown IPI 向量 (`0xF0`)。
 pub const VEC_IPI_TLB_SHOOTDOWN: u8 = 0xF0;
 /// 跨核重调度 IPI 向量 (`0xF1`)。
@@ -362,8 +366,10 @@ define_isr_no_err!(isr_45, 45);
 define_isr_no_err!(isr_46, 46);
 define_isr_no_err!(isr_47, 47);
 
-// M10a SMP / xAPIC 专用中断与 IPI 向量
+// M10a SMP / xAPIC 与 M11 PCI MSI/IOAPIC 专用中断与 IPI 向量
 define_isr_no_err!(isr_lapic_timer, 0x40);
+define_isr_no_err!(isr_irq_ahci, 0x44);
+define_isr_no_err!(isr_irq_e1000, 0x45);
 define_isr_no_err!(isr_ipi_tlb_shootdown, 0xF0);
 define_isr_no_err!(isr_ipi_resched, 0xF1);
 define_isr_no_err!(isr_ipi_func_test, 0xF2);
@@ -411,9 +417,11 @@ pub fn init() {
             );
         }
 
-        // 注册 M10a SMP / xAPIC 专用向量（统一经 trap_common_stub 保持 Ring 3 swapgs 对称性）
-        let smp_gates: [(u8, extern "C" fn()); 6] = [
+        // 注册 M10a SMP / xAPIC 与 M11 AHCI/e1000 专用向量（统一经 trap_common_stub 保持 Ring 3 swapgs 对称性）
+        let smp_gates: [(u8, extern "C" fn()); 8] = [
             (VEC_LAPIC_TIMER, isr_lapic_timer),
+            (VEC_IRQ_AHCI, isr_irq_ahci),
+            (VEC_IRQ_E1000, isr_irq_e1000),
             (VEC_IPI_TLB_SHOOTDOWN, isr_ipi_tlb_shootdown),
             (VEC_IPI_RESCHED, isr_ipi_resched),
             (VEC_IPI_FUNC_TEST, isr_ipi_func_test),
@@ -481,6 +489,13 @@ pub fn inc_demand_fault_count() {
 #[allow(dead_code)]
 pub fn nm_trap_count() -> u64 {
     NM_TRAP_COUNT.load(Ordering::Acquire)
+}
+
+/// 返回 xAPIC 伪中断 (`0xFF`) 累计次数。
+#[inline]
+#[allow(dead_code)]
+pub fn apic_spurious_count() -> u64 {
+    APIC_SPURIOUS_COUNT.load(Ordering::Acquire)
 }
 
 /// 专用于 `#NMI` (IST2)、`#DF` (IST1) 与 `#MC` (IST3) 的非调度、无锁诊断分发器：
@@ -688,6 +703,22 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 {
                     crate::sched::preempt_from_irq();
                 }
+            }
+        }
+        // 0x44: M11 PCI AHCI SATA DMA 硬件中断（先清设备 PxIS/IS，再发 EOI，最后唤醒等待任务）
+        0x44 => {
+            let serviced = drivers::ahci::on_irq();
+            apic::eoi();
+            if serviced != 0 {
+                drivers::ahci::wake_waiters(serviced);
+            }
+        }
+        // 0x45: M11 Intel e1000 硬件中断（先读 ICR 清电平中断源，再发 EOI，最后唤醒等待任务）
+        0x45 => {
+            let wake = drivers::e1000::on_irq();
+            apic::eoi();
+            if wake {
+                crate::net::wake_rx_waiters();
             }
         }
         // 0xF0: 跨核 TLB Shootdown IPI
@@ -939,7 +970,7 @@ fn dump_page_fault_diagnostics(frame: &TrapFrame, cr2: u64, reason: &str) {
 /// 不可恢复异常的安全停机处理（多核时先向兄弟核广播 `IPI_HALT`；`qemu-test` 下立即返回失败码 35）。
 fn fatal_exception_halt() -> ! {
     if smp::online_cpu_count() > 1 && apic::is_enabled() {
-        apic::send_ipi_all_excluding_self(VEC_IPI_HALT);
+        apic::send_ipi_all_excluding_self_panic(VEC_IPI_HALT);
     }
     #[cfg(feature = "qemu-test")]
     {

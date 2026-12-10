@@ -206,6 +206,7 @@ pub extern "C" fn _start() -> ! {
             selftest::run_all_m3b_selftests(true);
             selftest::run_all_m4_selftests(meta.kernel_virt_base);
             selftest::run_all_m8a_selftests();
+            selftest::test_m11_ahci_dma_and_e1000_irq();
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });
@@ -453,7 +454,7 @@ pub fn hlt_loop() -> ! {
 fn panic(info: &PanicInfo<'_>) -> ! {
     arch::cli();
     if arch::smp::online_cpu_count() > 1 && arch::apic::is_enabled() {
-        arch::apic::send_ipi_all_excluding_self(arch::idt::VEC_IPI_HALT);
+        arch::apic::send_ipi_all_excluding_self_panic(arch::idt::VEC_IPI_HALT);
     }
     serial::write_diag_raw(core::format_args!("[VexelOS] KERNEL PANIC: {}\n", info));
     #[cfg(feature = "qemu-test")]

@@ -72,6 +72,7 @@ static APIC_ENABLED: AtomicBool = AtomicBool::new(false);
 static IOAPIC_ENABLED: AtomicBool = AtomicBool::new(false);
 static LAPIC_PHYS: AtomicU64 = AtomicU64::new(0);
 static IOAPIC_PHYS: AtomicU64 = AtomicU64::new(0);
+static IOAPIC_GSI_BASE: AtomicU32 = AtomicU32::new(0);
 static BSP_LAPIC_ID: AtomicU32 = AtomicU32::new(0);
 static LAPIC_INIT_COUNT: AtomicU32 = AtomicU32::new(DEFAULT_LAPIC_INIT_COUNT);
 static MADT_LAPIC_COUNT: AtomicU32 = AtomicU32::new(1);
@@ -331,6 +332,7 @@ pub fn init_bsp(memory_regions: &[MemoryRegion]) -> bool {
 
     LAPIC_PHYS.store(madt.lapic_phys, Ordering::Release);
     IOAPIC_PHYS.store(madt.ioapic_phys, Ordering::Release);
+    IOAPIC_GSI_BASE.store(madt.ioapic_gsi_base, Ordering::Release);
     MADT_LAPIC_COUNT.store(madt.madt_lapic_count.max(1), Ordering::Release);
     IOAPIC_ENABLED.store(true, Ordering::Release);
     APIC_ENABLED.store(true, Ordering::Release);
@@ -474,4 +476,78 @@ pub fn send_ipi_all_excluding_self(vector: u8) {
     wait_icr_idle();
     fence(Ordering::SeqCst);
     crate::sync::irq_disable_pop();
+}
+
+/// Panic / 致命 IST (`#MC`/`#DF`) 专用无 `gs` 依赖 IPI 广播路径：
+/// 仅执行裸 `cli`（绝不触碰依赖 `GS_BASE` 的 `irq_disable_push`），确保 Ring 3 IST 致命停机绝不二次缺页。
+pub fn send_ipi_all_excluding_self_panic(vector: u8) {
+    crate::arch::cli();
+    if !is_enabled() {
+        return;
+    }
+    wait_icr_idle();
+    fence(Ordering::SeqCst);
+    unsafe {
+        lapic_write(LAPIC_REG_ICR_HIGH, 0);
+        lapic_write(
+            LAPIC_REG_ICR_LOW,
+            (vector as u32) | LAPIC_ICR_LEVEL_ASSERT | LAPIC_ICR_SHORTHAND_ALL_EXCL_SELF,
+        );
+    }
+    wait_icr_idle();
+    fence(Ordering::SeqCst);
+}
+
+/// 通过 IOAPIC 路由一条 PCI Legacy INTx 外部中断（Active-Low、Level-Triggered、Fixed 物理目标至 `dest_lapic_id`）。
+///
+/// 重要：中断服务程序必须在调用 [`eoi`] **之前** 清除设备中断状态寄存器，防止电平触发中断风暴。
+pub fn ioapic_route_pci_irq(gsi: u32, vector: u8, dest_lapic_id: u32) -> bool {
+    if !is_enabled() || !ioapic_is_enabled() {
+        return false;
+    }
+    let gsi_base = IOAPIC_GSI_BASE.load(Ordering::Acquire);
+    if gsi < gsi_base {
+        return false;
+    }
+    let pin = gsi - gsi_base;
+    let _guard = IOAPIC_LOCK.lock();
+    let max_redir = unsafe { (ioapic_read_locked(IOAPIC_REG_VER) >> 16) & 0xFF };
+    if pin > max_redir {
+        return false;
+    }
+
+    // Delivery Mode = Fixed (000), Dest Mode = Physical (0), Polarity = Active Low (bit 13),
+    // Trigger Mode = Level (bit 15), Masked = 0 (bit 16 = 0)
+    let low: u32 = (vector as u32) | (1 << 13) | (1 << 15);
+    let high: u32 = (dest_lapic_id & 0xFF) << 24;
+
+    let reg_low = IOAPIC_REDTBL_BASE + pin * 2;
+    let reg_high = reg_low + 1;
+    unsafe {
+        ioapic_write_locked(reg_high, high);
+        ioapic_write_locked(reg_low, low);
+    }
+    true
+}
+
+/// 屏蔽指定 GSI 对应的 IOAPIC 重定向表项（用于驱动初始化回滚）。
+pub fn ioapic_mask_gsi(gsi: u32) {
+    if !is_enabled() || !ioapic_is_enabled() {
+        return;
+    }
+    let gsi_base = IOAPIC_GSI_BASE.load(Ordering::Acquire);
+    if gsi < gsi_base {
+        return;
+    }
+    let pin = gsi - gsi_base;
+    let _guard = IOAPIC_LOCK.lock();
+    let max_redir = unsafe { (ioapic_read_locked(IOAPIC_REG_VER) >> 16) & 0xFF };
+    if pin > max_redir {
+        return;
+    }
+    let reg_low = IOAPIC_REDTBL_BASE + pin * 2;
+    unsafe {
+        let cur = ioapic_read_locked(reg_low);
+        ioapic_write_locked(reg_low, cur | LAPIC_LVT_MASKED);
+    }
 }
