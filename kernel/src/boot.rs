@@ -249,6 +249,12 @@ impl BootInfo<'_> {
         self.memory_map.memory_regions()
     }
 
+    /// 返回 Limine 物理内存映射表是否因超出 [`MAX_MEMORY_REGIONS`] 而发生截断。
+    #[inline]
+    pub fn memmap_truncated(&self) -> bool {
+        self.memory_map.truncated
+    }
+
     /// 返回全部 `Usable` 物理内存区域的迭代器。
     #[inline]
     #[allow(dead_code)]

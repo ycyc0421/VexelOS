@@ -4019,6 +4019,16 @@ pub fn run_all_m8a_selftests() {
         vfs::write_all(&format!("{}/b.txt", wt_base), b"b").expect("write b.txt");
         vfs::write_all(&format!("{}/a.txt", wt_base), b"a").expect("write a.txt");
         vfs::write_all(&format!("{}/.venv/pyvenv.cfg", wt_base), b"ref").expect("write hidden");
+        // 验证 vfs::write_all_with_mode 在重建与覆写路径上均严格保留/恢复目标文件 mode
+        let mode_probe = format!("{}/mode_probe.sh", wt_base);
+        vfs::write_all_with_mode(&mode_probe, b"#!/bin/sh\n", 0o755).expect("create 0o755");
+        assert_eq!(vfs::stat(&mode_probe).expect("stat 0o755").mode & 0o7777, 0o755);
+        vfs::write_all_with_mode(&mode_probe, b"secret\n", 0o600).expect("update mode 0o600");
+        assert_eq!(vfs::stat(&mode_probe).expect("stat 0o600").mode & 0o7777, 0o600);
+        vfs::unlink(&mode_probe).expect("unlink mode_probe");
+        vfs::write_all_with_mode(&mode_probe, b"#!/bin/sh\n", 0o755).expect("recreate 0o755");
+        assert_eq!(vfs::stat(&mode_probe).expect("stat recreated 0o755").mode & 0o7777, 0o755);
+        vfs::unlink(&mode_probe).expect("cleanup mode_probe");
         let _ = vfs::sync_all();
 
         checkout::gc_drain();
@@ -4068,6 +4078,31 @@ pub fn run_all_m8a_selftests() {
         net::dns::test_wire_label_matching();
 
         m8a_test_cross_checkout_and_diff_ptr(wt_id, wt_id_b);
+
+        // 验证 MAX_FROZEN_LAYERS=64 硬上限（snap 与非空 upper fork 均返回 LimitExceeded）及满层迭代 diff/readdir
+        {
+            for _ in 0..checkout::MAX_FROZEN_LAYERS {
+                checkout::snap_checkout(wt_id_b).expect("snap within MAX_FROZEN_LAYERS");
+            }
+            assert_eq!(
+                checkout::snap_checkout(wt_id_b),
+                Err(checkout::CheckoutError::LimitExceeded),
+                "snap beyond MAX_FROZEN_LAYERS must return LimitExceeded"
+            );
+            checkout::unlink_in_checkout(wt_id_b, "a.txt", false).expect("dirty upper at layer cap");
+            assert_eq!(
+                checkout::fork_checkout(wt_id_b, "m8a_over_cap", None),
+                Err(checkout::CheckoutError::LimitExceeded),
+                "fork with dirty upper at MAX_FROZEN_LAYERS must return LimitExceeded"
+            );
+            let (deep_diff, deep_trunc) =
+                checkout::compute_diff_summary_by_id(wt_id_b, 8).expect("iterative diff at 64 layers");
+            assert!(!deep_trunc);
+            assert_eq!(deep_diff.len(), 1);
+            assert_eq!(deep_diff[0].0, 'D');
+            assert_eq!(deep_diff[0].1, "a.txt");
+            drop(deep_diff);
+        }
 
         // 静默对端 + 关中断 (IF=0) tcp::close 有界非挂死与槽位确定性归零验证
         {

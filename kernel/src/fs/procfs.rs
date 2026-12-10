@@ -256,6 +256,23 @@ impl Filesystem for ProcFs {
         Ok(out)
     }
 
+    fn readdir_visit(
+        &self,
+        rel_path: &str,
+        visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
+    ) -> Result<(), VfsError> {
+        let key = rel_path.trim_matches('/');
+        if !key.is_empty() {
+            return Err(VfsError::NotDir);
+        }
+        for &(name, ino) in &PROC_ENTRIES {
+            if !visitor(name, ino, FileType::File)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let key = rel_path.trim_matches('/');
         if key.is_empty() {

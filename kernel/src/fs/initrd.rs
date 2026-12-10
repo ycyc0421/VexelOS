@@ -341,6 +341,45 @@ impl Filesystem for InitrdFs {
         Ok(out)
     }
 
+    fn readdir_visit(
+        &self,
+        rel_path: &str,
+        visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
+    ) -> Result<(), VfsError> {
+        let key = rel_path.trim_matches('/');
+        let dir = self.nodes.get(key).ok_or(VfsError::NotFound)?;
+        if dir.file_type != FileType::Dir {
+            return Err(VfsError::NotDir);
+        }
+
+        for (path, node) in &self.nodes {
+            if path.is_empty() {
+                continue;
+            }
+            let child_name = if key.is_empty() {
+                if !path.contains('/') {
+                    Some(path.as_str())
+                } else {
+                    None
+                }
+            } else if let Some(rest) = path.strip_prefix(key).and_then(|s| s.strip_prefix('/')) {
+                if !rest.contains('/') {
+                    Some(rest)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(name) = child_name
+                && !visitor(name, node.ino, node.file_type)?
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let key = rel_path.trim_matches('/');
         let node = self.nodes.get(key).ok_or(VfsError::NotFound)?;

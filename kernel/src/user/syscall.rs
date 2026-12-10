@@ -243,6 +243,7 @@ fn checkout_err_to_errno(e: CheckoutError) -> i64 {
         CheckoutError::IsDir => EISDIR,
         CheckoutError::AccessDenied => EACCES,
         CheckoutError::QuotaExceeded | CheckoutError::SlotsFull => ENOMEM,
+        CheckoutError::LimitExceeded => ENOSPC,
         CheckoutError::TooManyChanges => E2BIG,
         CheckoutError::Stale => ESTALE,
         CheckoutError::Conflict => ECONFLICT,

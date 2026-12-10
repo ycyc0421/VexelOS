@@ -735,6 +735,166 @@ impl BtrfsFs {
         Ok(())
     }
 
+    /// 按回调流式遍历指定 B-Tree 范围 `[min_key, max_key]`，回调返回 `Ok(false)` 立即停止（零全量载荷拷贝）。
+    fn visit_range(
+        &self,
+        root_logical: u64,
+        root_level: u8,
+        min_key: BtrfsKey,
+        max_key: BtrfsKey,
+        on_item: &mut dyn FnMut(&[u8]) -> Result<bool, VfsError>,
+    ) -> Result<bool, VfsError> {
+        let mut visited = Vec::new();
+        let mut budget = BTRFS_MAX_NODE_VISITS;
+        self.visit_range_node(
+            root_logical,
+            root_level,
+            min_key,
+            max_key,
+            &mut visited,
+            &mut budget,
+            on_item,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_range_node(
+        &self,
+        logical: u64,
+        expected_level: u8,
+        min_key: BtrfsKey,
+        max_key: BtrfsKey,
+        visited: &mut Vec<u64>,
+        budget: &mut usize,
+        on_item: &mut dyn FnMut(&[u8]) -> Result<bool, VfsError>,
+    ) -> Result<bool, VfsError> {
+        let node = self.read_tree_node(logical, Some(expected_level), visited, budget)?;
+        if node.level == 0 {
+            for i in 0..node.nritems as usize {
+                let hdr_off = BTRFS_HEADER_SIZE + i * BTRFS_ITEM_SIZE;
+                let key = BtrfsKey::parse(&node.data, hdr_off);
+                if key < min_key {
+                    continue;
+                }
+                if key > max_key {
+                    break;
+                }
+                let data_off = BTRFS_HEADER_SIZE + le32(&node.data, hdr_off + 17) as usize;
+                let data_sz = le32(&node.data, hdr_off + 21) as usize;
+                if !on_item(&node.data[data_off..data_off + data_sz])? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            let n = node.nritems as usize;
+            let mut ptrs: Vec<(BtrfsKey, u64)> = Vec::with_capacity(n);
+            for i in 0..n {
+                let ptr_off = BTRFS_HEADER_SIZE + i * BTRFS_KEY_PTR_SIZE;
+                let k = BtrfsKey::parse(&node.data, ptr_off);
+                let child = le64(&node.data, ptr_off + 17);
+                ptrs.push((k, child));
+            }
+            for i in 0..ptrs.len() {
+                let child_min = ptrs[i].0;
+                if child_min > max_key {
+                    break;
+                }
+                if i + 1 < ptrs.len() && ptrs[i + 1].0 <= min_key {
+                    continue;
+                }
+                if !self.visit_range_node(
+                    ptrs[i].1,
+                    node.level - 1,
+                    min_key,
+                    max_key,
+                    visited,
+                    budget,
+                    on_item,
+                )? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn visit_dir_raw(
+        &self,
+        tree_root: u64,
+        tree_level: u8,
+        dir_ino: u64,
+        visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
+    ) -> Result<(), VfsError> {
+        let mut saw_index_item = false;
+        let parse_payload = |payload: &[u8],
+                             visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>|
+         -> Result<bool, VfsError> {
+            let mut off = 0usize;
+            while off < payload.len() {
+                if off + 30 > payload.len() {
+                    return Err(VfsError::Corrupt("btrfs DIR_ITEM truncated header"));
+                }
+                let loc = BtrfsKey::parse(payload, off);
+                let data_len = le16(payload, off + 25) as usize;
+                let name_len = le16(payload, off + 27) as usize;
+                let dtype = payload[off + 29];
+                let entry_end = off
+                    .checked_add(30)
+                    .and_then(|v| v.checked_add(name_len))
+                    .and_then(|v| v.checked_add(data_len))
+                    .ok_or(VfsError::Corrupt("btrfs DIR_ITEM length overflow"))?;
+                if entry_end > payload.len() {
+                    return Err(VfsError::Corrupt("btrfs DIR_ITEM payload out of bounds"));
+                }
+                if let Ok(name) = core::str::from_utf8(&payload[off + 30..off + 30 + name_len]) {
+                    let ft = match dtype {
+                        FT_DIR => FileType::Dir,
+                        FT_SYMLINK => FileType::Symlink,
+                        FT_REG_FILE => FileType::File,
+                        _ => FileType::CharDev,
+                    };
+                    if !visitor(name, loc.objectid, ft)? {
+                        return Ok(false);
+                    }
+                }
+                off = entry_end;
+            }
+            Ok(true)
+        };
+
+        let min_k = BtrfsKey {
+            objectid: dir_ino,
+            ty: KEY_DIR_INDEX,
+            offset: 0,
+        };
+        let max_k = BtrfsKey {
+            objectid: dir_ino,
+            ty: KEY_DIR_INDEX,
+            offset: u64::MAX,
+        };
+        let cont = self.visit_range(tree_root, tree_level, min_k, max_k, &mut |payload| {
+            saw_index_item = true;
+            parse_payload(payload, visitor)
+        })?;
+        if !cont || saw_index_item {
+            return Ok(());
+        }
+        let min_di = BtrfsKey {
+            objectid: dir_ino,
+            ty: KEY_DIR_ITEM,
+            offset: 0,
+        };
+        let max_di = BtrfsKey {
+            objectid: dir_ino,
+            ty: KEY_DIR_ITEM,
+            offset: u64::MAX,
+        };
+        let _ = self.visit_range(tree_root, tree_level, min_di, max_di, &mut |payload| {
+            parse_payload(payload, visitor)
+        })?;
+        Ok(())
+    }
+
     fn find_subvol(&self, tree_id: u64) -> Option<&BtrfsSubvolInfo> {
         self.subvols.iter().find(|s| s.tree_id == tree_id)
     }
@@ -1193,6 +1353,19 @@ impl Filesystem for BtrfsFs {
             });
         }
         Ok(out)
+    }
+
+    fn readdir_visit(
+        &self,
+        rel_path: &str,
+        visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
+    ) -> Result<(), VfsError> {
+        let (_, tree_root, tree_level, ino, meta) =
+            self.resolve_path_with_trace(rel_path, &mut None)?;
+        if meta.file_type != FileType::Dir {
+            return Err(VfsError::NotDir);
+        }
+        self.visit_dir_raw(tree_root, tree_level, ino, visitor)
     }
 
     fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {

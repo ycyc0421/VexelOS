@@ -2055,14 +2055,17 @@ impl Ext4Inner {
     // 目录遍历、原始字节空目录校验与修改（ext4_dir_entry_2）
     // ------------------------------------------------------------------------
 
-    fn dir_entries(&self, dir: &RawInode) -> Result<Vec<DirEntry>, VfsError> {
+    fn dir_visit(
+        &self,
+        dir: &RawInode,
+        visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
+    ) -> Result<(), VfsError> {
         if !dir.is_dir() {
             return Err(VfsError::NotDir);
         }
         let num_blocks_u64 = dir.size.div_ceil(BLOCK_SIZE_4K as u64);
         let num_blocks = u32::try_from(num_blocks_u64)
             .map_err(|_| VfsError::Corrupt("ext4 directory size overflow"))?;
-        let mut out = Vec::new();
         let mut buf = vec![0u8; BLOCK_SIZE_4K];
         for lblk in 0..num_blocks {
             let Some(m) = self.map_logical_block(dir, lblk)? else {
@@ -2095,16 +2098,27 @@ impl Ext4Inner {
                             FT_REG_FILE => FileType::File,
                             _ => FileType::File,
                         };
-                        out.push(DirEntry {
-                            name: String::from(name),
-                            ino: ino as u64,
-                            file_type,
-                        });
+                        if !visitor(name, ino as u64, file_type)? {
+                            return Ok(());
+                        }
                     }
                 }
                 off += rec_len;
             }
         }
+        Ok(())
+    }
+
+    fn dir_entries(&self, dir: &RawInode) -> Result<Vec<DirEntry>, VfsError> {
+        let mut out = Vec::new();
+        self.dir_visit(dir, &mut |name, ino, file_type| {
+            out.push(DirEntry {
+                name: String::from(name),
+                ino,
+                file_type,
+            });
+            Ok(true)
+        })?;
         Ok(out)
     }
 
@@ -3270,6 +3284,21 @@ impl Filesystem for Ext4Fs {
         Ok(entries)
     }
 
+    fn readdir_visit(
+        &self,
+        rel_path: &str,
+        visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
+    ) -> Result<(), VfsError> {
+        let g = self.inner.lock();
+        let dir = g.resolve_path(rel_path)?;
+        g.dir_visit(&dir, &mut |name, ino, file_type| {
+            if name == "." || name == ".." {
+                return Ok(true);
+            }
+            visitor(name, ino, file_type)
+        })
+    }
+
     fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         self.read_at_checked(rel_path, None, offset, buf)
     }
@@ -3462,6 +3491,23 @@ impl Filesystem for Ext4Fs {
             }
         }
         ino.size = new_size;
+        tx.write_inode(&ino)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn set_mode(&self, rel_path: &str, mode: u16) -> Result<(), VfsError> {
+        let mut g = self.inner.lock();
+        if g.read_only {
+            return Err(VfsError::ReadOnly);
+        }
+        let mut ino = g.resolve_path(rel_path)?;
+        let new_mode = (ino.mode & S_IFMT) | (mode & 0o7777);
+        if ino.mode == new_mode {
+            return Ok(());
+        }
+        let mut tx = g.start_tx();
+        ino.mode = new_mode;
         tx.write_inode(&ino)?;
         tx.commit()?;
         Ok(())

@@ -145,6 +145,19 @@ pub trait Filesystem: Send + Sync {
     fn lookup(&self, rel_path: &str) -> Result<Metadata, VfsError>;
     /// 列举目录项。
     fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError>;
+    /// 按回调流式遍历目录项，回调返回 `Ok(true)` 继续、`Ok(false)` 提前停止（零全量 `Vec<DirEntry>` 预分配）。
+    fn readdir_visit(
+        &self,
+        rel_path: &str,
+        visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
+    ) -> Result<(), VfsError> {
+        for entry in self.readdir(rel_path)? {
+            if !visitor(&entry.name, entry.ino, entry.file_type)? {
+                break;
+            }
+        }
+        Ok(())
+    }
     /// 从文件指定字节偏移读取数据。
     fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError>;
     /// 向文件指定字节偏移写入数据。
@@ -166,6 +179,10 @@ pub trait Filesystem: Send + Sync {
     /// 截断或扩展文件长度。
     fn truncate(&self, _rel_path: &str, _new_size: u64) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
+    }
+    /// 修改文件或目录的权限位（`mode & 0o7777`）。
+    fn set_mode(&self, _rel_path: &str, _mode: u16) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
     }
     /// 同步脏数据与元数据到底层介质。
     fn sync(&self) -> Result<(), VfsError> {
@@ -506,6 +523,34 @@ pub fn readdir(path: &str) -> Result<Vec<DirEntry>, VfsError> {
     Ok(entries)
 }
 
+/// 按回调流式遍历目录项（含子挂载点目录名），回调返回 `Ok(false)` 立即停止，避免对大目录预分配无界 `Vec`。
+pub fn readdir_visit(
+    path: &str,
+    visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
+) -> Result<(), VfsError> {
+    let r = resolve_from("/", path)?;
+    let mut keep_going = true;
+    match r.fs.readdir_visit(&r.rel_path, &mut |name, ino, ft| {
+        let cont = visitor(name, ino, ft)?;
+        if !cont {
+            keep_going = false;
+        }
+        Ok(cont)
+    }) {
+        Ok(()) => {}
+        Err(VfsError::NotFound) if !child_mount_dirs(&r.abs_path).is_empty() => {}
+        Err(e) => return Err(e),
+    }
+    if keep_going {
+        for mdir in child_mount_dirs(&r.abs_path) {
+            if !visitor(&mdir, 0, FileType::Dir)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 查询挂载点所在文件系统的容量与 Inode 统计。
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn statfs(path: &str) -> Result<StatFs, VfsError> {
@@ -563,7 +608,7 @@ pub fn write_at(path: &str, offset: u64, data: &[u8]) -> Result<usize, VfsError>
     Ok(n)
 }
 
-/// 创建文件（若不存在）并覆写全部内容。
+/// 创建文件（若不存在）并覆写全部内容（新建默认权限 `0o644`，已存在文件保持原权限）。
 pub fn write_all(path: &str, data: &[u8]) -> Result<usize, VfsError> {
     let r = resolve_from("/", path)?;
     if r.trailing_slash || r.leaf_is_dot_or_dotdot {
@@ -578,6 +623,40 @@ pub fn write_all(path: &str, data: &[u8]) -> Result<usize, VfsError> {
         }
         Err(VfsError::NotFound) => {
             r.fs.create(&r.rel_path, 0o644)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let n = if data.is_empty() {
+        0
+    } else {
+        r.fs.write_at(&r.rel_path, 0, data)?
+    };
+    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    Ok(n)
+}
+
+/// 创建（或覆写）文件全部内容并确保其权限位为指定 `mode`（新建用 `create(mode)`，已存在且权限不同时同步调用 `set_mode`）。
+pub fn write_all_with_mode(path: &str, data: &[u8], mode: u16) -> Result<usize, VfsError> {
+    let r = resolve_from("/", path)?;
+    if r.trailing_slash || r.leaf_is_dot_or_dotdot {
+        return Err(VfsError::InvalidPath);
+    }
+    let clean_mode = mode & 0o7777;
+    match r.fs.lookup(&r.rel_path) {
+        Ok(meta) => {
+            if meta.file_type == FileType::Dir {
+                return Err(VfsError::IsDir);
+            }
+            r.fs.truncate(&r.rel_path, 0)?;
+            if (meta.mode & 0o7777) != clean_mode {
+                match r.fs.set_mode(&r.rel_path, clean_mode) {
+                    Ok(()) | Err(VfsError::Unsupported) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(VfsError::NotFound) => {
+            r.fs.create(&r.rel_path, clean_mode)?;
         }
         Err(e) => return Err(e),
     }

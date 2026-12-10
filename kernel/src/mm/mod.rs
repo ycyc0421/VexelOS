@@ -46,7 +46,7 @@ pub struct MmInitSummary {
 /// 初始化完整 M1 内存管理栈：HHDM -> Buddy -> SLUB 就绪 -> GOP PAT WC -> IST1 Guard 栈 -> 内核 VMA 登记。
 pub fn init(info: &BootInfo<'_>, fb_range: Option<(u64, u64)>) -> MmInitSummary {
     addr::set_hhdm_offset(info.hhdm_offset);
-    let buddy_stats = buddy::init(info.memory_regions());
+    let buddy_stats = buddy::init(info.memory_regions(), info.memmap_truncated());
 
     // 先登记内核镜像与 Framebuffer VMA，便于 IST1 选址校验避免与既有内核区间冲突
     register_base_kernel_vmas(fb_range);

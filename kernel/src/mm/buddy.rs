@@ -180,7 +180,8 @@ struct BuddyAllocator {
     /// 启动期记录的全部非 PCI-MMIO 物理内存区间（含 Usable/Kernel/Bootloader/ACPI/Framebuffer/BadMemory 及超 Buddy 上界 RAM）。
     memmap_occupied: [(u64, u64); MAX_MEMORY_REGIONS],
     memmap_occupied_count: usize,
-    memmap_overflow: bool,
+    /// 启动期 Limine 内存映射表被截断或 `memmap_occupied` 满载溢出标记（置位后 BAR 重叠校验强制 fail-closed）。
+    memmap_truncated: bool,
 }
 
 // SAFETY: `BuddyAllocator` 仅经由全局 `IrqSpinLock` 互斥访问，内部指针指向永久有效的 HHDM 物理内存。
@@ -204,7 +205,7 @@ impl BuddyAllocator {
             free_count: 0,
             memmap_occupied: [(0, 0); MAX_MEMORY_REGIONS],
             memmap_occupied_count: 0,
-            memmap_overflow: false,
+            memmap_truncated: false,
         }
     }
 
@@ -420,7 +421,7 @@ impl BuddyAllocator {
     }
 
     /// 根据 Limine 完整内存映射表初始化 `PageMeta` 数组与各阶空闲链表。
-    fn init(&mut self, regions: &[MemoryRegion]) {
+    fn init(&mut self, regions: &[MemoryRegion], memmap_truncated: bool) {
         assert!(!self.initialized, "Buddy allocator already initialized");
 
         // 1. 选择安全可表示且规避极端物理空洞的元数据布局
@@ -458,8 +459,9 @@ impl BuddyAllocator {
 
         // 2b. 记录完整 Limine 非 PCI-MMIO 物理区间（覆盖 Usable 含超 Buddy 托管上界 RAM 与 PageMeta、
         //     BootloaderReclaimable、ExecutableAndModules、ACPI、Framebuffer 与 BadMemory），供 PCI BAR 重叠校验。
+        //     若启动阶段 Limine memmap 已截断或此处数组容量满载，则置位 `memmap_truncated` 强制 fail-closed。
         self.memmap_occupied_count = 0;
-        self.memmap_overflow = false;
+        self.memmap_truncated = memmap_truncated;
         for region in regions {
             if region.length == 0 {
                 continue;
@@ -485,8 +487,13 @@ impl BuddyAllocator {
                 self.memmap_occupied[self.memmap_occupied_count] = (region.base, span_end);
                 self.memmap_occupied_count += 1;
             } else {
-                self.memmap_overflow = true;
+                self.memmap_truncated = true;
             }
+        }
+        if self.memmap_truncated {
+            crate::serial_println!(
+                "[Buddy][WARN] Limine memmap truncated or occupied span table saturated; PCI BAR overlap check will fail closed"
+            );
         }
 
         // 3. 标记所有位于 `[PAGE_SIZE_4K, managed_end)` 内的 Usable 帧（排除 PFN 0 与超界帧）
@@ -756,9 +763,9 @@ impl BuddyAllocator {
 static BUDDY: IrqSpinLock<BuddyAllocator> = IrqSpinLock::new(BuddyAllocator::new());
 
 /// 初始化全局 Buddy 物理页帧分配器。
-pub fn init(regions: &[MemoryRegion]) -> BuddyStats {
+pub fn init(regions: &[MemoryRegion], memmap_truncated: bool) -> BuddyStats {
     let mut guard = BUDDY.lock();
-    guard.init(regions);
+    guard.init(regions, memmap_truncated);
     guard.stats()
 }
 
@@ -1349,16 +1356,17 @@ pub fn dec_2m_subframes_refcount_and_free(base_pa: PhysAddr) {
 
 /// 检查物理地址区间 `[phys_start, phys_start + len)` 是否与 Limine 物理内存图中的任意非 PCI-MMIO 区间重叠
 ///（覆盖全部 Usable RAM 含 PageMeta 与超 Buddy 托管上界 RAM、内核/模块、引导器可回收区、ACPI、Framebuffer 及 BadMemory）。
+/// 若启动期内存图发生截断或未初始化，强制 fail-closed 返回 `true`。
 pub fn overlaps_ram_or_reserved(phys_start: u64, len: u64) -> bool {
     let Some(phys_end) = phys_start.checked_add(len) else {
         return true;
     };
+    let guard = BUDDY.lock();
+    if !guard.initialized || guard.memmap_truncated {
+        return true;
+    }
     if len == 0 {
         return false;
-    }
-    let guard = BUDDY.lock();
-    if !guard.initialized || guard.memmap_overflow {
-        return true;
     }
     for &(span_start, span_end) in &guard.memmap_occupied[..guard.memmap_occupied_count] {
         if phys_start < span_end && span_start < phys_end {

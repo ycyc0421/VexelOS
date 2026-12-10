@@ -42,6 +42,9 @@ pub const MEM_TIER_MAX_PAGES: usize = 2048;
 /// 单次可审查与可提交的 `Source` 变更条数硬上限（`diff` 审查与 `apply` 落盘强制统一，杜绝未审查变更静默提交）。
 pub const MAX_REVIEWABLE_DIFFS: usize = 512;
 
+/// 单个 Checkout 允许堆叠的不可变 `FrozenLayer` 硬上限（限制快照深度与查询开销，超限返回 `LimitExceeded` / `ENOSPC`）。
+pub const MAX_FROZEN_LAYERS: usize = 64;
+
 /// FNV-1a 64-bit 常量（纯标量确定性内容摘要，内核零 SIMD/浮点）。
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -299,6 +302,7 @@ pub enum CheckoutError {
     Conflict,
     ReadOnly,
     SlotsFull,
+    LimitExceeded,
     TooManyChanges,
     IoError,
 }
@@ -1464,6 +1468,8 @@ impl Checkout {
     }
 
     /// 合并列出指定目录的可见子项，并在扫描循环内严格按 `max_entries` 前置截断（绝不先无界分配再截断）。
+    /// 不预收集无界 Whiteout 集合或基线全量目录 `Vec`，通过更高层直接查表 + 流式 `vfs::readdir_visit`
+    /// 将内存占用严格约束在 `O(max_entries)`。
     /// 自动过滤 `Hidden`、Whiteout、`opaque` 下层阻断、以及越过 `Change-Time Fence` 的宿主新 `Cache` 项，
     /// 返回 `(entries, truncated)`。
     fn readdir_bounded(
@@ -1482,7 +1488,11 @@ impl Checkout {
         }
 
         let mut merged: BTreeMap<String, (u64, FileType)> = BTreeMap::new();
-        let mut whiteouts: BTreeSet<String> = BTreeSet::new();
+        let mut higher_dirs: Vec<String> = Vec::new();
+        higher_dirs
+            .try_reserve(self.frozen_layers.len().saturating_add(1))
+            .map_err(|_| CheckoutError::QuotaExceeded)?;
+        let mut scratch = String::new();
         let mut truncated = false;
 
         // 1. 扫描 Upper 直接子项；若该目录或祖先在 Upper 为 opaque/Whiteout 则停止向下层穿透
@@ -1491,8 +1501,11 @@ impl Checkout {
             rel,
             self.slot,
             self.generation,
+            &self.upper.entries,
+            &self.frozen_layers,
+            &higher_dirs,
+            &mut scratch,
             &mut merged,
-            &mut whiteouts,
             max_entries,
             &mut truncated,
         )?;
@@ -1501,14 +1514,24 @@ impl Checkout {
         // 2. 扫描 Frozen 层（自顶向下，经过 redirects 映射，遇 opaque/Whiteout 或达到上限立即停止）
         let mut cur_dir = Self::apply_redirects(rel, &self.upper.redirects);
         if !stop_lower {
+            let mut upper_dir_owned = String::new();
+            upper_dir_owned
+                .try_reserve(rel.len())
+                .map_err(|_| CheckoutError::QuotaExceeded)?;
+            upper_dir_owned.push_str(rel);
+            higher_dirs.push(upper_dir_owned);
+
             for layer in self.frozen_layers.iter().rev() {
                 Self::collect_layer_children_bounded(
                     &layer.entries,
                     &cur_dir,
                     self.slot,
                     self.generation,
+                    &self.upper.entries,
+                    &self.frozen_layers,
+                    &higher_dirs,
+                    &mut scratch,
                     &mut merged,
-                    &mut whiteouts,
                     max_entries,
                     &mut truncated,
                 )?;
@@ -1516,61 +1539,102 @@ impl Checkout {
                     stop_lower = true;
                     break;
                 }
-                cur_dir = Self::apply_redirects(&cur_dir, &layer.redirects);
+                let next_dir = Self::apply_redirects(&cur_dir, &layer.redirects);
+                higher_dirs.push(cur_dir);
+                cur_dir = next_dir;
             }
         }
 
-        // 3. 仅当未被 opaque/Whiteout/上限阻断时合并基线目录子项
+        // 3. 仅当未被 opaque/Whiteout/上限阻断时通过流式 `vfs::readdir_visit` 合并基线目录子项
         if !stop_lower {
             let base_abs = self.safe_base_abs_path(&cur_dir)?;
-            if let Ok(base_entries) = vfs::readdir(&base_abs) {
-                for be in base_entries {
-                    if whiteouts.contains(&be.name) || merged.contains_key(&be.name) {
-                        continue;
-                    }
-                    // 仅靠末级目录项名即可零分配过滤 Hidden（父目录已通过 lookup 排除 Hidden）
-                    if classify_path(&be.name).is_hidden() {
-                        continue;
-                    }
-                    let child_rel = if rel.is_empty() {
-                        be.name.clone()
-                    } else {
-                        let mut s = String::new();
-                        s.try_reserve(rel.len() + 1 + be.name.len())
-                            .map_err(|_| CheckoutError::QuotaExceeded)?;
-                        s.push_str(rel);
-                        s.push('/');
-                        s.push_str(&be.name);
-                        s
-                    };
-                    let class = classify_path(&child_rel);
-                    if class.is_hidden() {
-                        continue;
-                    }
-                    if class.is_cache() {
-                        let child_base_abs = if base_abs == "/" {
-                            alloc::format!("/{}", be.name)
-                        } else {
-                            alloc::format!("{}/{}", base_abs, be.name)
-                        };
-                        if host_path_epoch(&child_base_abs) >= self.fence_epoch {
-                            self.cache_fence_masks = self.cache_fence_masks.saturating_add(1);
-                            STAT_FENCE_MASKS.fetch_add(1, Ordering::AcqRel);
-                            continue;
-                        }
-                    }
-                    if merged.len() >= max_entries {
-                        truncated = true;
-                        break;
-                    }
-                    merged.insert(
-                        be.name,
-                        (
-                            encode_file_id(self.slot, self.generation, IdSpace::Base, be.ino),
-                            be.file_type,
-                        ),
-                    );
+            let slot = self.slot;
+            let generation = self.generation;
+            let fence_epoch = self.fence_epoch;
+            let upper_entries = &self.upper.entries;
+            let frozen_layers = &self.frozen_layers;
+            let mut fence_masks = 0u64;
+            let mut child_rel_buf = String::new();
+            let mut child_abs_buf = String::new();
+            let visit_res = vfs::readdir_visit(&base_abs, &mut |name, ino, file_type| {
+                if merged.contains_key(name) {
+                    return Ok(true);
                 }
+                // 仅靠末级目录项名即可零分配过滤 Hidden（父目录已通过 lookup 排除 Hidden）
+                if classify_path(name).is_hidden() {
+                    return Ok(true);
+                }
+                if Self::is_shadowed_by_higher_layers(
+                    upper_entries,
+                    frozen_layers,
+                    &higher_dirs,
+                    name,
+                    &mut scratch,
+                )
+                .map_err(checkout_err_to_vfs)?
+                {
+                    return Ok(true);
+                }
+                child_rel_buf.clear();
+                let need_rel = if rel.is_empty() {
+                    name.len()
+                } else {
+                    rel.len() + 1 + name.len()
+                };
+                child_rel_buf
+                    .try_reserve(need_rel)
+                    .map_err(|_| VfsError::QuotaExceeded)?;
+                if !rel.is_empty() {
+                    child_rel_buf.push_str(rel);
+                    child_rel_buf.push('/');
+                }
+                child_rel_buf.push_str(name);
+
+                let class = classify_path(&child_rel_buf);
+                if class.is_hidden() {
+                    return Ok(true);
+                }
+                if class.is_cache() {
+                    child_abs_buf.clear();
+                    let need_abs = if base_abs == "/" {
+                        1 + name.len()
+                    } else {
+                        base_abs.len() + 1 + name.len()
+                    };
+                    child_abs_buf
+                        .try_reserve(need_abs)
+                        .map_err(|_| VfsError::QuotaExceeded)?;
+                    if base_abs != "/" {
+                        child_abs_buf.push_str(&base_abs);
+                    }
+                    child_abs_buf.push('/');
+                    child_abs_buf.push_str(name);
+                    if host_path_epoch(&child_abs_buf) >= fence_epoch {
+                        fence_masks = fence_masks.saturating_add(1);
+                        STAT_FENCE_MASKS.fetch_add(1, Ordering::AcqRel);
+                        return Ok(true);
+                    }
+                }
+                if merged.len() >= max_entries {
+                    truncated = true;
+                    return Ok(false);
+                }
+                let mut owned = String::new();
+                owned
+                    .try_reserve(name.len())
+                    .map_err(|_| VfsError::QuotaExceeded)?;
+                owned.push_str(name);
+                merged.insert(
+                    owned,
+                    (encode_file_id(slot, generation, IdSpace::Base, ino), file_type),
+                );
+                Ok(true)
+            });
+            self.cache_fence_masks = self.cache_fence_masks.saturating_add(fence_masks);
+            match visit_res {
+                Ok(()) | Err(VfsError::NotFound) => {}
+                Err(VfsError::QuotaExceeded) => return Err(CheckoutError::QuotaExceeded),
+                Err(_) => {}
             }
         }
 
@@ -1587,14 +1651,57 @@ impl Checkout {
         Ok((out, truncated))
     }
 
+    /// 检查目录子项 `child_name` 是否已被更高层（`upper` 或更上层 `frozen_layers`）中的任意条目（含 `Whiteout`）屏蔽，
+    /// 复用单个 `scratch` 缓冲，绝不预分配无界白出集合。
+    fn is_shadowed_by_higher_layers(
+        upper_entries: &BTreeMap<String, LayerEntry>,
+        frozen_layers: &[Arc<FrozenLayer>],
+        higher_dirs: &[String],
+        child_name: &str,
+        scratch: &mut String,
+    ) -> Result<bool, CheckoutError> {
+        for (depth, dir_rel) in higher_dirs.iter().enumerate() {
+            let entries = if depth == 0 {
+                upper_entries
+            } else {
+                let frozen_idx = frozen_layers.len() - depth;
+                &frozen_layers[frozen_idx].entries
+            };
+            if entries.is_empty() {
+                continue;
+            }
+            scratch.clear();
+            let need = if dir_rel.is_empty() {
+                child_name.len()
+            } else {
+                dir_rel.len() + 1 + child_name.len()
+            };
+            scratch
+                .try_reserve(need)
+                .map_err(|_| CheckoutError::QuotaExceeded)?;
+            if !dir_rel.is_empty() {
+                scratch.push_str(dir_rel);
+                scratch.push('/');
+            }
+            scratch.push_str(child_name);
+            if entries.contains_key(scratch.as_str()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_layer_children_bounded(
         entries: &BTreeMap<String, LayerEntry>,
         dir_rel: &str,
         slot: u16,
         generation: u32,
+        upper_entries: &BTreeMap<String, LayerEntry>,
+        frozen_layers: &[Arc<FrozenLayer>],
+        higher_dirs: &[String],
+        scratch: &mut String,
         merged: &mut BTreeMap<String, (u64, FileType)>,
-        whiteouts: &mut BTreeSet<String>,
         max_entries: usize,
         truncated: &mut bool,
     ) -> Result<(), CheckoutError> {
@@ -1608,82 +1715,75 @@ impl Checkout {
             p.push('/');
             p
         };
-        for (k, v) in entries.iter() {
+        let iter: alloc::collections::btree_map::Range<'_, String, LayerEntry> =
+            if prefix.is_empty() {
+                entries.range::<str, _>((core::ops::Bound::Unbounded, core::ops::Bound::Unbounded))
+            } else {
+                entries.range::<str, _>((
+                    core::ops::Bound::Included(prefix.as_str()),
+                    core::ops::Bound::Unbounded,
+                ))
+            };
+        for (k, v) in iter {
             let rest = if prefix.is_empty() {
                 k.as_str()
             } else if let Some(r) = k.strip_prefix(&prefix) {
                 r
             } else {
-                continue;
+                break;
             };
             if rest.is_empty() || rest.contains('/') {
                 continue;
             }
-            if whiteouts.contains(rest) || merged.contains_key(rest) {
+            if matches!(v, LayerEntry::Whiteout) {
+                // Whiteout 仅在查表下层时由 `is_shadowed_by_higher_layers` 按需判定，此处零分配跳过
                 continue;
             }
-            match v {
-                LayerEntry::Whiteout => {
-                    let mut owned = String::new();
-                    owned
-                        .try_reserve(rest.len())
-                        .map_err(|_| CheckoutError::QuotaExceeded)?;
-                    owned.push_str(rest);
-                    whiteouts.insert(owned);
-                }
-                LayerEntry::File(f) => {
-                    if classify_path(rest).is_hidden() {
-                        continue;
-                    }
-                    if merged.len() >= max_entries {
-                        *truncated = true;
-                        return Ok(());
-                    }
-                    let (_, _, sp, val) = decode_file_id(f.stable_ino);
-                    let space = match sp {
-                        0 => IdSpace::Base,
-                        1 => IdSpace::Upper,
-                        _ => IdSpace::Frozen,
-                    };
-                    let ino = encode_file_id(slot, generation, space, val);
-                    let mut owned = String::new();
-                    owned
-                        .try_reserve(rest.len())
-                        .map_err(|_| CheckoutError::QuotaExceeded)?;
-                    owned.push_str(rest);
-                    merged.insert(owned, (ino, FileType::File));
-                }
-                LayerEntry::Dir { stable_ino, .. } => {
-                    if classify_path(rest).is_hidden() {
-                        continue;
-                    }
-                    if merged.len() >= max_entries {
-                        *truncated = true;
-                        return Ok(());
-                    }
-                    let (_, _, sp, val) = decode_file_id(*stable_ino);
-                    let space = match sp {
-                        0 => IdSpace::Base,
-                        1 => IdSpace::Upper,
-                        _ => IdSpace::Frozen,
-                    };
-                    let ino = encode_file_id(slot, generation, space, val);
-                    let mut owned = String::new();
-                    owned
-                        .try_reserve(rest.len())
-                        .map_err(|_| CheckoutError::QuotaExceeded)?;
-                    owned.push_str(rest);
-                    merged.insert(owned, (ino, FileType::Dir));
-                }
+            if merged.contains_key(rest)
+                || Self::is_shadowed_by_higher_layers(
+                    upper_entries,
+                    frozen_layers,
+                    higher_dirs,
+                    rest,
+                    scratch,
+                )?
+            {
+                continue;
             }
+            if classify_path(rest).is_hidden() {
+                continue;
+            }
+            if merged.len() >= max_entries {
+                *truncated = true;
+                return Ok(());
+            }
+            let (raw_ino, file_type) = match v {
+                LayerEntry::File(f) => (f.stable_ino, FileType::File),
+                LayerEntry::Dir { stable_ino, .. } => (*stable_ino, FileType::Dir),
+                LayerEntry::Whiteout => unreachable!(),
+            };
+            let (_, _, sp, val) = decode_file_id(raw_ino);
+            let space = match sp {
+                0 => IdSpace::Base,
+                1 => IdSpace::Upper,
+                _ => IdSpace::Frozen,
+            };
+            let ino = encode_file_id(slot, generation, space, val);
+            let mut owned = String::new();
+            owned
+                .try_reserve(rest.len())
+                .map_err(|_| CheckoutError::QuotaExceeded)?;
+            owned.push_str(rest);
+            merged.insert(owned, (ino, file_type));
         }
         Ok(())
     }
 
-    /// 评估单条相对路径是否产生 `Source` 变更，返回 `Some('A' | 'M' | 'D')`（零 `String` 克隆、零文件内容拷贝）。
-    fn eval_source_diff_candidate(&self, rel: &str) -> Option<char> {
+    /// 评估单条相对路径是否产生 `Source` 变更，返回 `Ok(Some('A' | 'M' | 'D'))`（零 `String` 克隆、零文件内容拷贝）。
+    /// 对经目录重定向回落至基线的文件，严禁静默吞没 `stat` / 流式哈希读取错误，防止 `apply` 丢失重定向目标却提交旧路径删除。
+    fn eval_source_diff_candidate(&self, rel: &str) -> Result<Option<char>, CheckoutError> {
         if !classify_path(rel).is_source() {
-            return None;
+            return Ok(None);
         }
         match self.resolve_view(rel) {
             ResolvedEntry::UpperFile(f) | ResolvedEntry::FrozenFile(f) => {
@@ -1694,48 +1794,57 @@ impl Checkout {
                     .get(rel)
                     .is_some_and(|b| b.fnv64 == fnv && b.crc32c == crc);
                 if unchanged {
-                    None
+                    Ok(None)
                 } else if self.base.sources.contains_key(rel) {
-                    Some('M')
+                    Ok(Some('M'))
                 } else {
-                    Some('A')
+                    Ok(Some('A'))
                 }
             }
             ResolvedEntry::Base(base_rel) => {
-                if base_rel != rel
-                    && let Ok(abs) = self.safe_base_abs_path(&base_rel)
-                    && let Ok(meta) = vfs::stat(&abs)
-                    && meta.file_type == FileType::File
-                    && let Ok((fnv, crc)) = vfs_file_fingerprint_streaming(&abs)
-                {
-                    let unchanged = self
-                        .base
-                        .sources
-                        .get(rel)
-                        .is_some_and(|b| b.fnv64 == fnv && b.crc32c == crc);
-                    if !unchanged {
-                        return Some(if self.base.sources.contains_key(rel) {
-                            'M'
-                        } else {
-                            'A'
-                        });
+                if base_rel != rel {
+                    let abs = self.safe_base_abs_path(&base_rel)?;
+                    match vfs::stat(&abs) {
+                        Ok(meta) => {
+                            if meta.file_type == FileType::File {
+                                let (fnv, crc) = vfs_file_fingerprint_streaming(&abs)?;
+                                let unchanged = self
+                                    .base
+                                    .sources
+                                    .get(rel)
+                                    .is_some_and(|b| b.fnv64 == fnv && b.crc32c == crc);
+                                if !unchanged {
+                                    return Ok(Some(if self.base.sources.contains_key(rel) {
+                                        'M'
+                                    } else {
+                                        'A'
+                                    }));
+                                }
+                            }
+                        }
+                        Err(VfsError::NotFound) => {
+                            if self.base.sources.contains_key(rel) {
+                                return Ok(Some('D'));
+                            }
+                        }
+                        Err(e) => return Err(CheckoutError::from(e)),
                     }
                 }
-                None
+                Ok(None)
             }
             ResolvedEntry::Missing => {
                 if self.base.sources.contains_key(rel) {
-                    Some('D')
+                    Ok(Some('D'))
                 } else {
-                    None
+                    Ok(None)
                 }
             }
-            ResolvedEntry::LayerDir { .. } => None,
+            ResolvedEntry::LayerDir { .. } => Ok(None),
         }
     }
 
-    /// 将单条下层路径沿 `frozen_layers[start_layer..]` 与 `upper` 的 `redirects` 逐层正向投影，
-    /// 逐条调用 `consider`，一旦 `truncated` 置位立即停止（零无界 `BTreeSet` 克隆）。
+    /// 将单条下层路径沿 `frozen_layers[start_layer..]` 与 `upper` 的 `redirects` 迭代正向投影，
+    /// 逐条调用 `consider`，一旦 `truncated` 置位立即停止（无递归、O(1) 内核栈占用，工作队列使用 `try_reserve`）。
     fn visit_projected_layers<F>(
         &self,
         path: &str,
@@ -1746,54 +1855,107 @@ impl Checkout {
     where
         F: FnMut(&str, &mut bool) -> Result<(), CheckoutError>,
     {
-        if *truncated {
+        if *truncated || start_layer > self.frozen_layers.len() {
             return Ok(());
         }
-        let redirects = if start_layer < self.frozen_layers.len() {
-            &self.frozen_layers[start_layer].redirects
-        } else if start_layer == self.frozen_layers.len() {
-            &self.upper.redirects
-        } else {
-            return Ok(());
-        };
-        let next_layer = start_layer + 1;
+        let max_layer = self.frozen_layers.len();
+        let mut worklist: Vec<(String, usize)> = Vec::new();
 
-        if next_layer <= self.frozen_layers.len() {
-            self.visit_projected_layers(path, next_layer, truncated, consider)?;
+        // 先直接遍历初始借用 `path`，仅当确实命中 redirect 时才分配投影路径并按需入队
+        for layer_idx in start_layer..=max_layer {
             if *truncated {
                 return Ok(());
             }
-        }
-        if redirects.is_empty() {
-            return Ok(());
-        }
-
-        for (new_dir, old_dir) in redirects.iter() {
-            if *truncated {
-                return Ok(());
-            }
-            let tail = if path == old_dir.as_str() {
-                Some("")
-            } else if path.len() > old_dir.len()
-                && path.starts_with(old_dir.as_str())
-                && path.as_bytes()[old_dir.len()] == b'/'
-            {
-                Some(&path[old_dir.len()..])
+            let redirects = if layer_idx < max_layer {
+                &self.frozen_layers[layer_idx].redirects
             } else {
-                None
+                &self.upper.redirects
             };
-            if let Some(tail) = tail {
-                let mut proj = String::new();
-                proj.try_reserve(new_dir.len() + tail.len())
-                    .map_err(|_| CheckoutError::QuotaExceeded)?;
-                proj.push_str(new_dir);
-                proj.push_str(tail);
-                consider(&proj, truncated)?;
+            if redirects.is_empty() {
+                continue;
+            }
+            for (new_dir, old_dir) in redirects.iter() {
                 if *truncated {
                     return Ok(());
                 }
-                if next_layer <= self.frozen_layers.len() {
-                    self.visit_projected_layers(&proj, next_layer, truncated, consider)?;
+                let tail = if path == old_dir.as_str() {
+                    Some("")
+                } else if path.len() > old_dir.len()
+                    && path.starts_with(old_dir.as_str())
+                    && path.as_bytes()[old_dir.len()] == b'/'
+                {
+                    Some(&path[old_dir.len()..])
+                } else {
+                    None
+                };
+                if let Some(tail) = tail {
+                    let mut proj = String::new();
+                    proj.try_reserve(new_dir.len() + tail.len())
+                        .map_err(|_| CheckoutError::QuotaExceeded)?;
+                    proj.push_str(new_dir);
+                    proj.push_str(tail);
+                    consider(&proj, truncated)?;
+                    if *truncated {
+                        return Ok(());
+                    }
+                    if layer_idx < max_layer {
+                        worklist
+                            .try_reserve(1)
+                            .map_err(|_| CheckoutError::QuotaExceeded)?;
+                        worklist.push((proj, layer_idx + 1));
+                    }
+                }
+            }
+        }
+
+        // 迭代展开链式跨层目录重命名投影（严格 O(1) 内核栈深度）
+        while let Some((cur_path, cur_start)) = worklist.pop() {
+            if *truncated {
+                return Ok(());
+            }
+            for layer_idx in cur_start..=max_layer {
+                if *truncated {
+                    return Ok(());
+                }
+                let redirects = if layer_idx < max_layer {
+                    &self.frozen_layers[layer_idx].redirects
+                } else {
+                    &self.upper.redirects
+                };
+                if redirects.is_empty() {
+                    continue;
+                }
+                for (new_dir, old_dir) in redirects.iter() {
+                    if *truncated {
+                        return Ok(());
+                    }
+                    let tail = if cur_path.as_str() == old_dir.as_str() {
+                        Some("")
+                    } else if cur_path.len() > old_dir.len()
+                        && cur_path.starts_with(old_dir.as_str())
+                        && cur_path.as_bytes()[old_dir.len()] == b'/'
+                    {
+                        Some(&cur_path[old_dir.len()..])
+                    } else {
+                        None
+                    };
+                    if let Some(tail) = tail {
+                        let mut proj = String::new();
+                        proj.try_reserve(new_dir.len() + tail.len())
+                            .map_err(|_| CheckoutError::QuotaExceeded)?;
+                        proj.push_str(new_dir);
+                        proj.push_str(tail);
+                        consider(&proj, truncated)?;
+                        if *truncated {
+                            return Ok(());
+                        }
+                        if layer_idx < max_layer {
+                            worklist
+                                .try_reserve(1)
+                                .map_err(|_| CheckoutError::QuotaExceeded)?;
+                            worklist.push((proj, layer_idx + 1));
+                        }
+                    }
                 }
             }
         }
@@ -1814,7 +1976,7 @@ impl Checkout {
             if *trunc || found.contains_key(rel) {
                 return Ok(());
             }
-            let Some(tag) = self.eval_source_diff_candidate(rel) else {
+            let Some(tag) = self.eval_source_diff_candidate(rel)? else {
                 return Ok(());
             };
             if found.len() >= max_entries {
@@ -1907,6 +2069,7 @@ impl Checkout {
     }
 
     /// 将已经过 `MAX_REVIEWABLE_DIFFS` 硬上限校验的变更摘要物化为 `apply_checkout` 所需的 `SourceChange` 列表。
+    /// 对经目录重定向回落至基线的源文件，严格传播所有 `stat`/`read_to_vec` 错误，杜绝丢弃新建项却执行旧路径删除。
     fn materialize_source_changes(
         &self,
         summary: Vec<(char, String)>,
@@ -1915,7 +2078,7 @@ impl Checkout {
         changes
             .try_reserve(summary.len())
             .map_err(|_| CheckoutError::QuotaExceeded)?;
-        for (_, rel) in summary {
+        for (tag, rel) in summary {
             match self.resolve_view(&rel) {
                 ResolvedEntry::UpperFile(f) | ResolvedEntry::FrozenFile(f) => {
                     let bytes = f.to_vec();
@@ -1932,23 +2095,34 @@ impl Checkout {
                     });
                 }
                 ResolvedEntry::Base(base_rel) => {
-                    if base_rel != rel
-                        && let Ok(abs) = self.safe_base_abs_path(&base_rel)
-                        && let Ok(meta) = vfs::stat(&abs)
-                        && meta.file_type == FileType::File
-                        && let Ok(bytes) = vfs::read_to_vec(&abs)
-                    {
-                        let (fnv, crc) = content_fingerprint(&bytes);
-                        changes.push(SourceChange {
-                            rel_path: rel,
-                            kind: SourceChangeKind::ModifyOrCreate {
-                                bytes,
-                                mode: meta.mode,
-                                fnv64: fnv,
-                                crc32c: crc,
-                                redirected_from: Some(base_rel),
-                            },
-                        });
+                    if base_rel != rel {
+                        let abs = self.safe_base_abs_path(&base_rel)?;
+                        match vfs::stat(&abs) {
+                            Ok(meta) if meta.file_type == FileType::File => {
+                                let bytes = vfs::read_to_vec(&abs).map_err(CheckoutError::from)?;
+                                let (fnv, crc) = content_fingerprint(&bytes);
+                                changes.push(SourceChange {
+                                    rel_path: rel,
+                                    kind: SourceChangeKind::ModifyOrCreate {
+                                        bytes,
+                                        mode: meta.mode,
+                                        fnv64: fnv,
+                                        crc32c: crc,
+                                        redirected_from: Some(base_rel),
+                                    },
+                                });
+                            }
+                            Ok(_) => return Err(CheckoutError::InvalidPath),
+                            Err(VfsError::NotFound)
+                                if tag == 'D' && self.base.sources.contains_key(&rel) =>
+                            {
+                                changes.push(SourceChange {
+                                    rel_path: rel,
+                                    kind: SourceChangeKind::Delete,
+                                });
+                            }
+                            Err(e) => return Err(CheckoutError::from(e)),
+                        }
                     }
                 }
                 ResolvedEntry::Missing => {
@@ -1965,15 +2139,21 @@ impl Checkout {
         Ok(changes)
     }
 
-    /// $O(1)$ 冻结当前 Upper 为不可变层并开启新空 Upper。
-    fn snap(&mut self, next_snap_id: &mut u64) -> u64 {
+    /// $O(1)$ 冻结当前 Upper 为不可变层并开启新空 Upper（受 `MAX_FROZEN_LAYERS` 硬上限保护）。
+    fn snap(&mut self, next_snap_id: &mut u64) -> Result<u64, CheckoutError> {
+        if self.frozen_layers.len() >= MAX_FROZEN_LAYERS {
+            return Err(CheckoutError::LimitExceeded);
+        }
+        self.frozen_layers
+            .try_reserve(1)
+            .map_err(|_| CheckoutError::QuotaExceeded)?;
         let snap_id = *next_snap_id;
         *next_snap_id = next_snap_id.saturating_add(1);
         let frozen_upper = core::mem::replace(&mut self.upper, UpperLayer::new());
         self.frozen_layers
             .push(Arc::new(FrozenLayer::from_upper(snap_id, frozen_upper)));
         STAT_TOTAL_SNAPS.fetch_add(1, Ordering::AcqRel);
-        snap_id
+        Ok(snap_id)
     }
 }
 
@@ -2550,7 +2730,7 @@ pub fn snap_checkout(wt_id: u64) -> Result<u64, CheckoutError> {
     let mut next_snap = reg.next_snap_id;
     let snap_id = {
         let wt = reg.get_by_id_mut(wt_id)?;
-        wt.snap(&mut next_snap)
+        wt.snap(&mut next_snap)?
     };
     reg.next_snap_id = next_snap;
     Ok(snap_id)
@@ -2578,23 +2758,26 @@ pub fn fork_checkout_owned(
     if reg.by_name.contains_key(new_name) {
         return Err(CheckoutError::AlreadyExists);
     }
+    let (slot, generation) = reg.alloc_slot().ok_or(CheckoutError::SlotsFull)?;
 
-    // 先将源 Checkout 的非空 Upper 在 O(1) 内冻结为不可变层
+    // 先将源 Checkout 的非空 Upper 在 O(1) 内冻结为不可变层（严格执行 MAX_FROZEN_LAYERS 硬上限）
     let mut next_snap = reg.next_snap_id;
     let (base, frozen_layers, fence_epoch) = {
         let src = reg.get_by_id_mut(src_wt_id)?;
         if !src.upper.is_empty() {
-            let _ = src.snap(&mut next_snap);
+            src.snap(&mut next_snap)?;
         }
-        (
-            Arc::clone(&src.base),
-            src.frozen_layers.clone(),
-            src.fence_epoch,
-        )
+        let mut cloned_layers = Vec::new();
+        cloned_layers
+            .try_reserve(src.frozen_layers.len())
+            .map_err(|_| CheckoutError::QuotaExceeded)?;
+        for layer in &src.frozen_layers {
+            cloned_layers.push(Arc::clone(layer));
+        }
+        (Arc::clone(&src.base), cloned_layers, src.fence_epoch)
     };
     reg.next_snap_id = next_snap;
 
-    let (slot, generation) = reg.alloc_slot().ok_or(CheckoutError::SlotsFull)?;
     let wt_id = encode_wt_id(slot, generation);
     let child = Checkout {
         name: String::from(new_name),
@@ -2669,9 +2852,10 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
     struct BeforeImage {
         abs: String,
         old_bytes: Option<Vec<u8>>,
+        old_mode: u16,
     }
 
-    // 阶段一：严格三路冲突检测 + 采集每条受影响路径的 before-image
+    // 阶段一：严格三路冲突检测 + 采集每条受影响路径的 before-image（含原始文件权限 mode）
     let mut before_images: Vec<BeforeImage> = Vec::new();
     before_images
         .try_reserve(changes.len())
@@ -2679,9 +2863,15 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
     for ch in &changes {
         let abs = wt.safe_base_abs_path(&ch.rel_path)?;
         let base_cap = wt.base.sources.get(&ch.rel_path);
-        let live_bytes = match vfs::read_to_vec(&abs) {
-            Ok(bytes) => Some(bytes),
-            Err(VfsError::NotFound) => None,
+        let (live_bytes, live_mode) = match vfs::stat(&abs) {
+            Ok(meta) => {
+                if meta.file_type == FileType::Dir {
+                    return Err(CheckoutError::IsDir);
+                }
+                let bytes = vfs::read_to_vec(&abs).map_err(CheckoutError::from)?;
+                (Some(bytes), meta.mode)
+            }
+            Err(VfsError::NotFound) => (None, 0o644),
             Err(e) => return Err(CheckoutError::from(e)),
         };
         let live_fp = live_bytes.as_deref().map(content_fingerprint);
@@ -2711,6 +2901,7 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
         before_images.push(BeforeImage {
             abs,
             old_bytes: live_bytes,
+            old_mode: live_mode,
         });
     }
 
@@ -2726,6 +2917,7 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
         match &ch.kind {
             SourceChangeKind::ModifyOrCreate {
                 bytes,
+                mode,
                 fnv64: exp_fnv,
                 crc32c: exp_crc,
                 ..
@@ -2760,7 +2952,7 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
                         break;
                     }
                 }
-                if let Err(e) = vfs::write_all(abs, bytes) {
+                if let Err(e) = vfs::write_all_with_mode(abs, bytes, *mode) {
                     apply_err = Some(CheckoutError::from(e));
                     break;
                 }
@@ -2802,7 +2994,7 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
             let bi = &before_images[i];
             match &bi.old_bytes {
                 Some(old) => {
-                    let _ = vfs::write_all(&bi.abs, old);
+                    let _ = vfs::write_all_with_mode(&bi.abs, old, bi.old_mode);
                 }
                 None => {
                     let _ = vfs::unlink(&bi.abs);
@@ -3240,6 +3432,7 @@ fn checkout_err_to_vfs(e: CheckoutError) -> VfsError {
         CheckoutError::QuotaExceeded
         | CheckoutError::SlotsFull
         | CheckoutError::TooManyChanges => VfsError::QuotaExceeded,
+        CheckoutError::LimitExceeded => VfsError::NoSpace,
         CheckoutError::Conflict | CheckoutError::IoError => VfsError::IoError,
     }
 }
