@@ -1,14 +1,14 @@
 # VexelOS VMware 实机验收与希冀 GitLab 交付手册
 
-> **适用镜像**：VexelOS `v0.7.0` 生产混合 ISO `build/vexel-os.iso`（冻结内核基线 `43e160d`，`30,799,872` 字节，`sha256=825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`）  
-> **实机验收状态**：`35d529f` 修复版已由车主在 VMware 实机确认（双模引导、分片双缓冲、PS/2 键盘与 COM1 熔断等）；**`43e160d` 终版待按本文第二节完成包含 `demo agent` / `bench-agent` 在内的最终 8 项实机点验**  
+> **适用镜像**：VexelOS `v0.7.0` 生产混合 ISO `build/vexel-os.iso`（M0–M8 全栈闭环 · 冻结内核基线 `7c3f3e7`，`31,377,408` 字节，`sha256=23aca531d005e43c6e16ad97c5bbc30a3cb2bbfe9b8eb2ce1e6c313ca1ea20a0`）  
+> **实机验收状态**：`35d529f` 修复版已由项目所有者在 VMware 实机确认（双模引导、分片双缓冲、PS/2 键盘与 COM1 熔断等）；**`7c3f3e7` 终版待由项目所有者按本文第二节完成包含 M7 闭环与 M8 Intel `e1000` (`82545EM`, `0x100F`) NAT 联网在内的最终实机点验**  
 > **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)
 
 ---
 
 ## 一、VMware Workstation / Intel x86_64 宿主 Fusion 标准虚拟机推荐配置
 
-VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 VirtIO 设备，亦不含 `0xf4` 调试退出指令**，围绕 **VMware Workstation Pro / Player、Intel x86_64 宿主 VMware Fusion（注：Apple Silicon / ARM 宿主 Fusion 不适用于直接运行 x86_64 客户机）与 VMware ESXi** 硬件规范完成兼容设计，并已在 QEMU（UEFI/OVMF + Legacy BIOS + ATA PIO + PS/2 + GOP + `-serial none` 无串口降级）全模式完成自动化冒烟验证（**78/78 标记**）；其中 **`35d529f` 修复版已由车主在 VMware 实机确认**，**`43e160d` 终版待按本文第二节完成最终 8 项实机逐条点验**。
+VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 VirtIO 设备，亦不含 `0xf4` 调试退出指令**，围绕 **VMware Workstation Pro / Player、Intel x86_64 宿主 VMware Fusion（注：Apple Silicon / ARM 宿主 Fusion 不适用于直接运行 x86_64 客户机）与 VMware ESXi** 硬件规范完成兼容设计，并已在 QEMU（6 模式全栈自动化冒烟：3 组无网卡全串口 78/78 标记 + 2 组 `-serial none` 无串口降级 + **Mode 6 UEFI + ATA + Intel `e1000` SLIRP + `llm_bridge.py --mode mock` 实跑 `net_demo.elf` + `mini_pi.elf` + `wt_apply` + `debugfs` + `e2fsck=0`**）完成验证；其中 **`35d529f` 修复版已由项目所有者在 VMware 实机确认**，**`7c3f3e7` 终版待按本文第二节完成包含 M7 与 M8 Intel `e1000` NAT 在内的最终实机逐条点验**。
 
 ### 1.1 虚拟机硬件参数表
 
@@ -24,25 +24,28 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
 | **键盘输入** | 标准 **PS/2 键盘（i8042）**（VMware 默认启用） | 内核内置 100 Hz `ps2::poll()` 兜底 + IRQ1 排空 + 辅口鼠标包过滤，无需 USB 驱动 |
 | **串口（COM1，可选）** | 默认不挂载（验证无串口降级）；需采集日志时添加 **Serial Port (COM1 `0x3F8`)** 输出到文件或命名管道 | 无串口时浮空总线检测零延迟跳过；若挂载未接后端/阻塞的虚拟串口，连续 8 次 TX 超时自动触发熔断器，绝不拖慢 `ls`/Shell 响应 |
 | **硬盘（ATA PIO，可选）** | 默认无需添加硬盘（自动回退 Limine 模块 RAMDisk）；如需验证物理 ATA PIO 持久化，添加 **IDE 控制器** 虚拟盘（如 `IDE 0:0` 挂载原始 `ext4.img`） | 仅识别标准 IDE/ATA PIO (`0x1F0`/`0x170`)；若挂载含未支持特性的宿主盘，内核自动保护原盘不写入并回退 RAMDisk |
+| **网卡（Intel `e1000`，M8 验收）** | **NAT 模式**，虚拟网卡类型保持 VMware 默认 **Intel `e1000` (`82545EM`, PCI `8086:100F`)**（`.vmx` 中 `ethernet0.virtualDev = "e1000"`，切勿选 `vmxnet3`） | M8 裸机驱动原生支持 `82545EM` (`0x100F`) 与 `82540EM` (`0x100E`)；不挂载网卡或选非 `e1000` 时静默安全降级，不影响其余子系统 |
 
 > **提示（VMware UEFI 启动菜单）**：若 VMware UEFI 默认优先从空硬盘或网络 PXE 启动，可在开机画面按 **`Esc`** 或 **`F2`** 进入 VMware Boot Manager 选择 `EFI VMware Virtual SATA CDROM Drive` / `EFI VMware Virtual IDE CDROM Drive`。
 
 ---
 
-## 二、VMware 8 项实机逐条验收清单
+## 二、VMware 10 项实机逐条验收清单（覆盖 M0–M7 与 M8 `e1000` NAT）
 
-请按以下顺序在 VMware 实机中逐条核验，每项均给出明确的通过判定标准：
+请按以下顺序在 VMware 实机中逐条核验 `7c3f3e7` 冻结终版，每项均给出明确的通过判定标准：
 
 | 序号 | 验收项目 | 实机操作步骤 | 预期现象与通过标准 | 状态 |
 | :---: | :--- | :--- | :--- | :---: |
 | **1** | **双模引导、PAT WC 与启动自检** | 分别以 **UEFI（关闭 Secure Boot）** 与 **Legacy BIOS** 挂载 `build/vexel-os.iso` 开机 | 出现 Limine 3 秒引导菜单（回车立即进入）；点亮深石板 GOP 控制台，无花屏无重启；顶栏清晰显示 `MEM:<small_used>/<total>M` 与 `\| 2xBUF`（含高分辨率 `1280×1024`/`1920×1080`）；输出横幅 `VexelOS v0.7.0`、`FB cache: WC (PAT PA...)`（或不支持 PAT 时的 `inherited`）、`Storage : InitRD=... ext4=RW(...) btrfs=RO(...)` 与 `vexel> ` 提示符 | `[ ]` |
 | **2** | **PS/2 键盘输入与基础 Shell** | 在 `vexel> ` 下依次键入 `ls /`、`ls /mnt/ext4`、`help`、`sysinfo`、`buddyinfo`、`slabinfo`、`mount`、`btrfs subvols`、`ext4-journal-demo`，并测试 `↑`/`↓` 历史与 `Backspace` | 键盘即时响应无丢键无连击，`ls`/`help` 等多行命令经批处理单次提交瞬时输出不卡顿，鼠标晃动不卡死键盘；`sysinfo` 显示真实 CPU 厂商、`FB Cache: WC (PAT ...)`、已用/空闲/总内存与 `PS/2_irqs > 0`；`btrfs subvols` 列出 3 项（含 `subvol_rw [rw]` 与 `snap_ro [ro]`）；`ext4-journal-demo` 全绿通过 | `[ ]` |
-| **3** | **4 个 GOP HUD 面板切换与 AI-Native 遥测** | 依次按 **`F1`** -> **`F2`**（按 4 次 `[Space]` 轮换 5 个预设 VA） -> **`F3`** -> **`F4`**（按 `[C]` 切换 `LRU`/`Clock`） | 全屏零闪烁切换，右下角显示 `~5Hz \| 2xBUF (IF=1)`；F1 显示 Buddy Order 0..10、SLUB 表与 `AI-Native MM (Quota / Zero-on-Free / 2M->4K Splits / WT-MemTier)`；F2 显示 3 级 `2M HugeDemo` (`PS=1`) 与 `IST1 Guard`；F3 实时任务表含 `wt-trash-gc (8/8, Q3)`；F4 显示 5 大挂载点（含 `/wt`）、Page Cache、Btrfs 子卷、`Checkouts / Denials` 与审计环 | `[ ]` |
+| **3** | **4 个 GOP HUD 面板切换与 AI-Native 遥测** | 依次按 **`F1`** -> **`F2`**（按 4 次 `[Space]` 轮换 5 个预设 VA） -> **`F3`** -> **`F4`**（按 `[C]` 切换 `LRU`/`Clock`） | 全屏零闪烁切换，右下角显示 `~5Hz \| 2xBUF (IF=1)`；F1 显示 Buddy Order 0..10、SLUB 表与 `AI-Native MM (Quota / Zero-on-Free / 2M->4K Splits / WT-MemTier)`；F2 显示 3 级 `2M HugeDemo` (`PS=1`)、`IST1 Guard` 与（挂载 e1000 时）`pci.e1000.mmio`；F3 实时任务表含 `wt-trash-gc (8/8, Q3)`；F4 显示 5 大挂载点（含 `/wt`）、Page Cache、Btrfs 子卷、`Checkouts / Denials`（含 `net=`）与审计环 | `[ ]` |
 | **4** | **F3 策略热切换 `[1/2/3]` 与 PIP `[P]`** | 在 `F3:Sched/PIP` 面板依次按 **`1`**（RR）、**`2`**（MLFQ）、**`3`**（EEVDF），再按 **`P`** 触发 Mars Pathfinder PIP 对比 | 顶部 `Active Policy` 实时切换；按 `P` 后右上角卡片显示 `PIP OFF: wait=22 ticks (220ms)` vs `PIP ON: wait=2 ticks (20ms) \| ~11.0x faster`，中部甘特图同步出现琥珀色 `PipInherit` 与绿色 `PipRestore` 竖线 | `[ ]` |
-| **5** | **AI-Native 旗舰闭环 `demo agent`、`bench-agent` 与 `demo workload`** | 按 `Esc` 返回 Shell，先后运行 `demo agent`、`bench-agent`、`demo workload`（可选再跑 `bench-all`） | `demo agent` 输出 `fence_masks=+1 secret_deny=+1 capmode_deny=+3 role_deny=+2 conflict_deny=+2 cow_2m_splits=+1 quota_deny=+1 zero_on_free=+13p`、零泄漏与 **`AGENT DEMO PASS`**；`bench-agent` 完整输出 `[BENCH][AGENT_B1..B4]`（B2 `4 KiB` vs `2048 KiB`，B3 四组单因子消融 `pip=16`，B4 诚实开销）且零泄漏；`demo workload` 输出 **`WORKLOAD PASS`** | `[ ]` |
+| **5** | **AI-Native 旗舰闭环 `demo agent`、`bench-agent` 与 `demo workload`** | 按 `Esc` 返回 Shell，先后运行 `demo agent`、`bench-agent`、`demo workload`（可选再跑 `bench-all`） | `demo agent` 输出 `fence_masks=+1 secret_deny=+1 capmode_deny=+4 role_deny=+2 conflict_deny=+2 cow_2m_splits=+1 quota_deny=+1 zero_on_free=+13p`、零泄漏与 **`AGENT DEMO PASS`**；`bench-agent` 完整输出 `[BENCH][AGENT_B1..B4]`（B2 `4 KiB` vs `2048 KiB`，B3 四组单因子消融 `pip=16`，B4 诚实开销）且零泄漏；`demo workload` 输出 **`WORKLOAD PASS`** | `[ ]` |
 | **6** | **Ring 3 CoW / Capsicum (`cap_enter`) / 故障隔离** | 在 Shell 依次输入 `exec /bin/hello.elf`、`demo cow`、`demo cap`、`demo fault`、`audit`，再按 **`F4`** 查看审计环 | `hello.elf` 返回 `0`；`demo cow` 显示父子值隔离与 `cow_pf=+3`；`demo cap` 使用唯一 `O_EXCL` scratch 验证 `EACCES`、`SYS_CAP_ENTER` (`ECAPMODE=-94` + `fork` 继承)、跨进程 `EREVOKED` 及零残留清理；`demo fault` 以 `-11 (SIGSEGV)` 终止违规进程且内核健康；Shell `audit` 与 `F4` 面板清晰显示 `CAP_ENTER`、`CAPMODE_DENY (CAPMODE_OPEN)`、`CAP_DENIED`、`CAP_REVOKE`、`CAP_REVOKED` 与 `USER_FAULT` | `[ ]` |
 | **7** | **无串口 (`COM1` 缺失) 与窄屏降级** | 在虚拟机设置中确认**不添加 Serial Port** 开机启动；可选在启动/显示设置切至 `640×480` 后按 `F1`–`F4` 检查界面 | 无串口时 `sysinfo` / 横幅显示 `COM1: Absent (Safe)`，全程零卡死无延迟；`640×480` 下 4 个 Tab、`[Esc/q] Exit` 与 F3 定宽 72 列任务表（含 `TICKS`/`SWITCHES`）无重叠无溢出 | `[ ]` |
 | **8** | **HUD 退出零泄漏与无键码回流** | 在 `F1`–`F4` 面板或 `F3` 按 `[P]` 试验过程中按 **`Esc`** 或 **`q`** 退出，随即检查 `buddyinfo` 并输入 `sysinfo` | 退出后 `hud_backbuf` 与临时 2 MiB 演示页全部释放回 Buddy；`vexel> ` 提示符完整恢复且**无残留 `'q'` 或历史按键回流**进命令行；`sysinfo` 正常执行 | `[ ]` |
+| **9** | **M8 Intel `e1000` (`82545EM`, `0x100F`) NAT DHCP 与连通性** | 确认 VMware 虚拟网卡为 `e1000` + `NAT` 模式开机；在 Shell 执行 `net info` 与 `ping <NAT_GW>`（或 `net ping <NAT_GW>`，如 `192.168.x.2`）；按 `F2` 检查 VMA | 启动探测到 `Intel e1000 (dev=0x100f) Link: UP` 且通过 DHCP 自动获得 VMware NAT 网段 IPv4/Mask/GW/DNS；`net info` 准确显示 MAC/IP/GW/Link；`ping` 收到网关 ICMP Echo Reply 且零丢包；`F2` HUD 底部 VMA 列表出现 `pci.e1000.mmio (128 KiB, mmio)` | `[ ]` |
+| **10** | **M8 `CAP_NET` 与宿主机 `llm_bridge.py` + `mini-pi`（可选联调）** | 在宿主机面向 VMware NAT 网卡地址启动 `python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 0.0.0.0 --port 18080`（确保宿主机防火墙放行 NAT 子网入站 18080）；若网关转发至宿主 18080 或端口映射就绪，在 VexelOS 内执行 `demo net`、`pi`、`pi diff`、`pi apply` 并按 `F4` 观察审计环 | `demo net` 验证 DNS/非法 IP/篡改白名单全拦截与 HTTP 200 OK；`pi` 完成多轮 ReAct 并拦截 `.env` (`SECRET_DENY`) 与 `1.1.1.1:80` (`NET_DENY`)；`pi diff` 显示 `M src/app.rs`；`pi apply` 原子落盘并归零 `active_tcp=0` 与 `WT-MemTier=0p` | `[ ]` |
 
 ---
 
@@ -76,7 +79,8 @@ VexelOS 默认构建产物 `build/vexel-os.iso` **不依赖任何 QEMU 专属 Vi
   - `docs/VMWARE_CHECKLIST.md`；
   - `docs/BENCHMARKS.md`（与最新冻结生产 ISO SHA-256 严格一致）；
   - `docs/DEVLOG.md`、`docs/AI_USAGE.md`、`docs/THIRD_PARTY.md`、`docs/LICENSE-DOCS.md`；
-  - `docs/images/hud-f1-memory.png`、`hud-f2-vmm.png`、`hud-f3-sched-pip.png`、`hud-f4-fs-audit.png` 与 `docs/images/{vexelos-arch,ai-native-checkout-arch}.svg`（及同步的 `docs/assets/m4-hud-*.png`）全部清晰完整。
+  - `docs/images/hud-f1-memory.png`、`hud-f2-vmm.png`、`hud-f3-sched-pip.png`、`hud-f4-fs-audit.png` 与 `docs/images/{vexelos-arch,ai-native-checkout-arch,m8-net-minipi-arch}.svg`（及同步的 `docs/assets/m4-hud-*.png`）全部清晰完整。
+  - `third_party/mini-pi/` 离线伴生快照完整（对应 `ycyc0421/mini-pi@1be4f3c3f7e9753dc45505cecf6de748b3eba6b2`，已在 `docs/THIRD_PARTY.md` 完整登记）。
 - [ ] 仓库无大体积临时构建残留（`build/`、`target/` 已在 `.gitignore` 中排除，不在版本追踪中）。
 
 ### 4.3 推送前发布构建与静态卫生检查命令（纯 HTTPS，严禁写入密码或 Token）

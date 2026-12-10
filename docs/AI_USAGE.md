@@ -496,3 +496,59 @@
 - **人工审查与实测验证**：
   - 全量验证 `build/vexel-os.iso` SHA-256 逐位不变、`git diff --stat 43e160d` 零内核/用户态源码改动、全部 4 张截图与 2 张 SVG 逐张视觉检查、PDF 通过 `pdfinfo` / `pdffonts`（0 Poppler 告警、0 专有字体、100% `emb=yes`）、`pdftotext` 零代理前缀与零 `file://`、Markdown 0 死链及 `pdftoppm` 关键页视觉核验。
 - **对应 Commit**：`ycyc/m7-ai-native` 分支 M7b 文档体系重塑提交（紧接 `43e160d`）。
+
+---
+
+### [M8a–M8c-01] 裸机 Intel `e1000`、原生 L2–L4 TCP/IP、`CAP_NET` 与独立仓 `mini-pi` 实战闭环
+
+- **时间**：`2026-12-10`
+- **参与工具 / 模型**：`Antigravity Agent (Gemini)`
+- **使用场景与产出范围**：
+  - 协助完成 M8a 裸机 PCI 枚举与 Intel `e1000` 网卡驱动（`kernel/src/drivers/{pci,e1000}.rs`）、零第三方 Crate 原生 L2–L4 TCP/IP 协议栈（`kernel/src/net/*.rs`，9 模块 2,845 行）、23 项受控系统调用扩展与 Capsicum `CAP_NET` 单端点防外泄机制、`F4` `NET_DENY` 审计与第 8 个 Ring 3 ELF `/bin/net_demo.elf`。
+  - 协助开发独立伴生开源仓库 [`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi)（MIT License，0 外部 Crate：`mini-pi-core` 20/20 单测、`mini-pi-vexel` 第 9 个 Ring 3 ELF `/bin/mini_pi.elf` 与纯 Python 3 标准库 `bridge/llm_bridge.py`），并将锁定快照（`1be4f3c3f7e9753dc45505cecf6de748b3eba6b2`）同步至 `third_party/mini-pi/`、接入 Shell `pi` / `pi diff` / `pi apply` / `pi discard` 与 Mode 6 端到端冒烟验证。
+- **第三方来源与依赖核验**：
+  - VexelOS 根仓 `Cargo.lock` 零变更（仍仅 1 个直接外部 Crate `limine 0.5.0`）；伴生仓 `third_party/mini-pi/` 零外部 Crate 依赖，已在 `docs/THIRD_PARTY.md` 完整登记锁定提交哈希与 MIT 许可证全文，100% 支持离线复现。
+- **人工审查与实测验证**：
+  - 参赛团队主导架构解耦决策（独立仓 `mini-pi` + 宿主机桥接器隔离 TLS 与上游 API 密钥）、协议边界与单端点安全红线设计，并验证 `make all`、`make verify-iso`（9/9 静态 `ET_EXEC` 页级 `W^X` ELF 洁净）、`mini-pi-core` 20/20 单测、`llm_bridge.py --self-test` 及 `make test-smoke` 6 模式全绿。
+- **对应 Commit**：`62d4345`、`7147f90`、`bbbc4f7`、`c319c89`、`f9990ab`、`6a3d449`、`36994e5`。
+
+---
+
+### [M8-Review-02] 五轮 Carbon + Astra 独立只读双审缺陷闭环与内核冻结（`7c3f3e7`）
+
+- **时间**：`2026-12-10`
+- **参与工具 / 模型**：
+  - 独立只读对抗审查：`Carbon`、`Astra`（连续 5 轮交叉独立只读深度审查直至终审零 P0/P1 放行）
+  - 缺陷闭环修复与回归验证：`Antigravity Agent (Gemini)`
+- **使用场景与产出范围**：
+  - 逐轮响应并彻底修复 5 轮双审捕获的高危内核与伴生程序缺陷：
+    1. **`SYS_CLOSE` `IF=0` 死锁（`af6bdb1`）**：`CapTable::close` 改为锁内摘除 `CapFdEntry`、释放 `IrqSpinLock` 恢复 `IF=1` 后再析构并执行有界 `tcp::close`；
+    2. **`net::poll()` 16 KiB 栈递归重入（`af6bdb1`）**：引入 `IN_NET_POLL` RAII 守卫与非阻塞 `ipv4::try_send_parts`，杜绝 RX 回包/重传重入爆栈；
+    3. **`mini-pi` `chunked` `end+2` 整数回绕与 `llm_bridge.py` 安全加固（`36994e5` / 上游 `1be4f3c`）**：`http.rs` 使用 `checked_add(2)` 防回绕；`llm_bridge.py` 实现零体读取 `NoRedirectHandler` 禁 3xx 重定向与线程创建前 `MAX_CONCURRENT_REQUESTS=16` 信号量限流；
+    4. **PCI BAR 全内存图校验、`memmap_truncated` 强拒绝与 16-bit Command（`af6bdb1`、`e06d8d3`、`a60935c`）**：登记 Limine 全部非 MMIO 物理区间并在内存图截断时 fail-closed 拒映 BAR，初始化失败先 16-bit 写清零 `MEM|BME` 再释 DMA 帧；
+    5. **DNS 逐 Wire Label 防 `'.'` 注入、DHCP 强制 Option 54 与 `fork()` 共享套接字读互斥（`e06d8d3`）**：逐标签解码比对阻断畸形单标签欺骗，强验 `OFFER`/`ACK` Option 54，新增 `TcpSocketFd::read_busy` 串行化 `peek→copy_to_user→consume`；
+    6. **Checkout 512 项有界上限、`apply` 提交后清层与 `b.size` 冲突校验（`e06d8d3`、`a60935c`、`c710406`、`7c3f3e7`）**：统一 `MAX_REVIEWABLE_DIFFS=512`（`E2BIG`）、`sync_all` 失败 before-image 回滚、提交后清层及 `b.size != live_len` 冲突比对。
+- **第三方来源与依赖核验**：
+  - 零新增第三方依赖；全部审查修复在既有 `no_std` 内核与伴生仓内完成并补充了对应内核自检与 Mode 6 动态回归断言。
+- **人工审查与实测验证**：
+  - 经人工逐项核验并冻结 M8 最终内核基线 `7c3f3e7`：生产 ISO `build/vexel-os.iso`（`31,377,408` 字节，SHA-256 `23aca531d005e43c6e16ad97c5bbc30a3cb2bbfe9b8eb2ce1e6c313ca1ea20a0`），`make verify-iso`（9/9 页级 `W^X` ELF 洁净）与 `make test-smoke`（6/6 模式全绿，含 Mode 6 `e1000` SLIRP + `mini-pi` 4 轮 ReAct + `debugfs` + `e2fsck -fn == 0` + `btrfs check == 0` + 零泄漏）全部实测通过；VMware 实机方面 `35d529f` 修复版已由项目所有者实机确认，`7c3f3e7` 终版纳入最终含 `e1000` `82545EM` NAT 的实机点验。
+- **对应 Commit**：`af6bdb1`、`e06d8d3`、`a60935c`、`c710406`、`7c3f3e7`。
+
+---
+
+### [M8d-03] 冻结内核 `7c3f3e7` 下的基准对齐、M8 HUD 实测截图、实验九与全开源 PDF 交付
+
+- **时间**：`2026-12-10`
+- **参与工具 / 模型**：`Antigravity Agent (Gemini)`
+- **使用场景与产出范围**：
+  - 在 **100% 冻结内核代码与 `build/vexel-os.iso`（SHA-256 `23aca531...` 严格不变）**的前提下：
+    1. 直接驱动冻结 ISO 运行 KVM `scripts/run-bench.sh` 刷新 `docs/BENCHMARKS.md`（Suite 1–6 与 B1–B4）；
+    2. 扩展 `scripts/capture-screenshot.sh` 接入 Intel `e1000` SLIRP 与 `llm_bridge.py --mode mock`，实跑 `demo agent`、`net info`、`demo net` 与 `pi` 重采并目检 4 张 `1280×800` M8 HUD PNG；
+    3. 更新 `docs/images/vexelos-arch.svg` 并新建离线纯开源字体矢量图 `docs/images/m8-net-minipi-arch.svg`；
+    4. 全面更新 `README.md`、`docs/DESIGN.md`（新增第 7 章 M8 专章并逐字对齐最新基准）、`docs/TEACHING_MANUAL.md`（修复实验六并新增**实验九**）、`docs/VMWARE_CHECKLIST.md`（扩展至 10 项含 `e1000` `82545EM` NAT）、`docs/DEVLOG.md` 与本台账 `docs/AI_USAGE.md`；
+    5. 通过 `scripts/build-docs-pdf.sh` 重建并全量目检离线纯开源字体 A4 PDF `docs/VexelOS-系统设计文档.pdf`。
+- **第三方来源与依赖核验**：
+  - 零内核/用户态/伴生源码与 `Cargo.lock` 改动；PDF 仅嵌入开源允许列表字体（`Source Han Sans SC`、`Noto Sans`、`DejaVu Sans Mono`），SVG 零外部资源引用。
+- **人工审查与实测验证**：
+  - 全量通过冻结源码 `git diff 7c3f3e7` 空差异校验、`build/vexel-os.iso` SHA-256 `23aca531...` 逐位一致校验、4 张 HUD PNG 与 PDF 关键页 `pdftoppm` 视觉核验、`pdfinfo` / `pdffonts` / `pdftotext` 零 Poppler 告警与 100% 开源字体嵌入校验、全仓 Markdown 0 死链核验，以及全仓/PDF/提交历史零代理网关前缀核验。
+- **对应 Commit**：`ycyc/m8-net-stack` 分支 M8d 文档与 PDF 交付提交（紧接 `7c3f3e7`）。

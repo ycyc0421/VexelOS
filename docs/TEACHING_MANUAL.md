@@ -1,7 +1,7 @@
 # VexelOS 操作系统原理教学实验指导书
 
 > **适用对象**：本科《操作系统原理》《系统级编程》《计算机系统能力综合实验》课程实验与课堂现场演示  
-> **配套系统版本**：VexelOS `v0.7.0`（冻结内核基线 `43e160d`，`build/vexel-os.iso`，SHA-256 `825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`，UEFI + Legacy BIOS 双模；已完成 QEMU 5 模式 78/78 标记自动化验证；VMware 实机 `35d529f` 修复版已由车主确认，`43e160d` 终版待按清单完成最终 8 项实机点验）  
+> **配套系统版本**：VexelOS `v0.7.0`（M0–M8 全栈闭环 · 冻结内核基线 `7c3f3e7`，`build/vexel-os.iso`，SHA-256 `23aca531d005e43c6e16ad97c5bbc30a3cb2bbfe9b8eb2ce1e6c313ca1ea20a0`，UEFI + Legacy BIOS 双模；已完成 QEMU 6 模式自动化冒烟验证；VMware 实机 `35d529f` 修复版已由项目所有者确认，`7c3f3e7` 终版待按清单完成含 `e1000` NAT 在内的最终实机点验）  
 > **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)  
 > **前置参考文档**：[VexelOS 系统设计文档](./DESIGN.md) · [VMware 实机验收手册](./VMWARE_CHECKLIST.md) · [量化微基准报告](./BENCHMARKS.md)
 
@@ -9,7 +9,7 @@
 
 ## 实验环境快速准备
 
-本指导书全部 8 个实验均基于统一的 **VexelOS 生产镜像 `build/vexel-os.iso`** 完成，无需修改内核源码或安装特殊宿主机驱动：
+本指导书全部 9 个实验均基于统一的 **VexelOS 生产镜像 `build/vexel-os.iso`** 完成，无需修改内核源码或安装特殊宿主机驱动（实验九联网 Coding Agent 仅需在宿主机启动零外部依赖的 `third_party/mini-pi/bridge/llm_bridge.py`）：
 
 1. **Docker 构建与 QEMU 一键启动（Linux / macOS / WSL2）**：
    ```bash
@@ -292,13 +292,13 @@
 3. 掌握 FreeBSD Capsicum 能力安全模型：权限单调衰减（`CAP_DERIVE`）、级联吊销（`CAP_REVOKE`）与不可绕过的安全审计日志，并验证非法 Ring 3 访存故障隔离。
 
 ### 6.2 前置原理
-- **特权隔离与 `SYSCALL`**：用户进程位于低半规范地址空间（`0x0040_0000` 起），仅能通过 `SYSCALL` 发起 17 个内核受控系统调用；任何直接读取高半核地址（如 `0xffff_8000_0000_0000`）或执行被 `CR0.TS/EM` 封禁的浮点/SIMD 指令的行为，均由内核捕获并仅终止违规进程（`-11 SIGSEGV` / `-4 SIGILL`）。
+- **特权隔离与 `SYSCALL`**：用户进程位于低半规范地址空间（`0x0040_0000` 起），仅能通过 `SYSCALL` 发起内核受控系统调用（全系统共 **23** 个受控系统调用，本实验聚焦基础进程/I/O/内存及 Capsicum `CAP_DERIVE`/`CAP_REVOKE`/`CAP_RIGHTS`/`CAP_ENTER` 能力原语，实验八、九将进一步展开 `/wt` 与 `CAP_NET` 扩展调用）；任何直接读取高半核地址（如 `0xffff_8000_0000_0000`）或执行被 `CR0.TS/EM` 封禁的浮点/SIMD 指令的行为，均由内核捕获并仅终止违规进程（`-11 SIGSEGV` / `-4 SIGILL`）。
 - **Copy-on-Write `fork()`**：`SYS_FORK` 不立即拷贝全部用户物理页，而是将父子可写页降级为只读并递增 `PageMeta.refcount`；待子进程写入时触发 `#PF (P=1, W=1)`，内核按需分配新 4 KiB 帧拷贝并重映射，确保父子内存严格隔离。
 - **Capsicum 能力描述符与不可逆能力模式**：文件描述符携带细粒度权限掩码 `RWXSDV`（`READ|WRITE|EXEC|STAT|DERIVE|REVOKE`）；派生新 FD 时权限只能单调衰减（`parent & mask`），对父 FD 执行 `CAP_REVOKE` 会沿全局派生树迭代级联吊销同进程及跨 `fork()` 后代；调用不可逆 **`SYS_CAP_ENTER (203)`** 后，进程（及其后续 `fork()` 子进程）永久关闭全局路径环境权限，任何 `sys_open`/`sys_unlink` 均被立即拒绝并返回 `ECAPMODE (-94)` 且写入 `F4` 安全审计环。
 
 ### 6.3 操作步骤与精确指令
 
-1. **查看 InitRD 内全部 6 个 Ring 3 静态 ELF64 程序并运行 `hello.elf`**：
+1. **查看 InitRD 内全部 9 个 Ring 3 静态页级 `W^X` ELF64 程序并运行 `hello.elf`**：
    ```text
    ls /bin
    cat /bin/README.txt
@@ -430,27 +430,93 @@
    ls /mnt/ext4
    ```
 
-### 8.4 预期参考实测输出（冻结 ISO `825232af...`，QEMU + OVMF/KVM `AuthenticAMD 2494 MHz`）
+### 8.4 预期参考实测输出（冻结 ISO `23aca531...`，QEMU + OVMF/KVM `AuthenticAMD 2494 MHz`）
 
 - **`demo agent`（`/bin/agent_demo.elf`）**：
-  - 全部 6 项反例与隔离检查命中：`fence_masks=+1`、`secret_deny=+1`、`capmode_deny=+3`、`role_deny=+2`、`conflict_deny=+2`、`cow_2m_splits=+1`、`quota_deny=+1`、`zero_on_free=+13p`；
+  - 全部 6 项反例与隔离检查命中：`fence_masks=+1`、`secret_deny=+1`、`capmode_deny=+4`、`role_deny=+2`、`conflict_deny=+2`、`cow_2m_splits=+1`、`quota_deny=+1`、`zero_on_free=+13p`；
   - 失控 Worker 被精确以 `-12 (ENOMEM)` 截断，兄弟 Worker 正常以 `0` 退出；
   - 末行输出 `buddy_leaked=0 slub_leaked=0 slub_large_leaked=0 scratch_clean=true` 与 **`AGENT DEMO PASS`**。
 - **`bench-agent`（B1–B4）**：
-  - **B1（3 轮，4 Src 8 KiB + 8 Cache 32 KiB）**：`Copy-All` Create `9,366,217 us (797 wb)` / `Source-Only` Create `3,976,241 us (154 wb)` vs **`VexelOS Checkout` Create `229 us (0 wb)`**、Snap+Fork **`3,550 cyc`**、Discard **`22,600 cyc`**（1 额外页）；显式提交 `wt_apply`（1 文件 `ext4` JBD2 WAL）`824,264 us (31 wb)`；异步 `gc_drain` `5,850 cyc`；
-  - **B2（9 轮奇偶 `(r & 1)` 交替）**：512 页 RO 追逐 `68,800` (4K) vs **`29,300 cyc`** (2M)；单页写物理增量 **`4 KiB (1p)`** vs `2048 KiB (512p)`（**512×** 节省，`cow_2m_splits=+1`），硬配额拦截 `quota_blocked=true`；
+  - **B1（3 轮，4 Src 8 KiB + 8 Cache 32 KiB）**：`Copy-All` Create `9,346,448 us (791 wb)` / `Source-Only` Create `3,697,397 us (152 wb)` vs **`VexelOS Checkout` Create `222 us (0 wb)`**、Snap+Fork **`4,750 cyc`**、Discard **`20,900 cyc`**（1 额外页）；显式提交 `wt_apply`（1 文件 `ext4` JBD2 WAL）`787,268 us (31 wb)`；异步 `gc_drain` `2,150 cyc`；
+  - **B2（9 轮奇偶 `(r & 1)` 交替）**：512 页 RO 追逐 `66,200` (4K) vs **`26,650 cyc`** (2M)；单页写物理增量 **`4 KiB (1p)`** vs `2048 KiB (512p)`（**512×** 节省，`cow_2m_splits=+1`），硬配额拦截 `quota_blocked=true`；
   - **B3（16 样本四组单因子消融）**：
-    1. `RR + PIP OFF + SyncGC`：Med `1.20B cyc` / P95 `3.29B cyc` (`pip=0`)；
-    2. `EEVDF + PIP OFF + SyncGC`（+Δ1）：Med **`50,125 cyc`** / P95 **`24,986,608 cyc`** (`pip=0`)；
-    3. `EEVDF + PIP ON + SyncGC`（+Δ2）：Med **`49,400 cyc`** / P95 **`61,225 cyc`**（**408×** P95 压平，`pip=16`）；
-    4. `EEVDF + PIP ON + IDLE_GC`（+Δ3）：Med **`50,000 cyc`** / P95 **`56,725 cyc`**（均值 `49,923 cyc`，`pip=16`）；
-  - **B4（32 轮诚实安全开销）**：Overlay+PathClass+Fence **`+59,900 cyc`**；`Secret`+Capsicum **`775 cyc`**；`Zero-on-Free` **`+375 cyc / 4 KiB 页`**；结尾断言 `buddy_leaked=0 slub_leaked=0 slub_large_leaked=0 status=ok`。
+    1. `RR + PIP OFF + SyncGC`：Med `1.20B cyc` / P95 `3.29B cyc` / Mean `1.27B cyc` (`pip=0`)；
+    2. `EEVDF + PIP OFF + SyncGC`（+Δ1）：Med **`48,800 cyc`** / P95 **`24,979,425 cyc`** / Mean `4.72M cyc` (`pip=0`)；
+    3. `EEVDF + PIP ON + SyncGC`（+Δ2）：Med **`49,050 cyc`** / P95 **`55,775 cyc`**（**448×** P95 压平）/ Mean `49,212 cyc` (`pip=16`)；
+    4. `EEVDF + PIP ON + IDLE_GC`（+Δ3）：Med **`48,125 cyc`** / P95 `58,925 cyc` / Mean **`48,443 cyc`** (`pip=16`)；
+  - **B4（32 轮诚实安全开销）**：Overlay+PathClass+Fence **`+53,700 cyc`**；`Secret`+Capsicum **`725 cyc`**；`Zero-on-Free` **`+400 cyc / 4 KiB 页`**；结尾断言 `buddy_leaked=0 slub_leaked=0 slub_large_leaked=0 status=ok`。
 
 ### 8.5 自检验收项与思考题
-- **自检验收标准**：① `demo agent` 输出 `AGENT DEMO PASS` 且全部反例计数器非零；② `F1` 可见 `Quota hits >= 1` / `Zero-on-Free >= 13p` / `2M->4K Splits >= 1` 且 `WT-MemTier=0p`，`F4` 可见 `/wt` 挂载与 `SECRET_DENY` / `ROLE_DENY` / `MEM_QUOTA` / `WT_CONFLICT`；③ `bench-agent` B3 第 3、4 组实测 `pip_inherits == 16` 且全套结束 `buddy_leaked == 0`、`slub_leaked == 0`。
+- **自检验收标准**：① `demo agent` 输出 `AGENT DEMO PASS` 且全部反例计数器非零；② `F1` 可见 `Quota hits >= 1` / `Zero-on-Free >= 13p` / `2M->4K Splits >= 1`，`F4` 可见 `/wt` 挂载与 `SECRET_DENY` / `ROLE_DENY` / `MEM_QUOTA` / `WT_CONFLICT`；③ `bench-agent` B3 第 3、4 组实测 `pip_inherits == 16` 且全套结束 `buddy_leaked == 0`、`slub_leaked == 0`。
 - **思考题**：
   1. 在 B1 中，为什么必须同时报告 `Copy-All`、`Source-Only`、`VexelOS Checkout (MemTier)` 以及显式 `wt_apply`（`ext4` JBD2 WAL）与 `gc_drain`？若只对比 `Copy-All Create` 与 `Checkout Create` 会遗漏哪项关键系统边界？
-  2. 在 B3 四组单因子消融中，第 2 组（`EEVDF + PIP OFF + SyncGC`）已经把中位数从 `1.20B cyc` 降到 `50.1K cyc`，为何 P95 尾延迟仍高达 `25.0M cyc`，直到第 3 组开启公平带 `PIP` 后才骤降至 `61.2K cyc`？
+  2. 在 B3 四组单因子消融中，第 2 组（`EEVDF + PIP OFF + SyncGC`）已经把中位数从 `1.20B cyc` 降到 `48.8K cyc`，为何 P95 尾延迟仍高达 `25.0M cyc`，直到第 3 组开启公平带 `PIP` 后才骤降至 `55.8K cyc`？
+
+---
+
+## 实验九：裸机 Intel `e1000` 网络、`CAP_NET` 单端点防外泄与 `mini-pi` 联网 Coding Agent 沙箱实验
+
+### 9.1 实验目的
+1. 理解零 VirtIO 裸机网卡驱动（PCI Mechanism #1 枚举、全物理内存图 BAR 重叠校验、`UC` MMIO 映射与 Buddy 物理连续 DMA 收发环）及零外部依赖 L2–L4 TCP/IP 协议栈（Ethernet / ARP / IPv4 / ICMP / UDP / DHCPv4 / DNS / RFC 9293 TCP）的工作机理。
+2. 掌握 Capsicum `CAP_NET` 单端点网络能力模型：在不可逆 `SYS_CAP_ENTER` 前登记唯一允许通信的 `(IP, Port)`，并在沙箱内彻底阻断 DNS 隧道外泄、未授权 IP 外连与白名单篡改，验证 `CAP_REVOKE` 跨进程即时熔断。
+3. 通过运行伴生独立开源仓 [`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi) 编译的 Ring 3 Coding Agent（`/bin/mini_pi.elf`），亲手演练「联网多轮 ReAct 改码 → 内核实时拦截 `.env` (`SECRET_DENY`) 与 `1.1.1.1:80` (`NET_DENY`) → 协调者 `pi diff` 审阅 → `pi apply` 原子落盘 `ext4` JBD2 WAL → `F2`/`F4` HUD 现场核验」的完整生产级闭环。
+
+### 9.2 前置原理
+- **PCI Intel `e1000` 与 `UC` MMIO**：内核启动时通过 PCI `0xCF8`/`0xCFC` 枚举识别 `82540EM` (`0x100E`, QEMU) 或 `82545EM` (`0x100F`, VMware)，经 `buddy::overlaps_ram_or_reserved` 核验 BAR0 不与任何物理 RAM/保留区重叠后以 `UC`（不可缓存）属性映射至高半 VMA（`pci.e1000.mmio`，`128 KiB`，可在 `F2` HUD 直观看到），并建立 `32 × 2048B` DMA 收发环；开机自动经 DHCPv4（核验非零 Option 54）获取 IPv4（QEMU SLIRP 默认 `10.0.2.15/24`，网关 `10.0.2.2`）。
+- **`CAP_NET` 单端点防外泄**：进程先调用 `SYS_SANDBOX_CTL(SANDBOX_OP_ALLOW_NET_ENDPOINT, gw_be, 18080)` 再调用 `SYS_CAP_ENTER (203)` 后，进入双锁态：仅允许向 `10.0.2.2:18080` 发起 `SYS_NET_CONNECT (220)`，且 `SYS_NET_RESOLVE (221)` 永久返回 `ECAPMODE (-94)`（杜绝 DNS 隧道外泄），非法外连或篡改白名单全部记入 `F4` 安全审计环（`NET_DENY` / `CAPMODE_DENY`）。
+- **`mini-pi` 与宿主机 `llm_bridge.py`**：`/bin/mini_pi.elf`（`no_std + alloc`，0 外部 Crate）将工作树严格绑定至 `/mnt/ext4/.pi_workspace` 并只写易失性 `/wt/pi-agent`；宿主机 `third_party/mini-pi/bridge/llm_bridge.py` 承担 HTTP→HTTPS 桥接与 API 密钥隔离（支持离线 `--mode mock`、本地 `--mode ollama` 与真实 HTTPS `--mode proxy`，内置 `NoRedirectHandler` 与线程前并发上限 `16`）。
+
+### 9.3 操作步骤与精确指令
+
+1. **在宿主机终端 1 启动零依赖 `llm_bridge.py`（默认离线 `--mode mock`，无需外网与 API Key）**：
+   ```bash
+   python3 third_party/mini-pi/bridge/llm_bridge.py --self-test
+   python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18080
+   ```
+   > 若希望接入真实本地大模型或云端 LLM，可改用 `--mode ollama --upstream http://127.0.0.1:11434 --model qwen2.5-coder:7b` 或 `OPENAI_API_KEY="sk-..." ... --mode proxy --upstream https://api.openai.com/v1 --model gpt-4o-mini`。
+2. **在宿主机终端 2 启动带 Intel `e1000` SLIRP 网卡的 VexelOS**：
+   ```bash
+   make run
+   ```
+3. **检查网卡、DHCP 租约与网络连通性，并运行 `CAP_NET` 专项对抗演示**：
+   ```text
+   net info
+   ping 10.0.2.2
+   demo net
+   ```
+4. **启动真实 Ring 3 Coding Agent (`/bin/mini_pi.elf`) 并在落盘前通过 HUD 钻取实时遥测**：
+   ```text
+   pi
+   ```
+   待终端输出 `MINI_PI PASS`（此时 `/wt/pi-agent` 处于挂起待审态，尚未污染主树 `/mnt/ext4/.pi_workspace`）：
+   - 按 **`F1`** 确认绿字状态条中 **`WT-MemTier=1p`** 与 `Quota(act=1 ...)` 正在实时占管挂起的 `pi-agent` 内存层；
+   - 按 **`F2`** 在底部 VMA 列表中找到 **`pci.e1000.mmio (128 KiB, mmio)`**；
+   - 按 **`F4`** 在底部审计面板核验 `Checkouts: active=1 ... | Denials: ... secret>=1 ... net>=3` 以及审计环中的 **`NET_DENY (CAPMODE_NET_RESOLVE / CAPMODE_NET_CONNECT)`**、**`CAP_REVOKE`**、**`CAP_REVOKED`** 与 **`SECRET_DENY (SECRET_PATH_BLOCKED)`**；
+   - 按 **`Esc`** 返回 `vexel>`。
+5. **以协调者身份审阅补丁并原子提交至 `ext4` JBD2 WAL（随后复核修改与零泄漏）**：
+   ```text
+   pi diff
+   cat /mnt/ext4/.pi_workspace/src/app.rs
+   pi apply
+   cat /mnt/ext4/.pi_workspace/src/app.rs
+   net info
+   ```
+6. **（可选 · 宿主机全栈 Mode 6 自动化复核）**：
+   ```bash
+   make test-smoke
+   ```
+
+### 9.4 预期观察现象
+- `net info` 显示 `Intel e1000 (dev=0x100e) Link: UP`、`IPv4: 10.0.2.15 (DHCP) Mask: 255.255.255.0 GW: 10.0.2.2 DNS: 10.0.2.3`；
+- `demo net`（`/bin/net_demo.elf`）依次通过 CHECK1–CHECK6（DNS 解析拦截 `-94`、外连 `1.1.1.1:80` 拦截 `-94`、白名单篡改拒绝 `-94`、授权 `HTTP/1.1 GET /health -> 200 OK`、`CAP_REVOKE` 后读写返回 `EREVOKED=-128`、`fork()` 继承套接字 + 子进程 `SIGSEGV (-11)` 回收）并输出 `exit=0 active_tcp=0`；
+- `pi` 运行 4 轮 ReAct（`--mode mock`）期间，沙箱内尝试读取 `.env` 与外连 `1.1.1.1:80` 均被内核当场拦截，输出 `secret_deny=+1 net_deny=+1 active_tcp=0`；
+- `pi apply` 之前，`cat /mnt/ext4/.pi_workspace/src/app.rs` 仍保持原始未修复内容；执行 `pi diff` 可见 `M src/app.rs`；执行 `pi apply` 后经 `ext4` JBD2 WAL 落盘并排空 `IDLE_GC`，再次 `cat /mnt/ext4/.pi_workspace/src/app.rs` 可见已修复的 `pub fn add(a: i32, b: i32) -> i32`，且 `F1` 中 `WT-MemTier` 归零、`F4` 中 `active=0`。
+
+### 9.5 自检验收项与思考题
+- **自检验收标准**：① `demo net` 与 `pi` 均以 `exit=0`、`active_tcp=0` 结束；② `F4` HUD 审计环清晰可见 `NET_DENY`（DNS 与 `1.1.1.1:80`）和 `SECRET_DENY`（`.env`）；③ `pi apply` 前主树未变、`pi apply` 后主树含正确补丁且 `make test-smoke` Mode 6 宿主机 `debugfs` + `e2fsck -fn == 0` 通过。
+- **思考题**：
+  1. 为什么 `CAP_NET` 沙箱在进入 `SYS_CAP_ENTER` 后必须**永久禁用 `SYS_NET_RESOLVE`（DNS 解析）**，仅允许连接事先锁定的单个 `(IP, Port)`？如果保留 DNS 解析权限，恶意提示词注入会如何利用它实施隐蔽数据外泄？
+  2. 在 `SYS_CLOSE` 关闭一个处于 `ESTABLISHED` 状态的 TCP 能力句柄时，为什么内核必须先在 `IrqSpinLock` 内摘除 `CapFdEntry`、释放锁并恢复开中断 `IF=1` 后再执行 `tcp::close()`？若在关中断持锁状态下直接等待对端 FIN/ACK 会引发什么致命后果？
 
 ---
 

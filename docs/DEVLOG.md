@@ -658,3 +658,52 @@ rustc --print target-spec-json -Z unstable-options --target x86_64-unknown-none
 - **零内核改动约束**：严格冻结 `kernel/`、`user/`、`boot/`、`Makefile`、`Dockerfile`、`Cargo.*` 及构建/冒烟/校验脚本，全程保持 `build/vexel-os.iso` SHA-256 逐位等于 `825232afd1bda2e65aaf2f5c3e240c1d3ac18abcfe86d91227bc1dc0da395feb`。
 - **最新 HUD 截图与离线矢量图**：微调 `scripts/capture-screenshot.sh` 增跑 `demo agent` 并以冻结 ISO 重采 4 张 `1280×800` QEMU+OVMF/KVM HUD 截图至 `docs/images/hud-f{1-memory,2-vmm,3-sched-pip,4-fs-audit}.png`（同步更新 `docs/assets/m4-hud-*.png`），新建纯开源字体离线矢量图 `docs/images/vexelos-arch.svg` 与 `docs/images/ai-native-checkout-arch.svg` 并逐张视觉核验。
 - **全套参赛文档重构与 PDF 门禁**：以「VexelOS：面向 AI Agent 并发执行的白盒教学操作系统内核」全面重塑 `README.md` 与 `docs/DESIGN.md`，增补 `docs/TEACHING_MANUAL.md` 实验八、更新 `docs/THIRD_PARTY.md`（正式致谢 `stencil-hq/ovnfs` 启发）、`docs/VMWARE_CHECKLIST.md`（`35d529f` 已实机确认、`43e160d` 待最终 8 项点验，远端项目名统一为 `VexelOS`）、`docs/DEVLOG.md` 与 `docs/AI_USAGE.md`，并经 `scripts/build-docs-pdf.sh` 重新导出 `docs/VexelOS-系统设计文档.pdf` 通过全套字体、Poppler、URI、链接、零代理前缀与视觉抽检门禁。
+
+---
+
+## M8：裸机 Intel `e1000` 网络协议栈、`CAP_NET` 能力化隔离与独立仓 `mini-pi` 实战闭环（内核冻结 `7c3f3e7`）
+
+- **日期**：`2026-12-10`
+- **分支**：`ycyc/m8-net-stack`（基于 `main` @ `d20d97a`；根仓严格维持仅 1 个直接外部 Crate `limine 0.5.0`，伴生独立仓 `ycyc0421/mini-pi` 0 外部 Crate，全链路零 XMM/x87/`crc32` 红线不变）
+
+### M8a：裸机 PCI Intel `e1000`、原生 L2–L4 TCP/IP 与 Capsicum `CAP_NET`（Commits `62d4345`、`7147f90`、`bbbc4f7`）
+
+1. **PCI 总线枚举与 Intel `e1000` 裸机网卡驱动（`drivers/{pci,e1000}.rs`）**：
+   - 新增 PCI Mechanism #1 (`0xCF8`/`0xCFC`) 枚举与 PCI-to-PCI 桥接二级总线递归扫描，原生支持 Intel `82540EM` (`0x100E`, QEMU)、`82545EM` (`0x100F`, VMware)、`82574L` (`0x10D3`) 与 `82543GC` (`0x1004`)；BAR0 映射为不可缓存 `UC` MMIO（可见于 F2 HUD `pci.e1000.mmio` `128 KiB`），维护 `32 × 2048B` Buddy DMA 收发环，无网卡时静默安全降级。
+2. **零第三方 Crate 原生 L2–L4 TCP/IP 协议栈（`kernel/src/net/`，9 文件 2,845 行）**：
+   - 从零以 `no_std` Rust 实现 Ethernet II、ARP、IPv4、ICMP Echo、UDP、DHCPv4、DNS A 记录查询与 16 槽静态缓冲 RFC 9293 TCP 客户端，启动自动完成 DHCP（QEMU SLIRP `10.0.2.15/24`, `gw=10.0.2.2`, `dns=10.0.2.3`）。
+3. **23 项受控系统调用、`CAP_NET` 单端点防外泄与 `/bin/net_demo.elf`**：
+   - 新增 `SYS_NET_CONNECT (220)`、`SYS_NET_RESOLVE (221)`、`SYS_NET_INFO (222)`、`SANDBOX_OP_ALLOW_NET_ENDPOINT (8)`、`SANDBOX_OP_GET_PROMPT (9)` 与 `WT_OP_LIST (12)`；实现 `cap_mode` 下永久封禁 DNS 外泄、单端点白名单防篡改、`TcpSocket` 跨 `fork()` `CAP_REVOKE` 即时熔断（`EREVOKED=-128`）、F4 `NET_DENY` 审计与 Shell `net`/`ping`/`demo net`；新增第 8 个静态 `W^X` Ring 3 ELF `/bin/net_demo.elf` 与 `smoke-test.sh` Mode 6（UEFI + ATA + Intel `e1000` SLIRP）。
+
+### M8b & M8c：伴生独立仓 [`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi) 与 Shell `pi` / Mode 6 端到端闭环（Commits `c319c89`、`f9990ab`、`6a3d449`、`36994e5`）
+
+- 独立研发并开源伴生仓库 `https://github.com/ycyc0421/mini-pi`（MIT License，0 外部 Crate，最终锁定 commit `1be4f3c3f7e9753dc45505cecf6de748b3eba6b2`），镜像快照至 `third_party/mini-pi/` 并完整登记于 [`docs/THIRD_PARTY.md`](./THIRD_PARTY.md)，确保评审环境 100% 离线编译与复现：
+  - `mini-pi-core`（5 文件 2,331 行，`cargo test --offline` **20/20 PASS**）：纯 `no_std + alloc` 手写 HTTP/1.1（含 `chunked` 防溢出解码）、JSON 解析器与 ReAct 工具引擎；
+  - `mini-pi-vexel`（4 文件 1,404 行 → 第 9 个 Ring 3 ELF `/bin/mini_pi.elf`）：严格 fail-closed 绑定 `/mnt/ext4/.pi_workspace` 创建 `/wt/pi-agent`，先序锁定 `gw:18080` 后立即 `SYS_CAP_ENTER()`；
+  - `bridge/llm_bridge.py`（1,235 行纯 Python 3 标准库，`--self-test` PASS）：支持 `--mode mock` / `--mode ollama` / `--mode proxy`（HTTPS TLS 上游终结与宿主机凭据隔离）。
+- 接入 Shell **`pi [prompt]`** / **`pi diff`** / **`pi apply`** / **`pi discard`** / **`pi --force`**，并在 Mode 6 自动化冒烟中跑通 `llm_bridge.py --mode mock` → `/bin/mini_pi.elf` 4 轮 ReAct（`.env` `SECRET_DENY` + `1.1.1.1:80` `NET_DENY`）→ 协调者 `wt_apply` → 宿主机 `debugfs` 验证 `/.pi_workspace/src/app.rs` 含 `pub fn add(a: i32, b: i32) -> i32` + `e2fsck -fn == 0` + `btrfs check == 0` + `active_tcp=0 buddy_leaked=0 slub_leaked=0`。
+
+### 五轮 Carbon + Astra 独立双审缺陷全量闭环（Commits `af6bdb1`、`e06d8d3`、`a60935c`、`c710406`、`7c3f3e7`）
+
+M8 代码冻结前累计经历 **5 轮 Carbon + Astra 独立只读双审**，逐轮抓出并彻底闭环多类深层内核与伴生程序缺陷：
+
+1. **Round 1–2（`af6bdb1` & 上游 `mini-pi` `8286cd6`）**：
+   - **`[P0-1]` `SYS_CLOSE` `IF=0` 死锁**：`CapTable::close` 改为仅在 `IrqSpinLock` 内摘除 `CapFdEntry`，释放锁恢复 `IF=1` 后再于锁外析构执行 `tcp::close`（配 PIT 停滞安全 `NetDeadline` <=10 ticks）；
+   - **`[P0-2]` `net::poll()` 16 KiB 栈递归重入**：新增 `IN_NET_POLL` RAII 守卫与非阻塞 `ipv4::try_send_parts`，全部 RX 回包/重传/窗口更新/FIN 走非阻塞路径，`arp::resolve` 拒绝在 `IF=0`/持锁/`poll` 内阻塞；
+   - **`mini-pi` `chunked` `end+2` 整数回绕**：`mini-pi-core/src/http.rs` 使用 `end.checked_add(2)` 防回绕切片越界；
+   - **网络栈与 `CAP_NET` / Checkout / CI 全量加固**：TCP 四元组 + RFC 9293 RST 窗口 + `snd_wnd - in_flight` 流控 + `last_adv_wnd` 窗口重开 + `peek_recv/consume_recv` 防 `EFAULT` 丢字节；PCI 16-bit Command 写防破坏 Status W1C + `CTRL.RST` 失败释放 DMA 帧；每进程 `UserProcess` 私有 Prompt（`fork` 不继承、退出 `write_volatile` 擦除）；`verify-iso.sh` 升级至 4 KiB 跨 `PT_LOAD` 页级 `W^X` 审计；`llm_bridge.py` 引入零体读取 `NoRedirectHandler` 禁 3xx 重定向与线程创建前 `MAX_CONCURRENT_REQUESTS=16` 信号量限流（`1be4f3c`）。
+2. **Round 3（`e06d8d3`）**：
+   - **全 Limine 物理内存图 BAR 校验与失败显式关 MEM/BME**：`buddy::init` 登记全部非 PCI-MMIO 物理区间，`pci::probe_mmio_bar0` 与 `e1000::init` 失败时显式 16-bit 写清零 `MEM_SPACE|BUS_MASTER`；
+   - **DNS 逐 Wire Label 防 `'.'` 注入与 DHCP 强制非零 Option 54**：逐标签 `Vec<Vec<u8>>` 比对阻断伪造单标签欺骗，强制校验 `OFFER`/`ACK` Option 54 非零且一致；
+   - **Checkout 512 项统一有界上限与 `sync_all` 回滚**：`readdir_bounded_by_id` + `MAX_REVIEWABLE_DIFFS=512`（超限返 `TooManyChanges`/`E2BIG`），`apply_checkout` 将 `vfs::sync_all()` 纳入失败 before-image 回滚；
+   - **`fork()` 共享 TCP 套接字读互斥**：`TcpSocketFd` 新增 `read_busy` + `IF=1` `lock_read()` 串行化 `peek→copy_to_user→consume`。
+3. **Round 4–5 终审收口（`a60935c`、`c710406`、`7c3f3e7`）**：
+   - **`memmap_truncated` 强拒绝**：启动期若 Limine 内存图溢出截断，`buddy::overlaps_ram_or_reserved` 强制 fail-closed 拒映任何 PCI BAR；
+   - **`apply` 提交后清层与 `b.size` 冲突校验**：补齐 `apply_checkout` 三路冲突检测中的 `b.size != live_len`（与 `diff` 的 `size/mode/fnv64/crc32c` 完全对齐）及提交后清理已合并 Upper/frozen 层。
+- **冻结内核验证基线（`7c3f3e7`）**：核心仓 `kernel/` + `user/` 共 **77 `.rs` / 52,617 行**（+ 伴生 `third_party/mini-pi/` **9 `.rs` / 3,735 行**），`build/vexel-os.iso`（`31,377,408` 字节，SHA-256 `23aca531d005e43c6e16ad97c5bbc30a3cb2bbfe9b8eb2ce1e6c313ca1ea20a0`），`make verify-iso`（9/9 页级 `W^X` ELF 洁净）全绿，`make test-smoke`（**6/6 模式全绿**）全绿。
+
+### M8d：冻结内核下的文档体系升级、实测 M8 HUD 截图、实验九与全开源 PDF 重建
+
+- 严格冻结 `kernel/`、`user/`、`boot/`、`third_party/`、`Dockerfile`、`Makefile`、`Cargo.*` 及构建/冒烟/校验脚本，全程保持 `build/vexel-os.iso` SHA-256 严格为 `23aca531d005e43c6e16ad97c5bbc30a3cb2bbfe9b8eb2ce1e6c313ca1ea20a0`。
+- 直接基于冻结 ISO 在 KVM 下执行 `scripts/run-bench.sh` 刷新 [`docs/BENCHMARKS.md`](./BENCHMARKS.md)（`7c3f3e7` / `23aca531...`）；扩展 `scripts/capture-screenshot.sh` 挂载 Intel `e1000` SLIRP 与 `llm_bridge.py --mode mock` 运行 `demo agent` + `net info` + `demo net` + `pi` 并重采目检全部 4 张 `1280×800` HUD 截图（F1 呈现活跃 `WT-MemTier=1p`、F2 呈现 `pci.e1000.mmio` VMA、F4 呈现 `active=1` `/wt/pi-agent` 及 `NET_DENY`/`SECRET_DENY` 审计链）。
+- 新增离线纯开源字体架构图 `docs/images/m8-net-minipi-arch.svg` 并刷新 `docs/images/vexelos-arch.svg`；全面更新 `README.md`、`docs/DESIGN.md`（新增第 7 章 M8 专章并逐字对齐 Suite 1–6 / B1–B4）、`docs/TEACHING_MANUAL.md`（修复实验六计数表述并增补**实验九**）、`docs/VMWARE_CHECKLIST.md`（扩展至 10 项含 Intel `e1000` `82545EM` `0x100F` NAT 验收）、`docs/DEVLOG.md` 与 `docs/AI_USAGE.md`，并经 `scripts/build-docs-pdf.sh` 重建且全量目检 `docs/VexelOS-系统设计文档.pdf`。
