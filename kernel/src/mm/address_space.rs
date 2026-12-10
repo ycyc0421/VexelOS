@@ -568,6 +568,7 @@ pub struct AddressSpace {
 
 impl AddressSpace {
     /// 创建全新的隔离用户地址空间（强校验硬件 `EFER.NXE` 开启、遵守 Buddy 1 MiB 内核余量、克隆高半核 `256..512`、分配 PCID）。
+    #[allow(dead_code)]
     pub fn new_user() -> Result<Self, VmmError> {
         Self::new_user_with_account(Arc::new(SandboxMemAccount::new_unlimited()), false)
     }

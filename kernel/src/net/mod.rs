@@ -117,17 +117,19 @@ pub fn irq_event_seq() -> u64 {
     NET_IRQ_EVENT_SEQ.load(Ordering::SeqCst)
 }
 
-/// 供 `e1000::on_irq()` 上半部调用：推进网络中断事件代际号。
+/// 供 `e1000::on_irq()` 上半部调用：推进网络中断事件代际号与 `EventPoll` 唤醒序列。
 #[inline]
 pub fn notify_rx_irq() {
     NET_IRQ_EVENT_SEQ.fetch_add(1, Ordering::SeqCst);
+    crate::user::epoll::bump_wake_seq();
 }
 
-/// 供 `arch/idt.rs` 向量 `0x45` 在 `apic::eoi()` 之后调用：即时唤醒所有正在等待 RX/Link 事件的任务。
+/// 供 `arch/idt.rs` 向量 `0x45` 在 `apic::eoi()` 之后调用：即时唤醒所有正在等待 RX/Link 与 `EventPoll` 的任务。
 pub fn wake_rx_waiters() {
     for slot in &NET_WAITERS {
         sched::wake_io_waiter(slot);
     }
+    crate::user::epoll::wake_waiters();
 }
 
 /// 中断驱动的网络事件等待原语：当 `e1000` 硬件中断启用、调度器活跃且开中断时，

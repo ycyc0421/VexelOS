@@ -25,7 +25,9 @@
 //! - `221` `SYS_NET_RESOLVE(hostname_ptr, out_ipv4_ptr, timeout_ms)`（DNS A 记录解析；`cap_mode` 下无条件 `ECAPMODE` + `NET_DENY` 防外泄）
 //! - `222` `SYS_NET_INFO(out_info_ptr)`（查询 48 字节 `UserNetInfo` 网卡/IP/统计快照）
 
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::syscall::SyscallFrame;
@@ -43,20 +45,26 @@ use crate::sync::TaskMutex;
 use crate::user::cap::{
     self, AuditEventKind, CapError, CapRights, FdTarget, OpenFileInner, TcpSocketFd,
 };
+use crate::user::elf::{self, ElfError};
+use crate::user::epoll::{self, EventPoll};
+use crate::user::ipc::{self, IpcChannelEnd, MAX_IPC_MSG_LEN, PipeEnd, TransferredCap};
 use crate::user::{self, MAX_AGENT_PROMPT_LEN, UserProcess, uaccess};
 use crate::kprint;
 
-// 系统调用号常量（共 23 个）
+// 系统调用号常量（共 33 个：M3b/M7/M8a 23 个 + M12 10 个）
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_MMAP_ANON: u64 = 9;
+pub const SYS_PIPE: u64 = 22;
 pub const SYS_YIELD: u64 = 24;
+pub const SYS_DUP2: u64 = 33;
 pub const SYS_SLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_FORK: u64 = 57;
+pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
 pub const SYS_UNLINK: u64 = 87;
@@ -65,11 +73,18 @@ pub const SYS_CAP_REVOKE: u64 = 201;
 pub const SYS_CAP_RIGHTS: u64 = 202;
 pub const SYS_CAP_ENTER: u64 = 203;
 pub const SYS_SANDBOX_CTL: u64 = 204;
+pub const SYS_FEXECVE: u64 = 205;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
 pub const SYS_NET_CONNECT: u64 = 220;
 pub const SYS_NET_RESOLVE: u64 = 221;
 pub const SYS_NET_INFO: u64 = 222;
+pub const SYS_IPC_PAIR: u64 = 230;
+pub const SYS_IPC_SEND: u64 = 231;
+pub const SYS_IPC_RECV: u64 = 232;
+pub const SYS_EPOLL_CREATE: u64 = 233;
+pub const SYS_EPOLL_CTL: u64 = 234;
+pub const SYS_EPOLL_WAIT: u64 = 235;
 
 // `SYS_SANDBOX_CTL` 子操作码
 pub const SANDBOX_OP_SET_ROLE: u64 = 1;
@@ -114,7 +129,11 @@ pub const EINVAL: i64 = -22;
 pub const EMFILE: i64 = -24;
 pub const ENOSPC: i64 = -28;
 pub const EROFS: i64 = -30;
+pub const EPIPE: i64 = -32;
 pub const ENOSYS: i64 = -38;
+#[allow(dead_code)]
+pub const ELOOP: i64 = -40;
+pub const EMSGSIZE: i64 = -90;
 /// FreeBSD Capsicum 能力模式拒绝错误码（禁止全局路径与未授权出境网络访问）。
 pub const ECAPMODE: i64 = -94;
 pub const ENETUNREACH: i64 = -101;
@@ -135,6 +154,14 @@ const O_RDWR: u32 = 2;
 const O_CREAT: u32 = 0x40;
 const O_EXCL: u32 = 0x80;
 const O_TRUNC: u32 = 0x200;
+const O_EXEC: u32 = 0x10000;
+
+/// M12 `SYS_EXECVE` / `SYS_FEXECVE` 严格用户参数边界。
+const MAX_EXEC_ARGS: usize = 32;
+const MAX_EXEC_ENVS: usize = 16;
+const MAX_EXEC_BYTES: usize = 4096;
+/// M12 允许加载的单静态 ELF 镜像最大文件字节数（4 MiB）。
+const MAX_EXEC_ELF_BYTES: usize = 4 * 1024 * 1024;
 
 // `SYS_MMAP_ANON` 权限位
 const PROT_READ: u64 = 1 << 0;
@@ -265,6 +292,11 @@ fn cap_err_to_errno(e: CapError) -> i64 {
 }
 
 #[inline]
+pub(crate) fn cap_err_to_errno_pub(e: CapError) -> i64 {
+    cap_err_to_errno(e)
+}
+
+#[inline]
 fn net_err_to_errno(e: NetError) -> i64 {
     match e {
         NetError::InvalidArg => EINVAL,
@@ -309,10 +341,12 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_CLOSE => sys_close(&proc, a1),
         SYS_STAT => sys_stat(&proc, a1, a2),
         SYS_MMAP_ANON => sys_mmap_anon(&proc, a1, a2, a3),
+        SYS_PIPE => sys_pipe(&proc, a1),
         SYS_YIELD => {
             sched::yield_now();
             0
         }
+        SYS_DUP2 => sys_dup2(&proc, a1, a2),
         SYS_SLEEP => {
             let ticks = a1.min(1000);
             if crate::arch::pit::is_calibrated() {
@@ -327,6 +361,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         }
         SYS_GETPID => proc.pid() as i64,
         SYS_FORK => sys_fork(&proc, frame),
+        SYS_EXECVE => sys_execve(&proc, frame, a1, a2, a3),
         SYS_EXIT => {
             let status = a1 as i32;
             // 必须在永不返回的 terminate_current_user_task 之前显式释放栈上的 Arc<UserProcess> 引用，
@@ -347,11 +382,18 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_CAP_RIGHTS => sys_cap_rights(&proc, a1),
         SYS_CAP_ENTER => sys_cap_enter(&proc),
         SYS_SANDBOX_CTL => sys_sandbox_ctl(&proc, a1, a2, a3),
+        SYS_FEXECVE => sys_fexecve(&proc, frame, a1, a2, a3),
         SYS_WT_CREATE => sys_wt_create(&proc, a1, a2, a3),
         SYS_WT_CTL => sys_wt_ctl(&proc, a1, a2, a3, a4, a5),
         SYS_NET_CONNECT => sys_net_connect(&proc, a1, a2, a3),
         SYS_NET_RESOLVE => sys_net_resolve(&proc, a1, a2, a3),
         SYS_NET_INFO => sys_net_info(&proc, a1),
+        SYS_IPC_PAIR => sys_ipc_pair(&proc, a1),
+        SYS_IPC_SEND => sys_ipc_send(&proc, a1, a2, a3, a4 as i64, a5),
+        SYS_IPC_RECV => sys_ipc_recv(&proc, a1, a2, a3, a4, a5),
+        SYS_EPOLL_CREATE => sys_epoll_create(&proc, a1),
+        SYS_EPOLL_CTL => sys_epoll_ctl(&proc, a1, a2, a3, a4, a5),
+        SYS_EPOLL_WAIT => sys_epoll_wait(&proc, a1, a2, a3, a4),
         _ => ENOSYS,
     };
 
@@ -459,7 +501,7 @@ fn sys_tcp_write(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usiz
 }
 
 fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
-    let (_, target) = match lookup_and_check_fd(proc, fd, CapRights::READ, "sys_read") {
+    let (token_id, target) = match lookup_and_check_fd(proc, fd, CapRights::READ, "sys_read") {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -506,11 +548,19 @@ fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
             total as i64
         }
         FdTarget::TcpSocket(sock) => sys_tcp_read(proc, &sock, buf_ptr, len),
+        FdTarget::Pipe(pipe) => {
+            if pipe.is_write() {
+                EBADF
+            } else {
+                ipc::pipe_read(proc, token_id, &pipe, buf_ptr, len)
+            }
+        }
+        FdTarget::IpcChannel(_) | FdTarget::EventPoll(_) => EINVAL,
     }
 }
 
 fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
-    let (_, target) = match lookup_and_check_fd(proc, fd, CapRights::WRITE, "sys_write") {
+    let (token_id, target) = match lookup_and_check_fd(proc, fd, CapRights::WRITE, "sys_write") {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -593,6 +643,14 @@ fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
             total as i64
         }
         FdTarget::TcpSocket(sock) => sys_tcp_write(proc, &sock, buf_ptr, len),
+        FdTarget::Pipe(pipe) => {
+            if !pipe.is_write() {
+                EBADF
+            } else {
+                ipc::pipe_write(proc, token_id, &pipe, buf_ptr, len)
+            }
+        }
+        FdTarget::IpcChannel(_) | FdTarget::EventPoll(_) => EINVAL,
     }
 }
 
@@ -612,7 +670,7 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
     }
 
     let acc = flags & O_ACCMODE;
-    if acc == 3 || (flags & !(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC)) != 0 {
+    if acc == 3 || (flags & !(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_EXEC)) != 0 {
         return EINVAL;
     }
     let want_read = acc == O_RDONLY || acc == O_RDWR;
@@ -620,6 +678,10 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
     let want_creat = (flags & O_CREAT) != 0;
     let want_excl = (flags & O_EXCL) != 0;
     let want_trunc = (flags & O_TRUNC) != 0;
+    let want_exec = (flags & O_EXEC) != 0;
+    if want_exec && (want_write || want_creat || want_trunc) {
+        return EINVAL;
+    }
 
     let raw_path =
         match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
@@ -638,12 +700,19 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
         return EROFS;
     }
 
+    let is_bin_elf =
+        want_read && !want_write && resolved.abs_path.starts_with("/bin/") && resolved.abs_path.ends_with(".elf");
+    let grant_exec = want_exec || is_bin_elf;
+
     let mut rights = CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE;
     if want_read {
         rights |= CapRights::READ;
     }
     if want_write {
         rights |= CapRights::WRITE;
+    }
+    if grant_exec {
+        rights |= CapRights::EXEC;
     }
 
     // 严格在任何 create/truncate 文件系统变更之前先预留 FD 槽位与能力令牌，确保 EMFILE / 配额满零副作用
@@ -675,6 +744,11 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
                 cap::release_token(token_id);
                 proc.cap_table.lock().cancel_reserved_fd(fd);
                 return ENOTDIR;
+            }
+            if grant_exec && (m.mode & 0o111) == 0 && !resolved.abs_path.starts_with("/bin/") {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return EACCES;
             }
             if want_write && want_trunc {
                 if let Err(e) = resolved.fs.truncate(&resolved.rel_path, 0) {
@@ -773,6 +847,24 @@ fn sys_stat(proc: &UserProcess, fd_raw: u64, stat_buf_ptr: u64) -> i64 {
             size: tcp::rx_available(sock.handle) as u64,
             mode: 0o600,
             file_type: 5, // Socket
+        },
+        FdTarget::Pipe(pipe) => UserStat {
+            ino: 0,
+            size: pipe.buffered_len() as u64,
+            mode: if pipe.is_write() { 0o200 } else { 0o400 },
+            file_type: 6, // Pipe
+        },
+        FdTarget::IpcChannel(ch) => UserStat {
+            ino: ch.side() as u64,
+            size: ch.queued_count() as u64,
+            mode: 0o600,
+            file_type: 7, // IpcChannel
+        },
+        FdTarget::EventPoll(ep) => UserStat {
+            ino: 0,
+            size: ep.watch_count() as u64,
+            mode: 0o600,
+            file_type: 8, // EventPoll
         },
     };
 
@@ -1018,6 +1110,8 @@ fn sys_cap_revoke(proc: &UserProcess, fd_raw: u64) -> i64 {
                 CapRights::REVOKE,
                 "cap_revoke cascade",
             );
+            // 立即唤醒可能正休眠于 EventPoll 等待该能力状态的任务（触发 EPOLLERR|EPOLLHUP）
+            epoll::notify_event();
             0
         }
         Err(CapError::Revoked) => {
@@ -1926,4 +2020,625 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
     })));
     proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
     fd as i64
+}
+
+// ============================================================================
+// M12 新增系统调用实现：Pipe / dup2 / execve / fexecve / Cap-IPC / EventPoll
+// ============================================================================
+
+/// M12 `SYS_PIPE(fds_out_ptr) -> 0 | -errno`（允许在 `cap_mode` 下调用，失败零 FD/CapTree 泄漏）。
+#[inline(never)]
+fn sys_pipe(proc: &UserProcess, fds_out_ptr: u64) -> i64 {
+    if let Err(e) = uaccess::validate_user_range(fds_out_ptr, 16) {
+        return e;
+    }
+
+    let (r_fd, w_fd) = {
+        let mut tbl = proc.cap_table.lock();
+        let r_fd = match tbl.reserve_fd() {
+            Ok(fd) => fd,
+            Err(e) => return cap_err_to_errno(e),
+        };
+        let w_fd = match tbl.reserve_fd() {
+            Ok(fd) => fd,
+            Err(e) => {
+                tbl.cancel_reserved_fd(r_fd);
+                return cap_err_to_errno(e);
+            }
+        };
+        (r_fd, w_fd)
+    };
+
+    let r_tok = match cap::create_root_token(
+        CapRights::READ | CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE,
+    ) {
+        Ok(id) => id,
+        Err(e) => {
+            let mut tbl = proc.cap_table.lock();
+            tbl.cancel_reserved_fd(w_fd);
+            tbl.cancel_reserved_fd(r_fd);
+            return cap_err_to_errno(e);
+        }
+    };
+    let w_tok = match cap::create_root_token(
+        CapRights::WRITE | CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE,
+    ) {
+        Ok(id) => id,
+        Err(e) => {
+            cap::release_token(r_tok);
+            let mut tbl = proc.cap_table.lock();
+            tbl.cancel_reserved_fd(w_fd);
+            tbl.cancel_reserved_fd(r_fd);
+            return cap_err_to_errno(e);
+        }
+    };
+
+    let (r_end, w_end) = PipeEnd::new_pair();
+    {
+        let mut tbl = proc.cap_table.lock();
+        tbl.commit_reserved_fd(r_fd, r_tok, FdTarget::Pipe(r_end));
+        tbl.commit_reserved_fd(w_fd, w_tok, FdTarget::Pipe(w_end));
+    }
+
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&(r_fd as u64).to_le_bytes());
+    raw[8..16].copy_from_slice(&(w_fd as u64).to_le_bytes());
+    if let Err(e) = uaccess::copy_to_user(&proc.address_space, fds_out_ptr, &raw) {
+        // 写回失败：锁外析构两端，确保零 FD / CapTree / Pipe 泄漏
+        let (e1, e2) = {
+            let mut tbl = proc.cap_table.lock();
+            (tbl.close(r_fd).ok(), tbl.close(w_fd).ok())
+        };
+        drop(e1);
+        drop(e2);
+        return e;
+    }
+    0
+}
+
+/// M12 `SYS_DUP2(old_fd, new_fd) -> new_fd | -errno`（允许在 `cap_mode` 下调用，严守锁外析构与零提权）。
+fn sys_dup2(proc: &UserProcess, old_fd_raw: u64, new_fd_raw: u64) -> i64 {
+    let Ok(old_fd) = usize::try_from(old_fd_raw) else {
+        return EBADF;
+    };
+    let Ok(new_fd) = usize::try_from(new_fd_raw) else {
+        return EBADF;
+    };
+    let replaced = match proc.cap_table.lock().dup2(old_fd, new_fd) {
+        Ok(r) => r,
+        Err(e) => return cap_err_to_errno(e),
+    };
+    drop(replaced);
+    new_fd as i64
+}
+
+/// 安全从用户态读取 NUL 终止指针数组（`argv` / `envp`），受 `max_items` 与累计 `MAX_EXEC_BYTES` 双重约束。
+fn copy_user_str_array(
+    proc: &UserProcess,
+    arr_ptr: u64,
+    max_items: usize,
+    total_bytes: &mut usize,
+) -> Result<Vec<String>, i64> {
+    if arr_ptr == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for i in 0..=max_items {
+        let ptr_va = arr_ptr
+            .checked_add((i as u64).saturating_mul(8))
+            .ok_or(EFAULT)?;
+        let mut ptr_buf = [0u8; 8];
+        uaccess::copy_from_user(&proc.address_space, ptr_va, &mut ptr_buf)?;
+        let str_ptr = u64::from_le_bytes(ptr_buf);
+        if str_ptr == 0 {
+            break;
+        }
+        if i == max_items {
+            return Err(E2BIG);
+        }
+        let s = uaccess::copy_user_str(&proc.address_space, str_ptr, uaccess::MAX_USER_STR_LEN)?;
+        let need = s.len().saturating_add(1);
+        if total_bytes.saturating_add(need) > MAX_EXEC_BYTES {
+            return Err(E2BIG);
+        }
+        *total_bytes += need;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// 在修改当前进程地址空间之前完整提取并校验 `argv` / `envp`。
+fn copy_exec_argv_envp(
+    proc: &UserProcess,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> Result<(Vec<String>, Vec<String>), i64> {
+    let mut total_bytes = 0usize;
+    let argv = copy_user_str_array(proc, argv_ptr, MAX_EXEC_ARGS, &mut total_bytes)?;
+    let envp = copy_user_str_array(proc, envp_ptr, MAX_EXEC_ENVS, &mut total_bytes)?;
+    Ok((argv, envp))
+}
+
+/// 在不修改共享文件偏移的前提下从指定 VFS 绑定文件读入完整 ELF64 字节（受 `MAX_EXEC_ELF_BYTES` 约束）。
+fn read_elf_from_bound_fs(
+    fs: &Arc<dyn crate::fs::vfs::Filesystem>,
+    rel_path: &str,
+    ino: u64,
+) -> Result<Vec<u8>, i64> {
+    let meta = fs.stat_bound(rel_path, ino).map_err(vfs_err_to_errno)?;
+    if meta.file_type != FileType::File {
+        return Err(EACCES);
+    }
+    let size = usize::try_from(meta.size).map_err(|_| E2BIG)?;
+    if size == 0 {
+        return Err(EINVAL);
+    }
+    if size > MAX_EXEC_ELF_BYTES {
+        return Err(E2BIG);
+    }
+    let mut raw = Vec::new();
+    if raw.try_reserve_exact(size).is_err() {
+        return Err(ENOMEM);
+    }
+    raw.resize(size, 0);
+    let mut off = 0usize;
+    while off < size {
+        let n = fs
+            .read_bound(rel_path, ino, off as u64, &mut raw[off..size])
+            .map_err(vfs_err_to_errno)?;
+        if n == 0 {
+            raw.truncate(off);
+            break;
+        }
+        off += n;
+    }
+    Ok(raw)
+}
+
+/// 用新加载的静态 `W^X` ELF64 映像原子替换当前进程地址空间与 `SyscallFrame`（保留 FD 表、能力模式、配额与绑定状态）。
+#[inline(never)]
+fn finish_exec_image(
+    proc: &UserProcess,
+    frame: &mut SyscallFrame,
+    raw_bytes: &[u8],
+    argv: &[String],
+    envp: &[String],
+) -> i64 {
+    let zero_on_free = proc.address_space.lock().zero_on_free_enabled();
+    let loaded = match elf::load_elf64_into(
+        raw_bytes,
+        Arc::clone(&proc.mem_account),
+        zero_on_free,
+        argv,
+        envp,
+    ) {
+        Ok(l) => l,
+        Err(ElfError::OutOfMemory) => return ENOMEM,
+        Err(_) => return EINVAL,
+    };
+
+    let new_pml4 = loaded.address_space.pml4_phys();
+    let new_pcid = loaded.address_space.pcid();
+    let entry_rip = loaded.entry_rip;
+    let user_rsp = loaded.user_rsp;
+    let argc = loaded.argc;
+    let argv_ptr = loaded.argv_ptr;
+    let envp_ptr = loaded.envp_ptr;
+
+    // 1. 替换 UserProcess.address_space（保留 old_as 存活至 CR3 与 Task.pml4_phys 原子切换完成之后）
+    let old_as = {
+        let mut as_guard = proc.address_space.lock();
+        core::mem::replace(&mut *as_guard, loaded.address_space)
+    };
+    // 2. 在 SCHED 关中断临界区内原子更新 Task.pml4_phys/pcid 并切换硬件 CR3
+    sched::update_current_address_space(new_pml4, new_pcid);
+    // 3. 在开中断锁外安全销毁旧 AddressSpace（触发跨核 IPI TLB Shootdown、Zero-on-Free 与零泄漏回收）
+    drop(old_as);
+    // 4. 擦除旧任务私有 Prompt（新映像参数经由 System V argv/envp 传递）
+    proc.scrub_prompt();
+
+    // 5. 清洗全部通用寄存器防止旧映像寄存器泄漏，并配置 SYSRET 返回新入口
+    *frame = SyscallFrame {
+        rcx: entry_rip,
+        user_rsp,
+        r11: 0x0202,
+        rdi: argc,
+        rsi: argv_ptr,
+        rdx: envp_ptr,
+        ..SyscallFrame::default()
+    };
+    0
+}
+
+/// M12 `SYS_EXECVE(path_ptr, argv_ptr, envp_ptr) -> 0 (不返旧映像) | -errno`（`cap_mode` 下严格 `ECAPMODE` + 审计拦截）。
+#[inline(never)]
+fn sys_execve(
+    proc: &UserProcess,
+    frame: &mut SyscallFrame,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> i64 {
+    if proc.in_cap_mode() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapModeDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::EXEC,
+            "CAPMODE_EXECVE",
+        );
+        return ECAPMODE;
+    }
+
+    let raw_path =
+        match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+    let (argv, envp) = match copy_exec_argv_envp(proc, argv_ptr, envp_ptr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    let resolved = match vfs::resolve_from("/", &raw_path) {
+        Ok(r) => r,
+        Err(e) => return vfs_err_to_errno(e),
+    };
+    if resolved.trailing_slash || resolved.leaf_is_dot_or_dotdot {
+        return ENOTDIR;
+    }
+    let meta = match resolved.fs.lookup(&resolved.rel_path) {
+        Ok(m) => m,
+        Err(e) => return vfs_err_to_errno(e),
+    };
+    if meta.file_type != FileType::File {
+        return EACCES;
+    }
+    let raw_bytes = match read_elf_from_bound_fs(&resolved.fs, &resolved.rel_path, meta.ino) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+
+    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp)
+}
+
+/// M12 `SYS_FEXECVE(elf_fd, argv_ptr, envp_ptr) -> 0 (不返旧映像) | -errno`（支持 `cap_mode`，要求持有 `CapRights::EXEC`）。
+#[inline(never)]
+fn sys_fexecve(
+    proc: &UserProcess,
+    frame: &mut SyscallFrame,
+    elf_fd: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> i64 {
+    let (_, target) = match lookup_and_check_fd(proc, elf_fd, CapRights::EXEC, "sys_fexecve") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let FdTarget::VfsFile(file_arc) = target else {
+        return EACCES;
+    };
+
+    let (argv, envp) = match copy_exec_argv_envp(proc, argv_ptr, envp_ptr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    let raw_bytes = {
+        let f = file_arc.lock();
+        match read_elf_from_bound_fs(&f.fs, &f.rel_path, f.ino) {
+            Ok(b) => b,
+            Err(e) => return e,
+        }
+    };
+
+    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp)
+}
+
+/// M12 `SYS_IPC_PAIR(fds_out_ptr) -> 0 | -errno`（创建双向能力传递 IPC 通道对，允许在 `cap_mode` 下调用）。
+#[inline(never)]
+fn sys_ipc_pair(proc: &UserProcess, fds_out_ptr: u64) -> i64 {
+    if let Err(e) = uaccess::validate_user_range(fds_out_ptr, 16) {
+        return e;
+    }
+
+    let (fd_a, fd_b) = {
+        let mut tbl = proc.cap_table.lock();
+        let fd_a = match tbl.reserve_fd() {
+            Ok(fd) => fd,
+            Err(e) => return cap_err_to_errno(e),
+        };
+        let fd_b = match tbl.reserve_fd() {
+            Ok(fd) => fd,
+            Err(e) => {
+                tbl.cancel_reserved_fd(fd_a);
+                return cap_err_to_errno(e);
+            }
+        };
+        (fd_a, fd_b)
+    };
+
+    let rights = CapRights::READ
+        | CapRights::WRITE
+        | CapRights::STAT
+        | CapRights::DERIVE
+        | CapRights::REVOKE;
+    let tok_a = match cap::create_root_token(rights) {
+        Ok(id) => id,
+        Err(e) => {
+            let mut tbl = proc.cap_table.lock();
+            tbl.cancel_reserved_fd(fd_b);
+            tbl.cancel_reserved_fd(fd_a);
+            return cap_err_to_errno(e);
+        }
+    };
+    let tok_b = match cap::create_root_token(rights) {
+        Ok(id) => id,
+        Err(e) => {
+            cap::release_token(tok_a);
+            let mut tbl = proc.cap_table.lock();
+            tbl.cancel_reserved_fd(fd_b);
+            tbl.cancel_reserved_fd(fd_a);
+            return cap_err_to_errno(e);
+        }
+    };
+
+    let (end_a, end_b) = IpcChannelEnd::new_pair();
+    {
+        let mut tbl = proc.cap_table.lock();
+        tbl.commit_reserved_fd(fd_a, tok_a, FdTarget::IpcChannel(end_a));
+        tbl.commit_reserved_fd(fd_b, tok_b, FdTarget::IpcChannel(end_b));
+    }
+
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&(fd_a as u64).to_le_bytes());
+    raw[8..16].copy_from_slice(&(fd_b as u64).to_le_bytes());
+    if let Err(e) = uaccess::copy_to_user(&proc.address_space, fds_out_ptr, &raw) {
+        let (e1, e2) = {
+            let mut tbl = proc.cap_table.lock();
+            (tbl.close(fd_a).ok(), tbl.close(fd_b).ok())
+        };
+        drop(e1);
+        drop(e2);
+        return e;
+    }
+    0
+}
+
+/// M12 `SYS_IPC_SEND(ch_fd, buf_ptr, buf_len, send_fd_opt, rights_mask) -> bytes_sent | -errno`（支持单调衰减能力传递）。
+#[inline(never)]
+fn sys_ipc_send(
+    proc: &UserProcess,
+    ch_fd: u64,
+    buf_ptr: u64,
+    buf_len: u64,
+    send_fd_opt: i64,
+    rights_mask: u64,
+) -> i64 {
+    let (_, ch_target) = match lookup_and_check_fd(proc, ch_fd, CapRights::WRITE, "sys_ipc_send") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let FdTarget::IpcChannel(ch_end) = ch_target else {
+        return EINVAL;
+    };
+
+    let Ok(len) = usize::try_from(buf_len) else {
+        return EMSGSIZE;
+    };
+    if len > MAX_IPC_MSG_LEN {
+        return EMSGSIZE;
+    }
+
+    let mut payload = Vec::new();
+    if len > 0 {
+        if payload.try_reserve_exact(len).is_err() {
+            return ENOMEM;
+        }
+        payload.resize(len, 0);
+        if let Err(e) = uaccess::copy_from_user(&proc.address_space, buf_ptr, &mut payload) {
+            return e;
+        }
+    }
+
+    let transferred_cap = if send_fd_opt >= 0 {
+        let Ok(send_fd) = usize::try_from(send_fd_opt) else {
+            return EBADF;
+        };
+        let Ok(mask_u32) = u32::try_from(rights_mask) else {
+            return EINVAL;
+        };
+        let (parent_token, parent_target) = {
+            let tbl = proc.cap_table.lock();
+            let Some(entry) = tbl.get(send_fd) else {
+                return EBADF;
+            };
+            (entry.token_id, entry.target.clone())
+        };
+        // 防循环 FD 传递环路：严禁在 IPC 通道中传递 IpcChannel 或 EventPoll 句柄（彻底杜绝 Arc 循环引用泄漏）
+        if matches!(parent_target, FdTarget::IpcChannel(_) | FdTarget::EventPoll(_)) {
+            return EINVAL;
+        }
+
+        let req_mask = CapRights::from_bits_truncate(mask_u32);
+        let (child_token, new_rights) = match cap::derive_token(parent_token, req_mask) {
+            Ok(v) => v,
+            Err(CapError::Revoked) => {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapRevokedDenied,
+                    send_fd as i32,
+                    parent_token,
+                    CapRights::EMPTY,
+                    CapRights::DERIVE,
+                    "ipc_send cap derive",
+                );
+                return EREVOKED;
+            }
+            Err(CapError::Denied) => {
+                let cur = cap::query_rights(parent_token).unwrap_or(CapRights::EMPTY);
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapDenied,
+                    send_fd as i32,
+                    parent_token,
+                    cur,
+                    CapRights::DERIVE,
+                    "ipc_send cap derive",
+                );
+                return EACCES;
+            }
+            Err(e) => return cap_err_to_errno(e),
+        };
+
+        let child_target = match parent_target {
+            FdTarget::VfsFile(orig_arc) => {
+                let orig = orig_arc.lock();
+                FdTarget::VfsFile(Arc::new(TaskMutex::new(OpenFileInner {
+                    fs: Arc::clone(&orig.fs),
+                    mountpoint: orig.mountpoint.clone(),
+                    rel_path: orig.rel_path.clone(),
+                    ino: orig.ino,
+                    file_type: orig.file_type,
+                    offset: 0,
+                    open_flags: orig.open_flags,
+                })))
+            }
+            other => other,
+        };
+
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapDerive,
+            send_fd as i32,
+            child_token,
+            new_rights,
+            req_mask,
+            "ipc_send cap transfer",
+        );
+        Some(TransferredCap::new(child_token, child_target))
+    } else {
+        None
+    };
+
+    match ch_end.send_msg(payload, transferred_cap) {
+        Ok(n) => n as i64,
+        Err(e) => e,
+    }
+}
+
+/// M12 `SYS_IPC_RECV(ch_fd, buf_ptr, buf_len, recv_fd_out_ptr, timeout_ms) -> bytes_recv | 0(EOF) | -errno`。
+#[inline(never)]
+fn sys_ipc_recv(
+    proc: &UserProcess,
+    ch_fd: u64,
+    buf_ptr: u64,
+    buf_len: u64,
+    recv_fd_out_ptr: u64,
+    timeout_ms: u64,
+) -> i64 {
+    let (token_id, ch_target) =
+        match lookup_and_check_fd(proc, ch_fd, CapRights::READ, "sys_ipc_recv") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    let FdTarget::IpcChannel(ch_end) = ch_target else {
+        return EINVAL;
+    };
+    let max_len = (buf_len as usize).min(MAX_IPC_MSG_LEN);
+    ch_end.recv_msg(proc, token_id, buf_ptr, max_len, recv_fd_out_ptr, timeout_ms)
+}
+
+/// M12 `SYS_EPOLL_CREATE(flags) -> epfd | -errno`（允许在 `cap_mode` 下调用）。
+fn sys_epoll_create(proc: &UserProcess, flags: u64) -> i64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    let fd = match proc.cap_table.lock().reserve_fd() {
+        Ok(fd) => fd,
+        Err(e) => return cap_err_to_errno(e),
+    };
+    let rights = CapRights::READ
+        | CapRights::WRITE
+        | CapRights::STAT
+        | CapRights::DERIVE
+        | CapRights::REVOKE;
+    let token_id = match cap::create_root_token(rights) {
+        Ok(id) => id,
+        Err(e) => {
+            proc.cap_table.lock().cancel_reserved_fd(fd);
+            return cap_err_to_errno(e);
+        }
+    };
+    let ep = Arc::new(EventPoll::new());
+    proc.cap_table
+        .lock()
+        .commit_reserved_fd(fd, token_id, FdTarget::EventPoll(ep));
+    fd as i64
+}
+
+/// M12 `SYS_EPOLL_CTL(epfd, op, target_fd, events_mask, user_data) -> 0 | -errno`。
+#[inline(never)]
+fn sys_epoll_ctl(
+    proc: &UserProcess,
+    epfd: u64,
+    op: u64,
+    target_fd_raw: u64,
+    events_mask: u64,
+    user_data: u64,
+) -> i64 {
+    let (_, ep_target) = match lookup_and_check_fd(proc, epfd, CapRights::WRITE, "sys_epoll_ctl") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let FdTarget::EventPoll(ep) = ep_target else {
+        return EINVAL;
+    };
+    if epfd == target_fd_raw {
+        return EINVAL;
+    }
+    let Ok(target_fd) = usize::try_from(target_fd_raw) else {
+        return EBADF;
+    };
+
+    let token_and_target = if op == epoll::EPOLL_CTL_ADD {
+        let pair = {
+            let tbl = proc.cap_table.lock();
+            let Some(entry) = tbl.get(target_fd) else {
+                return EBADF;
+            };
+            (entry.token_id, entry.target.clone())
+        };
+        if let Err(CapError::Revoked) = cap::query_rights(pair.0) {
+            return EREVOKED;
+        }
+        Some(pair)
+    } else {
+        None
+    };
+
+    ep.ctl(op, target_fd, token_and_target, events_mask, user_data)
+}
+
+/// M12 `SYS_EPOLL_WAIT(epfd, events_out_ptr, max_events, timeout_ms) -> n_events | -errno`。
+#[inline(never)]
+fn sys_epoll_wait(
+    proc: &UserProcess,
+    epfd: u64,
+    events_out_ptr: u64,
+    max_events: u64,
+    timeout_ms: u64,
+) -> i64 {
+    let (ep_token_id, ep_target) =
+        match lookup_and_check_fd(proc, epfd, CapRights::READ, "sys_epoll_wait") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    let FdTarget::EventPoll(ep) = ep_target else {
+        return EINVAL;
+    };
+    let max_ev = usize::try_from(max_events).unwrap_or(epoll::MAX_EPOLL_TARGETS);
+    ep.wait(proc, ep_token_id, events_out_ptr, max_ev, timeout_ms)
 }

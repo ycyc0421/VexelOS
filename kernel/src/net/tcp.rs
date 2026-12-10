@@ -923,6 +923,35 @@ pub fn rx_available(handle: TcpHandle) -> usize {
     TCP_TABLE.lock().get(handle).map_or(0, |c| c.rx_len)
 }
 
+/// 返回 TCP 连接的实时 `EventPoll` 就绪事件掩码（供 `SYS_EPOLL_WAIT` 使用，绝不阻塞或延长连接生命周期）。
+pub fn epoll_readiness(handle: TcpHandle) -> u32 {
+    use crate::user::epoll::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT};
+    let tbl = TCP_TABLE.lock();
+    let Some(c) = tbl.get(handle) else {
+        return EPOLLHUP;
+    };
+    let mut mask = 0u32;
+    if c.reset_by_peer || c.refused || c.timed_out {
+        mask |= EPOLLERR | EPOLLHUP;
+    }
+    if c.rx_len > 0 {
+        mask |= EPOLLIN;
+    }
+    if c.peer_fin {
+        mask |= EPOLLIN | EPOLLHUP;
+    }
+    if c.state == TcpState::Established && c.tx_len < TCP_TX_BUF_SIZE {
+        mask |= EPOLLOUT;
+    }
+    if matches!(
+        c.state,
+        TcpState::Closed | TcpState::FinWait1 | TcpState::FinWait2 | TcpState::LastAck | TcpState::Closing
+    ) {
+        mask |= EPOLLHUP;
+    }
+    mask
+}
+
 /// 关闭 TCP 连接（IRQ 安全、非阻塞发送 FIN、有界等待对端挥手确认，并确定性释放槽位保证零泄漏与永不挂死）。
 pub fn close(handle: TcpHandle) {
     let can_wait = arch::are_interrupts_enabled()

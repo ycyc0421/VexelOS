@@ -516,13 +516,19 @@ pub fn ioapic_route_pci_irq(gsi: u32, vector: u8, dest_lapic_id: u32) -> bool {
         return false;
     }
 
+    let reg_low = IOAPIC_REDTBL_BASE + pin * 2;
+    let reg_high = reg_low + 1;
+    // 防冲突保护：若目标 GSI 已被其他设备解屏蔽并绑定至不同中断向量，拒绝劫持并安全降级回 Poll
+    let cur_low = unsafe { ioapic_read_locked(reg_low) };
+    if (cur_low & LAPIC_LVT_MASKED) == 0 && (cur_low & 0xFF) != (vector as u32) {
+        return false;
+    }
+
     // Delivery Mode = Fixed (000), Dest Mode = Physical (0), Polarity = Active Low (bit 13),
     // Trigger Mode = Level (bit 15), Masked = 0 (bit 16 = 0)
     let low: u32 = (vector as u32) | (1 << 13) | (1 << 15);
     let high: u32 = (dest_lapic_id & 0xFF) << 24;
 
-    let reg_low = IOAPIC_REDTBL_BASE + pin * 2;
-    let reg_high = reg_low + 1;
     unsafe {
         ioapic_write_locked(reg_high, high);
         ioapic_write_locked(reg_low, low);

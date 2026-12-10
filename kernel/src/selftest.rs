@@ -5621,3 +5621,87 @@ pub fn test_m11_ahci_dma_and_e1000_irq() {
         e1000::irq_mode_label(),
     );
 }
+
+/// M12 真正多进程生态闭环自检（`SYS_EXECVE`/`SYS_FEXECVE` + `SYS_PIPE`/`SYS_DUP2` + 能力传递 IPC + `EventPoll` + 零泄漏校验）。
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+pub fn test_m12_exec_ipc_epoll() {
+    use crate::user;
+    use crate::user::cap;
+
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+
+    let b_before = buddy::stats();
+    let s_before = slub::snapshot();
+    let cap_before = cap::active_node_count();
+    let exit_before = user::debug_exit_table_counts();
+    let aud_before = cap::audit_stats();
+
+    let (pid, exit_code) = user::run_elf_and_wait("/bin/swarm_demo.elf")
+        .expect("M12 failed to spawn /bin/swarm_demo.elf");
+    assert_eq!(
+        exit_code, 0,
+        "M12 /bin/swarm_demo.elf (pid={}) exited with non-zero status {}",
+        pid, exit_code
+    );
+
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+
+    let b_after = buddy::stats();
+    let s_after = slub::snapshot();
+    let cap_after = cap::active_node_count();
+    let exit_after = user::debug_exit_table_counts();
+    let aud_after = cap::audit_stats();
+
+    assert!(
+        aud_after.cap_mode_denials > aud_before.cap_mode_denials,
+        "M12 swarm_demo must trigger CAPMODE_EXECVE denial audit"
+    );
+    assert!(
+        aud_after.derives > aud_before.derives,
+        "M12 swarm_demo must trigger CapDerive audit via SYS_IPC_SEND"
+    );
+    assert!(
+        aud_after.revokes > aud_before.revokes && aud_after.revoked_denials > aud_before.revoked_denials,
+        "M12 swarm_demo must trigger live CAP_REVOKE cascade & EREVOKED denial audit"
+    );
+
+    let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+        - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize));
+    let slub_leaked =
+        (s_after.total_active_objects as isize) - (s_before.total_active_objects as isize);
+    let slub_large_leaked =
+        (s_after.large_active_pages as isize) - (s_before.large_active_pages as isize);
+
+    assert_eq!(
+        buddy_leaked, 0,
+        "M12 exec/ipc/epoll leaked Buddy frames ({})",
+        buddy_leaked
+    );
+    assert_eq!(
+        slub_leaked, 0,
+        "M12 exec/ipc/epoll leaked SLUB objects ({})",
+        slub_leaked
+    );
+    assert_eq!(
+        slub_large_leaked, 0,
+        "M12 exec/ipc/epoll leaked SLUB large pages ({})",
+        slub_large_leaked
+    );
+    assert_eq!(
+        cap_after, cap_before,
+        "M12 exec/ipc/epoll leaked CapTree nodes (before={}, after={})",
+        cap_before, cap_after
+    );
+    assert_eq!(
+        exit_after, exit_before,
+        "M12 exec/ipc/epoll leaked EXIT_TABLE slots (before={:?}, after={:?})",
+        exit_before, exit_after
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf): workers=2 execve=ok fexecve=ok ipc_cap=ok epoll=ok zero_leak=ok"
+    );
+}

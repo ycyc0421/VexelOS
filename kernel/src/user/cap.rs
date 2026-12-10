@@ -521,6 +521,9 @@ pub enum FdTarget {
     ConsoleStderr,
     VfsFile(OpenFile),
     TcpSocket(Arc<TcpSocketFd>),
+    Pipe(crate::user::ipc::PipeEnd),
+    IpcChannel(crate::user::ipc::IpcChannelEnd),
+    EventPoll(Arc<crate::user::epoll::EventPoll>),
 }
 
 /// 单个带能力令牌的进程文件描述符槽位。
@@ -624,6 +627,41 @@ impl CapTable {
         match self.entries.get(fd) {
             Some(CapSlot::Occupied(e)) => Some(e),
             _ => None,
+        }
+    }
+
+    /// 将 `old_fd` 精确复制到 `new_fd`（保留完全相同的 `CapTokenId` 与单调衰减权限，绝不提权）：
+    /// - 若 `old_fd == new_fd`，核验 `old_fd` 合法后返回 `Ok(None)`；
+    /// - 若 `new_fd` 原先已被占用，释放原令牌引用并返回旧 [`CapFdEntry`] 供调用方在**释放锁后**析构。
+    pub fn dup2(
+        &mut self,
+        old_fd: usize,
+        new_fd: usize,
+    ) -> Result<Option<CapFdEntry>, CapError> {
+        if old_fd >= MAX_FDS || new_fd >= MAX_FDS {
+            return Err(CapError::BadFd);
+        }
+        let (token_id, target) = match &self.entries[old_fd] {
+            CapSlot::Occupied(e) => (e.token_id, e.target.clone()),
+            _ => return Err(CapError::BadFd),
+        };
+        if old_fd == new_fd {
+            return Ok(None);
+        }
+        if matches!(self.entries[new_fd], CapSlot::Reserved) {
+            return Err(CapError::BadFd);
+        }
+        clone_token_ref(token_id);
+        let prev = core::mem::replace(
+            &mut self.entries[new_fd],
+            CapSlot::Occupied(CapFdEntry { token_id, target }),
+        );
+        match prev {
+            CapSlot::Occupied(old_entry) => {
+                release_token(old_entry.token_id);
+                Ok(Some(old_entry))
+            }
+            _ => Ok(None),
         }
     }
 

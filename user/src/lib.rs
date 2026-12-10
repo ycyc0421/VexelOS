@@ -12,10 +12,13 @@ pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_MMAP_ANON: u64 = 9;
+pub const SYS_PIPE: u64 = 22;
 pub const SYS_YIELD: u64 = 24;
+pub const SYS_DUP2: u64 = 33;
 pub const SYS_SLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_FORK: u64 = 57;
+pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
 pub const SYS_UNLINK: u64 = 87;
@@ -24,11 +27,18 @@ pub const SYS_CAP_REVOKE: u64 = 201;
 pub const SYS_CAP_RIGHTS: u64 = 202;
 pub const SYS_CAP_ENTER: u64 = 203;
 pub const SYS_SANDBOX_CTL: u64 = 204;
+pub const SYS_FEXECVE: u64 = 205;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
 pub const SYS_NET_CONNECT: u64 = 220;
 pub const SYS_NET_RESOLVE: u64 = 221;
 pub const SYS_NET_INFO: u64 = 222;
+pub const SYS_IPC_PAIR: u64 = 230;
+pub const SYS_IPC_SEND: u64 = 231;
+pub const SYS_IPC_RECV: u64 = 232;
+pub const SYS_EPOLL_CREATE: u64 = 233;
+pub const SYS_EPOLL_CTL: u64 = 234;
+pub const SYS_EPOLL_WAIT: u64 = 235;
 
 // `SYS_SANDBOX_CTL` 子操作码
 pub const SANDBOX_OP_SET_ROLE: u64 = 1;
@@ -73,6 +83,9 @@ pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EEXIST: i64 = -17;
 pub const EINVAL: i64 = -22;
+pub const EPIPE: i64 = -32;
+pub const ELOOP: i64 = -40;
+pub const EMSGSIZE: i64 = -90;
 pub const ECAPMODE: i64 = -94;
 pub const ENETUNREACH: i64 = -101;
 pub const ECONNRESET: i64 = -104;
@@ -89,6 +102,16 @@ pub const O_RDWR: u32 = 2;
 pub const O_CREAT: u32 = 0x40;
 pub const O_EXCL: u32 = 0x80;
 pub const O_TRUNC: u32 = 0x200;
+pub const O_EXEC: u32 = 0x10000;
+
+// EventPoll 控制码与就绪掩码（与 kernel/src/user/epoll.rs 严格对齐）
+pub const EPOLL_CTL_ADD: u64 = 1;
+pub const EPOLL_CTL_DEL: u64 = 2;
+pub const EPOLL_CTL_MOD: u64 = 3;
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
 
 // 映射权限
 pub const PROT_READ: u64 = 1 << 0;
@@ -162,6 +185,17 @@ pub struct UserNetInfo {
 
 const _: () = assert!(core::mem::size_of::<UserNetInfo>() == 48);
 
+/// 与内核 `EpollEvent` 严格对齐的 16 字节事件就绪结构。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub _pad: u32,
+    pub data: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<EpollEvent>() == 16);
+
 #[inline(always)]
 pub unsafe fn syscall0(nr: u64) -> i64 {
     let ret: i64;
@@ -220,6 +254,25 @@ pub unsafe fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
             in("rdi") a1,
             in("rsi") a2,
             in("rdx") a3,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
             out("rcx") _,
             out("r11") _,
             options(nostack)
@@ -612,6 +665,175 @@ pub fn sys_net_resolve(hostname_nul: &[u8], out_ipv4_be: &mut u32, timeout_ms: u
 #[inline]
 pub fn sys_net_info(out_info: &mut UserNetInfo) -> i64 {
     unsafe { syscall1(SYS_NET_INFO, (out_info as *mut UserNetInfo) as u64) }
+}
+
+#[inline]
+pub fn sys_pipe(fds_out: &mut [u64; 2]) -> i64 {
+    unsafe { syscall1(SYS_PIPE, fds_out.as_mut_ptr() as u64) }
+}
+
+#[inline]
+pub fn sys_dup2(old_fd: u64, new_fd: u64) -> i64 {
+    unsafe { syscall2(SYS_DUP2, old_fd, new_fd) }
+}
+
+#[inline]
+pub fn sys_execve(
+    path_nul: &[u8],
+    argv: *const *const u8,
+    envp: *const *const u8,
+) -> i64 {
+    if !is_nul_terminated(path_nul) {
+        return EINVAL;
+    }
+    unsafe { syscall3(SYS_EXECVE, path_nul.as_ptr() as u64, argv as u64, envp as u64) }
+}
+
+#[inline]
+pub fn sys_fexecve(
+    elf_fd: u64,
+    argv: *const *const u8,
+    envp: *const *const u8,
+) -> i64 {
+    unsafe { syscall3(SYS_FEXECVE, elf_fd, argv as u64, envp as u64) }
+}
+
+#[inline]
+pub fn sys_ipc_pair(fds_out: &mut [u64; 2]) -> i64 {
+    unsafe { syscall1(SYS_IPC_PAIR, fds_out.as_mut_ptr() as u64) }
+}
+
+#[inline]
+pub fn sys_ipc_send(ch_fd: u64, buf: &[u8], send_fd_opt: i64, rights_mask: u32) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_IPC_SEND,
+            ch_fd,
+            buf.as_ptr() as u64,
+            buf.len() as u64,
+            send_fd_opt as u64,
+            rights_mask as u64,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_ipc_recv(
+    ch_fd: u64,
+    buf: &mut [u8],
+    recv_fd_out: Option<&mut i64>,
+    timeout_ms: u64,
+) -> i64 {
+    let out_ptr = match recv_fd_out {
+        Some(r) => (r as *mut i64) as u64,
+        None => 0u64,
+    };
+    unsafe {
+        syscall5(
+            SYS_IPC_RECV,
+            ch_fd,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            out_ptr,
+            timeout_ms,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_epoll_create(flags: u64) -> i64 {
+    unsafe { syscall1(SYS_EPOLL_CREATE, flags) }
+}
+
+#[inline]
+pub fn sys_epoll_ctl(
+    epfd: u64,
+    op: u64,
+    target_fd: u64,
+    events_mask: u32,
+    user_data: u64,
+) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_EPOLL_CTL,
+            epfd,
+            op,
+            target_fd,
+            events_mask as u64,
+            user_data,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_epoll_wait(epfd: u64, events_out: &mut [EpollEvent], timeout_ms: u64) -> i64 {
+    unsafe {
+        syscall4(
+            SYS_EPOLL_WAIT,
+            epfd,
+            events_out.as_mut_ptr() as u64,
+            events_out.len() as u64,
+            timeout_ms,
+        )
+    }
+}
+
+/// 从以 NUL 结尾的 System V AMD64 `argv` / `envp` C 字符串指针读取字节切片（有界扫描上限 256B）。
+///
+/// # Safety
+/// 调用方必须保证 `ptr` 来自内核构造的合法 `argv`/`envp` 栈区。
+pub unsafe fn cstr_bytes<'a>(ptr: *const u8) -> &'a [u8] {
+    if ptr.is_null() {
+        return b"";
+    }
+    let mut len = 0usize;
+    while len < 256 {
+        let b = unsafe { *ptr.add(len) };
+        if b == 0 {
+            break;
+        }
+        len += 1;
+    }
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
+
+/// 读取 System V AMD64 `argv[idx]` 字节切片（越界或空指针返回 `None`）。
+///
+/// # Safety
+/// `argc` 与 `argv` 必须来自 `_start(argc, argv, envp)`。
+pub unsafe fn get_arg<'a>(argc: usize, argv: *const *const u8, idx: usize) -> Option<&'a [u8]> {
+    if argv.is_null() || idx >= argc {
+        return None;
+    }
+    let p = unsafe { *argv.add(idx) };
+    if p.is_null() {
+        return None;
+    }
+    Some(unsafe { cstr_bytes(p) })
+}
+
+/// 在 System V AMD64 `envp` 数组中查找指定 `key`（如 `b"VEXEL_ROLE"`）对应的值切片。
+///
+/// # Safety
+/// `envp` 必须来自 `_start(argc, argv, envp)` 且以空指针结尾。
+pub unsafe fn get_env<'a>(envp: *const *const u8, key: &[u8]) -> Option<&'a [u8]> {
+    if envp.is_null() {
+        return None;
+    }
+    for i in 0..32usize {
+        let p = unsafe { *envp.add(i) };
+        if p.is_null() {
+            break;
+        }
+        let entry = unsafe { cstr_bytes(p) };
+        if entry.len() > key.len()
+            && &entry[..key.len()] == key
+            && entry[key.len()] == b'='
+        {
+            return Some(&entry[key.len() + 1..]);
+        }
+    }
+    None
 }
 
 /// 在 Ring 3 读取串行化硬件时间戳起始边界 (`lfence; rdtsc; lfence`，无 `nomem`，零 XMM/x87)。

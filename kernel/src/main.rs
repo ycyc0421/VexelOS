@@ -207,6 +207,7 @@ pub extern "C" fn _start() -> ! {
             selftest::run_all_m4_selftests(meta.kernel_virt_base);
             selftest::run_all_m8a_selftests();
             selftest::test_m11_ahci_dma_and_e1000_irq();
+            selftest::test_m12_exec_ipc_epoll();
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });

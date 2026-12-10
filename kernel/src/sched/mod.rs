@@ -951,7 +951,7 @@ extern "C" fn task_entry_trampoline() -> ! {
     };
 
     send_resched_ipis(kick_mask);
-    reap_exited();
+    reap_idle_nonblocking();
 
     if let Some(frame) = user_frame {
         // SAFETY: `frame` 已从 TCB 内联 `.take()` 到当前受保护内核栈，无任何遗弃堆闭包；
@@ -1146,7 +1146,7 @@ unsafe fn switch_locked(
     send_resched_ipis(kick_mask);
 
     if saved_irq {
-        reap_exited();
+        reap_idle_nonblocking();
     }
 }
 
@@ -3226,6 +3226,21 @@ pub fn current_user_proc() -> Option<Arc<crate::user::UserProcess>> {
         .tasks
         .get(&cur_tid)
         .and_then(|t| t.user_proc.as_ref().map(Arc::clone))
+}
+
+/// 供 `SYS_EXECVE` / `SYS_FEXECVE` 原子切换当前任务的 `pml4_phys`、`pcid` 并立即加载新 `CR3`（关中断持 `SCHED` 锁执行，杜绝中途抢占回载旧页表）。
+pub fn update_current_address_space(new_pml4: PhysAddr, new_pcid: u16) {
+    if !is_active() {
+        return;
+    }
+    let mut sched = SCHED.lock();
+    let cpu_id = percpu::current_cpu_id();
+    let cur_tid = sched.current_tid_on(cpu_id);
+    if let Some(task) = sched.tasks.get_mut(&cur_tid) {
+        task.pml4_phys = new_pml4;
+        task.pcid = new_pcid;
+    }
+    vmm::switch_cr3(new_pml4, new_pcid, true);
 }
 
 /// 供 `#PF` 异常处理程序在关中断上下文中非阻塞访问本核当前用户地址空间并处理 CoW / Demand Paging。

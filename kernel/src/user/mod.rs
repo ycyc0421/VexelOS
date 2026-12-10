@@ -9,6 +9,8 @@
 
 pub mod cap;
 pub mod elf;
+pub mod epoll;
+pub mod ipc;
 pub mod syscall;
 pub mod uaccess;
 
@@ -593,6 +595,9 @@ pub fn exec_elf_from_bytes_with_prompt(
     initial_frame.rcx = entry_rip;
     initial_frame.r11 = 0x0202; // IF=1, reserved bit1=1, IOPL=0
     initial_frame.user_rsp = user_rsp;
+    initial_frame.rdi = loaded.argc;
+    initial_frame.rsi = loaded.argv_ptr;
+    initial_frame.rdx = loaded.envp_ptr;
 
     let mut exit_res = if parent_pid != 0 {
         Some(reserve_exit_slot(parent_pid, false).ok_or("EXIT_TABLE full")?)

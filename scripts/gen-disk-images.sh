@@ -21,14 +21,14 @@ cat >"${INITRD_ROOT}/README.txt" <<'EOF'
 VexelOS v0.7.0 - Auditable Mixed-Workload Whitebox Teaching Kernel (x86_64 Rust no_std)
 =======================================================================================
 Mount Layout:
-  /           -> POSIX USTAR InitRD (RO, includes 9 static W^X Ring 3 ELFs in /bin/, incl. /bin/mini_pi.elf)
+  /           -> POSIX USTAR InitRD (RO, includes 10 static W^X Ring 3 ELFs in /bin/, incl. /bin/swarm_demo.elf & /bin/mini_pi.elf)
   /proc       -> Dynamic Linux-style kernel telemetry (/proc/meminfo, buddyinfo,
                  slabinfo, schedstat, mounts, cacheinfo)
   /mnt/ext4   -> Linux ext4 controlled RW subset (Extent tree, JBD2 WAL, /.pi_workspace)
   /mnt/btrfs  -> Linux Btrfs controlled RO inspector (CRC32C B-Tree, ROOT_REF subvolumes)
   /wt         -> M7 Kernel-native AI-Native Checkout engine (PathClasses, Fence, Memory Tier)
 
-Try: pi [prompt], demo net, demo agent, bench-agent, demo workload, bench-all, hud 1..4 (or F1-F4), audit
+Try: pi [prompt], demo swarm, demo net, demo agent, bench-agent, demo workload, bench-all, hud 1..4 (or F1-F4), audit
 EOF
 
 echo "vexel-os" >"${INITRD_ROOT}/etc/hostname"
@@ -39,7 +39,7 @@ EOF
 USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
 MINI_PI_BIN_PATH="${MINI_PI_BIN:-build/mini-pi-target/x86_64-unknown-none/release/mini_pi}"
 PACKED_ELFS=0
-for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline agent_demo net_demo; do
+for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline agent_demo net_demo swarm_demo; do
     if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
         cp "${USER_BIN_SRC}/${bin}" "${INITRD_ROOT}/bin/${bin}.elf"
         chmod 0755 "${INITRD_ROOT}/bin/${bin}.elf"
@@ -61,6 +61,7 @@ VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
   /bin/sandbox_pipeline.elf - End-to-end Btrfs RO -> Capsicum cap_enter/CoW -> ext4 JBD2 WAL closure
   /bin/agent_demo.elf       - M7 AI-Native Checkout/Fence/Secret/ECONFLICT/Quota/2M->4K/IDLE_GC closure
   /bin/net_demo.elf         - M8a Intel e1000 DHCP + TCP HTTP/1.1 + Capsicum CAP_NET isolation closure
+  /bin/swarm_demo.elf       - M12 Multi-Process Execve/Fexecve + Pipe/Dup2 + Cap-IPC + EventPoll (epoll) closure
   /bin/mini_pi.elf          - M8c Standalone Mini-Pi Ring 3 Coding Agent (Checkout + Capsicum CAP_NET + HTTP LLM)
 EOF
 

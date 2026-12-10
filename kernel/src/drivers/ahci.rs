@@ -202,6 +202,8 @@ static AHCI_DMA_SECTORS: AtomicU64 = AtomicU64::new(0);
 
 static PORT_IRQ_SEQ: [AtomicU64; MAX_AHCI_HW_PORTS] =
     [const { AtomicU64::new(0) }; MAX_AHCI_HW_PORTS];
+static PORT_IRQ_FATAL: [AtomicU32; MAX_AHCI_HW_PORTS] =
+    [const { AtomicU32::new(0) }; MAX_AHCI_HW_PORTS];
 static PORT_WAITERS: [AtomicU32; MAX_AHCI_HW_PORTS] =
     [const { AtomicU32::new(sched::IO_WAITER_NONE) }; MAX_AHCI_HW_PORTS];
 
@@ -330,6 +332,10 @@ pub fn on_irq() -> u32 {
         if port < MAX_AHCI_HW_PORTS {
             let pbase = port_mmio_base(base, port);
             let px_is = unsafe { mmio_read(pbase, PORT_REG_IS) };
+            if (px_is & PORT_IS_FATAL) != 0 {
+                // 在 W1C 清除 PxIS 之前原子锁存致命错误位，防止任务侧丢失致命状态
+                PORT_IRQ_FATAL[port].fetch_or(px_is & PORT_IS_FATAL, Ordering::SeqCst);
+            }
             if px_is != 0 {
                 // AHCI 1.3 10.7.2.1：必须先写 1 清除 PxIS，再清除 HBA.IS
                 unsafe { mmio_write(pbase, PORT_REG_IS, px_is) };
@@ -568,8 +574,8 @@ impl AhciPortDma {
                 },
             );
 
-            // 4. 记录本端口中断代际号 -> SeqCst 屏障 -> 置位 PxCI bit 0 发起硬件 DMA
-            let seq_before = PORT_IRQ_SEQ[self.port_idx].load(Ordering::SeqCst);
+            // 4. 清除陈旧致命锁存 -> SeqCst 屏障 -> 置位 PxCI bit 0 发起硬件 DMA
+            PORT_IRQ_FATAL[self.port_idx].store(0, Ordering::SeqCst);
             fence(Ordering::SeqCst);
             mmio_write(self.port_base, PORT_REG_CI, 1u32);
 
@@ -577,14 +583,20 @@ impl AhciPortDma {
             let start_tick = pit::ticks();
             let mut iters = 0u64;
             loop {
+                let cur_seq = PORT_IRQ_SEQ[self.port_idx].load(Ordering::SeqCst);
+                let latched_fatal = PORT_IRQ_FATAL[self.port_idx].swap(0, Ordering::SeqCst);
+                let px_is = mmio_read(self.port_base, PORT_REG_IS);
+                if latched_fatal != 0 || (px_is & PORT_IS_FATAL) != 0 {
+                    if px_is != 0 {
+                        mmio_write(self.port_base, PORT_REG_IS, px_is);
+                    }
+                    let _ = stop_port(self.port_base);
+                    let _ = start_port(self.port_base);
+                    return Err(BlockError::IoError);
+                }
                 let ci = mmio_read(self.port_base, PORT_REG_CI);
                 if (ci & 1) == 0 {
                     break;
-                }
-                let px_is = mmio_read(self.port_base, PORT_REG_IS);
-                if (px_is & PORT_IS_FATAL) != 0 {
-                    mmio_write(self.port_base, PORT_REG_IS, px_is);
-                    return Err(BlockError::IoError);
                 }
 
                 let can_sleep = irq_enabled()
@@ -595,7 +607,8 @@ impl AhciPortDma {
                     let pbase = self.port_base;
                     let pidx = self.port_idx;
                     sched::sleep_on_waiter_if(&PORT_WAITERS[pidx], 5, || {
-                        PORT_IRQ_SEQ[pidx].load(Ordering::SeqCst) != seq_before
+                        PORT_IRQ_SEQ[pidx].load(Ordering::SeqCst) != cur_seq
+                            || PORT_IRQ_FATAL[pidx].load(Ordering::SeqCst) != 0
                             || (mmio_read(pbase, PORT_REG_CI) & 1) == 0
                     });
                 } else {
@@ -603,12 +616,13 @@ impl AhciPortDma {
                 }
 
                 iters = iters.saturating_add(1);
-                if arch::are_interrupts_enabled() && (iters & 0x3FF) == 0 {
-                    if pit::ticks().wrapping_sub(start_tick) >= CMD_TIMEOUT_TICKS {
-                        return Err(BlockError::Timeout);
-                    }
-                }
-                if iters >= CMD_POLL_MAX_ITERS {
+                let timed_out = (arch::are_interrupts_enabled()
+                    && (iters & 0x3FF) == 0
+                    && pit::ticks().wrapping_sub(start_tick) >= CMD_TIMEOUT_TICKS)
+                    || iters >= CMD_POLL_MAX_ITERS;
+                if timed_out {
+                    let _ = stop_port(self.port_base);
+                    let _ = start_port(self.port_base);
                     return Err(BlockError::Timeout);
                 }
             }
@@ -616,6 +630,8 @@ impl AhciPortDma {
             fence(Ordering::SeqCst);
             let tfd = mmio_read(self.port_base, PORT_REG_TFD);
             if (tfd & (TFD_STS_ERR | TFD_STS_DF)) != 0 {
+                let _ = stop_port(self.port_base);
+                let _ = start_port(self.port_base);
                 return Err(BlockError::IoError);
             }
         }

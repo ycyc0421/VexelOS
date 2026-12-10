@@ -550,49 +550,64 @@ pub fn setup_device_irq(dev: &PciDevice, vector: u8) -> PciIrqMode {
 
     // 1. PCI MSI 优先
     if let Some(cap_ptr) = find_capability(dev, PCI_CAP_ID_MSI) {
-        let _g = PCI_LOCK.lock();
-        unsafe {
-            let msg_ctrl = read_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 2);
-            let is_64bit = (msg_ctrl & MSI_CTRL_64BIT) != 0;
-            let has_mask = (msg_ctrl & MSI_CTRL_PER_VECTOR_MASK) != 0;
+        let mut msi_configured = false;
+        {
+            let _g = PCI_LOCK.lock();
+            unsafe {
+                let msg_ctrl = read_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 2);
+                let is_64bit = (msg_ctrl & MSI_CTRL_64BIT) != 0;
+                let has_mask = (msg_ctrl & MSI_CTRL_PER_VECTOR_MASK) != 0;
+                let min_cap_len = if is_64bit { 14 } else { 10 };
 
-            // 先屏蔽 MSI，完成地址/数据编程后再置位 Enable
-            write_u16_unlocked(
-                dev.bus,
-                dev.dev,
-                dev.func,
-                cap_ptr + 2,
-                msg_ctrl & !(MSI_CTRL_ENABLE | MSI_CTRL_MME_MASK),
-            );
+                if (cap_ptr as usize) + min_cap_len <= 256 {
+                    // 先屏蔽 MSI，完成地址/数据编程后再置位 Enable
+                    write_u16_unlocked(
+                        dev.bus,
+                        dev.dev,
+                        dev.func,
+                        cap_ptr + 2,
+                        msg_ctrl & !(MSI_CTRL_ENABLE | MSI_CTRL_MME_MASK),
+                    );
 
-            // Physical Destination Mode (DM=0), Redirection Hint=0, Fixed Edge-Triggered Delivery
-            let msg_addr_lo: u32 = LAPIC_MSI_ADDR_BASE | ((bsp_lapic_id & 0xFF) << 12);
-            let msg_data: u16 = vector as u16;
-            write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 4, msg_addr_lo);
-            if is_64bit {
-                write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 8, 0);
-                write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 12, msg_data);
-                if has_mask && (cap_ptr as usize) + 20 <= 256 {
-                    write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 16, 0);
-                }
-            } else {
-                write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 8, msg_data);
-                if has_mask && (cap_ptr as usize) + 16 <= 256 {
-                    write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 12, 0);
+                    // Physical Destination Mode (DM=0), Redirection Hint=0, Fixed Edge-Triggered Delivery
+                    let msg_addr_lo: u32 = LAPIC_MSI_ADDR_BASE | ((bsp_lapic_id & 0xFF) << 12);
+                    let msg_data: u16 = vector as u16;
+                    write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 4, msg_addr_lo);
+                    if is_64bit {
+                        write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 8, 0);
+                        write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 12, msg_data);
+                        if has_mask && (cap_ptr as usize) + 20 <= 256 {
+                            write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 16, 0);
+                        }
+                    } else {
+                        write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 8, msg_data);
+                        if has_mask && (cap_ptr as usize) + 16 <= 256 {
+                            write_u32_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 12, 0);
+                        }
+                    }
+
+                    // 置位 PCI Command INTx Disable (bit 10) 并开启 MSI Enable (bit 0, 1 vector)
+                    let cmd = read_u16_unlocked(dev.bus, dev.dev, dev.func, 0x04);
+                    write_u16_unlocked(
+                        dev.bus,
+                        dev.dev,
+                        dev.func,
+                        0x04,
+                        cmd | PCI_CMD_INTX_DISABLE,
+                    );
+
+                    let new_ctrl = (msg_ctrl & !MSI_CTRL_MME_MASK) | MSI_CTRL_ENABLE;
+                    write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 2, new_ctrl);
+                    msi_configured = true;
                 }
             }
-
-            // 置位 PCI Command INTx Disable (bit 10) 并开启 MSI Enable (bit 0, 1 vector)
-            let cmd = read_u16_unlocked(dev.bus, dev.dev, dev.func, 0x04);
-            write_u16_unlocked(dev.bus, dev.dev, dev.func, 0x04, cmd | PCI_CMD_INTX_DISABLE);
-
-            let new_ctrl = (msg_ctrl & !MSI_CTRL_MME_MASK) | MSI_CTRL_ENABLE;
-            write_u16_unlocked(dev.bus, dev.dev, dev.func, cap_ptr + 2, new_ctrl);
         }
-        return PciIrqMode::Msi {
-            vector,
-            cap_offset: cap_ptr,
-        };
+        if msi_configured {
+            return PciIrqMode::Msi {
+                vector,
+                cap_offset: cap_ptr,
+            };
+        }
     }
 
     // 2. IOAPIC Level-Triggered Legacy INTx 回退

@@ -9,15 +9,19 @@
 //! - 核验入口 `e_entry` 落于已加载的可执行 `PT_LOAD` 段内；
 //! - 映射带底端 4 KiB 未映射 Guard Page 的 16 KiB 用户态栈（`USER | WRITABLE | NX`）。
 
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
 use crate::arch::cpu;
 use crate::mm::addr::{
     PAGE_SIZE_4K, USER_MIN_ADDR, USER_STACK_GUARD_VA, USER_STACK_PAGES, USER_STACK_TOP, VirtAddr,
     align_down, align_up,
 };
-use crate::mm::address_space::{AddressSpace, vma_to_page_flags};
+use crate::mm::address_space::{AddressSpace, SandboxMemAccount, vma_to_page_flags};
 use crate::mm::buddy::{self, KERNEL_BUDDY_HEADROOM_FRAMES};
 use crate::mm::vma::{VmaArea, VmaFlags, VmaKind};
-use crate::mm::vmm::PageFlags;
+use crate::mm::vmm::{self, PageFlags};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -73,11 +77,14 @@ impl ElfError {
     }
 }
 
-/// 加载完毕的静态 ELF64 进程映像（持有隔离 `AddressSpace` 与初始 Ring 3 入口上下文）。
+/// 加载完毕的静态 ELF64 进程映像（持有隔离 `AddressSpace` 与 System V AMD64 初始入口上下文）。
 pub struct LoadedElf {
     pub address_space: AddressSpace,
     pub entry_rip: u64,
     pub user_rsp: u64,
+    pub argc: u64,
+    pub argv_ptr: u64,
+    pub envp_ptr: u64,
     #[allow(dead_code)]
     pub segments_loaded: usize,
     #[allow(dead_code)]
@@ -108,8 +115,114 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// 严格解析并加载静态 ELF64 可执行镜像至新建的隔离 [`AddressSpace`] 中。
+/// 将内核字节切片直接写入新建隔离 [`AddressSpace`] 已映射的用户栈页（通过 HHDM 物理直映，绝不切换 CR3）。
+fn write_stack_bytes(addr_space: &AddressSpace, mut va: u64, data: &[u8]) -> Result<(), ElfError> {
+    let pml4 = addr_space.pml4_phys();
+    let mut off = 0usize;
+    while off < data.len() {
+        let page_va = align_down(va, PAGE_SIZE_4K);
+        let page_off = (va - page_va) as usize;
+        let chunk = ((PAGE_SIZE_4K as usize) - page_off).min(data.len() - off);
+        let walk = vmm::walk_va_in(pml4, VirtAddr::new(page_va));
+        let Some(phys) = walk.phys_addr else {
+            return Err(ElfError::MapFailed);
+        };
+        let dst = (phys.to_virt().as_u64() as *mut u8).wrapping_add(page_off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr().add(off), dst, chunk);
+        }
+        off += chunk;
+        va += chunk as u64;
+    }
+    Ok(())
+}
+
+/// 在用户栈顶按 System V AMD64 ABI 布局写入 `[argc][argv_ptrs...][0][envp_ptrs...][0][strings...]`，
+/// 返回 16 字节严格对齐的 `(user_rsp, argc, argv_ptr, envp_ptr)`。
+fn setup_sysv_stack(
+    addr_space: &AddressSpace,
+    stack_base: u64,
+    argv: &[String],
+    envp: &[String],
+) -> Result<(u64, u64, u64, u64), ElfError> {
+    let mut str_cursor = USER_STACK_TOP;
+    let mut argv_addrs = Vec::with_capacity(argv.len());
+    let mut envp_addrs = Vec::with_capacity(envp.len());
+
+    // 先写入 envp 字符串（末尾含 NUL），再写入 argv 字符串
+    for s in envp.iter().rev() {
+        let bytes = s.as_bytes();
+        let need = (bytes.len() + 1) as u64;
+        if str_cursor < stack_base + need {
+            return Err(ElfError::BoundsViolation);
+        }
+        str_cursor -= need;
+        write_stack_bytes(addr_space, str_cursor, bytes)?;
+        write_stack_bytes(addr_space, str_cursor + bytes.len() as u64, &[0u8])?;
+        envp_addrs.push(str_cursor);
+    }
+    envp_addrs.reverse();
+
+    for s in argv.iter().rev() {
+        let bytes = s.as_bytes();
+        let need = (bytes.len() + 1) as u64;
+        if str_cursor < stack_base + need {
+            return Err(ElfError::BoundsViolation);
+        }
+        str_cursor -= need;
+        write_stack_bytes(addr_space, str_cursor, bytes)?;
+        write_stack_bytes(addr_space, str_cursor + bytes.len() as u64, &[0u8])?;
+        argv_addrs.push(str_cursor);
+    }
+    argv_addrs.reverse();
+
+    // 对齐字符串区下界，再构造 `[argc][argv...][0][envp...][0]` 并强制 RSP 16 字节对齐
+    str_cursor &= !0xFu64;
+    let qwords = 1usize + argv.len() + 1 + envp.len() + 1;
+    let table_bytes = (qwords as u64) * 8;
+    if str_cursor < stack_base + table_bytes + 1024 {
+        return Err(ElfError::BoundsViolation);
+    }
+    let rsp = (str_cursor - table_bytes) & !0xFu64;
+
+    let mut cur = rsp;
+    let argc = argv.len() as u64;
+    write_stack_bytes(addr_space, cur, &argc.to_le_bytes())?;
+    cur += 8;
+
+    let argv_ptr = cur;
+    for &ptr in &argv_addrs {
+        write_stack_bytes(addr_space, cur, &ptr.to_le_bytes())?;
+        cur += 8;
+    }
+    write_stack_bytes(addr_space, cur, &0u64.to_le_bytes())?;
+    cur += 8;
+
+    let envp_ptr = cur;
+    for &ptr in &envp_addrs {
+        write_stack_bytes(addr_space, cur, &ptr.to_le_bytes())?;
+        cur += 8;
+    }
+    write_stack_bytes(addr_space, cur, &0u64.to_le_bytes())?;
+
+    Ok((rsp, argc, argv_ptr, envp_ptr))
+}
+
+/// 严格解析并加载静态 ELF64 可执行镜像至新建的隔离 [`AddressSpace`] 中（无额外参数）。
 pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
+    let mem_account = Arc::new(SandboxMemAccount::new_unlimited());
+    load_elf64_into(bytes, mem_account, false, &[], &[])
+}
+
+/// 严格解析并加载静态 ELF64 可执行镜像至继承指定 `mem_account` 与 `zero_on_free` 策略的新建隔离 [`AddressSpace`] 中，
+/// 同时按 System V AMD64 ABI 在用户栈顶写入 `argc`/`argv`/`envp`（供 `SYS_EXECVE` / `SYS_FEXECVE` 与内核加载共用）。
+pub fn load_elf64_into(
+    bytes: &[u8],
+    mem_account: Arc<SandboxMemAccount>,
+    zero_on_free: bool,
+    argv: &[String],
+    envp: &[String],
+) -> Result<LoadedElf, ElfError> {
     if bytes.len() < ELF64_EHDR_SIZE {
         return Err(ElfError::Truncated);
     }
@@ -155,7 +268,8 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         return Err(ElfError::InvalidEntryPoint);
     }
 
-    let mut addr_space = AddressSpace::new_user().map_err(|_| ElfError::OutOfMemory)?;
+    let mut addr_space = AddressSpace::new_user_with_account(mem_account, false)
+        .map_err(|_| ElfError::OutOfMemory)?;
     let mut segments_loaded = 0usize;
     let mut pages_mapped = 0usize;
     let mut total_budget_pages = 0usize;
@@ -350,13 +464,21 @@ pub fn load_elf64(bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         pages_mapped += 1;
     }
 
-    // System V AMD64 初始栈顶对齐（USER_STACK_TOP - 8，满足 _start 进入前 16B 对齐约定）
-    let user_rsp = USER_STACK_TOP - 8;
+    // 若父进程已启用 Zero-on-Free，确保新映像所有可写私有页同样强制继承 PG_ZERO_ON_FREE（单调不可降级）
+    if zero_on_free {
+        addr_space.enable_zero_on_free();
+    }
+
+    // 按 System V AMD64 ABI 在用户栈顶写入 [argc][argv_ptrs...][0][envp_ptrs...][0][strings...]（严格 16B 对齐）
+    let (user_rsp, argc, argv_ptr, envp_ptr) = setup_sysv_stack(&addr_space, stack_base, argv, envp)?;
 
     Ok(LoadedElf {
         address_space: addr_space,
         entry_rip: e_entry,
         user_rsp,
+        argc,
+        argv_ptr,
+        envp_ptr,
         segments_loaded,
         pages_mapped,
     })

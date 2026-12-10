@@ -389,8 +389,9 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
                 Some("fault") => cmd_demo_fault(),
                 Some("net") => cmd_demo_net(),
                 Some("smp") => cmd_demo_smp(),
+                Some("swarm") => cmd_demo_swarm(),
                 _ => {
-                    kprintln!("\x1b[33mUsage:\x1b[0m demo agent | demo workload | demo smp | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo swarm | demo agent | demo workload | demo smp | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
                 }
             }
         }
@@ -457,7 +458,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
         kprintln!("  \x1b[33mext4-journal-demo\x1b[0m         JBD2 committed replay vs torn transaction rollback demo");
         kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
-        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m  Ring 3 CoW, Capsicum, fault & CAP_NET demos");
+        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m / \x1b[33mdemo swarm\x1b[0m  Ring 3 CoW, Capsicum, fault, CAP_NET & M12 Swarm demos");
         kprintln!("  \x1b[33mnet info\x1b[0m / \x1b[33mnet dhcp\x1b[0m / \x1b[33mping <ip>\x1b[0m / \x1b[33mnet http <ip> <port> <path>\x1b[0m  M8a e1000 TCP/IP");
         kprintln!("  \x1b[33mpi [prompt]\x1b[0m / \x1b[33mpi diff\x1b[0m / \x1b[33mpi apply\x1b[0m / \x1b[33mpi discard\x1b[0m  M8c Mini-Pi Ring 3 Coding Agent & Checkout review");
         kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
@@ -1756,6 +1757,22 @@ fn cmd_demo_cap() {
                 );
             }
             Err(e) => kprintln!("\x1b[31m[DEMO CAP] Failed:\x1b[0m {}", e),
+        }
+    });
+}
+
+fn cmd_demo_swarm() {
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== M12 Multi-Process Execve/Fexecve + Pipe + Cap-IPC + EventPoll Demo ===\x1b[0m");
+        match user::run_elf_and_wait("/bin/swarm_demo.elf") {
+            Ok((pid, code)) => {
+                let st = user::cap::audit_stats();
+                kprintln!(
+                    "\x1b[32m[DEMO SWARM]\x1b[0m pid={} exit={} | audit: derives={} revokes={} EACCES={} ECAPMODE={} EREVOKED={}",
+                    pid, code, st.derives, st.revokes, st.cap_denials, st.cap_mode_denials, st.revoked_denials
+                );
+            }
+            Err(e) => kprintln!("\x1b[31m[DEMO SWARM] Failed:\x1b[0m {}", e),
         }
     });
 }
