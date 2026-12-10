@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::syscall::SyscallFrame;
 use crate::drivers::e1000;
 use crate::fs::checkout::{self, CheckoutError};
-use crate::fs::vfs::{self, FileType, VfsError};
+use crate::fs::vfs::{self, FileType, Filesystem, VfsError};
 use crate::mm::address_space;
 use crate::mm::buddy;
 use crate::mm::vma::VmaFlags;
@@ -58,8 +58,10 @@ pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_MMAP_ANON: u64 = 9;
+pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_PIPE: u64 = 22;
 pub const SYS_YIELD: u64 = 24;
+pub const SYS_MSYNC: u64 = 26;
 pub const SYS_DUP2: u64 = 33;
 pub const SYS_SLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
@@ -74,6 +76,7 @@ pub const SYS_CAP_RIGHTS: u64 = 202;
 pub const SYS_CAP_ENTER: u64 = 203;
 pub const SYS_SANDBOX_CTL: u64 = 204;
 pub const SYS_FEXECVE: u64 = 205;
+pub const SYS_MMAP_FILE: u64 = 206;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
 pub const SYS_NET_CONNECT: u64 = 220;
@@ -123,7 +126,9 @@ pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
+pub const EBUSY: i64 = -16;
 pub const EEXIST: i64 = -17;
+pub const ENODEV: i64 = -19;
 pub const ENOTDIR: i64 = -20;
 pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;
@@ -164,11 +169,15 @@ const MAX_EXEC_BYTES: usize = 4096;
 /// M12 允许加载的单静态 ELF 镜像最大文件字节数（4 MiB）。
 const MAX_EXEC_ELF_BYTES: usize = 4 * 1024 * 1024;
 
-// `SYS_MMAP_ANON` 权限位
+// `SYS_MMAP_ANON` / `SYS_MMAP_FILE` 权限位与映射标志
 const PROT_READ: u64 = 1 << 0;
 const PROT_WRITE: u64 = 1 << 1;
 const PROT_EXEC: u64 = 1 << 2;
 const PROT_ALLOWED: u64 = PROT_READ | PROT_WRITE | PROT_EXEC;
+const MAP_SHARED: u64 = 1;
+const MAP_PRIVATE: u64 = 2;
+const MS_ASYNC: u64 = 1;
+const MS_SYNC: u64 = 4;
 
 /// 单次 `SYS_READ`/`SYS_WRITE` 最大字节数上限（按固定 4 KiB 栈上分块缓冲流式执行，零 SLUB 堆分配）。
 const MAX_IO_CHUNK: usize = 64 * 1024;
@@ -260,6 +269,7 @@ fn vfs_err_to_errno(e: VfsError) -> i64 {
         VfsError::QuotaExceeded => ENOMEM,
         VfsError::PermissionDenied => EACCES,
         VfsError::Stale => ESTALE,
+        VfsError::Busy => EBUSY,
         VfsError::IoError | VfsError::Corrupt(_) => EIO,
         VfsError::NotEmpty | VfsError::Unsupported => EINVAL,
     }
@@ -345,11 +355,13 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_CLOSE => sys_close(&proc, a1),
         SYS_STAT => sys_stat(&proc, a1, a2),
         SYS_MMAP_ANON => sys_mmap_anon(&proc, a1, a2, a3),
+        SYS_MUNMAP => sys_munmap(&proc, a1, a2),
         SYS_PIPE => sys_pipe(&proc, a1),
         SYS_YIELD => {
             sched::yield_now();
             0
         }
+        SYS_MSYNC => sys_msync(&proc, a1, a2, a3),
         SYS_DUP2 => sys_dup2(&proc, a1, a2),
         SYS_SLEEP => {
             let ticks = a1.min(1000);
@@ -387,6 +399,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_CAP_ENTER => sys_cap_enter(&proc),
         SYS_SANDBOX_CTL => sys_sandbox_ctl(&proc, a1, a2, a3),
         SYS_FEXECVE => sys_fexecve(&proc, frame, a1, a2, a3),
+        SYS_MMAP_FILE => sys_mmap_file(&proc, a1, a2, a3, a4, a5),
         SYS_WT_CREATE => sys_wt_create(&proc, a1, a2, a3),
         SYS_WT_CTL => sys_wt_ctl(&proc, a1, a2, a3, a4, a5),
         SYS_NET_CONNECT => sys_net_connect(&proc, a1, a2, a3),
@@ -926,6 +939,178 @@ fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64) -> i64 {
             ENOMEM
         }
         Err(_) => ENOMEM,
+    }
+}
+
+fn sys_mmap_file(
+    proc: &UserProcess,
+    fd: u64,
+    offset: u64,
+    len: u64,
+    prot: u64,
+    flags: u64,
+) -> i64 {
+    // 1. 严格校验 prot、W^X、flags、offset 与 len
+    if prot == 0 || (prot & !PROT_ALLOWED) != 0 {
+        return EINVAL;
+    }
+    if (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
+        return EACCES;
+    }
+    if flags != MAP_SHARED && flags != MAP_PRIVATE {
+        return EINVAL;
+    }
+    if !offset.is_multiple_of(crate::mm::addr::PAGE_SIZE_4K) {
+        return EINVAL;
+    }
+    if len == 0 || len > address_space::MAX_FILE_MMAP_BYTES {
+        return EINVAL;
+    }
+
+    let is_shared = flags == MAP_SHARED;
+    let want_write = (prot & PROT_WRITE) != 0;
+    let want_exec = (prot & PROT_EXEC) != 0;
+
+    // 2. Capsicum 能力校验（cap_mode 下允许操作已持有 FD，拒绝权限不足并记录审计）
+    let mut req = CapRights::READ;
+    if is_shared && want_write {
+        req |= CapRights::WRITE;
+    }
+    if want_exec {
+        req |= CapRights::EXEC;
+    }
+    let (_, target) = match lookup_and_check_fd(proc, fd, req, "sys_mmap_file") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    // 3. 仅支持直接映射 `/mnt/ext4` 常规文件（拒绝管道/IPC/TCP/epoll/目录/Checkout/procfs/initrd/btrfs）
+    let FdTarget::VfsFile(file_arc) = target else {
+        return ENODEV;
+    };
+    let (mountpoint, rel_path, ino, file_type, open_flags, fs_ro) = {
+        let f = file_arc.lock();
+        (
+            f.mountpoint.clone(),
+            f.rel_path.clone(),
+            f.ino,
+            f.file_type,
+            f.open_flags,
+            f.fs.read_only(),
+        )
+    };
+    if file_type != FileType::File || mountpoint != "/mnt/ext4" {
+        return ENODEV;
+    }
+    if is_shared && want_write {
+        if fs_ro {
+            return EROFS;
+        }
+        let acc = open_flags & O_ACCMODE;
+        if acc != O_RDWR {
+            return EACCES;
+        }
+    }
+
+    let Some(ext4) = crate::fs::mounted_ext4() else {
+        return ENODEV;
+    };
+    if is_shared && want_write && ext4.read_only() {
+        return EROFS;
+    }
+
+    let (ino_u32, dev_id, dev, file_size) = match ext4.open_mmap_info(&rel_path, ino) {
+        Ok(info) => info,
+        Err(e) => return vfs_err_to_errno(e),
+    };
+    if file_size == 0 {
+        return EINVAL;
+    }
+    let max_aligned = crate::mm::addr::align_up(file_size, crate::mm::addr::PAGE_SIZE_4K);
+    let Some(req_end) = offset.checked_add(len) else {
+        return EINVAL;
+    };
+    if req_end > max_aligned {
+        return EINVAL;
+    }
+
+    let mut vma_prot = VmaFlags::EMPTY;
+    if (prot & PROT_READ) != 0 {
+        vma_prot |= VmaFlags::READ;
+    }
+    if want_write {
+        vma_prot |= VmaFlags::WRITE;
+    }
+    if want_exec {
+        vma_prot |= VmaFlags::EXEC;
+    }
+
+    let mut as_guard = proc.address_space.lock();
+    match as_guard.alloc_file_vma(
+        ext4,
+        dev_id,
+        dev,
+        ino_u32,
+        offset,
+        len,
+        file_size,
+        vma_prot,
+        is_shared,
+    ) {
+        Ok(va) => va as i64,
+        Err(VmmError::PermissionDenied) => EACCES,
+        Err(VmmError::InvalidFlags | VmmError::UnalignedAddress) => EINVAL,
+        Err(VmmError::OutOfMemory) => {
+            drop(as_guard);
+            if proc.mem_account.quota_pages().is_some() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::MemQuotaDenied,
+                    fd as i32,
+                    0,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "sys_mmap_file quota wall",
+                );
+            }
+            ENOMEM
+        }
+        Err(_) => ENOMEM,
+    }
+}
+
+fn sys_munmap(proc: &UserProcess, addr: u64, len: u64) -> i64 {
+    match proc.address_space.lock().munmap_range(addr, len) {
+        Ok(()) => 0,
+        Err(_) => EINVAL,
+    }
+}
+
+fn sys_msync(proc: &UserProcess, addr: u64, len: u64, flags: u64) -> i64 {
+    if flags != MS_ASYNC && flags != MS_SYNC {
+        return EINVAL;
+    }
+    let prep = {
+        let mut as_guard = proc.address_space.lock();
+        as_guard.prepare_msync(addr, len)
+    };
+    let Some((dev_id, dev, dirty_blks)) = (match prep {
+        Ok(v) => v,
+        Err(VmmError::NotMapped) => return ENOMEM,
+        Err(_) => return EINVAL,
+    }) else {
+        // FilePrivate: POSIX 合法无操作
+        return 0;
+    };
+
+    if flags == MS_SYNC {
+        match crate::fs::page_cache::writeback_blocks_and_flush(dev_id, dev.as_ref(), &dirty_blks) {
+            Ok(_) => 0,
+            Err(crate::drivers::block::BlockError::ReadOnly) => EROFS,
+            Err(_) => EIO,
+        }
+    } else {
+        0
     }
 }
 

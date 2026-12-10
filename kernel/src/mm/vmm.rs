@@ -971,9 +971,20 @@ pub fn clone_higher_half_into(dst_pml4_phys: PhysAddr) {
 }
 
 /// Copy-on-Write `fork()` 页表克隆：遍历源地址空间低半用户区 (`0..256`) 的全部已映射 4 KiB 叶页，
-/// 将父子双方可写页均降级为只读（清除 `WRITABLE`），递增每个共享叶帧的 `PageMeta.refcount`，
+/// 将非 `FileShared` 的父子双方可写页均降级为只读（清除 `WRITABLE`），而 `shared_ranges` 内的
+/// `MAP_SHARED` 文件映射保留原始 `WRITABLE` 位供父子共享实时写入；递增每个共享叶帧的 `PageMeta.refcount`，
 /// 并立即刷新父进程 TLB。若中途 OOM，自动完整回滚目标用户半区，绝不泄露物理页或引用计数。
+#[allow(dead_code)]
 pub fn clone_user_pages_cow(src_pml4_phys: PhysAddr, dst_pml4_phys: PhysAddr) -> Result<(), VmmError> {
+    clone_user_pages_cow_with_shared(src_pml4_phys, dst_pml4_phys, &[])
+}
+
+/// 支持保留 `FileShared` 可写语义的 CoW `fork()` 页表克隆。
+pub fn clone_user_pages_cow_with_shared(
+    src_pml4_phys: PhysAddr,
+    dst_pml4_phys: PhysAddr,
+    shared_ranges: &[(u64, u64)],
+) -> Result<(), VmmError> {
     let _guard = VMM_LOCK.lock();
     let res: Result<(), VmmError> = (|| {
         unsafe {
@@ -1019,9 +1030,6 @@ pub fn clone_user_pages_cow(src_pml4_phys: PhysAddr, dst_pml4_phys: PhysAddr) ->
                             }
                             let pa = PhysAddr::new(*pte & PHYS_ADDR_MASK_4K);
                             let raw_flags = *pte & LEAF_FLAGS_MASK_4K;
-                            // 清除 WRITABLE，使父子任一方写入均触发 CoW #PF
-                            let cow_flags_bits = raw_flags & !PageFlags::WRITABLE.bits();
-                            let cow_flags = PageFlags::from_bits_truncate(cow_flags_bits);
 
                             let va_raw = ((pml4_idx as u64) << 39)
                                 | ((pdpt_idx as u64) << 30)
@@ -1029,11 +1037,25 @@ pub fn clone_user_pages_cow(src_pml4_phys: PhysAddr, dst_pml4_phys: PhysAddr) ->
                                 | ((pt_idx as u64) << 12);
                             let va = VirtAddr::new(va_raw);
 
-                            // 先为子地址空间建立只读共享映射（可能因 OOM 失败）
-                            map_4k_in_locked(dst_pml4_phys, va, pa, cow_flags, false)?;
-                            // 子映射建立成功后再递增 refcount 并降级父 PTE 为只读
+                            let is_shared = shared_ranges
+                                .iter()
+                                .any(|&(start, end)| va_raw >= start && va_raw < end);
+                            // FileShared 保留 WRITABLE 供父子进程共享直写同一 PageCache 帧；
+                            // 其余页清除 WRITABLE 使父子任一方写入触发 CoW #PF。
+                            let child_flags_bits = if is_shared {
+                                raw_flags & !PageFlags::DIRTY.bits()
+                            } else {
+                                raw_flags & !PageFlags::WRITABLE.bits()
+                            };
+                            let child_flags = PageFlags::from_bits_truncate(child_flags_bits);
+
+                            // 先为子地址空间建立映射（可能因 OOM 失败）
+                            map_4k_in_locked(dst_pml4_phys, va, pa, child_flags, false)?;
+                            // 子映射建立成功后再递增 refcount（仅非 FileShared 降级父 PTE 为只读）
                             let _ = buddy::inc_page_refcount(pa);
-                            *pte = (pa.as_u64() & PHYS_ADDR_MASK_4K) | cow_flags_bits;
+                            if !is_shared {
+                                *pte = (pa.as_u64() & PHYS_ADDR_MASK_4K) | child_flags_bits;
+                            }
                         }
                     }
                 }
@@ -1309,6 +1331,62 @@ pub fn unmap_4k_in(pml4_phys: PhysAddr, va: VirtAddr) -> Result<PhysAddr, VmmErr
 /// 解除单个 4 KiB 页映射，完成 TLB 失效后自动递归回收已清空的 Buddy 自有空页表（PT -> PD -> 低半 PDPT）。
 pub fn unmap_4k(va: VirtAddr) -> Result<PhysAddr, VmmError> {
     unmap_4k_in(active_pml4_phys(), va)
+}
+
+/// 检查并清除指定 4 KiB 用户页表项的硬件 `DIRTY` 位（位 6）；若原本为脏则执行本核与跨核 TLB 失效并返回 `true`。
+pub fn test_and_clear_dirty_4k_in(pml4_phys: PhysAddr, va: VirtAddr) -> bool {
+    if !va.is_canonical() || !va.is_aligned(PAGE_SIZE_4K) {
+        return false;
+    }
+    let _guard = VMM_LOCK.lock();
+    let pml4_idx = va.pml4_index();
+    let pdpt_idx = va.pdpt_index();
+    let pd_idx = va.pd_index();
+    let pt_idx = va.pt_index();
+
+    let was_dirty = unsafe {
+        let pml4 = table_ref(pml4_phys);
+        let pml4e = pml4.entries[pml4_idx];
+        if (pml4e & PageFlags::PRESENT.bits()) == 0 {
+            return false;
+        }
+        let pdpt = table_ref(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
+        let pdpte = pdpt.entries[pdpt_idx];
+        if (pdpte & PageFlags::PRESENT.bits()) == 0
+            || (pdpte & PageFlags::HUGE_PAGE.bits()) != 0
+        {
+            return false;
+        }
+        let pd = table_ref(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
+        let pde = pd.entries[pd_idx];
+        if (pde & PageFlags::PRESENT.bits()) == 0 || (pde & PageFlags::HUGE_PAGE.bits()) != 0 {
+            return false;
+        }
+        let pt = table_at(PhysAddr::new(pde & PHYS_ADDR_MASK_4K));
+        let pte = &mut pt.entries[pt_idx];
+        if (*pte & PageFlags::PRESENT.bits()) == 0 {
+            return false;
+        }
+        if (*pte & PageFlags::DIRTY.bits()) == 0 {
+            return false;
+        }
+        *pte &= !PageFlags::DIRTY.bits();
+        if pml4_phys == active_pml4_phys() {
+            invlpg(va);
+        }
+        invalidate_all_pcids();
+        true
+    };
+
+    if was_dirty {
+        let target_pml4 = if va.is_higher_half() {
+            0
+        } else {
+            pml4_phys.as_u64()
+        };
+        crate::arch::smp::tlb_shootdown_range(target_pml4, va.as_u64(), 1);
+    }
+    was_dirty
 }
 
 /// 解除指定用户 PML4 中单个 2 MiB 大页映射（用于 `map_shared_2m_template` 回滚），不释放叶帧。

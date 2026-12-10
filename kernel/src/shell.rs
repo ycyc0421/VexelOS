@@ -390,8 +390,9 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
                 Some("net") => cmd_demo_net(),
                 Some("smp") => cmd_demo_smp(),
                 Some("swarm") => cmd_demo_swarm(),
+                Some("mmap") => cmd_demo_mmap(),
                 _ => {
-                    kprintln!("\x1b[33mUsage:\x1b[0m demo swarm | demo agent | demo workload | demo smp | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo mmap | demo swarm | demo agent | demo workload | demo smp | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
                 }
             }
         }
@@ -458,7 +459,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
         kprintln!("  \x1b[33mext4-journal-demo\x1b[0m         JBD2 committed replay vs torn transaction rollback demo");
         kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
-        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m / \x1b[33mdemo swarm\x1b[0m  Ring 3 CoW, Capsicum, fault, CAP_NET & M12 Swarm demos");
+        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m / \x1b[33mdemo swarm\x1b[0m / \x1b[33mdemo mmap\x1b[0m  Ring 3 demos");
         kprintln!("  \x1b[33mnet info\x1b[0m / \x1b[33mnet dhcp\x1b[0m / \x1b[33mping <ip>\x1b[0m / \x1b[33mnet http <ip> <port> <path>\x1b[0m  M8a e1000 TCP/IP");
         kprintln!("  \x1b[33mpi [prompt]\x1b[0m / \x1b[33mpi diff\x1b[0m / \x1b[33mpi apply\x1b[0m / \x1b[33mpi discard\x1b[0m  M8c Mini-Pi Ring 3 Coding Agent & Checkout review");
         kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
@@ -1773,6 +1774,83 @@ fn cmd_demo_swarm() {
                 );
             }
             Err(e) => kprintln!("\x1b[31m[DEMO SWARM] Failed:\x1b[0m {}", e),
+        }
+    });
+}
+
+fn cmd_demo_mmap() {
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== M14 Unified File-Backed mmap (VMM <-> PageCache Fusion) Demo ===\x1b[0m");
+        // 1. 先在内核侧验证 VMM PTE 与 PageCache 物理帧逐位一致（walk_va.phys_addr == query_block_frame_pa）
+        let mut phys_match = false;
+        let mut matched_pa: u64 = 0;
+        if let Some(ext4) = fs::mounted_ext4() {
+            let probe_path = "/mnt/ext4/.mmap_phys_probe.bin";
+            let probe_rel = ".mmap_phys_probe.bin";
+            let seed = alloc::vec![0x5Au8; 4096];
+            if fs::vfs::write_all(probe_path, &seed).is_ok()
+                && let Ok(meta) = fs::vfs::stat(probe_path)
+                && let Ok((ino_u32, dev_id, dev, file_size)) = ext4.open_mmap_info(probe_rel, meta.ino)
+                && let Ok(Some(phys_blk)) = ext4.resolve_mmap_block(ino_u32, 0, false)
+                && let Ok(as_obj) = crate::mm::address_space::AddressSpace::new_user()
+            {
+                let as_lock = crate::sync::IrqSpinLock::new(as_obj);
+                let va_res = as_lock.lock().alloc_file_vma(
+                    alloc::sync::Arc::clone(&ext4),
+                    dev_id,
+                    dev,
+                    ino_u32,
+                    0,
+                    4096,
+                    file_size,
+                    crate::mm::vma::VmaFlags::READ | crate::mm::vma::VmaFlags::WRITE,
+                    true,
+                );
+                if let Ok(va) = va_res
+                    && crate::mm::address_space::handle_file_page_in(&as_lock, va, false).is_ok()
+                {
+                    let pml4 = as_lock.lock().pml4_phys();
+                    let walk = crate::mm::vmm::walk_va_in(pml4, crate::mm::addr::VirtAddr::new(va));
+                    let pc_pa = fs::page_cache::query_block_frame_pa(dev_id, phys_blk);
+                    if walk.mapped && walk.phys_addr.is_some() && walk.phys_addr == pc_pa {
+                        phys_match = true;
+                        matched_pa = pc_pa.map(|p| p.as_u64()).unwrap_or(0);
+                    }
+                    let _ = as_lock.lock().munmap_range(va, 4096);
+                }
+                drop(as_lock);
+            }
+            let _ = fs::vfs::unlink(probe_path);
+        }
+
+        // 2. 运行 Ring 3 /bin/mmap_demo.elf（cap_mode + W^X + MAP_PRIVATE CoW + fork MAP_SHARED + msync + munmap）
+        match user::run_elf_and_wait("/bin/mmap_demo.elf") {
+            Ok((pid, code)) => {
+                let _ = fs::vfs::unlink("/mnt/ext4/mmap_test.bin");
+                let pinned = fs::page_cache::mmap_pinned_pages();
+                let active_inodes = fs::mounted_ext4()
+                    .map(|e| e.active_mmap_inodes_count())
+                    .unwrap_or(0);
+                let color = if code == 0 && phys_match && pinned == 0 && active_inodes == 0 {
+                    "\x1b[32m"
+                } else {
+                    "\x1b[33m"
+                };
+                kprintln!(
+                    "{}[DEMO MMAP]\x1b[0m pid={} exit={} | phys_frame_fusion={} ({:#x}) | mmap_pinned={} active_inodes={}",
+                    color,
+                    pid,
+                    code,
+                    if phys_match { "BIT-EXACT" } else { "MISMATCH" },
+                    matched_pa,
+                    pinned,
+                    active_inodes
+                );
+            }
+            Err(e) => {
+                let _ = fs::vfs::unlink("/mnt/ext4/mmap_test.bin");
+                kprintln!("\x1b[31m[DEMO MMAP] Failed:\x1b[0m {}", e);
+            }
         }
     });
 }

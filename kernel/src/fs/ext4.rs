@@ -30,7 +30,7 @@ use crate::fs::page_cache;
 use crate::fs::vfs::{
     DirEntry, FileType, Filesystem, Metadata, StatFs, VfsError, split_parent_name,
 };
-use crate::sync::TaskMutex;
+use crate::sync::{IrqSpinLock, TaskMutex};
 
 const EXT4_SUPER_OFFSET: u64 = 1024;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
@@ -2921,6 +2921,8 @@ impl Ext4Inner {
 /// 线程安全 `ext4` 文件系统句柄（任务上下文开中断 `TaskMutex`，绝不阻塞 PIT/PS2 中断）。
 pub struct Ext4Fs {
     inner: TaskMutex<Ext4Inner>,
+    /// 活跃文件映射（`SYS_MMAP_FILE`）钉扎的 Inode 引用计数表（独立叶级自旋锁，避免与 `AddressSpace` / `Ext4Inner` 死锁）。
+    mmap_active_inodes: IrqSpinLock<BTreeMap<u32, u32>>,
 }
 
 impl Ext4Fs {
@@ -2972,7 +2974,141 @@ impl Ext4Fs {
 
         Ok(Self {
             inner: TaskMutex::new(inner),
+            mmap_active_inodes: IrqSpinLock::new(BTreeMap::new()),
         })
+    }
+
+    /// 递增指定 Inode 的活跃 `mmap` 映射引用计数。
+    pub fn inc_mmap_inode(&self, ino: u32) {
+        let mut map = self.mmap_active_inodes.lock();
+        let entry = map.entry(ino).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    /// 递减指定 Inode 的活跃 `mmap` 映射引用计数（归零时移除表项）。
+    pub fn dec_mmap_inode(&self, ino: u32) {
+        let mut map = self.mmap_active_inodes.lock();
+        if let Some(cnt) = map.get_mut(&ino) {
+            if *cnt <= 1 {
+                map.remove(&ino);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    /// 查询指定 Inode 当前是否存在活跃的 `mmap` 映射。
+    #[inline]
+    pub fn is_inode_mmap_active(&self, ino: u32) -> bool {
+        self.mmap_active_inodes
+            .lock()
+            .get(&ino)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// 返回当前处于活跃 `mmap` 映射状态的 Inode 数量（供遥测与零泄漏自检使用）。
+    pub fn active_mmap_inodes_count(&self) -> usize {
+        self.mmap_active_inodes.lock().len()
+    }
+
+    /// 为 `SYS_MMAP_FILE` 校验目标路径并绑定 `(ino, dev_id, dev, file_size)`（拒绝目录、非常规文件、替换 Inode 与不支持布局）。
+    pub fn open_mmap_info(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+    ) -> Result<(u32, u32, Arc<dyn BlockDevice>, u64), VfsError> {
+        let g = self.inner.lock();
+        let ino = g.resolve_path(rel_path)?;
+        if (ino.ino as u64) != expected_ino {
+            return Err(VfsError::Stale);
+        }
+        if ino.is_dir() {
+            return Err(VfsError::IsDir);
+        }
+        if !ino.is_reg() || !ino.uses_extents() || ino.is_huge_file() {
+            return Err(VfsError::Unsupported);
+        }
+        Ok((ino.ino, g.dev_id, Arc::clone(&g.dev), ino.size))
+    }
+
+    /// 为 `SYS_MMAP_FILE` 缺页/uaccess 调入解析文件逻辑块 `logical_blk` 对应的磁盘物理块号：
+    /// - 已分配且已初始化的数据块直接返回 `Ok(Some(phys_blk))`；
+    /// - 稀疏空洞或未写入区间（`unwritten`）：若 `for_shared_write == true`，在标准 JBD2 WAL 事务内
+    ///   分配/清零并提交后返回 `Ok(Some(phys_blk))`；否则返回 `Ok(None)`（由调用方安全映射零页）。
+    pub fn resolve_mmap_block(
+        &self,
+        ino_num: u32,
+        logical_blk: u32,
+        for_shared_write: bool,
+    ) -> Result<Option<u64>, VfsError> {
+        let mut g = self.inner.lock();
+        let mut ino = g.read_inode(ino_num)?;
+        if !ino.is_reg() || !ino.uses_extents() || ino.is_huge_file() {
+            return Err(VfsError::Unsupported);
+        }
+        if ino.size == 0 {
+            return Err(VfsError::InvalidPath);
+        }
+        let max_aligned = crate::mm::addr::align_up(ino.size, BLOCK_SIZE_4K as u64);
+        let blk_byte_off = (logical_blk as u64).saturating_mul(BLOCK_SIZE_4K as u64);
+        if blk_byte_off >= max_aligned {
+            return Err(VfsError::InvalidPath);
+        }
+
+        match g.map_logical_block(&ino, logical_blk)? {
+            Some(m) if !m.unwritten => {
+                if g.is_protected_metadata_block(m.phys_blk) {
+                    return Err(VfsError::Corrupt(
+                        "ext4 mmap extent targets protected metadata block",
+                    ));
+                }
+                Ok(Some(m.phys_blk))
+            }
+            Some(m) => {
+                if g.is_protected_metadata_block(m.phys_blk) {
+                    return Err(VfsError::Corrupt(
+                        "ext4 mmap unwritten extent targets protected metadata block",
+                    ));
+                }
+                if !for_shared_write {
+                    return Ok(None);
+                }
+                if g.read_only {
+                    return Err(VfsError::ReadOnly);
+                }
+                if (g.sb.free_blocks_count as u64) < 5 {
+                    return Err(VfsError::NoSpace);
+                }
+                let mut tx = g.start_tx();
+                let zeros = vec![0u8; BLOCK_SIZE_4K];
+                tx.write_data_block(m.phys_blk, &zeros)?;
+                tx.extent_convert_unwritten(&mut ino, logical_blk, m.phys_blk)?;
+                tx.write_inode(&ino)?;
+                tx.commit()?;
+                Ok(Some(m.phys_blk))
+            }
+            None => {
+                if !for_shared_write {
+                    return Ok(None);
+                }
+                if g.read_only {
+                    return Err(VfsError::ReadOnly);
+                }
+                if (g.sb.free_blocks_count as u64) < 5 {
+                    return Err(VfsError::NoSpace);
+                }
+                let mut tx = g.start_tx();
+                let new_pblk = tx.alloc_block(false)?;
+                let zeros = vec![0u8; BLOCK_SIZE_4K];
+                tx.write_data_block(new_pblk, &zeros)?;
+                tx.extent_insert_block(&mut ino, logical_blk, new_pblk)?;
+                tx.write_inode(&ino)?;
+                tx.commit()?;
+                Ok(Some(new_pblk))
+            }
+        }
     }
 
     /// 返回卷标、块大小、容量与 JBD2 摘要信息。
@@ -3446,6 +3582,10 @@ impl Ext4Fs {
 
         let is_dir = target.is_dir();
 
+        if !is_dir && self.is_inode_mmap_active(target_ino_num) {
+            return Err(VfsError::Busy);
+        }
+
         // 预检：必须在删除目录项前完整验证目录空性、xattr 块、huge_file 标志与目标 Inode 布局支持度，绝不产生孤儿 Inode 或 xattr 泄漏
         if is_dir {
             if !target.uses_extents() || target.is_huge_file() || target.file_acl_lo != 0 {
@@ -3722,6 +3862,9 @@ impl Filesystem for Ext4Fs {
         }
         if !ino.is_reg() || !ino.uses_extents() || ino.is_huge_file() {
             return Err(VfsError::Unsupported);
+        }
+        if self.is_inode_mmap_active(ino.ino) {
+            return Err(VfsError::Busy);
         }
         if new_size == 0 && ino.file_acl_lo != 0 {
             return Err(VfsError::Unsupported);

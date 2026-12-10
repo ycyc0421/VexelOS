@@ -8,7 +8,9 @@
 //! - 支持 Copy-on-Write [`AddressSpace::clone_cow`]（父子可写页降级只读 + `PageMeta.refcount += 1` + 刷新父 TLB）
 //!   及无泄露安全销毁（仅遍历 `0..256` 递减引用计数、归零释放叶帧、先失效 PCID/TLB 再回收页表与 PML4）。
 
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::cpu;
@@ -27,6 +29,8 @@ pub const MAX_USER_VMAS: usize = 64;
 pub const MAX_USER_RESIDENT_PAGES: usize = 2048;
 /// 单用户进程最大并发 2 MiB 共享模板 VMA 数（防止反复映射模板消耗页表帧）。
 const MAX_USER_TEMPLATE_VMAS: usize = 4;
+/// 单次文件 `SYS_MMAP_FILE` 允许映射的最大字节数（2 MiB）。
+pub const MAX_FILE_MMAP_BYTES: u64 = 2 * 1024 * 1024;
 /// 全局单调递增的沙箱内存配额账本唯一 ID（避开 `0` 与 `buddy::PFN_NONE`）。
 static NEXT_SANDBOX_ACCOUNT_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -546,6 +550,8 @@ pub enum UserPfOutcome {
     DemandPaged,
     /// Copy-on-Write 写时复制（就地晋升、2M->4K 在线裂变或拷贝新帧）成功。
     CowResolved,
+    /// 文件映射（`FileShared`/`FilePrivate`）缺页需在释放 `AddressSpace` 锁并开中断 (`IF=1`) 后执行休眠调入。
+    NeedFilePageIn { page_va: u64, is_write: bool },
     /// 触及沙箱硬内存配额墙（需写入 `MEM_QUOTA` 审计记录并精准熔断越界子沙箱，不牵连兄弟进程）。
     QuotaExceeded(&'static str),
     /// 多核并发锁竞争（VMM/Buddy/AddressSpace 瞬态被他核持有）：调用方应轮询 TLB Shootdown 后重试。
@@ -554,11 +560,41 @@ pub enum UserPfOutcome {
     Denied(&'static str),
 }
 
+/// 休眠态文件映射调页错误分类（区分硬配额越界 `-12` 与非法/I/O 错误 `-11`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilePfError {
+    QuotaExceeded(&'static str),
+    Denied(&'static str),
+}
+
+/// `uaccess` 逐页地址解析结果（支持按需文件映射在锁外开中断调入后重试）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UaccessResolve {
+    Ready(PhysAddr),
+    NeedFilePageIn(u64),
+}
+
+/// 单个文件映射 VMA 的后端元数据（绑定 `Ext4Fs`、块设备、Inode、文件偏移与已钉扎页缓存块映射）。
+#[derive(Clone)]
+pub struct FileVmaMeta {
+    pub start: u64,
+    pub ext4: Arc<crate::fs::ext4::Ext4Fs>,
+    pub dev_id: u32,
+    pub dev: Arc<dyn crate::drivers::block::BlockDevice>,
+    pub ino: u32,
+    pub file_offset: u64,
+    pub shared: bool,
+    pub writable: bool,
+    /// 记录当前已建立 PTE 并钉扎 `PageCache.mmap_pinned` 的 `page_va -> phys_blk`。
+    pub pinned_blocks: BTreeMap<u64, u64>,
+}
+
 /// 单进程隔离用户地址空间（独占用户半区 PML4 + PCID + 进程私有 VMA 表 + 统一沙箱内存配额账本）。
 pub struct AddressSpace {
     pml4_phys: PhysAddr,
     pcid: u16,
     vmas: VmaMap,
+    file_mappings: BTreeMap<u64, FileVmaMeta>,
     next_mmap_va: u64,
     resident_pages: usize,
     mem_account: Arc<SandboxMemAccount>,
@@ -590,6 +626,7 @@ impl AddressSpace {
             pml4_phys,
             pcid,
             vmas: VmaMap::new(),
+            file_mappings: BTreeMap::new(),
             next_mmap_va: USER_MMAP_BASE,
             resident_pages: 0,
             mem_account,
@@ -610,6 +647,9 @@ impl AddressSpace {
         }
         self.zero_on_free = true;
         for &area in self.vmas.iter() {
+            if area.kind == VmaKind::FileShared {
+                continue;
+            }
             if !area.flags.contains(VmaFlags::USER | VmaFlags::WRITE) {
                 continue;
             }
@@ -748,6 +788,236 @@ impl AddressSpace {
         }
     }
 
+    /// 为 `SYS_MMAP_FILE` 注册统一页缓存文件映射 VMA（`FileShared` 或 `FilePrivate`，懒调入）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_file_vma(
+        &mut self,
+        ext4: Arc<crate::fs::ext4::Ext4Fs>,
+        dev_id: u32,
+        dev: Arc<dyn crate::drivers::block::BlockDevice>,
+        ino: u32,
+        file_offset: u64,
+        len: u64,
+        file_size: u64,
+        prot_flags: VmaFlags,
+        shared: bool,
+    ) -> Result<u64, VmmError> {
+        if len == 0 || len > MAX_FILE_MMAP_BYTES || file_size == 0 {
+            return Err(VmmError::InvalidFlags);
+        }
+        if !file_offset.is_multiple_of(PAGE_SIZE_4K) {
+            return Err(VmmError::UnalignedAddress);
+        }
+        let max_file_end = align_up(file_size, PAGE_SIZE_4K);
+        let Some(req_file_end) = file_offset.checked_add(len) else {
+            return Err(VmmError::InvalidFlags);
+        };
+        if req_file_end > max_file_end {
+            return Err(VmmError::InvalidFlags);
+        }
+        if prot_flags == VmaFlags::EMPTY {
+            return Err(VmmError::InvalidFlags);
+        }
+        if prot_flags.contains(VmaFlags::WRITE | VmaFlags::EXEC) {
+            return Err(VmmError::PermissionDenied);
+        }
+        if self.vmas.len() >= MAX_USER_VMAS {
+            return Err(VmmError::OutOfMemory);
+        }
+        if let Some(q) = self.mem_account.quota_pages()
+            && self.mem_account.used_pages() >= q
+        {
+            self.mem_account.record_quota_hit();
+            return Err(VmmError::OutOfMemory);
+        }
+
+        let aligned_len = align_up(len, PAGE_SIZE_4K);
+        if aligned_len < len {
+            return Err(VmmError::NoVirtualSpace);
+        }
+
+        let mut cand = self.next_mmap_va.max(USER_MMAP_BASE);
+        let mut wrapped = false;
+        loop {
+            let Some(end) = cand.checked_add(aligned_len) else {
+                if wrapped {
+                    return Err(VmmError::NoVirtualSpace);
+                }
+                cand = USER_MMAP_BASE;
+                wrapped = true;
+                continue;
+            };
+            if end > USER_MMAP_LIMIT {
+                if wrapped {
+                    return Err(VmmError::NoVirtualSpace);
+                }
+                cand = USER_MMAP_BASE;
+                wrapped = true;
+                continue;
+            }
+            if !self.vmas.has_overlap(cand, end) {
+                let writable = prot_flags.contains(VmaFlags::WRITE);
+                let mut flags = prot_flags | VmaFlags::READ | VmaFlags::USER | VmaFlags::DEMAND;
+                if !shared && writable {
+                    flags |= VmaFlags::COW;
+                }
+                let (kind, name) = if shared {
+                    (VmaKind::FileShared, "user.mmap.shared")
+                } else {
+                    (VmaKind::FilePrivate, "user.mmap.private")
+                };
+                self.vmas
+                    .insert(VmaArea {
+                        start: cand,
+                        end,
+                        kind,
+                        flags,
+                        name,
+                    })
+                    .map_err(|_| VmmError::NoVirtualSpace)?;
+                ext4.inc_mmap_inode(ino);
+                self.file_mappings.insert(
+                    cand,
+                    FileVmaMeta {
+                        start: cand,
+                        ext4,
+                        dev_id,
+                        dev,
+                        ino,
+                        file_offset,
+                        shared,
+                        writable,
+                        pinned_blocks: BTreeMap::new(),
+                    },
+                );
+                self.next_mmap_va = end.saturating_add(PAGE_SIZE_4K);
+                return Ok(cand);
+            }
+            cand = end.saturating_add(PAGE_SIZE_4K);
+        }
+    }
+
+    /// 供 `SYS_MUNMAP` 精确解除完整用户 `Anonymous` / `FileShared` / `FilePrivate` VMA 映射，
+    /// 执行跨核 TLB Shootdown、更新 `PageCache` 脏页与 `mmap_pinned`、归还 VM 配额并解除 `Ext4Fs` Inode 钉扎。
+    pub fn munmap_range(&mut self, addr: u64, len: u64) -> Result<(), VmmError> {
+        if len == 0 || !addr.is_multiple_of(PAGE_SIZE_4K) {
+            return Err(VmmError::InvalidFlags);
+        }
+        let aligned_len = align_up(len, PAGE_SIZE_4K);
+        if aligned_len < len {
+            return Err(VmmError::InvalidFlags);
+        }
+        let Some(end) = addr.checked_add(aligned_len) else {
+            return Err(VmmError::InvalidFlags);
+        };
+        let Some(area) = self.vmas.find(addr) else {
+            return Err(VmmError::NotMapped);
+        };
+        if area.start != addr || area.end != end {
+            return Err(VmmError::InvalidFlags);
+        }
+        if is_template_vma(&area)
+            || !matches!(
+                area.kind,
+                VmaKind::Anonymous | VmaKind::FileShared | VmaKind::FilePrivate
+            )
+        {
+            return Err(VmmError::PermissionDenied);
+        }
+
+        let mut file_meta = self.file_mappings.remove(&addr);
+        let _ = self.vmas.remove(addr);
+
+        let mut va = addr;
+        while va < end {
+            let vaddr = VirtAddr::new(va);
+            let walk = vmm::walk_va_in(self.pml4_phys, vaddr);
+            if walk.mapped {
+                let pte_dirty = walk.flags.contains(PageFlags::DIRTY);
+                if let Ok(old_pa) = vmm::unmap_4k_in(self.pml4_phys, vaddr) {
+                    self.resident_pages = self.resident_pages.saturating_sub(1);
+                    if let Some(ref mut meta) = file_meta
+                        && let Some(phys_blk) = meta.pinned_blocks.remove(&va)
+                    {
+                        crate::fs::page_cache::unpin_mmap_only(
+                            meta.dev_id,
+                            phys_blk,
+                            meta.shared && meta.writable && pte_dirty,
+                        );
+                    }
+                    let (rem_rc, freed_acct) = buddy::dec_page_refcount_and_free_tagged(old_pa);
+                    if rem_rc == 0
+                        && let Some(acct_id) = freed_acct
+                    {
+                        if acct_id == self.mem_account.id() {
+                            self.mem_account.release_vm(1);
+                        } else {
+                            SandboxMemAccount::release_vm_by_id(acct_id, 1);
+                        }
+                    }
+                }
+            }
+            va += PAGE_SIZE_4K;
+        }
+
+        if let Some(meta) = file_meta {
+            for (_, phys_blk) in meta.pinned_blocks {
+                crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, false);
+            }
+            meta.ext4.dec_mmap_inode(meta.ino);
+        }
+        Ok(())
+    }
+
+    /// 供 `SYS_MSYNC` 在 `AddressSpace` 锁内校验区间、采集脏 `FileShared` 物理块并清除硬件 PTE `DIRTY` 位；
+    /// 返回 `Ok(None)` 表示 `FilePrivate` 无操作，返回 `Ok(Some((dev_id, dev, dirty_blks)))` 供锁外开中断落盘。
+    pub fn prepare_msync(
+        &mut self,
+        addr: u64,
+        len: u64,
+    ) -> Result<Option<(u32, Arc<dyn crate::drivers::block::BlockDevice>, Vec<u64>)>, VmmError> {
+        if len == 0 || !addr.is_multiple_of(PAGE_SIZE_4K) {
+            return Err(VmmError::InvalidFlags);
+        }
+        let aligned_len = align_up(len, PAGE_SIZE_4K);
+        if aligned_len < len {
+            return Err(VmmError::InvalidFlags);
+        }
+        let Some(end) = addr.checked_add(aligned_len) else {
+            return Err(VmmError::InvalidFlags);
+        };
+        let Some(area) = self.vmas.find(addr) else {
+            return Err(VmmError::NotMapped);
+        };
+        if end > area.end {
+            return Err(VmmError::NotMapped);
+        }
+        match area.kind {
+            VmaKind::FilePrivate => Ok(None),
+            VmaKind::FileShared => {
+                let Some(meta) = self.file_mappings.get(&area.start) else {
+                    return Err(VmmError::NotMapped);
+                };
+                let mut dirty_blks = Vec::new();
+                for (&page_va, &phys_blk) in meta.pinned_blocks.range(addr..end) {
+                    let hw_dirty = if meta.writable {
+                        vmm::test_and_clear_dirty_4k_in(self.pml4_phys, VirtAddr::new(page_va))
+                    } else {
+                        false
+                    };
+                    if hw_dirty {
+                        let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
+                        dirty_blks.push(phys_blk);
+                    } else if crate::fs::page_cache::is_block_dirty(meta.dev_id, phys_blk) {
+                        dirty_blks.push(phys_blk);
+                    }
+                }
+                Ok(Some((meta.dev_id, Arc::clone(&meta.dev), dirty_blks)))
+            }
+            _ => Err(VmmError::NotMapped),
+        }
+    }
+
     /// 将 2 MiB 只读共享模板物理区映射至本地址空间 2 MiB 对齐虚拟地址：
     /// - `as_huge_2m == true`：以单条 2 MiB 只读大页 PDE (`PS=1`) 映射，只读扫描享极低 TLB 缺失，
     ///   写入单页时在线触发 `2M -> 4K` 裂变并仅对被写的 1×4 KiB 页执行 CoW 拷贝（512× 节省）；
@@ -871,19 +1141,47 @@ impl AddressSpace {
                 .insert(area)
                 .map_err(|_| VmmError::AlreadyMapped)?;
         }
+        let shared_ranges: Vec<(u64, u64)> = self
+            .vmas
+            .iter()
+            .filter(|a| a.kind == VmaKind::FileShared)
+            .map(|a| (a.start, a.end))
+            .collect();
         child.next_mmap_va = self.next_mmap_va;
         child.resident_pages = self.resident_pages;
-        vmm::clone_user_pages_cow(self.pml4_phys, child.pml4_phys)?;
+        vmm::clone_user_pages_cow_with_shared(self.pml4_phys, child.pml4_phys, &shared_ranges)?;
+        for (&start, meta) in &self.file_mappings {
+            meta.ext4.inc_mmap_inode(meta.ino);
+            for &phys_blk in meta.pinned_blocks.values() {
+                let _ = crate::fs::page_cache::inc_mmap_pin_only(meta.dev_id, phys_blk);
+            }
+            child.file_mappings.insert(start, meta.clone());
+        }
         Ok(child)
     }
 
     /// 供 `uaccess` 在常规内核上下文调用：校验用户虚拟页权限并解析其物理页帧，
-    /// 按需自动触发 Demand Paging 或 CoW 写时复制，返回可直接经 HHDM 读写的物理帧基址。
+    /// 按需自动触发匿名 Demand Paging 或 CoW 写时复制，返回可直接经 HHDM 读写的物理帧基址。
     pub fn resolve_user_page_for_uaccess(
         &mut self,
         va: u64,
         is_write: bool,
     ) -> Result<PhysAddr, &'static str> {
+        match self.resolve_user_page_for_uaccess_or_file(va, is_write)? {
+            UaccessResolve::Ready(pa) => Ok(pa),
+            UaccessResolve::NeedFilePageIn(_) => {
+                Err("file-backed user page requires sleepable page-in")
+            }
+        }
+    }
+
+    /// 支持文件映射（`FileShared`/`FilePrivate`）按需调入的 `uaccess` 单页解析入口：
+    /// 若命中未映射文件页，返回 `Ok(UaccessResolve::NeedFilePageIn(page_va))` 提示调用方释放 `AddressSpace` 锁后执行休眠调入。
+    pub fn resolve_user_page_for_uaccess_or_file(
+        &mut self,
+        va: u64,
+        is_write: bool,
+    ) -> Result<UaccessResolve, &'static str> {
         if !(USER_MIN_ADDR..USER_LIMIT).contains(&va) {
             return Err("user address out of bounds");
         }
@@ -901,6 +1199,9 @@ impl AddressSpace {
         if !walk.mapped {
             if !area.flags.contains(VmaFlags::DEMAND) {
                 return Err("user page not present and not demand-paged");
+            }
+            if matches!(area.kind, VmaKind::FileShared | VmaKind::FilePrivate) {
+                return Ok(UaccessResolve::NeedFilePageIn(page_va.as_u64()));
             }
             if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
                 return Err("user resident page quota exceeded on uaccess");
@@ -926,7 +1227,7 @@ impl AddressSpace {
             self.resident_pages += 1;
             self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
             crate::arch::idt::inc_demand_fault_count();
-            return Ok(frame_pa);
+            return Ok(UaccessResolve::Ready(frame_pa));
         }
 
         let template_vma = is_template_vma(&area);
@@ -988,7 +1289,12 @@ impl AddressSpace {
                 );
                 return Err("corrupt zero refcount on CoW page");
             }
-            if rc == 1 {
+            let is_file_pinned = area.kind == VmaKind::FilePrivate
+                && self
+                    .file_mappings
+                    .get(&area.start)
+                    .is_some_and(|m| m.pinned_blocks.contains_key(&page_va.as_u64()));
+            if rc == 1 && !is_file_pinned {
                 if precharged {
                     self.mem_account.release_vm(1);
                 }
@@ -998,7 +1304,7 @@ impl AddressSpace {
                 vmm::remap_cow_4k_in(self.pml4_phys, page_va, None, new_flags)
                     .map_err(|_| "uaccess CoW promote failed")?;
                 inc_cow_fault_count();
-                return Ok(cur_pa);
+                return Ok(UaccessResolve::Ready(cur_pa));
             }
             if !precharged {
                 if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
@@ -1033,6 +1339,12 @@ impl AddressSpace {
                 self.resident_pages += 1;
             }
             self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+            if area.kind == VmaKind::FilePrivate
+                && let Some(meta) = self.file_mappings.get_mut(&area.start)
+                && let Some(phys_blk) = meta.pinned_blocks.remove(&page_va.as_u64())
+            {
+                crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, false);
+            }
             let (rem_rc, freed_acct) = buddy::dec_page_refcount_and_free_tagged(cur_pa);
             if rem_rc == 0
                 && let Some(acct_id) = freed_acct
@@ -1044,13 +1356,21 @@ impl AddressSpace {
                 }
             }
             inc_cow_fault_count();
-            return Ok(new_pa);
+            return Ok(UaccessResolve::Ready(new_pa));
         }
 
         if precharged {
             self.mem_account.release_vm(1);
         }
-        Ok(cur_pa)
+        // `uaccess` 经 HHDM 直写 `FileShared` 帧不经过用户 PTE，需主动将页缓存块标脏以确保 `msync`/`sync` 写回
+        if is_write
+            && area.kind == VmaKind::FileShared
+            && let Some(meta) = self.file_mappings.get(&area.start)
+            && let Some(&phys_blk) = meta.pinned_blocks.get(&page_va.as_u64())
+        {
+            let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
+        }
+        Ok(UaccessResolve::Ready(cur_pa))
     }
 
     /// 供 `#PF` 异常处理程序非阻塞调用：处理用户态 CoW 写缺页与 Demand Paging 缺页。
@@ -1175,7 +1495,12 @@ impl AddressSpace {
             }
 
             let new_flags = vma_to_page_flags(area.flags) | PageFlags::WRITABLE;
-            if refcount == 1 {
+            let is_file_pinned = area.kind == VmaKind::FilePrivate
+                && self
+                    .file_mappings
+                    .get(&area.start)
+                    .is_some_and(|m| m.pinned_blocks.contains_key(&page_va.as_u64()));
+            if refcount == 1 && !is_file_pinned {
                 if precharged {
                     self.mem_account.release_vm(1);
                 }
@@ -1242,6 +1567,13 @@ impl AddressSpace {
                 self.resident_pages += 1;
             }
             self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+            if area.kind == VmaKind::FilePrivate
+                && let Some(meta) = self.file_mappings.get_mut(&area.start)
+                && let Some(phys_blk) = meta.pinned_blocks.remove(&page_va.as_u64())
+            {
+                let _ =
+                    crate::fs::page_cache::try_unpin_mmap_only_from_pf(meta.dev_id, phys_blk);
+            }
             match buddy::try_dec_page_refcount_and_free_tagged(old_pa) {
                 Ok((0, Some(acct))) => {
                     if acct == self.mem_account.id() {
@@ -1265,6 +1597,12 @@ impl AddressSpace {
 
         // 2. 用户态按需调页（P=0 且 VMA 标记 DEMAND，严格遵守统一沙箱硬配额与 Buddy 内核余量）
         if !present && area.flags.contains(VmaFlags::DEMAND) {
+            if matches!(area.kind, VmaKind::FileShared | VmaKind::FilePrivate) {
+                return Ok(UserPfOutcome::NeedFilePageIn {
+                    page_va: page_va.as_u64(),
+                    is_write: write,
+                });
+            }
             if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
                 return Ok(UserPfOutcome::Denied("user resident page quota exceeded"));
             }
@@ -1311,6 +1649,20 @@ impl AddressSpace {
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
+        // 先于 destroy_user_address_space 解钉全部文件映射页缓存条目（保留脏位）并释放 Ext4Fs 活跃 Inode 钉扎；
+        // 物理页帧的 Buddy refcount 递减统一由下方 destroy_user_address_space 遍历叶 PTE 完成，绝不双减。
+        for (_, meta) in core::mem::take(&mut self.file_mappings) {
+            for (page_va, phys_blk) in meta.pinned_blocks {
+                let pte_dirty = if meta.shared && meta.writable {
+                    let walk = vmm::walk_va_in(self.pml4_phys, VirtAddr::new(page_va));
+                    walk.mapped && walk.flags.contains(PageFlags::DIRTY)
+                } else {
+                    false
+                };
+                crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, pte_dirty);
+            }
+            meta.ext4.dec_mmap_inode(meta.ino);
+        }
         // 将 VM 配额释放严格绑定到物理页帧 refcount 真正归零释放之时（杜绝 fork() + 父退出绕过共享配额）
         let freed_charged = vmm::destroy_user_address_space(
             self.pml4_phys,
@@ -1321,6 +1673,227 @@ impl Drop for AddressSpace {
         self.charged_vm_pages = 0;
         PCID_ALLOC.lock().free(self.pcid);
     }
+}
+
+/// 休眠态文件映射调页处理（由开中断 `#PF` 与 `uaccess` 共用）：
+/// 严格遵循锁序：短锁 `AddressSpace` 快照元数据 -> 释放锁 -> 开中断执行 `Ext4Fs::resolve_mmap_block` 与
+/// `page_cache::pin_block_frame` -> 重获 `AddressSpace` 锁并复检 VMA/并发竞态后安装 PTE。
+pub fn handle_file_page_in(
+    as_lock: &IrqSpinLock<AddressSpace>,
+    page_va: u64,
+    is_write: bool,
+) -> Result<(), FilePfError> {
+    let page_va = page_va & !(PAGE_SIZE_4K - 1);
+    let (area, ext4, dev_id, dev, ino, shared, logical_blk) = {
+        let as_guard = as_lock.lock();
+        let Some(area) = as_guard.vmas.find(page_va) else {
+            return Err(FilePfError::Denied("file VMA disappeared before page-in"));
+        };
+        if !matches!(area.kind, VmaKind::FileShared | VmaKind::FilePrivate) {
+            return Err(FilePfError::Denied("non-file VMA in file page-in"));
+        }
+        if !area.flags.contains(VmaFlags::USER | VmaFlags::READ) {
+            return Err(FilePfError::Denied("file VMA not readable"));
+        }
+        if is_write && !area.flags.contains(VmaFlags::WRITE) {
+            return Err(FilePfError::Denied("write to read-only file VMA"));
+        }
+        if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
+            return Ok(());
+        }
+        let Some(meta) = as_guard.file_mappings.get(&area.start) else {
+            return Err(FilePfError::Denied("missing file VMA metadata"));
+        };
+        let page_idx = (page_va - meta.start) / PAGE_SIZE_4K;
+        let logical_blk_u64 = (meta.file_offset / PAGE_SIZE_4K).saturating_add(page_idx);
+        let Ok(logical_blk) = u32::try_from(logical_blk_u64) else {
+            return Err(FilePfError::Denied("logical block overflow"));
+        };
+        (
+            area,
+            Arc::clone(&meta.ext4),
+            meta.dev_id,
+            Arc::clone(&meta.dev),
+            meta.ino,
+            meta.shared,
+            logical_blk,
+        )
+    };
+
+    if shared {
+        let for_shared_write = is_write || area.flags.contains(VmaFlags::WRITE);
+        let phys_blk_opt = ext4
+            .resolve_mmap_block(ino, logical_blk, for_shared_write)
+            .map_err(|_| FilePfError::Denied("ext4 resolve_mmap_block failed"))?;
+
+        if let Some(phys_blk) = phys_blk_opt {
+            let frame_pa = crate::fs::page_cache::pin_block_frame(dev_id, &dev, phys_blk)
+                .map_err(|_| FilePfError::Denied("page_cache pin_block_frame failed"))?;
+            let mut as_guard = as_lock.lock();
+            let vma_ok = as_guard.vmas.find(page_va) == Some(area)
+                && as_guard.file_mappings.contains_key(&area.start);
+            if !vma_ok {
+                drop(as_guard);
+                crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+                return Err(FilePfError::Denied("file VMA removed concurrently"));
+            }
+            if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
+                drop(as_guard);
+                crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+                return Ok(());
+            }
+            if as_guard.resident_pages >= MAX_USER_RESIDENT_PAGES {
+                drop(as_guard);
+                crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+                return Err(FilePfError::Denied("resident page quota exceeded on file mmap"));
+            }
+            let page_flags = vma_to_page_flags(area.flags);
+            if vmm::map_4k_in(as_guard.pml4_phys, VirtAddr::new(page_va), frame_pa, page_flags)
+                .is_err()
+            {
+                drop(as_guard);
+                crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+                return Err(FilePfError::Denied("vmm map_4k_in failed on FileShared"));
+            }
+            as_guard.resident_pages += 1;
+            if let Some(meta) = as_guard.file_mappings.get_mut(&area.start) {
+                meta.pinned_blocks.insert(page_va, phys_blk);
+            }
+            return Ok(());
+        }
+
+        // 只读 FileShared 命中稀疏空洞：映射受控只读零页（私有 Buddy 帧，不计入 pinned_blocks）
+        let mut as_guard = as_lock.lock();
+        if as_guard.vmas.find(page_va) != Some(area) {
+            return Err(FilePfError::Denied("file VMA removed concurrently"));
+        }
+        if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
+            return Ok(());
+        }
+        if as_guard.resident_pages >= MAX_USER_RESIDENT_PAGES {
+            return Err(FilePfError::Denied("resident page quota exceeded on sparse mmap"));
+        }
+        if as_guard.mem_account.try_charge_vm(1).is_err() {
+            return Err(FilePfError::QuotaExceeded(
+                "mem_quota_pages exceeded on sparse file mmap",
+            ));
+        }
+        let Some(frame_pa) = buddy::alloc_user_frame_for_account(
+            KERNEL_BUDDY_HEADROOM_FRAMES,
+            as_guard.zero_on_free,
+            as_guard.mem_account.id(),
+        ) else {
+            as_guard.mem_account.release_vm(1);
+            return Err(FilePfError::Denied("OOM on sparse file mmap"));
+        };
+        let ro_flags = PageFlags::from_bits_truncate(
+            vma_to_page_flags(area.flags).bits() & !PageFlags::WRITABLE.bits(),
+        );
+        if vmm::map_4k_in(as_guard.pml4_phys, VirtAddr::new(page_va), frame_pa, ro_flags).is_err() {
+            buddy::free_frame(frame_pa);
+            as_guard.mem_account.release_vm(1);
+            return Err(FilePfError::Denied("vmm map_4k_in failed on sparse file mmap"));
+        }
+        as_guard.resident_pages += 1;
+        as_guard.charged_vm_pages = as_guard.charged_vm_pages.saturating_add(1);
+        return Ok(());
+    }
+
+    // FilePrivate 路径
+    let phys_blk_opt = ext4
+        .resolve_mmap_block(ino, logical_blk, false)
+        .map_err(|_| FilePfError::Denied("ext4 resolve_mmap_block failed"))?;
+
+    if !is_write
+        && let Some(phys_blk) = phys_blk_opt
+    {
+        // 只读访问 FilePrivate：零拷贝共享页缓存物理帧并强制只读映射（后续写入自然触发 CoW）
+        let frame_pa = crate::fs::page_cache::pin_block_frame(dev_id, &dev, phys_blk)
+            .map_err(|_| FilePfError::Denied("page_cache pin_block_frame failed"))?;
+        let mut as_guard = as_lock.lock();
+        let vma_ok = as_guard.vmas.find(page_va) == Some(area)
+            && as_guard.file_mappings.contains_key(&area.start);
+        if !vma_ok {
+            drop(as_guard);
+            crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+            return Err(FilePfError::Denied("file VMA removed concurrently"));
+        }
+        if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
+            drop(as_guard);
+            crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+            return Ok(());
+        }
+        if as_guard.resident_pages >= MAX_USER_RESIDENT_PAGES {
+            drop(as_guard);
+            crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+            return Err(FilePfError::Denied("resident page quota exceeded on FilePrivate"));
+        }
+        let ro_flags = PageFlags::from_bits_truncate(
+            vma_to_page_flags(area.flags).bits() & !PageFlags::WRITABLE.bits(),
+        );
+        if vmm::map_4k_in(as_guard.pml4_phys, VirtAddr::new(page_va), frame_pa, ro_flags).is_err() {
+            drop(as_guard);
+            crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
+            return Err(FilePfError::Denied("vmm map_4k_in failed on FilePrivate"));
+        }
+        as_guard.resident_pages += 1;
+        if let Some(meta) = as_guard.file_mappings.get_mut(&area.start) {
+            meta.pinned_blocks.insert(page_va, phys_blk);
+        }
+        return Ok(());
+    }
+
+    // 直接写入尚未映射的 FilePrivate 页，或读取稀疏空洞：直接分配私有 Buddy 帧并从 PageCache 拷贝初值
+    let file_data = if let Some(phys_blk) = phys_blk_opt {
+        let mut buf = alloc::vec![0u8; PAGE_SIZE_4K as usize];
+        crate::fs::page_cache::read_block(dev_id, &dev, phys_blk, &mut buf)
+            .map_err(|_| FilePfError::Denied("page_cache read_block failed on FilePrivate"))?;
+        Some(buf)
+    } else {
+        None
+    };
+
+    let mut as_guard = as_lock.lock();
+    if as_guard.vmas.find(page_va) != Some(area) {
+        return Err(FilePfError::Denied("file VMA removed concurrently"));
+    }
+    if vmm::walk_va_in(as_guard.pml4_phys, VirtAddr::new(page_va)).mapped {
+        return Ok(());
+    }
+    if as_guard.resident_pages >= MAX_USER_RESIDENT_PAGES {
+        return Err(FilePfError::Denied("resident page quota exceeded on FilePrivate write"));
+    }
+    if as_guard.mem_account.try_charge_vm(1).is_err() {
+        return Err(FilePfError::QuotaExceeded(
+            "mem_quota_pages exceeded on FilePrivate write",
+        ));
+    }
+    let Some(frame_pa) = buddy::alloc_user_frame_for_account(
+        KERNEL_BUDDY_HEADROOM_FRAMES,
+        as_guard.zero_on_free,
+        as_guard.mem_account.id(),
+    ) else {
+        as_guard.mem_account.release_vm(1);
+        return Err(FilePfError::Denied("OOM on FilePrivate private frame"));
+    };
+    if let Some(ref buf) = file_data {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                buf.as_ptr(),
+                frame_pa.as_mut_ptr::<u8>(),
+                PAGE_SIZE_4K as usize,
+            );
+        }
+    }
+    let page_flags = vma_to_page_flags(area.flags);
+    if vmm::map_4k_in(as_guard.pml4_phys, VirtAddr::new(page_va), frame_pa, page_flags).is_err() {
+        buddy::free_frame(frame_pa);
+        as_guard.mem_account.release_vm(1);
+        return Err(FilePfError::Denied("vmm map_4k_in failed on FilePrivate write"));
+    }
+    as_guard.resident_pages += 1;
+    as_guard.charged_vm_pages = as_guard.charged_vm_pages.saturating_add(1);
+    Ok(())
 }
 
 /// 全局共享 2 MiB 只读模板区句柄（支持多沙箱共享映射与零泄露按需释放）。

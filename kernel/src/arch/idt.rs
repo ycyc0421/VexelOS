@@ -837,6 +837,52 @@ fn handle_page_fault(frame: &TrapFrame) {
                 Ok(UserPfOutcome::CowResolved) => {
                     return;
                 }
+                Ok(UserPfOutcome::NeedFilePageIn { page_va, is_write }) => {
+                    if crate::sync::spinlock::irq_disable_depth() != 0 {
+                        let pid = crate::sched::current_tid_lockfree();
+                        serial_println!(
+                            "[USER #PF] Refused sleepable file page-in with non-zero irq_disable_depth (pid={}, cr2={:#018x})",
+                            pid,
+                            cr2
+                        );
+                        drop(pf_guard);
+                        crate::user::terminate_current_user_task(-11);
+                    }
+                    drop(pf_guard);
+                    crate::arch::sti();
+                    let res = crate::sched::handle_current_user_file_pf(page_va, is_write);
+                    crate::arch::cli();
+                    match res {
+                        Ok(()) => {
+                            DEMAND_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
+                            return;
+                        }
+                        Err(crate::mm::address_space::FilePfError::QuotaExceeded(reason)) => {
+                            let pid = crate::sched::current_tid_lockfree();
+                            serial_println!(
+                                "[USER #PF] Trapped MEM_QUOTA breach on file mmap (pid={}, cr2={:#018x}, rip={:#018x}, reason={}); terminating with -12 (ENOMEM)",
+                                pid,
+                                cr2,
+                                frame.rip,
+                                reason
+                            );
+                            crate::user::cap::try_record_quota_fault(pid, cr2, frame.rip, reason);
+                            crate::user::terminate_current_user_task(-12);
+                        }
+                        Err(crate::mm::address_space::FilePfError::Denied(reason)) => {
+                            let pid = crate::sched::current_tid_lockfree();
+                            serial_println!(
+                                "[USER #PF] Trapped file mmap fault (pid={}, cr2={:#018x}, rip={:#018x}, reason={}); terminating with -11 (SIGSEGV)",
+                                pid,
+                                cr2,
+                                frame.rip,
+                                reason
+                            );
+                            crate::user::cap::try_record_user_fault(pid, cr2, frame.rip, reason);
+                            crate::user::terminate_current_user_task(-11);
+                        }
+                    }
+                }
                 Ok(UserPfOutcome::Retry) if retries < 5_000_000 => {
                     retries += 1;
                     smp::poll_pending_tlb_shootdown();

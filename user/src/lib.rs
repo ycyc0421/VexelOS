@@ -12,8 +12,10 @@ pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_MMAP_ANON: u64 = 9;
+pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_PIPE: u64 = 22;
 pub const SYS_YIELD: u64 = 24;
+pub const SYS_MSYNC: u64 = 26;
 pub const SYS_DUP2: u64 = 33;
 pub const SYS_SLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
@@ -28,6 +30,7 @@ pub const SYS_CAP_RIGHTS: u64 = 202;
 pub const SYS_CAP_ENTER: u64 = 203;
 pub const SYS_SANDBOX_CTL: u64 = 204;
 pub const SYS_FEXECVE: u64 = 205;
+pub const SYS_MMAP_FILE: u64 = 206;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
 pub const SYS_NET_CONNECT: u64 = 220;
@@ -83,8 +86,11 @@ pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
+pub const EBUSY: i64 = -16;
 pub const EEXIST: i64 = -17;
+pub const ENODEV: i64 = -19;
 pub const EINVAL: i64 = -22;
+pub const EROFS: i64 = -30;
 pub const EPIPE: i64 = -32;
 pub const ELOOP: i64 = -40;
 pub const EMSGSIZE: i64 = -90;
@@ -115,9 +121,14 @@ pub const EPOLLOUT: u32 = 0x004;
 pub const EPOLLERR: u32 = 0x008;
 pub const EPOLLHUP: u32 = 0x010;
 
-// 映射权限
+// 映射权限与标志
 pub const PROT_READ: u64 = 1 << 0;
 pub const PROT_WRITE: u64 = 1 << 1;
+pub const PROT_EXEC: u64 = 1 << 2;
+pub const MAP_SHARED: u64 = 1;
+pub const MAP_PRIVATE: u64 = 2;
+pub const MS_ASYNC: u64 = 1;
+pub const MS_SYNC: u64 = 4;
 
 // Capsicum 能力权限位
 pub const CAP_READ: u32 = 1 << 0;
@@ -784,6 +795,21 @@ pub fn sys_epoll_wait(epfd: u64, events_out: &mut [EpollEvent], timeout_ms: u64)
             timeout_ms,
         )
     }
+}
+
+#[inline]
+pub fn sys_mmap_file(fd: u64, offset: u64, len: u64, prot: u64, flags: u64) -> i64 {
+    unsafe { syscall5(SYS_MMAP_FILE, fd, offset, len, prot, flags) }
+}
+
+#[inline]
+pub fn sys_munmap(addr: u64, len: u64) -> i64 {
+    unsafe { syscall2(SYS_MUNMAP, addr, len) }
+}
+
+#[inline]
+pub fn sys_msync(addr: u64, len: u64, flags: u64) -> i64 {
+    unsafe { syscall3(SYS_MSYNC, addr, len, flags) }
 }
 
 /// 从以 NUL 结尾的 System V AMD64 `argv` / `envp` C 字符串指针读取字节切片（有界扫描上限 256B）。

@@ -45,4 +45,8 @@ path = "src/bin/net_demo.rs"
 name = "swarm_demo"
 path = "src/bin/swarm_demo.rs"
 
+[[bin]]
+name = "mmap_demo"
+path = "src/bin/mmap_demo.rs"
+
 [dependencies]

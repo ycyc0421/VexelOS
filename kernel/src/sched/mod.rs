@@ -3259,6 +3259,19 @@ pub fn try_handle_current_user_pf(cr2: u64, error_code: u64) -> Result<UserPfOut
     as_guard.try_handle_user_page_fault(cr2, error_code)
 }
 
+/// 供 `#PF` 异常处理程序在释放 `PfDepthGuard` 并恢复开中断 (`IF=1`) 后执行休眠态文件映射调页。
+pub fn handle_current_user_file_pf(
+    page_va: u64,
+    is_write: bool,
+) -> Result<(), crate::mm::address_space::FilePfError> {
+    let Some(proc) = current_user_proc() else {
+        return Err(crate::mm::address_space::FilePfError::Denied(
+            "no active user process for file #PF",
+        ));
+    };
+    crate::mm::address_space::handle_file_page_in(&proc.address_space, page_va, is_write)
+}
+
 /// 返回当前运行任务的 AI Agent QoS 调度角色。
 #[inline]
 pub fn current_agent_role() -> task::AgentRole {

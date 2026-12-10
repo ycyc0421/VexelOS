@@ -58,7 +58,7 @@ CARGO_PROFILE_RELEASE_LTO="false" \
     cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
 
 USER_BIN_DIR="target/user/x86_64-unknown-none/release"
-for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline agent_demo net_demo swarm_demo; do
+for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline agent_demo net_demo swarm_demo mmap_demo; do
     if [[ ! -f "${USER_BIN_DIR}/${bin}" ]]; then
         echo "ERROR: Expected Ring 3 user ELF not found at ${USER_BIN_DIR}/${bin}" >&2
         exit 1

@@ -9,7 +9,7 @@
 use alloc::string::String;
 
 use crate::mm::addr::{PAGE_SIZE_4K, USER_LIMIT, USER_MIN_ADDR};
-use crate::mm::address_space::AddressSpace;
+use crate::mm::address_space::{self, AddressSpace, UaccessResolve};
 use crate::sync::IrqSpinLock;
 use crate::user::syscall::{EFAULT, EINVAL};
 
@@ -49,16 +49,34 @@ pub fn copy_from_user(
         let page_off = (cur_va & (PAGE_SIZE_4K - 1)) as usize;
         let chunk = ((PAGE_SIZE_4K as usize) - page_off).min(dst.len() - copied);
 
-        // 全程在持有 `AddressSpace` 锁的临界区内完成单页解析与 HHDM 拷贝，确保目标物理页被严格钉住（pin）
-        let mut as_guard = as_lock.lock();
-        let pa = as_guard
-            .resolve_user_page_for_uaccess(cur_va, false)
-            .map_err(|_| EFAULT)?;
-        let src_ptr = (pa.to_virt().as_u64() as *const u8).wrapping_add(page_off);
-        unsafe {
-            core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr().add(copied), chunk);
+        // 全程在持有 `AddressSpace` 锁的临界区内完成单页解析与 HHDM 拷贝，确保目标物理页被严格钉住（pin）；
+        // 若命中未调入文件映射页，先释放 `AddressSpace` 锁在开中断环境下完成调页再重试。
+        let mut done = false;
+        for _ in 0..4 {
+            let mut as_guard = as_lock.lock();
+            match as_guard
+                .resolve_user_page_for_uaccess_or_file(cur_va, false)
+                .map_err(|_| EFAULT)?
+            {
+                UaccessResolve::Ready(pa) => {
+                    let src_ptr = (pa.to_virt().as_u64() as *const u8).wrapping_add(page_off);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr().add(copied), chunk);
+                    }
+                    drop(as_guard);
+                    done = true;
+                    break;
+                }
+                UaccessResolve::NeedFilePageIn(page_va) => {
+                    drop(as_guard);
+                    address_space::handle_file_page_in(as_lock, page_va, false)
+                        .map_err(|_| EFAULT)?;
+                }
+            }
         }
-        drop(as_guard);
+        if !done {
+            return Err(EFAULT);
+        }
 
         copied += chunk;
         cur_va += chunk as u64;
@@ -83,16 +101,34 @@ pub fn copy_to_user(
         let page_off = (cur_va & (PAGE_SIZE_4K - 1)) as usize;
         let chunk = ((PAGE_SIZE_4K as usize) - page_off).min(src.len() - copied);
 
-        // 全程在持有 `AddressSpace` 锁的临界区内完成单页 CoW/按需解析与写入，防止跨步竞态解除映射
-        let mut as_guard = as_lock.lock();
-        let pa = as_guard
-            .resolve_user_page_for_uaccess(cur_va, true)
-            .map_err(|_| EFAULT)?;
-        let dst_ptr = (pa.to_virt().as_u64() as *mut u8).wrapping_add(page_off);
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr().add(copied), dst_ptr, chunk);
+        // 全程在持有 `AddressSpace` 锁的临界区内完成单页 CoW/按需解析与写入，防止跨步竞态解除映射；
+        // 若命中未调入文件映射页，先释放 `AddressSpace` 锁在开中断环境下完成调页再重试。
+        let mut done = false;
+        for _ in 0..4 {
+            let mut as_guard = as_lock.lock();
+            match as_guard
+                .resolve_user_page_for_uaccess_or_file(cur_va, true)
+                .map_err(|_| EFAULT)?
+            {
+                UaccessResolve::Ready(pa) => {
+                    let dst_ptr = (pa.to_virt().as_u64() as *mut u8).wrapping_add(page_off);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src.as_ptr().add(copied), dst_ptr, chunk);
+                    }
+                    drop(as_guard);
+                    done = true;
+                    break;
+                }
+                UaccessResolve::NeedFilePageIn(page_va) => {
+                    drop(as_guard);
+                    address_space::handle_file_page_in(as_lock, page_va, true)
+                        .map_err(|_| EFAULT)?;
+                }
+            }
         }
-        drop(as_guard);
+        if !done {
+            return Err(EFAULT);
+        }
 
         copied += chunk;
         cur_va += chunk as u64;
@@ -121,26 +157,43 @@ pub fn copy_user_str(
         let page_off = (cur_va & (PAGE_SIZE_4K - 1)) as usize;
         let avail = ((PAGE_SIZE_4K as usize) - page_off).min(limit - len);
 
-        let mut as_guard = as_lock.lock();
-        let pa = as_guard
-            .resolve_user_page_for_uaccess(cur_va, false)
-            .map_err(|_| EFAULT)?;
-        let src = unsafe {
-            core::slice::from_raw_parts(
-                (pa.to_virt().as_u64() as *const u8).wrapping_add(page_off),
-                avail,
-            )
-        };
-        if let Some(nul_pos) = src.iter().position(|&b| b == 0) {
-            stack_buf[len..len + nul_pos].copy_from_slice(&src[..nul_pos]);
-            len += nul_pos;
-            drop(as_guard);
-            let s = core::str::from_utf8(&stack_buf[..len]).map_err(|_| EINVAL)?;
-            return Ok(String::from(s));
+        let mut done = false;
+        for _ in 0..4 {
+            let mut as_guard = as_lock.lock();
+            match as_guard
+                .resolve_user_page_for_uaccess_or_file(cur_va, false)
+                .map_err(|_| EFAULT)?
+            {
+                UaccessResolve::Ready(pa) => {
+                    let src = unsafe {
+                        core::slice::from_raw_parts(
+                            (pa.to_virt().as_u64() as *const u8).wrapping_add(page_off),
+                            avail,
+                        )
+                    };
+                    if let Some(nul_pos) = src.iter().position(|&b| b == 0) {
+                        stack_buf[len..len + nul_pos].copy_from_slice(&src[..nul_pos]);
+                        len += nul_pos;
+                        drop(as_guard);
+                        let s = core::str::from_utf8(&stack_buf[..len]).map_err(|_| EINVAL)?;
+                        return Ok(String::from(s));
+                    }
+                    stack_buf[len..len + avail].copy_from_slice(src);
+                    len += avail;
+                    drop(as_guard);
+                    done = true;
+                    break;
+                }
+                UaccessResolve::NeedFilePageIn(page_va) => {
+                    drop(as_guard);
+                    address_space::handle_file_page_in(as_lock, page_va, false)
+                        .map_err(|_| EFAULT)?;
+                }
+            }
         }
-        stack_buf[len..len + avail].copy_from_slice(src);
-        len += avail;
-        drop(as_guard);
+        if !done {
+            return Err(EFAULT);
+        }
         cur_va = cur_va.checked_add(avail as u64).ok_or(EFAULT)?;
     }
 

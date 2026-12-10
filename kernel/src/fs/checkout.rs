@@ -302,6 +302,7 @@ impl From<VfsError> for CheckoutError {
             VfsError::NoSpace | VfsError::QuotaExceeded => Self::QuotaExceeded,
             VfsError::PermissionDenied => Self::AccessDenied,
             VfsError::Stale => Self::Stale,
+            VfsError::Busy => Self::Conflict,
             VfsError::IoError | VfsError::Unsupported | VfsError::Corrupt(_) => Self::IoError,
         }
     }

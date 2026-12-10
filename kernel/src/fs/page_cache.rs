@@ -241,12 +241,14 @@ struct CacheEntry {
     io_pinned: u32,
     /// `ext4` WAL 事务提交前的持久化顺序钉扎标志（防止淘汰或 `sync_all` 提前写回主页）。
     wal_pinned: bool,
+    /// 文件映射（`SYS_MMAP_FILE`）共享物理帧钉扎计数（每个指向该帧的 Ring 3 PTE 持 1 次引用）。
+    mmap_pinned: u32,
 }
 
 impl CacheEntry {
     #[inline]
     fn is_pinned(&self) -> bool {
-        self.io_pinned > 0 || self.wal_pinned
+        self.io_pinned > 0 || self.wal_pinned || self.mmap_pinned > 0
     }
 
     #[inline]
@@ -456,6 +458,74 @@ static PAGE_CACHE_IO: TaskMutex<()> = TaskMutex::new(());
 /// 内层纳秒级自旋锁（仅保护内存元数据与页帧拷贝，绝不跨块设备 I/O 持有）。
 static PAGE_CACHE: IrqSpinLock<PageCache> = IrqSpinLock::new(PageCache::new());
 
+/// 关中断 `#PF` CoW 替换 `MAP_PRIVATE` 页时若 `PAGE_CACHE` 自旋锁争用，将解钉请求暂存至此有界队列，
+/// 杜绝 `#PF` 路径死锁，并在后续任意页缓存操作中即时排空（绝不与 `PAGE_CACHE` 嵌套持锁）。
+const DEFERRED_MMAP_UNPIN_CAP: usize = 256;
+
+#[derive(Clone, Copy)]
+struct DeferredMmapUnpin {
+    dev_id: u32,
+    block_no: u64,
+    mark_dirty: bool,
+}
+
+struct DeferredMmapUnpinQueue {
+    buf: [DeferredMmapUnpin; DEFERRED_MMAP_UNPIN_CAP],
+    len: usize,
+}
+
+impl DeferredMmapUnpinQueue {
+    const fn new() -> Self {
+        Self {
+            buf: [DeferredMmapUnpin {
+                dev_id: 0,
+                block_no: 0,
+                mark_dirty: false,
+            }; DEFERRED_MMAP_UNPIN_CAP],
+            len: 0,
+        }
+    }
+}
+
+static DEFERRED_MMAP_UNPINS: IrqSpinLock<DeferredMmapUnpinQueue> =
+    IrqSpinLock::new(DeferredMmapUnpinQueue::new());
+
+/// 将延迟队列中待处理的 `mmap_pinned` 解钉项安全排空至 `PAGE_CACHE`（两把锁严格顺序分批获取，绝不嵌套）。
+fn drain_deferred_mmap_unpins() {
+    loop {
+        let mut batch = [DeferredMmapUnpin {
+            dev_id: 0,
+            block_no: 0,
+            mark_dirty: false,
+        }; 32];
+        let count = {
+            let mut q = DEFERRED_MMAP_UNPINS.lock();
+            if q.len == 0 {
+                return;
+            }
+            let take = q.len.min(batch.len());
+            for item in batch.iter_mut().take(take) {
+                q.len -= 1;
+                *item = q.buf[q.len];
+            }
+            take
+        };
+        let mut pc = PAGE_CACHE.lock();
+        for item in batch.iter().take(count) {
+            let key = PageKey {
+                dev_id: item.dev_id,
+                block_no: item.block_no,
+            };
+            if let Some(slot) = pc.index.get(&key) {
+                if item.mark_dirty {
+                    pc.entries[slot].dirty = true;
+                }
+                pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
+            }
+        }
+    }
+}
+
 /// 在持有 `PAGE_CACHE_IO` 的前提下，将单个脏槽位回写至底层设备（I/O 在解锁 `PAGE_CACHE` 后开中断执行）。
 fn writeback_key_under_io(key: PageKey, allow_wal_pinned: bool) -> Result<bool, BlockError> {
     let (dev, frame_pa) = {
@@ -490,6 +560,7 @@ fn writeback_key_under_io(key: PageKey, allow_wal_pinned: bool) -> Result<bool, 
 /// 在持有 `PAGE_CACHE_IO` 的前提下，淘汰一个未钉扎槽位以腾出空间并归还其 Buddy 帧（必要时先解锁写回脏页）。
 /// 若所有槽位均被钉扎，则返回 `Ok(None)`（允许弹性分配新帧避免 WAL 死锁）。
 fn evict_one_unpinned_under_io() -> Result<Option<PhysAddr>, BlockError> {
+    drain_deferred_mmap_unpins();
     loop {
         let picked = {
             let mut pc = PAGE_CACHE.lock();
@@ -615,10 +686,10 @@ where
         if let Some(reused) = evict_one_unpinned_under_io()? {
             reused
         } else {
-            // 全部页帧均处于 WAL 钉扎态：临时弹性分配 Buddy 页帧以防死锁（仍受 PAGE_INDEX_CAP-1 硬上限保护）
+            // 全部页帧均处于 WAL / mmap 钉扎态：临时弹性分配 Buddy 页帧以防死锁（受 PAGE_INDEX_CAP/2 硬上限保护）
             let full = {
                 let pc = PAGE_CACHE.lock();
-                pc.entries.len() + 1 >= PAGE_INDEX_CAP
+                pc.entries.len() >= (PAGE_INDEX_CAP / 2)
             };
             if full {
                 return Err(BlockError::IoError);
@@ -659,6 +730,7 @@ where
         last_access: seq,
         io_pinned: 0,
         wal_pinned: false,
+        mmap_pinned: 0,
     });
     Ok(f(&mut pc.entries[slot]))
 }
@@ -686,8 +758,10 @@ fn shrink_to_capacity_under_io() -> Result<(), BlockError> {
             break;
         }
         match evict_one_unpinned_under_io()? {
-            Some(frame_pa) => buddy::free_frame(frame_pa),
-            None => break, // 剩余全部为 WAL 钉扎页，待提交解钉后再收缩
+            Some(frame_pa) => {
+                let _ = buddy::dec_page_refcount_and_free(frame_pa);
+            }
+            None => break, // 剩余全部为 WAL / mmap 钉扎页，待提交或解钉后再收缩
         }
     }
     Ok(())
@@ -955,7 +1029,7 @@ fn abort_wal_blocks_under_io(dev_id: u32, blocks: &[u64]) {
             if let Some(slot) = pc.index.get(&key) {
                 pc.entries[slot].dirty = false;
                 pc.entries[slot].wal_pinned = false;
-                if pc.entries[slot].io_pinned == 0 {
+                if pc.entries[slot].io_pinned == 0 && pc.entries[slot].mmap_pinned == 0 {
                     let frame_pa = pc.entries[slot].frame_pa;
                     pc.index.remove(&key);
                     pc.remove_slot_swap(slot);
@@ -965,7 +1039,7 @@ fn abort_wal_blocks_under_io(dev_id: u32, blocks: &[u64]) {
         }
     }
     for pa in frames_to_free {
-        buddy::free_frame(pa);
+        let _ = buddy::dec_page_refcount_and_free(pa);
     }
 }
 
@@ -982,6 +1056,7 @@ pub fn abort_wal_blocks(dev_id: u32, blocks: &[u64]) {
 /// 清除并丢弃已释放物理块在页缓存中的脏标志与 WAL 钉扎（供 `ext4::free_block` 调用，防止已释放块被写回污染磁盘）。
 /// 与 `discard_device` 一致获取 `PAGE_CACHE_IO` 串行化，确保 `free_block` 返回前不存在针对该块的在途写回竞态。
 pub fn discard_block(dev_id: u32, block_no: u64) {
+    drain_deferred_mmap_unpins();
     let _io = PAGE_CACHE_IO.lock();
     let frame_to_free: Option<PhysAddr> = {
         let mut pc = PAGE_CACHE.lock();
@@ -1002,7 +1077,7 @@ pub fn discard_block(dev_id: u32, block_no: u64) {
         }
     };
     if let Some(pa) = frame_to_free {
-        buddy::free_frame(pa);
+        let _ = buddy::dec_page_refcount_and_free(pa);
     }
 }
 
@@ -1016,14 +1091,127 @@ pub fn wal_pinned_count(dev_id: u32) -> usize {
         .count()
 }
 
-/// 查询指定设备物理块在页缓存中是否仍为脏页（供 `free_block` 清除脏标志自检使用）。
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+/// 查询指定设备物理块在页缓存中是否仍为脏页（供 `msync` 与 `free_block` 清除脏标志自检使用）。
 pub fn is_block_dirty(dev_id: u32, block_no: u64) -> bool {
     let pc = PAGE_CACHE.lock();
     let key = PageKey { dev_id, block_no };
     pc.index
         .get(&key)
         .is_some_and(|slot| pc.entries[slot].dirty)
+}
+
+/// 统计当前全部页缓存条目累计的 `mmap_pinned` 引用总数（自动排空延迟队列，供零泄漏遥测与自检使用）。
+pub fn mmap_pinned_pages() -> usize {
+    drain_deferred_mmap_unpins();
+    let pc = PAGE_CACHE.lock();
+    pc.entries.iter().map(|e| e.mmap_pinned as usize).sum()
+}
+
+/// 供 `SYS_MMAP_FILE` 缺页/uaccess 调入使用：在任务态开中断环境下将 `(dev_id, block_no)` 载入页缓存，
+/// 原子递增 `entry.mmap_pinned` 与 Buddy `PageMeta.refcount` 后返回可直接映射至 Ring 3 页表的物理帧地址。
+pub fn pin_block_frame(
+    dev_id: u32,
+    dev: &Arc<dyn BlockDevice>,
+    block_no: u64,
+) -> Result<PhysAddr, BlockError> {
+    drain_deferred_mmap_unpins();
+    let _ = validate_full_block(dev.as_ref(), block_no)?;
+    let _io = PAGE_CACHE_IO.lock();
+    with_cached_block_under_io(dev_id, dev, block_no, false, |entry| {
+        entry.mmap_pinned = entry.mmap_pinned.saturating_add(1);
+        let _ = buddy::inc_page_refcount(entry.frame_pa);
+        entry.frame_pa
+    })
+}
+
+/// 供 `fork()` (`AddressSpace::clone_cow`) 使用：页表克隆已通过 `vmm::clone_user_pages_cow_with_shared`
+/// 递增 Buddy 引用计数，此处仅递增既有页缓存槽位的 `mmap_pinned` 钉扎计数。
+pub fn inc_mmap_pin_only(dev_id: u32, block_no: u64) -> Option<PhysAddr> {
+    drain_deferred_mmap_unpins();
+    let mut pc = PAGE_CACHE.lock();
+    let key = PageKey { dev_id, block_no };
+    let slot = pc.index.get(&key)?;
+    let entry = &mut pc.entries[slot];
+    entry.mmap_pinned = entry.mmap_pinned.saturating_add(1);
+    Some(entry.frame_pa)
+}
+
+/// 仅递减 `entry.mmap_pinned`（可选标脏），不触碰 Buddy 引用计数（用于 PTE 已由 VMM 递减 Buddy refcount 的路径：
+/// `SYS_MUNMAP`、`AddressSpace::drop`、`uaccess` CoW）。
+pub fn unpin_mmap_only(dev_id: u32, block_no: u64, mark_dirty: bool) {
+    drain_deferred_mmap_unpins();
+    let mut pc = PAGE_CACHE.lock();
+    let key = PageKey { dev_id, block_no };
+    if let Some(slot) = pc.index.get(&key) {
+        if mark_dirty {
+            pc.entries[slot].dirty = true;
+        }
+        pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
+    }
+}
+
+/// 完整回滚一次尚未写入用户 PTE 的 `pin_block_frame`（同时递减 `mmap_pinned` 与 Buddy `refcount`）。
+pub fn unpin_mmap_block(dev_id: u32, block_no: u64, mark_dirty: bool) {
+    drain_deferred_mmap_unpins();
+    let frame_pa = {
+        let mut pc = PAGE_CACHE.lock();
+        let key = PageKey { dev_id, block_no };
+        if let Some(slot) = pc.index.get(&key) {
+            if mark_dirty {
+                pc.entries[slot].dirty = true;
+            }
+            pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
+            Some(pc.entries[slot].frame_pa)
+        } else {
+            None
+        }
+    };
+    if let Some(pa) = frame_pa {
+        let _ = buddy::dec_page_refcount_and_free(pa);
+    }
+}
+
+/// 供关中断 `#PF` CoW 路径使用：非阻塞递减 `mmap_pinned`（锁争用时安全压入 `DEFERRED_MMAP_UNPINS`，绝不自旋死锁）。
+pub fn try_unpin_mmap_only_from_pf(dev_id: u32, block_no: u64) -> bool {
+    if let Some(mut pc) = PAGE_CACHE.try_lock() {
+        let key = PageKey { dev_id, block_no };
+        if let Some(slot) = pc.index.get(&key) {
+            pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
+        }
+        return true;
+    }
+    if let Some(mut q) = DEFERRED_MMAP_UNPINS.try_lock()
+        && q.len < DEFERRED_MMAP_UNPIN_CAP
+    {
+        let idx = q.len;
+        q.buf[idx] = DeferredMmapUnpin {
+            dev_id,
+            block_no,
+            mark_dirty: false,
+        };
+        q.len += 1;
+        return true;
+    }
+    false
+}
+
+/// 将页缓存中的 `(dev_id, block_no)` 显式标记为脏页（供 `SYS_MSYNC` 与 `uaccess` 写入 `MAP_SHARED` 调用）。
+pub fn mark_block_dirty(dev_id: u32, block_no: u64) -> bool {
+    let mut pc = PAGE_CACHE.lock();
+    let key = PageKey { dev_id, block_no };
+    if let Some(slot) = pc.index.get(&key) {
+        pc.entries[slot].dirty = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// 查询当前驻留于页缓存中的 `(dev_id, block_no)` 对应的真实 4 KiB 物理帧地址（供零拷贝物理帧同一性验证）。
+pub fn query_block_frame_pa(dev_id: u32, block_no: u64) -> Option<PhysAddr> {
+    let pc = PAGE_CACHE.lock();
+    let key = PageKey { dev_id, block_no };
+    pc.index.get(&key).map(|slot| pc.entries[slot].frame_pa)
 }
 
 /// 将指定块集合回写至底层设备并执行 `dev.flush()`（用于 WAL data=ordered 刷盘与 checkpoint 主页写回）。
@@ -1152,7 +1340,7 @@ pub fn invalidate_clean_device(dev_id: u32) -> Result<(), BlockError> {
         frames
     };
     for pa in frames_to_free {
-        buddy::free_frame(pa);
+        let _ = buddy::dec_page_refcount_and_free(pa);
     }
     Ok(())
 }
@@ -1160,6 +1348,7 @@ pub fn invalidate_clean_device(dev_id: u32) -> Result<(), BlockError> {
 /// 显式丢弃指定设备的全部缓存页（含脏页与 `pending_flush`）并归还 Buddy 物理帧。
 /// 仅限临时沙箱/基准设备卸载或掉电崩溃恢复演练显式调用。
 pub fn discard_device(dev_id: u32) {
+    drain_deferred_mmap_unpins();
     let _io = PAGE_CACHE_IO.lock();
     let frames_to_free: Vec<PhysAddr> = {
         let mut pc = PAGE_CACHE.lock();
@@ -1180,7 +1369,7 @@ pub fn discard_device(dev_id: u32) {
         frames
     };
     for pa in frames_to_free {
-        buddy::free_frame(pa);
+        let _ = buddy::dec_page_refcount_and_free(pa);
     }
 }
 
@@ -1271,6 +1460,7 @@ pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
                 last_access: seq,
                 io_pinned: 0,
                 wal_pinned: false,
+                mmap_pinned: 0,
             });
             pc.index.insert(key, slot);
             buf.copy_from_slice(pc.entries[slot].as_slice());

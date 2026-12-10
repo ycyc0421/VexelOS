@@ -27,6 +27,8 @@ pub enum VmaKind {
     UserCode,
     UserData,
     UserStack,
+    FileShared,
+    FilePrivate,
 }
 
 impl fmt::Display for VmaKind {
@@ -44,6 +46,8 @@ impl fmt::Display for VmaKind {
             Self::UserCode => "user-text",
             Self::UserData => "user-data",
             Self::UserStack => "user-stack",
+            Self::FileShared => "file-shared",
+            Self::FilePrivate => "file-private",
         };
         f.pad(s)
     }
@@ -228,9 +232,12 @@ impl VmaMap {
         self.areas.values().copied().collect()
     }
 
-    /// 供 CoW `fork()` 批量为全部可写用户 VMA 附加 `VmaFlags::COW` 标志。
+    /// 供 CoW `fork()` 批量为全部可写用户 VMA 附加 `VmaFlags::COW` 标志（跳过 `VmaKind::FileShared`）。
     pub fn mark_writable_user_cow(&mut self) {
         for area in self.areas.values_mut() {
+            if area.kind == VmaKind::FileShared {
+                continue;
+            }
             if area.flags.contains(VmaFlags::USER | VmaFlags::WRITE) {
                 area.flags |= VmaFlags::COW;
             }
