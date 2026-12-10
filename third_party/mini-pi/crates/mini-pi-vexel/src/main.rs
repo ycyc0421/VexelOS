@@ -2,15 +2,17 @@
 //!
 //! Startup & security sequence (strictly hardening before irreversible `sys_cap_enter()`):
 //! 1. Inspect network status via `SYS_NET_INFO` (abort cleanly if NIC/link unavailable).
-//! 2. Resolve LLM endpoint from `/etc/llm_endpoint` (`a.b.c.d:port` or `host:port`) or fall back
-//!    to DHCP gateway `gateway_be:18080` (QEMU SLIRP -> host `10.0.2.2:18080`).
+//! 2. Resolve LLM endpoint from `/etc/llm_endpoint` (plus optional `/etc/llm_spki_sha256`,
+//!    `/etc/llm_api_key` [HTTPS-only], `/etc/llm_model`), else `/mnt/ext4/.pi_tls_endpoint`,
+//!    or fall back to DHCP gateway `gateway_be:18080` (QEMU SLIRP -> host `10.0.2.2:18080`).
 //! 3. Read task prompt via `SANDBOX_OP_GET_PROMPT` (with clean built-in fallback).
 //! 4. Create isolated Checkout `pi-agent` strictly rooted at `/mnt/ext4/.pi_workspace` (fail closed),
 //!    bind Checkout (`SANDBOX_OP_BIND_WT`), drop role (`AGENT_ROLE_WORKER`), set unified hard
-//!    memory quota (`128` pages = `512 KiB`), and allowlist the single LLM endpoint
+//!    memory quota (`192` pages = `768 KiB`), and allowlist the single LLM endpoint
 //!    (`SANDBOX_OP_ALLOW_NET_ENDPOINT`).
 //! 5. Lock sandbox irreversibly with `SYS_CAP_ENTER()`.
-//! 6. Run the bounded multi-turn `mini-pi-core` ReAct loop over real TCP/HTTP/1.1.
+//! 6. Run the bounded multi-turn `mini-pi-core` ReAct loop over real TCP HTTP/1.1 or
+//!    pure-integer RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, `X25519`, SPKI pin).
 //! 7. Print final `wt_diff` + assistant summary + `MINI_PI PASS turns=<n>`, leaving Checkout intact for
 //!    coordinator/human review before `wt_apply` or `wt_discard`.
 
@@ -27,8 +29,8 @@ use crate::alloc_impl::VexelAllocator;
 use crate::sys::{
     AGENT_ROLE_WORKER, EACCES, EAGAIN, ECAPMODE, ECONNRESET, ENOENT, EPERM, O_CREAT, O_RDONLY,
     O_RDWR, O_TRUNC, UserNetInfo, print, print_i64, print_ipv4, print_u64, sys_cap_enter,
-    sys_close, sys_exit, sys_net_connect, sys_net_info, sys_net_resolve, sys_open, sys_read,
-    sys_sandbox_allow_net_endpoint, sys_sandbox_bind_wt, sys_sandbox_get_prompt,
+    sys_close, sys_exit, sys_getrandom, sys_net_connect, sys_net_info, sys_net_resolve, sys_open,
+    sys_read, sys_sandbox_allow_net_endpoint, sys_sandbox_bind_wt, sys_sandbox_get_prompt,
     sys_sandbox_set_mem_quota, sys_sandbox_set_role, sys_sleep, sys_write, sys_wt_create,
     sys_wt_diff, sys_wt_list, sys_wt_open, sys_yield,
 };
@@ -36,8 +38,10 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
+use mini_pi_core::crypto::{parse_hex_32, zeroize};
 use mini_pi_core::{
-    AgentConfig, AgentEnv, ToolError, format_ipv4, ipv4_from_be, ipv4_to_be, parse_ipv4, run_agent,
+    AgentConfig, AgentEnv, Tls13Client, TlsConfig, TlsError, TlsTransport, ToolError, format_ipv4,
+    ipv4_from_be, ipv4_to_be, parse_endpoint_spec, parse_ipv4, run_agent,
 };
 
 #[global_allocator]
@@ -45,7 +49,7 @@ static GLOBAL_ALLOC: VexelAllocator = VexelAllocator::new();
 
 const DEFAULT_LLM_PORT: u16 = 18080;
 const FALLBACK_GATEWAY_BE: u32 = 0x0A00_0202; // 10.0.2.2 (QEMU SLIRP host)
-const SANDBOX_MEM_QUOTA_PAGES: u32 = 128; // 512 KiB unified vm + wt_mem cap
+const SANDBOX_MEM_QUOTA_PAGES: u32 = 192; // 768 KiB unified vm + wt_mem cap (TLS 1.3 + JSON history)
 const MAX_FILE_READ_BYTES: usize = 32 * 1024;
 const MAX_HTTP_RESP_BYTES: usize = 64 * 1024;
 const NET_CONNECT_TIMEOUT_MS: u64 = 10_000;
@@ -74,46 +78,138 @@ fn to_nul_bytes(s: &str) -> Vec<u8> {
     v
 }
 
-/// Parse `a.b.c.d:port` or `hostname:port` from `/etc/llm_endpoint`.
-fn read_endpoint_file() -> Option<(u32, u16)> {
-    let fd = sys_open(b"/etc/llm_endpoint\0", O_RDONLY, 0);
+fn read_small_text_file(path_nul: &[u8]) -> Option<String> {
+    let fd = sys_open(path_nul, O_RDONLY, 0);
     if fd < 0 {
         return None;
     }
-    let mut buf = [0u8; 128];
-    let n = sys_read(fd as u64, &mut buf);
-    let _ = sys_close(fd as u64);
-    if n <= 0 {
-        return None;
-    }
-    let text = core::str::from_utf8(&buf[..n as usize]).ok()?.trim();
-    let line = text.lines().next()?.trim();
-    if line.is_empty() {
-        return None;
-    }
-
-    let (host, port) = match line.rsplit_once(':') {
-        Some((h, p)) => {
-            let port_val = p.trim().parse::<u16>().ok()?;
-            if port_val == 0 {
-                return None;
-            }
-            (h.trim(), port_val)
+    let mut buf = [0u8; 512];
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = sys_read(fd as u64, &mut buf[total..]);
+        if n <= 0 {
+            break;
         }
-        None => (line, DEFAULT_LLM_PORT),
-    };
-
-    if let Some(octets) = parse_ipv4(host) {
-        return Some((ipv4_to_be(octets), port));
+        total += n as usize;
     }
+    let _ = sys_close(fd as u64);
+    if total == 0 {
+        return None;
+    }
+    let s = core::str::from_utf8(&buf[..total]).ok()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
 
-    // Attempt DNS resolution via SYS_NET_RESOLVE before entering cap_mode
+struct ResolvedEndpoint {
+    use_tls: bool,
+    ip_be: u32,
+    port: u16,
+    host_header: String,
+    server_name: Option<String>,
+    path: String,
+    spki_pin: Option<[u8; 32]>,
+    api_key: Option<String>,
+    model: Option<String>,
+}
+
+fn resolve_host_ipv4(host: &str) -> Option<(u32, Option<String>)> {
+    if let Some(octets) = parse_ipv4(host) {
+        // Raw IPv4 literal: omit TLS SNI per RFC 6066 §3
+        return Some((ipv4_to_be(octets), None));
+    }
+    // DNS resolution via SYS_NET_RESOLVE strictly before entering cap_mode
     let host_nul = to_nul_bytes(host);
     let mut resolved_be: u32 = 0;
     if sys_net_resolve(&host_nul, &mut resolved_be, 5_000) == 0 && resolved_be != 0 {
-        return Some((resolved_be, port));
+        return Some((resolved_be, Some(host.to_string())));
     }
     None
+}
+
+/// Load endpoint configuration from `/etc/llm_endpoint` (+ optional `/etc/llm_spki_sha256`,
+/// `/etc/llm_api_key` [HTTPS-only], `/etc/llm_model`).
+fn read_etc_endpoint() -> Option<ResolvedEndpoint> {
+    let text = read_small_text_file(b"/etc/llm_endpoint\0")?;
+    let line = text.lines().next()?.trim();
+    let parsed = parse_endpoint_spec(line, DEFAULT_LLM_PORT)?;
+    let (ip_be, server_name) = resolve_host_ipv4(&parsed.host)?;
+
+    let spki_pin = read_small_text_file(b"/etc/llm_spki_sha256\0")
+        .and_then(|s| parse_hex_32(s.lines().next().unwrap_or("")));
+    let model = read_small_text_file(b"/etc/llm_model\0")
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    // SECURITY INVARIANT: Bearer API key is ONLY loaded and sent over TLS 1.3 (`https://`),
+    // NEVER over plaintext `http://`.
+    let api_key = if parsed.use_tls {
+        read_small_text_file(b"/etc/llm_api_key\0")
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    Some(ResolvedEndpoint {
+        use_tls: parsed.use_tls,
+        ip_be,
+        port: parsed.port,
+        host_header: parsed.host_header(),
+        server_name,
+        path: parsed.path,
+        spki_pin,
+        api_key,
+        model,
+    })
+}
+
+/// Load ephemeral TLS endpoint configuration from `/mnt/ext4/.pi_tls_endpoint` (before `cap_enter()`):
+///   Line 1: `https://10.0.2.2:18443/v1/chat/completions`
+///   Line 2: `pin=<64-hex-spki-sha256>`
+///   Line 3 (optional): `model=<name>`
+fn read_ext4_tls_endpoint() -> Option<ResolvedEndpoint> {
+    let text = read_small_text_file(b"/mnt/ext4/.pi_tls_endpoint\0")?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let parsed = parse_endpoint_spec(first, DEFAULT_LLM_PORT)?;
+    let (ip_be, server_name) = resolve_host_ipv4(&parsed.host)?;
+
+    let mut spki_pin: Option<[u8; 32]> = None;
+    let mut model: Option<String> = None;
+
+    for line in lines {
+        if let Some(hex) = line.strip_prefix("pin=") {
+            spki_pin = parse_hex_32(hex);
+        } else if let Some(m) = line.strip_prefix("model=") {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                model = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let api_key = if parsed.use_tls {
+        read_small_text_file(b"/etc/llm_api_key\0")
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    Some(ResolvedEndpoint {
+        use_tls: parsed.use_tls,
+        ip_be,
+        port: parsed.port,
+        host_header: parsed.host_header(),
+        server_name,
+        path: parsed.path,
+        spki_pin,
+        api_key,
+        model,
+    })
 }
 
 fn read_task_prompt() -> String {
@@ -131,10 +227,68 @@ fn read_task_prompt() -> String {
     DEFAULT_TASK_PROMPT.to_string()
 }
 
+fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let n = sys_getrandom(&mut buf[off..], 0);
+        if n <= 0 {
+            return Err(format!("SYS_GETRANDOM failed at offset {off}: errno={n}"));
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
+struct VexelTcpTransport {
+    sock: u64,
+}
+
+impl TlsTransport for VexelTcpTransport {
+    fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        let mut sent = 0usize;
+        let mut retries = 0usize;
+        while sent < data.len() {
+            let n = sys_write(self.sock, &data[sent..]);
+            if n > 0 {
+                sent += n as usize;
+                retries = 0;
+            } else if n == EAGAIN && retries < 400 {
+                retries += 1;
+                let _ = sys_yield();
+            } else {
+                return Err(TlsError::Transport(format!(
+                    "socket write failed at {sent}: errno={n}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
+        let mut retries = 0usize;
+        loop {
+            let n = sys_read(self.sock, buf);
+            if n > 0 {
+                return Ok(n as usize);
+            } else if n == 0 || n == ECONNRESET {
+                return Ok(0);
+            } else if n == EAGAIN && retries < 500 {
+                retries += 1;
+                let _ = sys_sleep(1);
+            } else {
+                return Err(TlsError::Transport(format!("socket read failed: errno={n}")));
+            }
+        }
+    }
+}
+
 struct VexelAgentEnv {
     wt_id: u64,
     llm_ip_be: u32,
     llm_port: u16,
+    use_tls: bool,
+    server_name: Option<String>,
+    spki_pin: Option<[u8; 32]>,
 }
 
 impl VexelAgentEnv {
@@ -160,6 +314,63 @@ impl VexelAgentEnv {
         } else {
             Ok(text)
         }
+    }
+
+    fn https_post(&mut self, sock: u64, raw_request: &[u8]) -> Result<Vec<u8>, String> {
+        let mut seed = [0u8; 64];
+        if let Err(e) = fill_csprng(&mut seed) {
+            zeroize(&mut seed);
+            let _ = sys_close(sock);
+            return Err(e);
+        }
+
+        let tls_cfg = TlsConfig {
+            server_name: self.server_name.as_deref(),
+            pinned_spki_sha256: self.spki_pin,
+            allow_unpinned: false,
+        };
+        let transport = VexelTcpTransport { sock };
+        let mut tls = match Tls13Client::connect(transport, &tls_cfg, seed) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = sys_close(sock);
+                return Err(format!("TLS 1.3 handshake failed: {e}"));
+            }
+        };
+
+        print(
+            "[mini-pi] TLS 1.3 handshake OK (TLS_CHACHA20_POLY1305_SHA256, X25519, spki_pin=verified)\n",
+        );
+
+        if let Err(e) = tls.write_app_data(raw_request) {
+            let _ = sys_close(sock);
+            return Err(format!("TLS 1.3 write failed: {e}"));
+        }
+
+        let mut resp = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            let remaining = MAX_HTTP_RESP_BYTES.saturating_sub(resp.len());
+            if remaining == 0 {
+                break;
+            }
+            let want = remaining.min(chunk.len());
+            match tls.read_app_data(&mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => resp.extend_from_slice(&chunk[..n]),
+                Err(e) => {
+                    let _ = sys_close(sock);
+                    return Err(format!(
+                        "TLS 1.3 read failed after {} bytes: {e}",
+                        resp.len()
+                    ));
+                }
+            }
+        }
+
+        let _ = tls.close();
+        let _ = sys_close(sock);
+        Ok(resp)
     }
 }
 
@@ -293,7 +504,11 @@ impl AgentEnv for VexelAgentEnv {
         }
         let sock = fd as u64;
 
-        // Transmit full HTTP/1.1 request
+        if self.use_tls {
+            return self.https_post(sock, raw_request);
+        }
+
+        // Transmit full plaintext HTTP/1.1 request
         let mut sent = 0usize;
         let mut write_retries = 0usize;
         while sent < raw_request.len() {
@@ -333,7 +548,10 @@ impl AgentEnv for VexelAgentEnv {
                 break;
             } else {
                 let _ = sys_close(sock);
-                return Err(format!("socket read failed after {} bytes: errno={n}", resp.len()));
+                return Err(format!(
+                    "socket read failed after {} bytes: errno={n}",
+                    resp.len()
+                ));
             }
         }
 
@@ -373,19 +591,46 @@ pub extern "C" fn _start() -> ! {
     print_ipv4(net_info.dns_be);
     print("\n");
 
-    // 2. Resolve LLM endpoint (/etc/llm_endpoint -> fallback gateway:18080)
-    let (llm_ip_be, llm_port) = read_endpoint_file().unwrap_or_else(|| {
-        let gw = if net_info.gateway_be != 0 {
-            net_info.gateway_be
-        } else {
-            FALLBACK_GATEWAY_BE
-        };
-        (gw, DEFAULT_LLM_PORT)
-    });
+    // 2. Resolve LLM endpoint (/etc/llm_endpoint -> /mnt/ext4/.pi_tls_endpoint -> fallback gateway:18080)
+    let endpoint = read_etc_endpoint()
+        .or_else(read_ext4_tls_endpoint)
+        .unwrap_or_else(|| {
+            let gw = if net_info.gateway_be != 0 {
+                net_info.gateway_be
+            } else {
+                FALLBACK_GATEWAY_BE
+            };
+            let host_header = format!("{}:{}", format_ipv4(ipv4_from_be(gw)), DEFAULT_LLM_PORT);
+            ResolvedEndpoint {
+                use_tls: false,
+                ip_be: gw,
+                port: DEFAULT_LLM_PORT,
+                host_header,
+                server_name: None,
+                path: String::from("/v1/chat/completions"),
+                spki_pin: None,
+                api_key: None,
+                model: None,
+            }
+        });
+
     print("[mini-pi] LLM endpoint: ");
-    print_ipv4(llm_ip_be);
+    if endpoint.use_tls {
+        print("https://");
+    } else {
+        print("http://");
+    }
+    print_ipv4(endpoint.ip_be);
     print(":");
-    print_u64(u64::from(llm_port));
+    print_u64(u64::from(endpoint.port));
+    print(&endpoint.path);
+    if endpoint.use_tls {
+        if endpoint.spki_pin.is_some() {
+            print(" (TLS 1.3 pinned)");
+        } else {
+            print(" (TLS 1.3 UNPINNED -> will fail closed)");
+        }
+    }
     print("\n");
 
     // 3. Read task prompt (SANDBOX_OP_GET_PROMPT -> fallback demo prompt)
@@ -427,7 +672,7 @@ pub extern "C" fn _start() -> ! {
         print("\n");
         sys_exit(4);
     }
-    let r_net = sys_sandbox_allow_net_endpoint(llm_ip_be, llm_port);
+    let r_net = sys_sandbox_allow_net_endpoint(endpoint.ip_be, endpoint.port);
     if r_net < 0 {
         print("[mini-pi] ERROR: SANDBOX_OP_ALLOW_NET_ENDPOINT failed: errno=");
         print_i64(r_net);
@@ -449,18 +694,32 @@ pub extern "C" fn _start() -> ! {
     print(") role=WORKER quota=");
     print_u64(u64::from(SANDBOX_MEM_QUOTA_PAGES));
     print("p allow_net=");
-    print_ipv4(llm_ip_be);
+    print_ipv4(endpoint.ip_be);
     print(":");
-    print_u64(u64::from(llm_port));
+    print_u64(u64::from(endpoint.port));
     print(" cap_mode=ON\n");
 
     // 7. Drive bounded multi-turn mini-pi-core ReAct loop
-    let host_header = format!("{}:{}", format_ipv4(ipv4_from_be(llm_ip_be)), llm_port);
-    let cfg = AgentConfig::new(host_header);
+    let mut cfg = AgentConfig::new(endpoint.host_header);
+    cfg.endpoint_path = endpoint.path;
+    cfg.use_tls = endpoint.use_tls;
+    if let Some(m) = endpoint.model {
+        cfg.model = m;
+    }
+    if endpoint.use_tls {
+        if let Some(key) = endpoint.api_key {
+            cfg.extra_headers
+                .push((String::from("Authorization"), format!("Bearer {key}")));
+        }
+    }
+
     let mut env = VexelAgentEnv {
         wt_id,
-        llm_ip_be,
-        llm_port,
+        llm_ip_be: endpoint.ip_be,
+        llm_port: endpoint.port,
+        use_tls: endpoint.use_tls,
+        server_name: endpoint.server_name,
+        spki_pin: endpoint.spki_pin,
     };
 
     match run_agent(&mut env, &cfg, &prompt) {

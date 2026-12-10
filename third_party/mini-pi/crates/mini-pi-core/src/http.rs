@@ -58,6 +58,104 @@ impl HttpResponse {
     }
 }
 
+/// Build a canonical HTTP/1.1 `GET` request with `Connection: close`.
+pub fn build_get_request(host: &str, path: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
+    let mut head = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         User-Agent: mini-pi/0.1\r\n\
+         Accept: application/json\r\n\
+         Connection: close\r\n"
+    );
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+/// Parsed LLM endpoint specification (`http://`, `https://`, or legacy `host[:port]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedEndpoint {
+    pub use_tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl ParsedEndpoint {
+    /// Format an RFC 9110 `Host` header value (eliding default 80/443 ports).
+    pub fn host_header(&self) -> String {
+        let is_default = (!self.use_tls && self.port == 80) || (self.use_tls && self.port == 443);
+        if is_default {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// Parse an endpoint string supporting:
+/// - `https://host[:port][/path]` (default port `443`)
+/// - `http://host[:port][/path]` (default port `80`)
+/// - legacy `host[:port][/path]` (plaintext HTTP, default port `default_legacy_port`)
+pub fn parse_endpoint_spec(raw: &str, default_legacy_port: u16) -> Option<ParsedEndpoint> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let (use_tls, default_port, rest) = if let Some(r) = s.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = s.strip_prefix("http://") {
+        (false, 80u16, r)
+    } else if s.contains("://") {
+        // Reject unsupported schemes
+        return None;
+    } else {
+        (false, default_legacy_port, s)
+    };
+
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => {
+            let port_val = p.trim().parse::<u16>().ok()?;
+            if port_val == 0 {
+                return None;
+            }
+            (h.trim(), port_val)
+        }
+        None => (authority, default_port),
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+
+    let path = if path_raw.is_empty() || path_raw == "/" {
+        String::from("/v1/chat/completions")
+    } else {
+        path_raw.trim().to_string()
+    };
+
+    Some(ParsedEndpoint {
+        use_tls,
+        host: host.to_string(),
+        port,
+        path,
+    })
+}
+
 /// Build a canonical HTTP/1.1 `POST` request with `Content-Type: application/json`
 /// and `Connection: close`.
 pub fn build_post_request(
@@ -315,5 +413,39 @@ mod tests {
             parse_http_response(max_minus_one),
             Err(HttpError::InvalidChunkedEncoding)
         );
+    }
+
+    #[test]
+    fn parses_http_https_and_legacy_endpoint_specs() {
+        let legacy = parse_endpoint_spec("10.0.2.2:18080", 18080).unwrap();
+        assert!(!legacy.use_tls);
+        assert_eq!(legacy.host, "10.0.2.2");
+        assert_eq!(legacy.port, 18080);
+        assert_eq!(legacy.path, "/v1/chat/completions");
+        assert_eq!(legacy.host_header(), "10.0.2.2:18080");
+
+        let https_custom =
+            parse_endpoint_spec("https://10.0.2.2:18443/v1/chat/completions", 18080).unwrap();
+        assert!(https_custom.use_tls);
+        assert_eq!(https_custom.host, "10.0.2.2");
+        assert_eq!(https_custom.port, 18443);
+        assert_eq!(https_custom.path, "/v1/chat/completions");
+        assert_eq!(https_custom.host_header(), "10.0.2.2:18443");
+
+        let https_default = parse_endpoint_spec("https://api.openai.com", 18080).unwrap();
+        assert!(https_default.use_tls);
+        assert_eq!(https_default.host, "api.openai.com");
+        assert_eq!(https_default.port, 443);
+        assert_eq!(https_default.path, "/v1/chat/completions");
+        assert_eq!(https_default.host_header(), "api.openai.com");
+
+        let http_custom = parse_endpoint_spec("http://127.0.0.1:9000/custom", 18080).unwrap();
+        assert!(!http_custom.use_tls);
+        assert_eq!(http_custom.port, 9000);
+        assert_eq!(http_custom.path, "/custom");
+
+        assert!(parse_endpoint_spec("ftp://example.com", 18080).is_none());
+        assert!(parse_endpoint_spec("https://10.0.2.2:0", 18080).is_none());
+        assert!(parse_endpoint_spec("", 18080).is_none());
     }
 }

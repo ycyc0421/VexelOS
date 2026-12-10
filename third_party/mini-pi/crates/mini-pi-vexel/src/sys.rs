@@ -1,4 +1,4 @@
-//! Zero-dependency VexelOS M8 Ring 3 syscall bindings (23 syscalls, byte-for-byte ABI aligned).
+//! Zero-dependency VexelOS M8/M13 Ring 3 syscall bindings (24 syscalls, byte-for-byte ABI aligned).
 
 #![allow(dead_code)]
 
@@ -30,6 +30,7 @@ pub const SYS_WT_CTL: u64 = 211;
 pub const SYS_NET_CONNECT: u64 = 220;
 pub const SYS_NET_RESOLVE: u64 = 221;
 pub const SYS_NET_INFO: u64 = 222;
+pub const SYS_GETRANDOM: u64 = 223;
 
 // ============================================================================
 // SYS_SANDBOX_CTL sub-opcodes
@@ -602,6 +603,13 @@ pub fn sys_net_resolve(hostname_nul: &[u8], out_ipv4_be: &mut u32, timeout_ms: u
 #[inline]
 pub fn sys_net_info(out: &mut UserNetInfo) -> i64 {
     unsafe { syscall1(SYS_NET_INFO, (out as *mut UserNetInfo) as u64) }
+}
+
+/// Fill `buf` with cryptographically strong random bytes from the VexelOS kernel CSPRNG.
+/// Allowed inside Capsicum `cap_mode`. Returns bytes written (`> 0`) or negative errno.
+#[inline]
+pub fn sys_getrandom(buf: &mut [u8], flags: u64) -> i64 {
+    unsafe { syscall3(SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, flags) }
 }
 
 // ============================================================================

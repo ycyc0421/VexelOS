@@ -114,6 +114,8 @@ pub struct AgentConfig {
     pub model: String,
     pub endpoint_host: String,
     pub endpoint_path: String,
+    pub use_tls: bool,
+    pub extra_headers: Vec<(String, String)>,
     pub system_prompt: String,
     pub max_turns: usize,
     pub max_tokens: Option<u32>,
@@ -125,6 +127,8 @@ impl AgentConfig {
             model: String::from("mini-pi-default"),
             endpoint_host: endpoint_host.into(),
             endpoint_path: String::from("/v1/chat/completions"),
+            use_tls: false,
+            extra_headers: Vec::new(),
             system_prompt: String::from(DEFAULT_SYSTEM_PROMPT),
             max_turns: MAX_TURNS,
             max_tokens: Some(1024),
@@ -207,9 +211,17 @@ pub fn run_agent(
     let mut secret_denials = 0usize;
     let mut net_denials = 0usize;
 
+    let scheme = if config.use_tls { "https" } else { "http" };
+    let safe_headers: Vec<(&str, &str)> = config
+        .extra_headers
+        .iter()
+        .filter(|(k, _)| config.use_tls || !k.eq_ignore_ascii_case("authorization"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
     for turn in 1..=turn_limit {
         env.log(&format!(
-            "[mini-pi] --- Turn {turn}/{turn_limit}: POST http://{}{} ---",
+            "[mini-pi] --- Turn {turn}/{turn_limit}: POST {scheme}://{}{} ---",
             config.endpoint_host, config.endpoint_path
         ));
 
@@ -224,7 +236,7 @@ pub fn run_agent(
             &config.endpoint_host,
             &config.endpoint_path,
             req_body.as_bytes(),
-            &[],
+            &safe_headers,
         );
 
         let raw_http_resp = env
@@ -778,5 +790,59 @@ mod tests {
         let cfg = AgentConfig::new("10.0.2.2:18080");
         let err = run_agent(&mut env, &cfg, "bad finish_reason").unwrap_err();
         assert_eq!(err, AgentError::Protocol(ProtocolError::InvalidToolCall));
+    }
+
+    #[test]
+    fn strips_authorization_header_on_plaintext_http_and_allows_on_tls() {
+        struct HeaderCaptureEnv {
+            captured: String,
+        }
+        impl AgentEnv for HeaderCaptureEnv {
+            fn list_files(&mut self, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn read_file(&mut self, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn wt_diff(&mut self) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn http_post(&mut self, raw_request: &[u8]) -> Result<Vec<u8>, String> {
+                self.captured = core::str::from_utf8(raw_request).unwrap().to_string();
+                Ok(MockVexelEnv::make_http_json(
+                    r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#,
+                ))
+            }
+            fn log(&mut self, _: &str) {}
+        }
+
+        let mut env_http = HeaderCaptureEnv {
+            captured: String::new(),
+        };
+        let mut cfg_http = AgentConfig::new("10.0.2.2:18080");
+        cfg_http.use_tls = false;
+        cfg_http
+            .extra_headers
+            .push((String::from("Authorization"), String::from("Bearer secret-token")));
+        run_agent(&mut env_http, &cfg_http, "hi").unwrap();
+        assert!(!env_http.captured.contains("Authorization:"));
+        assert!(!env_http.captured.contains("secret-token"));
+
+        let mut env_https = HeaderCaptureEnv {
+            captured: String::new(),
+        };
+        let mut cfg_https = AgentConfig::new("10.0.2.2:18443");
+        cfg_https.use_tls = true;
+        cfg_https
+            .extra_headers
+            .push((String::from("Authorization"), String::from("Bearer secret-token")));
+        run_agent(&mut env_https, &cfg_https, "hi").unwrap();
+        assert!(env_https.captured.contains("Authorization: Bearer secret-token\r\n"));
     }
 }

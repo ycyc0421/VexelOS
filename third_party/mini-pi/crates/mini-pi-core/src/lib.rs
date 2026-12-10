@@ -8,15 +8,20 @@
 extern crate alloc;
 
 pub mod agent;
+pub mod crypto;
 pub mod http;
 pub mod json;
 pub mod protocol;
+pub mod tls13;
 
 pub use agent::{
     AgentConfig, AgentEnv, AgentError, AgentOutcome, DEFAULT_SYSTEM_PROMPT, MAX_HISTORY_BYTES,
     MAX_TURNS, ToolError, run_agent,
 };
-pub use http::{HttpError, HttpResponse, build_post_request, parse_http_response};
+pub use http::{
+    HttpError, HttpResponse, ParsedEndpoint, build_get_request, build_post_request,
+    parse_endpoint_spec, parse_http_response,
+};
 pub use json::{
     JsonError, JsonValue, MAX_JSON_DEPTH, MAX_JSON_NODES, escape_json_string, parse_json,
     parse_json_with_depth, parse_json_with_limits,
@@ -26,3 +31,4 @@ pub use protocol::{
     ProtocolError, Role, ToolCall, builtin_tools_schema, format_ipv4, ipv4_from_be, ipv4_to_be,
     parse_completion_response, parse_ipv4,
 };
+pub use tls13::{Tls13Client, TlsConfig, TlsError, TlsTransport};

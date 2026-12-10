@@ -29,7 +29,9 @@ import os
 import socket
 import socketserver
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -321,6 +323,8 @@ class BridgeConfig:
         timeout: float = 60.0,
         quiet: bool = False,
         max_concurrent: int = MAX_CONCURRENT_REQUESTS,
+        tls_cert: str = "",
+        tls_key: str = "",
     ) -> None:
         self.mode = mode
         self.upstream = normalize_upstream_url(mode, upstream) if upstream else ""
@@ -332,10 +336,31 @@ class BridgeConfig:
         self.timeout = timeout
         self.quiet = quiet
         self.max_concurrent = max_concurrent
+        self.tls_cert = tls_cert
+        self.tls_key = tls_key
+
+
+def build_server_ssl_context(cert_path: str, key_path: str) -> ssl.SSLContext:
+    """Build a strict TLS 1.3 server SSLContext supporting TLS_CHACHA20_POLY1305_SHA256."""
+    if not getattr(ssl, "HAS_TLSv1_3", False):
+        raise ValueError("Python/OpenSSL runtime does not support TLS 1.3")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    return ctx
 
 
 def validate_config(cfg: BridgeConfig, host: str) -> None:
     """Validate bridge security invariants before binding a listening socket."""
+    if bool(cfg.tls_cert) != bool(cfg.tls_key):
+        raise ValueError("both --tls-cert and --tls-key must be provided together")
+    if cfg.tls_cert and cfg.tls_key:
+        if not getattr(ssl, "HAS_TLSv1_3", False):
+            raise ValueError("TLS 1.3 is not supported by this Python/OpenSSL build")
+        if not os.path.isfile(cfg.tls_cert):
+            raise ValueError(f"--tls-cert file does not exist: '{cfg.tls_cert}'")
+        if not os.path.isfile(cfg.tls_key):
+            raise ValueError(f"--tls-key file does not exist: '{cfg.tls_key}'")
     if cfg.mode in ("ollama", "proxy"):
         if not cfg.upstream:
             raise ValueError(f"--upstream is required for --mode {cfg.mode}")
@@ -377,27 +402,44 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         RequestHandlerClass: type[http.server.BaseHTTPRequestHandler],
         bind_and_activate: bool = True,
         max_concurrent: int = MAX_CONCURRENT_REQUESTS,
+        ssl_context: ssl.SSLContext | None = None,
+        quiet: bool = False,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
         self._max_concurrent = max_concurrent
         self._inflight_sem = threading.Semaphore(max_concurrent)
+        self._ssl_context = ssl_context
+        self._quiet = quiet
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+        if self._ssl_context is not None:
+            self.socket = self._ssl_context.wrap_socket(
+                self.socket, server_side=True, do_handshake_on_connect=False
+            )
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ssl.SSLError, ConnectionResetError, BrokenPipeError)):
+            if not self._quiet:
+                sys.stderr.write(f"[llm_bridge] TLS/socket closed from {client_address}: {exc}\n")
+                sys.stderr.flush()
+            return
+        super().handle_error(request, client_address)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._inflight_sem.acquire(blocking=False):
-            try:
-                request.settimeout(1.0)
-                request.sendall(
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Length: 0\r\n"
-                    b"Connection: close\r\n"
-                    b"\r\n"
-                )
-            except OSError:
-                pass
-            finally:
-                self.shutdown_request(request)
+            if self._ssl_context is None:
+                try:
+                    request.settimeout(1.0)
+                    request.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Length: 0\r\n"
+                        b"Connection: close\r\n"
+                        b"\r\n"
+                    )
+                except OSError:
+                    pass
+            self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
@@ -419,6 +461,8 @@ def make_handler(cfg: BridgeConfig) -> type[http.server.BaseHTTPRequestHandler]:
 
         def setup(self) -> None:
             self.request.settimeout(INBOUND_SOCKET_TIMEOUT_SEC)
+            if isinstance(self.request, ssl.SSLSocket):
+                self.request.do_handshake()
             super().setup()
 
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -1121,9 +1165,98 @@ def run_self_test() -> int:
         cap_srv.shutdown()
         cap_srv.server_close()
 
+    # 6. Verify --tls-cert/--tls-key validation and real TLS 1.3 HTTPS server mode
+    try:
+        validate_config(BridgeConfig(mode="mock", tls_cert="/tmp/only-cert.pem", quiet=True), "127.0.0.1")
+        raise AssertionError("expected ValueError when --tls-cert is provided without --tls-key")
+    except ValueError as exc:
+        assert "both --tls-cert and --tls-key" in str(exc), f"unexpected error: {exc}"
+
+    with tempfile.TemporaryDirectory(prefix="mini_pi_tls_selftest_") as tmpdir:
+        cert_path = os.path.join(tmpdir, "cert.pem")
+        key_path = os.path.join(tmpdir, "key.pem")
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                key_path,
+                "-out",
+                cert_path,
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1,DNS:localhost",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        tls_cfg = BridgeConfig(
+            mode="mock",
+            model="mini-pi-mock-tls",
+            quiet=True,
+            tls_cert=cert_path,
+            tls_key=key_path,
+        )
+        validate_config(tls_cfg, "127.0.0.1")
+        srv_ctx = build_server_ssl_context(cert_path, key_path)
+        tls_srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(tls_cfg),
+            max_concurrent=tls_cfg.max_concurrent,
+            ssl_context=srv_ctx,
+            quiet=True,
+        )
+        tls_port = tls_srv.server_address[1]
+        threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
+        try:
+            cli_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            cli_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            cli_ctx.load_verify_locations(cafile=cert_path)
+
+            # Verify TLS 1.3 handshake + GET /health
+            with urllib.request.urlopen(
+                f"https://127.0.0.1:{tls_port}/health", timeout=5, context=cli_ctx
+            ) as resp:
+                assert resp.status == 200
+                health = json.loads(resp.read().decode("utf-8"))
+                assert health == {"status": "ok", "mode": "mock"}
+
+            # Verify TLS 1.3 POST /v1/chat/completions
+            tls_body = json.dumps(
+                {
+                    "model": "mini-pi-mock-tls",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "hi over tls13"}],
+                }
+            ).encode("utf-8")
+            tls_req = urllib.request.Request(
+                f"https://127.0.0.1:{tls_port}/v1/chat/completions",
+                data=tls_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(tls_req, timeout=5, context=cli_ctx) as resp:
+                assert resp.status == 200
+                r1 = json.loads(resp.read().decode("utf-8"))
+                assert r1["id"] == "chatcmpl-minipi-turn1"
+        finally:
+            tls_srv.shutdown()
+            tls_srv.server_close()
+
     print(
         "PASS [llm_bridge self-test]: /health schema, 4-turn mock, proxy HTTPS/auth guards, "
-        "unconditional 3xx redirect block, response size cap, and pre-thread concurrency cap verified!"
+        "unconditional 3xx redirect block, response size cap, pre-thread concurrency cap, "
+        "and TLS 1.3 HTTPS server mode verified!"
     )
     return 0
 
@@ -1178,6 +1311,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--quiet", action="store_true", help="Suppress request logs")
     parser.add_argument(
+        "--tls-cert",
+        default="",
+        help="Path to PEM certificate file to enable strict TLS 1.3 HTTPS listener (requires --tls-key)",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default="",
+        help="Path to PEM private key file to enable strict TLS 1.3 HTTPS listener (requires --tls-cert)",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in mock server /health, 4-turn tool_calls, and security guard tests and exit",
@@ -1206,20 +1349,33 @@ def main(argv: list[str] | None = None) -> int:
         allow_unauthenticated_lan=args.allow_unauthenticated_lan,
         timeout=args.timeout,
         quiet=args.quiet,
+        tls_cert=args.tls_cert,
+        tls_key=args.tls_key,
     )
     try:
         validate_config(cfg, args.host)
-    except ValueError as exc:
+        ssl_ctx = (
+            build_server_ssl_context(cfg.tls_cert, cfg.tls_key)
+            if cfg.tls_cert and cfg.tls_key
+            else None
+        )
+    except (ValueError, ssl.SSLError, OSError) as exc:
         sys.stderr.write(f"[llm_bridge] ERROR: {exc}\n")
         sys.stderr.flush()
         return 2
 
     server = ThreadingHTTPServer(
-        (args.host, args.port), make_handler(cfg), max_concurrent=cfg.max_concurrent
+        (args.host, args.port),
+        make_handler(cfg),
+        max_concurrent=cfg.max_concurrent,
+        ssl_context=ssl_ctx,
+        quiet=cfg.quiet,
     )
+    scheme = "https" if ssl_ctx is not None else "http"
+    tls_note = ", tls=1.3" if ssl_ctx is not None else ""
     sys.stderr.write(
-        f"[llm_bridge] Listening on http://{args.host}:{args.port} "
-        f"(mode={cfg.mode})\n"
+        f"[llm_bridge] Listening on {scheme}://{args.host}:{args.port} "
+        f"(mode={cfg.mode}{tls_note})\n"
     )
     sys.stderr.flush()
     try:

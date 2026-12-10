@@ -27,6 +27,7 @@ Mount Layout:
   /mnt/ext4   -> Linux ext4 controlled RW subset (Extent tree, JBD2 WAL, /.pi_workspace)
   /mnt/btrfs  -> Linux Btrfs controlled RO inspector (CRC32C B-Tree, ROOT_REF subvolumes)
   /wt         -> M7 Kernel-native AI-Native Checkout engine (PathClasses, Fence, Memory Tier)
+  Security    -> Capsicum capability mode + SYS_GETRANDOM (223) ChaCha20 CSPRNG + RFC 8446 TLS 1.3 HTTPS (X25519 + ChaCha20-Poly1305 + SPKI pin)
 
 Try: pi [prompt], demo swarm, demo net, demo agent, bench-agent, demo workload, bench-all, hud 1..4 (or F1-F4), audit
 EOF
@@ -62,7 +63,7 @@ VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
   /bin/agent_demo.elf       - M7 AI-Native Checkout/Fence/Secret/ECONFLICT/Quota/2M->4K/IDLE_GC closure
   /bin/net_demo.elf         - M8a Intel e1000 DHCP + TCP HTTP/1.1 + Capsicum CAP_NET isolation closure
   /bin/swarm_demo.elf       - M12 Multi-Process Execve/Fexecve + Pipe/Dup2 + Cap-IPC + EventPoll (epoll) closure
-  /bin/mini_pi.elf          - M8c Standalone Mini-Pi Ring 3 Coding Agent (Checkout + Capsicum CAP_NET + HTTP LLM)
+  /bin/mini_pi.elf          - M8c/M13c Standalone Mini-Pi Ring 3 Coding Agent (Checkout + Capsicum CAP_NET + SYS_GETRANDOM + HTTP/TLS 1.3 HTTPS LLM)
 EOF
 
 tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \

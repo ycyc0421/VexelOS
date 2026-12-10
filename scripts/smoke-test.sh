@@ -17,7 +17,7 @@ if [[ ! -f "${ISO_PATH}" ]]; then
     exit 1
 fi
 
-for tool in qemu-system-x86_64 e2fsck debugfs btrfs mkfs.ext4 mkfs.btrfs; do
+for tool in qemu-system-x86_64 e2fsck debugfs btrfs mkfs.ext4 mkfs.btrfs openssl sha256sum; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "ERROR: required tool '${tool}' is not installed in PATH" >&2
         exit 1
@@ -55,10 +55,15 @@ fi
 
 WORK_DIR="$(mktemp -d /tmp/vexel-smoke-m3a.XXXXXX)"
 HTTP_SERVER_PID=""
+HTTPS_SERVER_PID=""
 cleanup() {
     if [[ -n "${HTTP_SERVER_PID}" ]]; then
         kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
         wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${HTTPS_SERVER_PID}" ]]; then
+        kill "${HTTPS_SERVER_PID}" >/dev/null 2>&1 || true
+        wait "${HTTPS_SERVER_PID}" >/dev/null 2>&1 || true
     fi
     rm -rf "${WORK_DIR}"
 }
@@ -432,27 +437,59 @@ run_ahci_smp4_net_case() {
     cp "${WORK_DIR}/base/ext4.img" "${ext4_work}"
 
     echo "============================================================"
-    echo "==> [smoke-test] Starting mock llm_bridge.py on 127.0.0.1:18080 for Mode 8 (${mode})..."
+    echo "==> [smoke-test] Generating ephemeral ECDSA P-256 cert & injecting /.pi_tls_endpoint (SPKI pin) for Mode 8 (${mode})..."
+    echo "============================================================"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -nodes -keyout "${WORK_DIR}/tls.key" -out "${WORK_DIR}/tls.crt" \
+        -days 1 -subj "/CN=10.0.2.2" -addext "subjectAltName=IP:10.0.2.2" >/dev/null 2>&1
+    local spki_sha256
+    spki_sha256="$(openssl x509 -in "${WORK_DIR}/tls.crt" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
+    if [[ ! "${spki_sha256}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "FAIL [${mode}]: invalid SPKI SHA-256 fingerprint '${spki_sha256}'" >&2
+        return 1
+    fi
+    cat >"${WORK_DIR}/pi_tls_endpoint" <<EOF
+https://10.0.2.2:18443/v1/chat/completions
+pin=${spki_sha256}
+EOF
+    debugfs -w -R "write ${WORK_DIR}/pi_tls_endpoint /.pi_tls_endpoint" "${ext4_work}" >/dev/null 2>&1
+    e2fsck -fn "${ext4_work}"
+    debugfs -R "cat /.pi_tls_endpoint" "${ext4_work}" | grep -Fq "pin=${spki_sha256}" || {
+        echo "FAIL [${mode}]: /.pi_tls_endpoint missing expected SPKI pin on ${ext4_work}" >&2
+        return 1
+    }
+    echo "==> [smoke-test] Injected /.pi_tls_endpoint (https://10.0.2.2:18443/v1/chat/completions, spki_sha256=${spki_sha256})"
+
+    echo "============================================================"
+    echo "==> [smoke-test] Starting mock llm_bridge.py HTTP (:18080 for net_demo) & TLS 1.3 HTTPS (:18443 for mini_pi) for Mode 8 (${mode})..."
     echo "============================================================"
     python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18080 --quiet >/dev/null 2>&1 &
     HTTP_SERVER_PID=$!
+    python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18443 \
+        --tls-cert "${WORK_DIR}/tls.crt" --tls-key "${WORK_DIR}/tls.key" --quiet >/dev/null 2>&1 &
+    HTTPS_SERVER_PID=$!
 
     python3 -c '
 import socket, sys, time
-for _ in range(50):
-    try:
-        with socket.create_connection(("127.0.0.1", 18080), timeout=0.1):
-            sys.exit(0)
-    except OSError:
-        time.sleep(0.05)
-sys.exit(1)
+for port in (18080, 18443):
+    ok = False
+    for _ in range(50):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                ok = True
+                break
+        except OSError:
+            time.sleep(0.05)
+    if not ok:
+        sys.stderr.write(f"port {port} not listening\n")
+        sys.exit(1)
 ' || {
-        echo "FAIL [${mode}]: llm_bridge.py --mode mock failed to bind 127.0.0.1:18080" >&2
+        echo "FAIL [${mode}]: llm_bridge.py failed to bind 127.0.0.1:18080 and/or 127.0.0.1:18443" >&2
         return 1
     }
 
     echo "============================================================"
-    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + -smp 4 + AHCI SATA DMA + Intel e1000 IRQ + Mini-Pi, iso=${ISO_PATH})"
+    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + -smp 4 + AHCI SATA DMA + Intel e1000 IRQ + Mini-Pi TLS 1.3 HTTPS, iso=${ISO_PATH})"
     echo "============================================================"
 
     set +e
@@ -482,6 +519,9 @@ sys.exit(1)
     kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
     wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
     HTTP_SERVER_PID=""
+    kill "${HTTPS_SERVER_PID}" >/dev/null 2>&1 || true
+    wait "${HTTPS_SERVER_PID}" >/dev/null 2>&1 || true
+    HTTPS_SERVER_PID=""
 
     cat "${log_file}"
 
@@ -502,7 +542,10 @@ sys.exit(1)
         "[PASS] M8a Syscall ABI & CAP_NET Policy:"
         "[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE+FORK_SIGSEGV verified"
         "[PASS] M8a Intel e1000 + TCP/IP + CAP_NET (/bin/net_demo.elf):"
+        "[mini-pi] LLM endpoint: https://10.0.2.2:18443/v1/chat/completions (TLS 1.3 pinned)"
         "[mini-pi] Sandbox locked:"
+        "allow_net=10.0.2.2:18443 cap_mode=ON"
+        "[mini-pi] TLS 1.3 handshake OK (TLS_CHACHA20_POLY1305_SHA256, X25519, spki_pin=verified)"
         "[mini-pi] Stats: turns="
         "MINI_PI PASS"
         "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
@@ -515,7 +558,7 @@ sys.exit(1)
 
     for marker in "${m11_markers[@]}"; do
         if ! grep -Fq "${marker}" "${log_file}"; then
-            echo "FAIL [${mode}]: missing required Mode 8 M11 marker '${marker}'" >&2
+            echo "FAIL [${mode}]: missing required Mode 8 M11/M13c marker '${marker}'" >&2
             return 1
         fi
     done
@@ -536,7 +579,7 @@ sys.exit(1)
         return 1
     fi
 
-    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M8c/M11 AHCI DMA persistence verification (${mode})..."
+    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M8c/M11/M13c AHCI DMA persistence verification (${mode})..."
     e2fsck -fn "${ext4_work}"
     DBG_APP_RS="$(debugfs -R "cat /.pi_workspace/src/app.rs" "${ext4_work}")"
     grep -Fq "pub fn add(a: i32, b: i32) -> i32" <<<"${DBG_APP_RS}" || {
@@ -553,7 +596,7 @@ sys.exit(1)
         echo "FAIL [${mode}]: residual scratch file/dir found on AHCI ext4!" >&2
         return 1
     fi
-    echo "PASS [${mode^^}]: exit code ${rc}, SMP4 + AHCI SATA DMA + e1000 IRQ + Mini-Pi + debugfs app.rs + e2fsck -fn=0 + btrfs check=0 verified!"
+    echo "PASS [${mode^^}]: exit code ${rc}, SMP4 + AHCI SATA DMA + e1000 IRQ + Mini-Pi TLS 1.3 HTTPS (X25519+ChaCha20-Poly1305+SPKI pin) + debugfs app.rs + e2fsck -fn=0 + btrfs check=0 verified!"
 }
 
 run_case "bios" "X86BIOS" "ata" -boot d
@@ -569,5 +612,5 @@ run_ahci_smp4_net_case
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL 8 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode + 1 M11 UEFI -smp 4 AHCI SATA DMA + Intel e1000 Hardware IRQ + Mini-Pi mode (online=4/4, ahci-dma, ahci_irq>0, e1000_irq>0, e2fsck=0, btrfs check=0, zero-leak)"
+echo "==> ALL 8 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP plaintext HTTP mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode + 1 M11+M13c UEFI -smp 4 AHCI SATA DMA + Intel e1000 Hardware IRQ + Mini-Pi TLS 1.3 HTTPS mode (online=4/4, ahci-dma, ahci_irq>0, e1000_irq>0, TLS1.3+SPKI pin, e2fsck=0, btrfs check=0, zero-leak)"
 echo "============================================================"
