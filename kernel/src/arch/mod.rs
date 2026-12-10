@@ -139,6 +139,34 @@ pub unsafe fn inw(port: u16) -> u16 {
     value
 }
 
+/// 向指定 x86 I/O 端口写入 4 字节（32-bit，供 PCI Configuration Space `0xCF8`/`0xCFC` 使用）。
+#[inline]
+pub unsafe fn outl(port: u16, value: u32) {
+    unsafe {
+        asm!(
+            "out dx, eax",
+            in("dx") port,
+            in("eax") value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+/// 从指定 x86 I/O 端口读取 4 字节（32-bit，供 PCI Configuration Space `0xCF8`/`0xCFC` 使用）。
+#[inline]
+pub unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    unsafe {
+        asm!(
+            "in eax, dx",
+            out("eax") value,
+            in("dx") port,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+
 /// 传统 x86 I/O 总线微小延迟（向 POST 诊断端口 `0x80` 写入 0），用于 8259A PIC 编程时序。
 #[inline]
 pub unsafe fn io_wait() {

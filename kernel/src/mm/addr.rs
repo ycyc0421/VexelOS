@@ -51,6 +51,11 @@ pub const TASK_STACK_SLOT_STRIDE: u64 = 8 * PAGE_SIZE_4K;
 /// 最大并发受保护任务栈槽位数（256 槽位 = 8 MiB 虚拟窗口）。
 pub const TASK_STACK_MAX_SLOTS: usize = 256;
 
+/// M8a Intel `e1000` 网卡 BAR0 MMIO 专用高半核虚拟地址窗口（PML4[480]，128 KiB = 32 页，UC/WT/NX）。
+pub const E1000_MMIO_VA: u64 = 0xffff_f000_2000_0000;
+/// Intel `e1000` MMIO 寄存器空间固定映射长度（128 KiB）。
+pub const E1000_MMIO_SIZE: u64 = 128 * 1024;
+
 /// M3b Ring 3 规范用户虚拟地址空间上界（非包含，`0x0000_0000_0000_0000..0x0000_8000_0000_0000`）。
 pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// 用户虚拟地址最低合法页地址（0 号页永久未映射作为 NULL 解引用保护页）。
