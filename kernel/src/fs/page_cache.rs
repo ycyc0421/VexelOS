@@ -602,7 +602,10 @@ where
     // 1.5 在开中断路径完成索引桶与 entries 预分配，确保进入 IrqSpinLock 后零堆分配
     ensure_backing_storage_under_io();
 
-    // 2. 未命中：决定是否需要淘汰复用页帧，或直接从 Buddy 分配新页帧（均在锁外执行磁盘 I/O）
+    // 2. 未命中：若此前因 WAL 弹性扩容导致缓存页数超出 capacity，先循环淘汰多余未钉扎页归还 Buddy
+    shrink_to_capacity_under_io()?;
+
+    // 决定是否需要淘汰复用页帧，或直接从 Buddy 分配新页帧（均在锁外执行磁盘 I/O）
     let need_evict = {
         let pc = PAGE_CACHE.lock();
         pc.entries.len() >= pc.capacity
@@ -672,14 +675,8 @@ pub fn set_policy(policy: CachePolicy) {
     pc.clock_hand = 0;
 }
 
-/// 调整页缓存最大页数容量（最小 4 页，最大 512 页），必要时解锁刷盘并归还多余 Buddy 物理帧。
-#[allow(dead_code)]
-pub fn set_capacity(cap: usize) -> Result<(), BlockError> {
-    let _io = PAGE_CACHE_IO.lock();
-    let clamped = cap.clamp(4, 512);
-    {
-        PAGE_CACHE.lock().capacity = clamped;
-    }
+/// 在已持有 `PAGE_CACHE_IO` 的前提下，将超出 `capacity` 的未钉扎缓存页循环淘汰并归还 Buddy。
+fn shrink_to_capacity_under_io() -> Result<(), BlockError> {
     loop {
         let over = {
             let pc = PAGE_CACHE.lock();
@@ -694,6 +691,17 @@ pub fn set_capacity(cap: usize) -> Result<(), BlockError> {
         }
     }
     Ok(())
+}
+
+/// 调整页缓存最大页数容量（最小 4 页，最大 512 页），必要时解锁刷盘并归还多余 Buddy 物理帧。
+#[allow(dead_code)]
+pub fn set_capacity(cap: usize) -> Result<(), BlockError> {
+    let _io = PAGE_CACHE_IO.lock();
+    let clamped = cap.clamp(4, 512);
+    {
+        PAGE_CACHE.lock().capacity = clamped;
+    }
+    shrink_to_capacity_under_io()
 }
 
 /// 获取页缓存实时遥测快照（无阻塞短锁）。
@@ -885,16 +893,31 @@ fn write_bytes_internal(
         let block_no = cur_off / (BLOCK_SIZE_4K as u64);
         let in_block = (cur_off % (BLOCK_SIZE_4K as u64)) as usize;
         let to_copy = (data.len() - pos).min(BLOCK_SIZE_4K - in_block);
-        let (_, valid_bytes) = block_io_span(dev.as_ref(), block_no)?;
+        let span_res = block_io_span(dev.as_ref(), block_no);
+        let (_, valid_bytes) = match span_res {
+            Ok(v) => v,
+            Err(e) => {
+                if pin_wal && !touched.is_empty() {
+                    abort_wal_blocks_under_io(dev_id, &touched);
+                }
+                return Err(e);
+            }
+        };
         let full_overwrite = in_block == 0 && to_copy == valid_bytes;
-        with_cached_block_under_io(dev_id, dev, block_no, full_overwrite, |entry| {
+        let res = with_cached_block_under_io(dev_id, dev, block_no, full_overwrite, |entry| {
             entry.as_mut_slice()[in_block..in_block + to_copy]
                 .copy_from_slice(&data[pos..pos + to_copy]);
             entry.dirty = true;
             if pin_wal {
                 entry.wal_pinned = true;
             }
-        })?;
+        });
+        if let Err(e) = res {
+            if pin_wal && !touched.is_empty() {
+                abort_wal_blocks_under_io(dev_id, &touched);
+            }
+            return Err(e);
+        }
         touched.push(block_no);
         pos += to_copy;
         cur_off += to_copy as u64;
@@ -902,24 +925,28 @@ fn write_bytes_internal(
     Ok(touched)
 }
 
-/// 解除指定元数据块集合的 WAL 钉扎（在 JBD2 提交落盘准备 Checkpoint 时调用）。
+/// 解除指定元数据块集合的 WAL 钉扎（在 JBD2 提交落盘准备 Checkpoint 时调用），并在超容时即时收缩至 `<= capacity`。
 pub fn unpin_wal_blocks(dev_id: u32, blocks: &[u64]) {
-    let mut pc = PAGE_CACHE.lock();
-    for &block_no in blocks {
-        let key = PageKey { dev_id, block_no };
-        if let Some(slot) = pc.index.get(&key) {
-            pc.entries[slot].wal_pinned = false;
+    let over_capacity = {
+        let mut pc = PAGE_CACHE.lock();
+        for &block_no in blocks {
+            let key = PageKey { dev_id, block_no };
+            if let Some(slot) = pc.index.get(&key) {
+                pc.entries[slot].wal_pinned = false;
+            }
         }
+        pc.entries.len() > pc.capacity
+    };
+    if over_capacity {
+        let _io = PAGE_CACHE_IO.lock();
+        let _ = shrink_to_capacity_under_io();
     }
 }
 
-/// 事务中止或失败路径专用：在 `PAGE_CACHE_IO` 序列化下丢弃全部未提交脏元数据页（清除 `dirty` 与 `wal_pinned` 并移出缓存），
-/// 迫使后续读从盘上重载干净 before-image，彻底防止通用 `vfs::sync_all()` 绕过 WAL 将未提交脏元数据写回主页。
-pub fn abort_wal_blocks(dev_id: u32, blocks: &[u64]) {
+fn abort_wal_blocks_under_io(dev_id: u32, blocks: &[u64]) {
     if blocks.is_empty() {
         return;
     }
-    let _io = PAGE_CACHE_IO.lock();
     let mut frames_to_free: Vec<PhysAddr> = Vec::with_capacity(blocks.len());
     {
         let mut pc = PAGE_CACHE.lock();
@@ -940,6 +967,16 @@ pub fn abort_wal_blocks(dev_id: u32, blocks: &[u64]) {
     for pa in frames_to_free {
         buddy::free_frame(pa);
     }
+}
+
+/// 事务中止或失败路径专用：在 `PAGE_CACHE_IO` 序列化下丢弃全部未提交脏元数据页（清除 `dirty` 与 `wal_pinned` 并移出缓存），
+/// 迫使后续读从盘上重载干净 before-image，彻底防止通用 `vfs::sync_all()` 绕过 WAL 将未提交脏元数据写回主页。
+pub fn abort_wal_blocks(dev_id: u32, blocks: &[u64]) {
+    if blocks.is_empty() {
+        return;
+    }
+    let _io = PAGE_CACHE_IO.lock();
+    abort_wal_blocks_under_io(dev_id, blocks);
 }
 
 /// 清除并丢弃已释放物理块在页缓存中的脏标志与 WAL 钉扎（供 `ext4::free_block` 调用，防止已释放块被写回污染磁盘）。

@@ -165,7 +165,8 @@ BTRFS_IMG="${OUT_DIR}/btrfs.img"
 rm -f "${BTRFS_IMG}"
 truncate -s 16M "${BTRFS_IMG}"
 
-if mkfs.btrfs --help 2>&1 | grep -q -- '--subvol'; then
+MKFS_BTRFS_HELP="$(mkfs.btrfs --help 2>&1 || true)"
+if [[ "${MKFS_BTRFS_HELP}" == *"--subvol"* ]]; then
     mkdir -p "${BTRFS_ROOT}/subvol_rw" "${BTRFS_ROOT}/snap_ro"
     cat >"${BTRFS_ROOT}/subvol_rw/manifest.txt" <<'EOF'
 subvol=subvol_rw
@@ -553,8 +554,9 @@ PY
 fi
 
 btrfs check --readonly "${BTRFS_IMG}"
-btrfs inspect-internal dump-tree -t root "${BTRFS_IMG}" | grep -Fq "ROOT_REF"
-btrfs inspect-internal dump-tree -t root "${BTRFS_IMG}" | grep -Fq "RDONLY"
+BTRFS_ROOT_DUMP="$(btrfs inspect-internal dump-tree -t root "${BTRFS_IMG}")"
+grep -Fq "ROOT_REF" <<<"${BTRFS_ROOT_DUMP}"
+grep -Fq "RDONLY" <<<"${BTRFS_ROOT_DUMP}"
 
 echo "==> [gen-disk-images] Generated and verified:"
 ls -lh "${OUT_DIR}/initrd.tar" "${OUT_DIR}/ext4.img" "${OUT_DIR}/btrfs.img"

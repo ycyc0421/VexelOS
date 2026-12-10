@@ -119,7 +119,7 @@ else
 endif
 
 test-smoke: iso-smoke
-	$(DOCKER_RUN) bash scripts/smoke-test.sh $(SMOKE_ISO)
+	$(DOCKER_RUN_KVM) bash scripts/smoke-test.sh $(SMOKE_ISO)
 
 bench: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) bash scripts/run-bench.sh $(DEFAULT_ISO) docs/BENCHMARKS.md

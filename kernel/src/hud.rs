@@ -217,10 +217,16 @@ impl HudController {
     }
 
     /// 退出 HUD 并零闪烁恢复 `vexel>` 控制台与释放临时 2 MiB 演示页；
-    /// 返回 `console::exit_hud()` 在 `CONSOLE` 锁内原子判定的后台写入脏标记。
+    /// 返回 `console::exit_hud()` 在 `CONSOLE` 锁内原子判定的后台写入脏标记，并保持 `active_panel` 与 `HUD_ACTIVE` 严格同步。
     pub fn close(&mut self) -> bool {
         self.release_huge_demo();
-        if self.active_panel.take().is_some() {
+        if self.active_panel.is_some() {
+            let dirty = console::exit_hud();
+            if !console::is_hud_active() {
+                self.active_panel = None;
+            }
+            dirty
+        } else if console::is_hud_active() {
             console::exit_hud()
         } else {
             false

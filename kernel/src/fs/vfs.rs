@@ -247,14 +247,13 @@ struct MountEntry {
 
 static MOUNTS: IrqSpinLock<Vec<MountEntry>> = IrqSpinLock::new(Vec::new());
 
-/// 将任意输入路径规范化为 POSIX 绝对路径（解析 `.` 与 `..`，合并连续 `/`）。
+/// 将任意输入路径规范化为 POSIX 绝对路径（解析 `.` 与 `..`，合并连续 `/`；保留合法首尾空格文件名）。
 pub fn normalize_path(path: &str) -> Result<String, VfsError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
+    if path.is_empty() || path.bytes().any(|b| b == 0) {
         return Err(VfsError::InvalidPath);
     }
     let mut parts: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
+    for seg in path.split('/') {
         match seg {
             "" | "." => continue,
             ".." => {
@@ -431,16 +430,15 @@ fn join_root_and_parts(root: &str, parts: &[&str]) -> String {
 /// - 保留末尾 `/` 与 `.`/`..` 原始末段标记，供 `unlink`/`rmdir`/`create` 严格校验。
 pub fn resolve_from(root: &str, path: &str) -> Result<ResolvedVfsPath, VfsError> {
     let norm_root = normalize_path(root)?;
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0) {
+    if path.is_empty() || path.bytes().any(|b| b == 0) {
         return Err(VfsError::InvalidPath);
     }
-    let trailing_slash = trimmed.len() > 1 && trimmed.ends_with('/');
-    let last_raw_seg = trimmed.split('/').rfind(|s| !s.is_empty());
+    let trailing_slash = path.len() > 1 && path.ends_with('/');
+    let last_raw_seg = path.split('/').rfind(|s| !s.is_empty());
     let leaf_is_dot_or_dotdot = matches!(last_raw_seg, None | Some(".") | Some(".."));
 
     let mut rel_parts: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
+    for seg in path.split('/') {
         if seg.is_empty() {
             continue;
         }
@@ -551,9 +549,10 @@ pub fn readdir_visit(
     Ok(())
 }
 
-/// 查询挂载点所在文件系统的容量与 Inode 统计。
+/// 查询挂载点所在文件系统的容量与 Inode 统计（先校验目标路径存在）。
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn statfs(path: &str) -> Result<StatFs, VfsError> {
+    let _ = stat(path)?;
     let r = resolve_from("/", path)?;
     r.fs.statfs()
 }
@@ -626,13 +625,13 @@ pub fn write_all(path: &str, data: &[u8]) -> Result<usize, VfsError> {
         }
         Err(e) => return Err(e),
     }
-    let n = if data.is_empty() {
-        0
+    let res = if data.is_empty() {
+        Ok(0)
     } else {
-        r.fs.write_at(&r.rel_path, 0, data)?
+        r.fs.write_at(&r.rel_path, 0, data)
     };
     crate::fs::checkout::note_host_path_change(&r.abs_path);
-    Ok(n)
+    res
 }
 
 /// 创建（或覆写）文件全部内容并确保其权限位为指定 `mode`（新建用 `create(mode)`，已存在且权限不同时同步调用 `set_mode`）。
@@ -651,7 +650,10 @@ pub fn write_all_with_mode(path: &str, data: &[u8], mode: u16) -> Result<usize, 
             if (meta.mode & 0o7777) != clean_mode {
                 match r.fs.set_mode(&r.rel_path, clean_mode) {
                     Ok(()) | Err(VfsError::Unsupported) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        crate::fs::checkout::note_host_path_change(&r.abs_path);
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -660,13 +662,13 @@ pub fn write_all_with_mode(path: &str, data: &[u8], mode: u16) -> Result<usize, 
         }
         Err(e) => return Err(e),
     }
-    let n = if data.is_empty() {
-        0
+    let res = if data.is_empty() {
+        Ok(0)
     } else {
-        r.fs.write_at(&r.rel_path, 0, data)?
+        r.fs.write_at(&r.rel_path, 0, data)
     };
     crate::fs::checkout::note_host_path_change(&r.abs_path);
-    Ok(n)
+    res
 }
 
 /// 创建空文件。
@@ -692,24 +694,31 @@ pub fn mkdir(path: &str, mode: u16) -> Result<Metadata, VfsError> {
     Ok(m)
 }
 
-/// 删除文件或空目录（严格拒绝 `.`、`..` 与根目录作为删除目标）。
+/// 删除文件或空目录（严格拒绝 `.`、`..`、根目录与对常规文件带尾斜杠删除）。
 pub fn unlink(path: &str) -> Result<(), VfsError> {
     let r = resolve_from("/", path)?;
     if r.leaf_is_dot_or_dotdot || r.rel_path.is_empty() {
         return Err(VfsError::InvalidPath);
+    }
+    if r.trailing_slash {
+        let meta = r.fs.lookup(&r.rel_path)?;
+        if meta.file_type != FileType::Dir {
+            return Err(VfsError::NotDir);
+        }
     }
     r.fs.unlink(&r.rel_path)?;
     crate::fs::checkout::note_host_path_change(&r.abs_path);
     Ok(())
 }
 
-/// 按已绑定的稳定 `(path, expected_ino)` 查询元数据（拒绝路径替换重定向）。
+/// 按已绑定的稳定 `(path, expected_ino)` 查询元数据（拒绝路径替换重定向，仅对非目录拒绝尾斜杠）。
 pub fn stat_bound(path: &str, expected_ino: u64) -> Result<Metadata, VfsError> {
     let r = resolve_from("/", path)?;
-    if r.trailing_slash {
+    let meta = r.fs.stat_bound(&r.rel_path, expected_ino)?;
+    if r.trailing_slash && meta.file_type != FileType::Dir {
         return Err(VfsError::NotDir);
     }
-    r.fs.stat_bound(&r.rel_path, expected_ino)
+    Ok(meta)
 }
 
 /// 按已绑定的稳定 `(path, expected_ino)` 从文件指定偏移读取字节（拒绝路径替换重定向）。

@@ -4126,6 +4126,260 @@ pub fn test_m9a_audit_regressions() {
     );
 }
 
+/// 仅限 `qemu-test`：M9b 全量审计 Part 2 确定性零泄漏回归自检（覆盖 Checkout P0-5/P0-6/P1-10/P1-11/P1-12/P1-13/P1-15/P2-7、VFS P2-8 与 ext4 P1-18/P1-19）。
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+pub fn test_m9b_audit_regressions() {
+    use crate::drivers::block;
+    use crate::fs::{self, checkout, page_cache, vfs};
+    use crate::mm::address_space::AddressSpace;
+    use crate::user::UserProcess;
+    use crate::user::cap::CapTable;
+
+    checkout::gc_drain();
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_before = buddy::stats();
+    let s_before = slub::snapshot();
+    let pc_before = page_cache::stats();
+    let rd_before = block::ramdisk_overlay_frames();
+
+    let base = "/mnt/ext4/.m9b_reg_base";
+    let _ = vfs::mkdir(base, 0o755);
+    let _ = vfs::mkdir(&alloc::format!("{}/src", base), 0o755);
+    let _ = vfs::mkdir(&alloc::format!("{}/d1", base), 0o755);
+    let _ = vfs::mkdir(&alloc::format!("{}/d2", base), 0o755);
+    let _ = vfs::mkdir(&alloc::format!("{}/cache", base), 0o755);
+    let _ = vfs::write_all(&alloc::format!("{}/src/main.rs", base), b"fn main() {}\n");
+    let _ = vfs::write_all(&alloc::format!("{}/d1/a.txt", base), b"from-d1\n");
+    let _ = vfs::write_all(&alloc::format!("{}/d2/old.txt", base), b"old-d2\n");
+    let _ = vfs::write_all(&alloc::format!("{}/cache/item.o", base), b"obj-v1\n");
+    let _ = vfs::write_all(&alloc::format!("{}/plain.txt", base), b"regular-file\n");
+
+    // 1. P2-8: VFS 常规文件带尾斜杠 unlink 必须报 NotDir（不误删），statfs 不存在路径报 NotFound
+    assert_eq!(
+        vfs::unlink(&alloc::format!("{}/plain.txt/", base)),
+        Err(vfs::VfsError::NotDir),
+        "vfs::unlink on regular file with trailing slash must return NotDir"
+    );
+    assert!(
+        vfs::stat(&alloc::format!("{}/plain.txt", base)).is_ok(),
+        "plain.txt must remain intact after trailing-slash unlink rejection"
+    );
+    assert!(
+        matches!(
+            vfs::statfs("/mnt/ext4/.m9b_nonexistent_path_xyz"),
+            Err(vfs::VfsError::NotFound)
+        ),
+        "vfs::statfs on nonexistent path must return NotFound"
+    );
+
+    // 2. P0-5 + P0-6: opaque 父目录 + O(1) 子目录重定向（Upper 与 snap 后 Frozen 双验证）+ Base 目录重命名覆盖 Whiteout
+    {
+        let wt1 = checkout::create_checkout("m9b_wt1", base, None).expect("create m9b_wt1");
+        vfs::mkdir("/wt/m9b_wt1/newdir", 0o755).expect("mkdir opaque newdir");
+        checkout::rename_in_checkout(wt1, "src", "newdir/src", false)
+            .expect("rename Base dir src into opaque newdir/src");
+
+        // Upper 层可见性与 readdir 校验
+        let st = vfs::stat("/wt/m9b_wt1/newdir/src/main.rs")
+            .expect("P0-5: redirected child under opaque parent must be visible in upper");
+        assert_eq!(st.file_type, vfs::FileType::File);
+        let dir_list = vfs::readdir("/wt/m9b_wt1/newdir/src")
+            .expect("P0-5: readdir on redirected child under opaque parent must succeed");
+        assert!(
+            dir_list.iter().any(|e| e.name == "main.rs"),
+            "P0-5: readdir must include main.rs"
+        );
+
+        // snap() 进入 frozen_layers 后仍可见
+        checkout::snap_checkout(wt1).expect("snap m9b_wt1");
+        let st_frozen = vfs::stat("/wt/m9b_wt1/newdir/src/main.rs")
+            .expect("P0-5: redirected child under opaque parent must remain visible after snap()");
+        assert_eq!(st_frozen.file_type, vfs::FileType::File);
+        let dir_list_frozen = vfs::readdir("/wt/m9b_wt1/newdir/src")
+            .expect("P0-5: readdir after snap() must succeed");
+        assert!(
+            dir_list_frozen.iter().any(|e| e.name == "main.rs"),
+            "P0-5: readdir after snap() must include main.rs"
+        );
+
+        // P0-6: 删除 d2 留下 Whiteout 后将 Base 目录 d1 重命名到 d2，目录树绝不能消失
+        checkout::unlink_in_checkout(wt1, "d2/old.txt", false).expect("unlink d2/old.txt");
+        checkout::unlink_in_checkout(wt1, "d2", false).expect("unlink d2 -> Whiteout");
+        checkout::rename_in_checkout(wt1, "d1", "d2", false)
+            .expect("P0-6: rename Base dir d1 onto Whiteout d2");
+        let d2_meta = vfs::stat("/wt/m9b_wt1/d2").expect("P0-6: d2 must exist as Dir");
+        assert_eq!(d2_meta.file_type, vfs::FileType::Dir);
+        let d2_child = vfs::stat("/wt/m9b_wt1/d2/a.txt").expect("P0-6: d2/a.txt must exist");
+        assert_eq!(d2_child.file_type, vfs::FileType::File);
+        assert!(
+            vfs::stat("/wt/m9b_wt1/d1").is_err(),
+            "P0-6: old path d1 must be gone"
+        );
+
+        checkout::discard_checkout(wt1, None, true).expect("discard m9b_wt1");
+    }
+
+    // 3. P1-12 + P1-13 + P1-10 + P1-11 + P1-15 + P2-7
+    {
+        let wt2 = checkout::create_checkout_owned("m9b_wt2", base, None, 4242)
+            .expect("create m9b_wt2");
+
+        // P1-10: 禁止跨 PathClass 目录重命名（Cache -> Source）
+        assert_eq!(
+            checkout::rename_in_checkout(wt2, "cache", "exposed_cache", true),
+            Err(checkout::CheckoutError::AccessDenied),
+            "P1-10: cross-PathClass directory rename (Cache -> Source) must be rejected"
+        );
+        assert_eq!(
+            checkout::rename_in_checkout(wt2, "cache", "exposed_cache", false),
+            Err(checkout::CheckoutError::AccessDenied),
+            "P1-10: cross-PathClass directory rename must be rejected even outside cap_mode"
+        );
+
+        // P1-11: WorktreeFs 跨进程属主/绑定鉴权校验
+        let outsider = UserProcess::new_with_lineage_and_net(
+            0,
+            AddressSpace::new_user().expect("outsider aspace"),
+            CapTable::new_with_stdio().expect("outsider caps"),
+            false,
+            0,
+            None,
+            alloc::vec::Vec::new(),
+        );
+        outsider.bind_pid(9999);
+        assert_eq!(
+            checkout::debug_verify_worktree_auth(wt2, &outsider),
+            Err(vfs::VfsError::PermissionDenied),
+            "P1-11: unrelated Ring 3 process must be denied WorktreeFs access"
+        );
+        let owner_proc = UserProcess::new_with_lineage_and_net(
+            0,
+            AddressSpace::new_user().expect("owner aspace"),
+            CapTable::new_with_stdio().expect("owner caps"),
+            false,
+            0,
+            None,
+            alloc::vec::Vec::new(),
+        );
+        owner_proc.bind_pid(4242);
+        assert!(
+            checkout::debug_verify_worktree_auth(wt2, &owner_proc).is_ok(),
+            "P1-11: owner Ring 3 process must be authorized for WorktreeFs access"
+        );
+
+        // P1-15: WT_OP_FENCE_BUMP 必须校验路径严格落在该 Checkout 的 base_root 内
+        assert_eq!(
+            checkout::bump_fence_for_checkout_path(wt2, "/mnt"),
+            Err(checkout::CheckoutError::AccessDenied),
+            "P1-15: fence bump outside Checkout base_root must be denied"
+        );
+        assert!(
+            checkout::bump_fence_for_checkout_path(wt2, &alloc::format!("{}/cache/item.o", base))
+                .is_ok(),
+            "P1-15: fence bump strictly inside Checkout base_root must succeed"
+        );
+
+        // P1-12: 删除基线目录 d1 后创建同名常规文件 d1，旧子文件 d1/a.txt 绝不幽灵复活
+        checkout::unlink_in_checkout(wt2, "d1/a.txt", false).expect("unlink d1/a.txt");
+        checkout::unlink_in_checkout(wt2, "d1", false).expect("unlink d1");
+        vfs::create("/wt/m9b_wt2/d1", 0o644).expect("create regular file d1");
+        assert!(
+            vfs::stat("/wt/m9b_wt2/d1/a.txt").is_err(),
+            "P1-12: regular file d1 must block lower-layer descendant d1/a.txt"
+        );
+        assert!(
+            checkout::rename_in_checkout(wt2, "d1/a.txt", "stolen.txt", false).is_err(),
+            "P1-12: renaming blocked descendant under regular file must fail"
+        );
+
+        // P2-7: 用同名目录替换基线常规文件 plain.txt 时，diff 必须发出 Delete("plain.txt")
+        checkout::unlink_in_checkout(wt2, "plain.txt", false).expect("unlink plain.txt");
+        vfs::mkdir("/wt/m9b_wt2/plain.txt", 0o755).expect("mkdir plain.txt");
+        vfs::create("/wt/m9b_wt2/plain.txt/inner.rs", 0o644).expect("create plain.txt/inner.rs");
+        let (diffs, _) = checkout::diff_checkout(wt2).expect("diff m9b_wt2");
+        assert!(
+            diffs.iter().any(|(t, p)| *t == 'D' && p == "d1/a.txt"),
+            "P1-12: diff must report D d1/a.txt"
+        );
+        assert!(
+            diffs.iter().any(|(t, p)| *t == 'D' && p == "plain.txt"),
+            "P2-7: diff must report D plain.txt when replaced by directory"
+        );
+        assert!(
+            diffs.iter().any(|(t, p)| *t == 'A' && p == "plain.txt/inner.rs"),
+            "P2-7: diff must report A plain.txt/inner.rs"
+        );
+
+        // P1-13: fork_checkout_owned 必须继承 next_synth_id，子 Checkout 新建文件绝不与冻结层碰撞 synth_id
+        let parent_meta = vfs::create("/wt/m9b_wt2/p_new.txt", 0o644).expect("create p_new.txt");
+        let (_, _, _, p_synth_val) = checkout::decode_file_id(parent_meta.ino);
+        let fk = checkout::fork_checkout_owned(wt2, "m9b_wt2_fork", None, 4242)
+            .expect("fork m9b_wt2");
+        let child_meta =
+            vfs::create("/wt/m9b_wt2_fork/c_new.txt", 0o644).expect("create c_new.txt");
+        let (_, _, _, c_synth_val) = checkout::decode_file_id(child_meta.ino);
+        assert_ne!(
+            p_synth_val, c_synth_val,
+            "P1-13: forked Checkout must inherit next_synth_id and never collide with frozen synth_id"
+        );
+
+        checkout::discard_checkout(fk, None, true).expect("discard m9b_wt2_fork");
+        checkout::discard_checkout(wt2, None, true).expect("discard m9b_wt2");
+    }
+
+    // 4. P1-18 + P1-19: ext4 EXT4_INCOMPAT_RECOVER 重放清零 + Pass 1 容忍撕裂 Descriptor 尾部
+    if let Some(ext4) = fs::mounted_ext4() {
+        ext4.run_m9b_jbd2_regression_test()
+            .expect("P1-18/P1-19: ext4 RECOVER clear + torn descriptor tail recovery");
+    }
+
+    // 清理临时 ext4 基线目录与变更日志
+    let _ = vfs::unlink(&alloc::format!("{}/src/main.rs", base));
+    let _ = vfs::unlink(&alloc::format!("{}/src", base));
+    let _ = vfs::unlink(&alloc::format!("{}/d1/a.txt", base));
+    let _ = vfs::unlink(&alloc::format!("{}/d1", base));
+    let _ = vfs::unlink(&alloc::format!("{}/d2/old.txt", base));
+    let _ = vfs::unlink(&alloc::format!("{}/d2", base));
+    let _ = vfs::unlink(&alloc::format!("{}/cache/item.o", base));
+    let _ = vfs::unlink(&alloc::format!("{}/cache", base));
+    let _ = vfs::unlink(&alloc::format!("{}/plain.txt", base));
+    let _ = vfs::unlink(base);
+    checkout::clear_host_change_log_prefix(base);
+    let _ = vfs::sync_all();
+
+    checkout::gc_drain();
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_after = buddy::stats();
+    let s_after = slub::snapshot();
+    let pc_after = page_cache::stats();
+    let rd_after = block::ramdisk_overlay_frames();
+    let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
+        - ((pc_after.cached_pages as isize) - (pc_before.cached_pages as isize))
+        - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize))
+        - ((rd_after as isize) - (rd_before as isize));
+    assert_eq!(
+        buddy_leaked, 0,
+        "M9b regressions leaked {} Buddy frames",
+        buddy_leaked
+    );
+    assert_eq!(
+        s_after.total_active_objects, s_before.total_active_objects,
+        "M9b regressions leaked SLUB objects ({} -> {})",
+        s_before.total_active_objects, s_after.total_active_objects
+    );
+    assert_eq!(
+        s_after.large_active_pages, s_before.large_active_pages,
+        "M9b regressions leaked SLUB large pages"
+    );
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m M9b Audit Regressions: opaque+redirect + rename-over-whiteout + file-non-resurrection + fork-synth-id + cross-PathClass + WorktreeFs-auth + ext4-RECOVER/torn-desc ok (leaked=0)"
+    );
+}
+
 /// 仅限 `qemu-test`：在多任务 TID 1 中执行 M4 遥测 HUD 与全栈定量微基准自检套件。
 #[cfg(feature = "qemu-test")]
 #[inline(never)]
@@ -4135,6 +4389,7 @@ pub fn run_all_m4_selftests(kernel_virt_base: u64) {
     test_m4_bench_all();
     test_m7a_review_regressions();
     test_m9a_audit_regressions();
+    test_m9b_audit_regressions();
     test_m5_vmware_console_and_serial();
 }
 

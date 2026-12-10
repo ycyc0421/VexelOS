@@ -19,6 +19,7 @@ use crate::fs::page_cache;
 use crate::fs::vfs::{self, DirEntry, FileType, Filesystem, Metadata, StatFs, VfsError};
 use crate::mm::{buddy, slub};
 use crate::sched;
+use crate::sync::IrqSpinLock;
 
 const PROC_ENTRIES: [(&str, u64); 6] = [
     ("meminfo", 2),
@@ -29,10 +30,22 @@ const PROC_ENTRIES: [(&str, u64); 6] = [
     ("cacheinfo", 7),
 ];
 
+/// 为跨多次 `read_at` 分块读取的 `/proc` 文件暂存单次快照（读到末尾立即释放，零常驻堆泄漏，防分块撕裂）。
+static PROC_SNAPSHOTS: IrqSpinLock<[Option<String>; 6]> =
+    IrqSpinLock::new([None, None, None, None, None, None]);
+
 /// 动态 `/proc` 文件系统实例。
 pub struct ProcFs;
 
 impl ProcFs {
+    fn entry_index(name: &str) -> Option<(usize, u64)> {
+        PROC_ENTRIES
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| *n == name)
+            .map(|(i, (_, ino))| (i, *ino))
+    }
+
     fn render_file(name: &str) -> Option<String> {
         match name {
             "meminfo" => Some(render_meminfo()),
@@ -43,6 +56,48 @@ impl ProcFs {
             "cacheinfo" => Some(render_cacheinfo()),
             _ => None,
         }
+    }
+
+    fn read_entry_snapshotted(
+        key: &str,
+        idx: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        let off = offset as usize;
+        if off == 0 {
+            let content = Self::render_file(key).ok_or(VfsError::NotFound)?;
+            let bytes = content.as_bytes();
+            let n = bytes.len().min(buf.len());
+            buf[..n].copy_from_slice(&bytes[..n]);
+            let mut snaps = PROC_SNAPSHOTS.lock();
+            if n < bytes.len() {
+                snaps[idx] = Some(content);
+            } else {
+                snaps[idx] = None;
+            }
+            return Ok(n);
+        }
+
+        // offset > 0：优先从上一次 `offset == 0` 捕获的同份快照续读，读完后立即释放
+        let cached = {
+            let mut snaps = PROC_SNAPSHOTS.lock();
+            snaps[idx].take()
+        };
+        let content = match cached {
+            Some(s) => s,
+            None => Self::render_file(key).ok_or(VfsError::NotFound)?,
+        };
+        let bytes = content.as_bytes();
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let n = (bytes.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[off..off + n]);
+        if off + n < bytes.len() {
+            PROC_SNAPSHOTS.lock()[idx] = Some(content);
+        }
+        Ok(n)
     }
 }
 
@@ -243,7 +298,11 @@ impl Filesystem for ProcFs {
     fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
         let key = rel_path.trim_matches('/');
         if !key.is_empty() {
-            return Err(VfsError::NotDir);
+            return if Self::entry_index(key).is_some() {
+                Err(VfsError::NotDir)
+            } else {
+                Err(VfsError::NotFound)
+            };
         }
         let mut out = vec![];
         for &(name, ino) in &PROC_ENTRIES {
@@ -263,7 +322,11 @@ impl Filesystem for ProcFs {
     ) -> Result<(), VfsError> {
         let key = rel_path.trim_matches('/');
         if !key.is_empty() {
-            return Err(VfsError::NotDir);
+            return if Self::entry_index(key).is_some() {
+                Err(VfsError::NotDir)
+            } else {
+                Err(VfsError::NotFound)
+            };
         }
         for &(name, ino) in &PROC_ENTRIES {
             if !visitor(name, ino, FileType::File)? {
@@ -278,14 +341,29 @@ impl Filesystem for ProcFs {
         if key.is_empty() {
             return Err(VfsError::IsDir);
         }
-        let content = Self::render_file(key).ok_or(VfsError::NotFound)?;
-        let bytes = content.as_bytes();
-        let off = offset as usize;
-        if off >= bytes.len() {
-            return Ok(0);
+        let (idx, _) = Self::entry_index(key).ok_or(VfsError::NotFound)?;
+        Self::read_entry_snapshotted(key, idx, offset, buf)
+    }
+
+    fn read_bound(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        let key = rel_path.trim_matches('/');
+        if key.is_empty() {
+            return if expected_ino == 1 {
+                Err(VfsError::IsDir)
+            } else {
+                Err(VfsError::NotFound)
+            };
         }
-        let n = (bytes.len() - off).min(buf.len());
-        buf[..n].copy_from_slice(&bytes[off..off + n]);
-        Ok(n)
+        let (idx, ino) = Self::entry_index(key).ok_or(VfsError::NotFound)?;
+        if ino != expected_ino {
+            return Err(VfsError::NotFound);
+        }
+        Self::read_entry_snapshotted(key, idx, offset, buf)
     }
 }

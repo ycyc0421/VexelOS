@@ -1458,8 +1458,8 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
             );
             return ECAPMODE;
         }
-    } else if !matches!(op, WT_OP_FENCE_BUMP | WT_OP_GC_DRAIN) {
-        // 非 cap_mode 下同样校验属主/血缘，防止无关进程仅凭猜数字 wt_id 控制他人 Checkout
+    } else if op != WT_OP_GC_DRAIN {
+        // 非 cap_mode 下同样校验属主/血缘（含 WT_OP_FENCE_BUMP），防止无关进程控制或致盲他人 Checkout
         let wt_owner = match checkout::owner_pid(wt_id) {
             Ok(pid) => pid,
             Err(e) => return checkout_err_to_errno(e),
@@ -1625,7 +1625,7 @@ fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg
                     Ok(s) => s,
                     Err(e) => return e,
                 };
-            match checkout::bump_fence_for_path(&abs_path) {
+            match checkout::bump_fence_for_checkout_path(wt_id, &abs_path) {
                 Ok(epoch) => epoch as i64,
                 Err(e) => checkout_err_to_errno(e),
             }

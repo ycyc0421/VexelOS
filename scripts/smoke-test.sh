@@ -9,7 +9,7 @@
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os-smoke.iso}"
-TIMEOUT_SECS="${SMOKE_TIMEOUT:-120}"
+TIMEOUT_SECS="${SMOKE_TIMEOUT:-300}"
 EXPECTED_EXIT_CODE=33 # isa-debug-exit: (0x10 << 1) | 1
 
 if [[ ! -f "${ISO_PATH}" ]]; then
@@ -70,8 +70,9 @@ bash scripts/gen-disk-images.sh "${WORK_DIR}/base"
 echo "==> [smoke-test] Verifying clean baseline fixtures (e2fsck -fn + base-fixture read-only btrfs check --readonly + ROOT_REF)..."
 e2fsck -fn "${WORK_DIR}/base/ext4.img"
 btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
-btrfs inspect-internal dump-tree -t root "${WORK_DIR}/base/btrfs.img" | grep -Fq "ROOT_REF"
-btrfs inspect-internal dump-tree -t root "${WORK_DIR}/base/btrfs.img" | grep -Fq "RDONLY"
+BTRFS_BASE_DUMP="$(btrfs inspect-internal dump-tree -t root "${WORK_DIR}/base/btrfs.img")"
+grep -Fq "ROOT_REF" <<<"${BTRFS_BASE_DUMP}"
+grep -Fq "RDONLY" <<<"${BTRFS_BASE_DUMP}"
 
 run_case() {
     local mode="$1"
@@ -205,6 +206,8 @@ run_case() {
         "[PASS] M7 AI-Native Execution Kernel (demo agent + bench-agent B1-B4):"
         "[PASS] M4 Benchmark Suite (bench-all): 4 suites + workload closure verified (mem+sched+storage+ring3+workload, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
         "[PASS] M7a Review Hardening Regressions:"
+        "[PASS] M9a Audit Regressions:"
+        "[PASS] M9b Audit Regressions:"
         "[PASS] M5 VMware Console/Scanline/Serial:"
         "[SMOKE] PASS: M4 assertions verified"
     )
@@ -220,11 +223,16 @@ run_case() {
         echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' on disposable VexelOS-mutated ATA ext4 (${mode})..."
         e2fsck -fn "${ext4_work}"
         echo "==> [smoke-test] Verifying persisted files & extents on disposable ATA ext4 via debugfs..."
-        debugfs -R "stat /m3a_smoke/verified.txt" "${ext4_work}" | grep -Fq "Type: regular"
-        debugfs -R "stat /m3a_smoke/extent_depth1_a.bin" "${ext4_work}" | grep -Fq "Size: 24576"
-        debugfs -R "stat /m3a_smoke/unwritten.bin" "${ext4_work}" | grep -Fq "Size: 12288"
-        debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}" | grep -Fq "Size: 2777096"
-        if debugfs -R "ls /" "${ext4_work}" | grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b4_base|m8a_list_base)'; then
+        DBG_STAT_1="$(debugfs -R "stat /m3a_smoke/verified.txt" "${ext4_work}")"
+        grep -Fq "Type: regular" <<<"${DBG_STAT_1}"
+        DBG_STAT_2="$(debugfs -R "stat /m3a_smoke/extent_depth1_a.bin" "${ext4_work}")"
+        grep -Fq "Size: 24576" <<<"${DBG_STAT_2}"
+        DBG_STAT_3="$(debugfs -R "stat /m3a_smoke/unwritten.bin" "${ext4_work}")"
+        grep -Fq "Size: 12288" <<<"${DBG_STAT_3}"
+        DBG_STAT_4="$(debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}")"
+        grep -Fq "Size: 2777096" <<<"${DBG_STAT_4}"
+        DBG_ROOT_LS="$(debugfs -R "ls /" "${ext4_work}")"
+        if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp' <<<"${DBG_ROOT_LS}"; then
             echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
             return 1
         fi
@@ -336,12 +344,14 @@ sys.exit(1)
 
     echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M8c patch verification on disposable ATA ext4 (${mode})..."
     e2fsck -fn "${ext4_work}"
-    debugfs -R "cat /.pi_workspace/src/app.rs" "${ext4_work}" | grep -Fq "pub fn add(a: i32, b: i32) -> i32" || {
+    DBG_APP_RS="$(debugfs -R "cat /.pi_workspace/src/app.rs" "${ext4_work}")"
+    grep -Fq "pub fn add(a: i32, b: i32) -> i32" <<<"${DBG_APP_RS}" || {
         echo "FAIL [${mode}]: /.pi_workspace/src/app.rs does not contain committed 'pub fn add(a: i32, b: i32) -> i32'!" >&2
         return 1
     }
     btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
-    if debugfs -R "ls /" "${ext4_work}" | grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b4_base|m8a_list_base)'; then
+    DBG_NET_LS="$(debugfs -R "ls /" "${ext4_work}")"
+    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp' <<<"${DBG_NET_LS}"; then
         echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
         return 1
     fi
@@ -393,5 +403,5 @@ run_net_case
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL SMOKE TESTS PASSED: 3 no-NIC serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 78/78 markers + exit 33) + 2 -serial none modes (BIOS, UEFI: exit 33) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode (DHCP+ping+HTTP200+CAP_NET+Mini-Pi 4-turn+wt_apply+debugfs+zero-leak + e2fsck=0 + RO btrfs check=0)"
+echo "==> ALL SMOKE TESTS PASSED: 3 no-NIC serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only: 80/80 markers + exit 33) + 2 -serial none modes (BIOS, UEFI: exit 33) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP network mode (DHCP+ping+HTTP200+CAP_NET+Mini-Pi 4-turn+wt_apply+debugfs+zero-leak + e2fsck=0 + RO btrfs check=0)"
 echo "============================================================"

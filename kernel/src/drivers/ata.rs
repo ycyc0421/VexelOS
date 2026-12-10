@@ -180,131 +180,139 @@ fn probe_slot(
     let _guard = CHANNEL_LOCKS[channel].lock();
 
     unsafe {
-        // 1. 浮空总线快速检测
-        let initial_status = inb(io_base + 7);
-        if initial_status == 0xFF {
-            return None;
-        }
+        let res = (|| -> Option<AtaPioDevice> {
+            // 1. 先选定目标主/从盘并延迟 400ns（杜绝通道仅有 Slave 时因未选盘先读到浮空 0xFF 而漏检）
+            outb(io_base + 6, if is_slave { 0xB0 } else { 0xA0 });
+            delay_400ns(ctrl_base);
 
-        // 2. 禁用该通道 IRQ（nIEN = bit 1），避免 PIO 产生未处理 IRQ14/15
-        outb(ctrl_base, 0x02);
+            // 2. 禁用该通道 IRQ（nIEN = bit 1），避免 PIO 产生未处理 IRQ14/15
+            outb(ctrl_base, 0x02);
 
-        // 3. 选择主/从盘并延迟 400ns
-        outb(io_base + 6, if is_slave { 0xB0 } else { 0xA0 });
-        delay_400ns(ctrl_base);
-
-        // 4. 清零扇区计数与 LBA 寄存器并发送 IDENTIFY (0xEC)
-        outb(io_base + 2, 0);
-        outb(io_base + 3, 0);
-        outb(io_base + 4, 0);
-        outb(io_base + 5, 0);
-        outb(io_base + 7, CMD_IDENTIFY);
-        delay_400ns(ctrl_base);
-
-        let st0 = inb(io_base + 7);
-        if st0 == 0x00 || st0 == 0xFF {
-            return None;
-        }
-
-        // 5. 等待 BSY 清零（带严格超时）
-        let st = wait_not_busy(io_base).ok()?;
-
-        // 6. 检查非 ATA 签名（如 ATAPI CD-ROM 0x14/0xEB 或 SATA 0x3C/0xC3）
-        let lba_mid = inb(io_base + 4);
-        let lba_hi = inb(io_base + 5);
-        if lba_mid != 0 || lba_hi != 0 {
-            return None;
-        }
-
-        // 7. 若已有 ERR/DF 则跳过
-        if (st & (SR_ERR | SR_DF)) != 0 {
-            return None;
-        }
-
-        // 8. 等待 DRQ 就绪并读取 256 个 16-bit IDENTIFY 字
-        wait_drq(io_base).ok()?;
-        let mut ident = [0u16; 256];
-        for word in &mut ident {
-            *word = inw(io_base);
-        }
-
-        // 9. 校验 IDENTIFY 能力字与 512 字节逻辑扇区大小
-        // Word 0 bit 15 == 0 表示非 ATAPI 常规 ATA 设备
-        if (ident[0] & 0x8000) != 0 {
-            return None;
-        }
-        // Word 49 bit 9 == 1 表示支持 LBA 寻址（拒绝仅支持 CHS 的老旧设备）
-        if (ident[49] & (1 << 9)) == 0 {
-            return None;
-        }
-        // Word 106 校验逻辑扇区大小必须为 512 字节（256 words）
-        if (ident[106] & 0xC000) == 0x4000 && (ident[106] & (1 << 12)) != 0 {
-            let logical_words = (ident[117] as u32) | ((ident[118] as u32) << 16);
-            if logical_words != (SECTOR_SIZE / 2) as u32 {
-                serial_println!(
-                    "[VexelOS] ATA PIO skipping slot {}: unsupported logical sector size ({} words)",
-                    slot_idx,
-                    logical_words
-                );
+            // 3. 浮空总线快速检测
+            let initial_status = inb(io_base + 7);
+            if initial_status == 0xFF {
                 return None;
             }
+
+            // 4. 清零扇区计数与 LBA 寄存器并发送 IDENTIFY (0xEC)
+            outb(io_base + 2, 0);
+            outb(io_base + 3, 0);
+            outb(io_base + 4, 0);
+            outb(io_base + 5, 0);
+            outb(io_base + 7, CMD_IDENTIFY);
+            delay_400ns(ctrl_base);
+
+            let st0 = inb(io_base + 7);
+            if st0 == 0x00 || st0 == 0xFF {
+                return None;
+            }
+
+            // 5. 等待 BSY 清零（带严格超时）
+            let st = wait_not_busy(io_base).ok()?;
+
+            // 6. 检查非 ATA 签名（如 ATAPI CD-ROM 0x14/0xEB 或 SATA 0x3C/0xC3）
+            let lba_mid = inb(io_base + 4);
+            let lba_hi = inb(io_base + 5);
+            if lba_mid != 0 || lba_hi != 0 {
+                return None;
+            }
+
+            // 7. 若已有 ERR/DF 则跳过
+            if (st & (SR_ERR | SR_DF)) != 0 {
+                return None;
+            }
+
+            // 8. 等待 DRQ 就绪并读取 256 个 16-bit IDENTIFY 字
+            wait_drq(io_base).ok()?;
+            let mut ident = [0u16; 256];
+            for word in &mut ident {
+                *word = inw(io_base);
+            }
+
+            // 9. 校验 IDENTIFY 能力字与 512 字节逻辑扇区大小
+            // Word 0 bit 15 == 0 表示非 ATAPI 常规 ATA 设备
+            if (ident[0] & 0x8000) != 0 {
+                return None;
+            }
+            // Word 49 bit 9 == 1 表示支持 LBA 寻址（拒绝仅支持 CHS 的老旧设备）
+            if (ident[49] & (1 << 9)) == 0 {
+                return None;
+            }
+            // Word 106 校验逻辑扇区大小必须为 512 字节（256 words）
+            if (ident[106] & 0xC000) == 0x4000 && (ident[106] & (1 << 12)) != 0 {
+                let logical_words = (ident[117] as u32) | ((ident[118] as u32) << 16);
+                if logical_words != (SECTOR_SIZE / 2) as u32 {
+                    serial_println!(
+                        "[VexelOS] ATA PIO skipping slot {}: unsupported logical sector size ({} words)",
+                        slot_idx,
+                        logical_words
+                    );
+                    return None;
+                }
+            }
+
+            // 解析型号字符串（words 27..47，每字高字节在前）
+            let mut model_bytes = [0u8; 40];
+            for i in 0..20 {
+                let w = ident[27 + i];
+                model_bytes[i * 2] = (w >> 8) as u8;
+                model_bytes[i * 2 + 1] = (w & 0xFF) as u8;
+            }
+            let model_str = core::str::from_utf8(&model_bytes)
+                .unwrap_or("ATA-DISK")
+                .trim();
+            let model = String::from(if model_str.is_empty() {
+                "ATA-DISK"
+            } else {
+                model_str
+            });
+
+            let lba28_sectors = ((ident[60] as u64) | ((ident[61] as u64) << 16)).min(MAX_LBA28_SECTORS);
+            let word83_valid = (ident[83] & 0xC000) == 0x4000;
+            let supports_lba48 = word83_valid && (ident[83] & (1 << 10)) != 0;
+            let lba48_sectors = ((ident[100] as u64)
+                | ((ident[101] as u64) << 16)
+                | ((ident[102] as u64) << 32)
+                | ((ident[103] as u64) << 48))
+                .min(MAX_LBA48_SECTORS);
+
+            let (lba48, sectors) = if supports_lba48 && lba48_sectors > 0 {
+                (true, lba48_sectors)
+            } else if lba28_sectors > 0 {
+                (false, lba28_sectors)
+            } else {
+                return None;
+            };
+
+            let name = format!("ata{}", slot_idx);
+            serial_println!(
+                "[VexelOS] ATA PIO detected: {} (io={:#x}, {}, model='{}', sectors={}, {} MiB, lba48={})",
+                name,
+                io_base,
+                if is_slave { "slave" } else { "master" },
+                model,
+                sectors,
+                (sectors * SECTOR_SIZE as u64) / (1024 * 1024),
+                lba48
+            );
+
+            Some(AtaPioDevice {
+                name,
+                model,
+                channel,
+                io_base,
+                ctrl_base,
+                is_slave,
+                lba48,
+                sectors,
+            })
+        })();
+        if res.is_none() && is_slave {
+            // 从盘探测失败时显式切回 Master 选择，避免通道残留缺席 Slave 浮空状态 (0xFF)
+            outb(io_base + 6, 0xA0);
+            delay_400ns(ctrl_base);
         }
-
-        // 解析型号字符串（words 27..47，每字高字节在前）
-        let mut model_bytes = [0u8; 40];
-        for i in 0..20 {
-            let w = ident[27 + i];
-            model_bytes[i * 2] = (w >> 8) as u8;
-            model_bytes[i * 2 + 1] = (w & 0xFF) as u8;
-        }
-        let model_str = core::str::from_utf8(&model_bytes)
-            .unwrap_or("ATA-DISK")
-            .trim();
-        let model = String::from(if model_str.is_empty() {
-            "ATA-DISK"
-        } else {
-            model_str
-        });
-
-        let lba28_sectors = ((ident[60] as u64) | ((ident[61] as u64) << 16)).min(MAX_LBA28_SECTORS);
-        let word83_valid = (ident[83] & 0xC000) == 0x4000;
-        let supports_lba48 = word83_valid && (ident[83] & (1 << 10)) != 0;
-        let lba48_sectors = ((ident[100] as u64)
-            | ((ident[101] as u64) << 16)
-            | ((ident[102] as u64) << 32)
-            | ((ident[103] as u64) << 48))
-            .min(MAX_LBA48_SECTORS);
-
-        let (lba48, sectors) = if supports_lba48 && lba48_sectors > 0 {
-            (true, lba48_sectors)
-        } else if lba28_sectors > 0 {
-            (false, lba28_sectors)
-        } else {
-            return None;
-        };
-
-        let name = format!("ata{}", slot_idx);
-        serial_println!(
-            "[VexelOS] ATA PIO detected: {} (io={:#x}, {}, model='{}', sectors={}, {} MiB, lba48={})",
-            name,
-            io_base,
-            if is_slave { "slave" } else { "master" },
-            model,
-            sectors,
-            (sectors * SECTOR_SIZE as u64) / (1024 * 1024),
-            lba48
-        );
-
-        Some(AtaPioDevice {
-            name,
-            model,
-            channel,
-            io_base,
-            ctrl_base,
-            is_slave,
-            lba48,
-            sectors,
-        })
+        res
     }
 }
 
@@ -346,13 +354,13 @@ impl AtaPioDevice {
         }
 
         unsafe {
-            outb(self.ctrl_base, 0x02); // nIEN=1
-            let _ = wait_not_busy(self.io_base)?;
-
+            // 先选定目标盘并延迟 400ns，再写 nIEN=1 并等待非忙/DRDY（防缺席从盘浮空总线 0xFF 锁死主盘）
             if use_lba48 {
                 let drive_sel = if self.is_slave { 0x50 } else { 0x40 };
                 outb(self.io_base + 6, drive_sel);
                 delay_400ns(self.ctrl_base);
+                outb(self.ctrl_base, 0x02); // nIEN=1
+                let _ = wait_not_busy(self.io_base)?;
                 let _ = wait_drdy(self.io_base)?;
 
                 // 高字节（先写）
@@ -371,6 +379,8 @@ impl AtaPioDevice {
                     (if self.is_slave { 0xF0 } else { 0xE0 }) | (((lba >> 24) & 0x0F) as u8);
                 outb(self.io_base + 6, drive_sel);
                 delay_400ns(self.ctrl_base);
+                outb(self.ctrl_base, 0x02); // nIEN=1
+                let _ = wait_not_busy(self.io_base)?;
                 // 严格等待 DRDY 就绪，超时立即失败绝不盲发命令
                 let _ = wait_drdy(self.io_base)?;
 
@@ -476,10 +486,11 @@ impl BlockDevice for AtaPioDevice {
     fn flush(&self) -> Result<(), BlockError> {
         let _guard = CHANNEL_LOCKS[self.channel].lock();
         unsafe {
-            outb(self.ctrl_base, 0x02);
             let drive_sel = if self.is_slave { 0xB0 } else { 0xA0 };
             outb(self.io_base + 6, drive_sel);
             delay_400ns(self.ctrl_base);
+            outb(self.ctrl_base, 0x02);
+            let _ = wait_not_busy(self.io_base)?;
             let _ = wait_drdy(self.io_base)?;
             outb(
                 self.io_base + 7,

@@ -129,23 +129,6 @@ pub const fn decode_wt_id(wt_id: u64) -> (u16, u32) {
     ((wt_id & 0xFFFF) as u16, ((wt_id >> 16) & 0xFFFF_FFFF) as u32)
 }
 
-/// 计算纯标量 64-bit FNV-1a 内容摘要。
-#[inline]
-pub fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut h = FNV1A_OFFSET;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(FNV1A_PRIME);
-    }
-    h
-}
-
-/// 计算确定性双指纹 `(fnv1a_64, crc32c)`（用于 `Source` 捕获与三路合并冲突检测）。
-#[inline]
-pub fn content_fingerprint(data: &[u8]) -> (u64, u32) {
-    (fnv1a_64(data), crc32c::crc32c(data))
-}
-
 /// 判断基文件名是否命中内置 `Secret` 凭据规则。
 fn is_secret_basename(name: &str) -> bool {
     if name == ".env" {
@@ -362,6 +345,8 @@ pub struct CheckoutStat {
 static CHANGE_EPOCH: AtomicU64 = AtomicU64::new(100);
 /// 宿主路径最近变更世代表（仅当宿主修改/创建/删除或显式 `bump` 路径时记录）。
 static HOST_CHANGE_LOG: IrqSpinLock<BTreeMap<String, u64>> = IrqSpinLock::new(BTreeMap::new());
+/// Fail-closed 淘汰水位：每当 `HOST_CHANGE_LOG` 满载淘汰最老记录时单调推进，杜绝被淘汰路径回退到 `0` 静默解除 Fence。
+static HOST_CHANGE_EVICTED_FLOOR: AtomicU64 = AtomicU64::new(0);
 /// 当前是否存在活跃 Checkout（无活跃 Checkout 时 `note_host_path_change` 为 O(1) 零分配快路径）。
 static ACTIVE_CHECKOUT_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// 全局 Memory Tier 当前占用的真实 Buddy 4 KiB 物理页帧数。
@@ -379,6 +364,29 @@ static STAT_TRASH_PENDING: AtomicUsize = AtomicUsize::new(0);
 static STAT_TRASH_RECLAIMED_ITEMS: AtomicU64 = AtomicU64::new(0);
 static STAT_TRASH_RECLAIMED_PAGES: AtomicU64 = AtomicU64::new(0);
 
+/// 有界写入 `HOST_CHANGE_LOG`：超过 1024 条时淘汰最老 256 条并推进 fail-closed `HOST_CHANGE_EVICTED_FLOOR`。
+fn record_host_change_bounded(norm: String, epoch: u64) {
+    let mut log = HOST_CHANGE_LOG.lock();
+    if log.len() >= 1024 && !log.contains_key(&norm) {
+        let mut oldest: Vec<(u64, String)> = log
+            .iter()
+            .map(|(k, &v)| (v, k.clone()))
+            .collect();
+        oldest.sort_by_key(|(v, _)| *v);
+        let mut max_evicted = 0u64;
+        for (ep, k) in oldest.into_iter().take(256) {
+            if ep > max_evicted {
+                max_evicted = ep;
+            }
+            log.remove(&k);
+        }
+        if max_evicted > 0 {
+            HOST_CHANGE_EVICTED_FLOOR.fetch_max(max_evicted, Ordering::AcqRel);
+        }
+    }
+    log.insert(norm, epoch);
+}
+
 /// 推进全局 `CHANGE_EPOCH` 并记录宿主路径 `abs_path` 的最新变更世代（供 VFS 写路径与 `WT_OP_FENCE_BUMP` 调用）。
 pub fn note_host_path_change(abs_path: &str) -> u64 {
     if abs_path == "/wt" || abs_path.starts_with("/wt/") {
@@ -386,34 +394,45 @@ pub fn note_host_path_change(abs_path: &str) -> u64 {
     }
     let epoch = CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     // 仅在存在活跃 Checkout 或显式追踪时写入变更表，避免启动早期无谓堆分配
-    if ACTIVE_CHECKOUT_COUNT.load(Ordering::Acquire) > 0 {
-        if let Ok(norm) = vfs::normalize_path(abs_path) {
-            let mut log = HOST_CHANGE_LOG.lock();
-            if log.len() >= 1024 && !log.contains_key(&norm) {
-                // 有界裁剪最老的 256 条记录防止无限增长
-                let mut oldest: Vec<(u64, String)> = log
-                    .iter()
-                    .map(|(k, &v)| (v, k.clone()))
-                    .collect();
-                oldest.sort_by_key(|(v, _)| *v);
-                for (_, k) in oldest.into_iter().take(256) {
-                    log.remove(&k);
-                }
-            }
-            log.insert(norm, epoch);
-        }
+    if ACTIVE_CHECKOUT_COUNT.load(Ordering::Acquire) > 0
+        && let Ok(norm) = vfs::normalize_path(abs_path)
+    {
+        record_host_change_bounded(norm, epoch);
     }
     epoch
 }
 
-/// 强制推进指定宿主路径的变更世代（即使此时尚无 Checkout 或用于 `WT_OP_FENCE_BUMP` 演练）。
+/// 强制推进指定宿主路径的变更世代（有界裁剪，供内核自检与授权 `WT_OP_FENCE_BUMP` 调用）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn bump_fence_for_path(abs_path: &str) -> Result<u64, CheckoutError> {
     let norm = vfs::normalize_path(abs_path).map_err(|_| CheckoutError::InvalidPath)?;
     if norm == "/wt" || norm.starts_with("/wt/") {
         return Err(CheckoutError::InvalidPath);
     }
     let epoch = CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    HOST_CHANGE_LOG.lock().insert(norm, epoch);
+    record_host_change_bounded(norm, epoch);
+    Ok(epoch)
+}
+
+/// 校验目标路径严格落在指定 Checkout 的 `base_root` 子树内后再推进其 Change-Time Fence（防止跨 Checkout 致盲或全局 `/mnt` 屏蔽）。
+pub fn bump_fence_for_checkout_path(wt_id: u64, abs_path: &str) -> Result<u64, CheckoutError> {
+    let norm = vfs::normalize_path(abs_path).map_err(|_| CheckoutError::InvalidPath)?;
+    if norm == "/wt" || norm.starts_with("/wt/") {
+        return Err(CheckoutError::InvalidPath);
+    }
+    let base_root = {
+        let mut reg = REGISTRY.lock();
+        let wt = reg.get_by_id_mut(wt_id)?;
+        wt.base.base_root.clone()
+    };
+    let in_base = norm
+        .strip_prefix(base_root.as_str())
+        .is_some_and(|rest| rest.starts_with('/'));
+    if !in_base {
+        return Err(CheckoutError::AccessDenied);
+    }
+    let epoch = CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    record_host_change_bounded(norm, epoch);
     Ok(epoch)
 }
 
@@ -431,8 +450,9 @@ pub fn clear_host_change_log_prefix(prefix: &str) {
 
 #[inline]
 fn host_path_epoch(abs_path: &str) -> u64 {
+    let floor = HOST_CHANGE_EVICTED_FLOOR.load(Ordering::Acquire);
     let log = HOST_CHANGE_LOG.lock();
-    let mut max_ep = log.get(abs_path).copied().unwrap_or(0);
+    let mut max_ep = log.get(abs_path).copied().unwrap_or(0).max(floor);
     let mut cur = abs_path;
     while let Some(slash) = cur.rfind('/') {
         if slash == 0 {
@@ -614,10 +634,22 @@ impl MemTierFile {
         done
     }
 
-    fn to_vec(&self) -> Vec<u8> {
-        let mut out = alloc::vec![0u8; self.size];
-        let _ = self.read_at(0, &mut out);
-        out
+    /// 零堆分配逐 4 KiB 页流式将内容写入目标 VFS 路径（替代多 MiB `to_vec()`，彻底杜绝大文件 OOM Panic）。
+    fn write_to_vfs(&self, abs: &str, mode: u16) -> Result<(), CheckoutError> {
+        vfs::write_all_with_mode(abs, &[], mode).map_err(CheckoutError::from)?;
+        let mut offset = 0usize;
+        for &pa in &self.pages {
+            if offset >= self.size {
+                break;
+            }
+            let chunk_len = (self.size - offset).min(PAGE_SIZE_4K as usize);
+            let slice = unsafe {
+                core::slice::from_raw_parts(pa.as_mut_ptr::<u8>() as *const u8, chunk_len)
+            };
+            vfs::write_at(abs, offset as u64, slice).map_err(CheckoutError::from)?;
+            offset += chunk_len;
+        }
+        Ok(())
     }
 
     /// 零堆分配逐页流式计算 `(fnv1a_64, crc32c)` 内容双指纹（用于 `diff` / `stat`，绝不克隆整文件 `Vec<u8>`）。
@@ -681,11 +713,23 @@ impl MemTierFile {
         Ok(())
     }
 
+    /// 零连续堆分配逐 4 KiB 物理页帧拷贝（彻底消除 >4 MiB `to_vec()` OOM Panic）。
     fn clone_into(&self, new_account: Option<Arc<SandboxMemAccount>>) -> Result<Self, CheckoutError> {
         let mut dst = Self::new(self.mode, self.stable_ino, new_account);
         if self.size > 0 {
-            let data = self.to_vec();
-            dst.write_at(0, &data)?;
+            let needed_pages = self.size.div_ceil(PAGE_SIZE_4K as usize);
+            dst.ensure_pages(needed_pages)?;
+            for (i, &src_pa) in self.pages.iter().take(needed_pages).enumerate() {
+                let dst_pa = dst.pages[i];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_pa.as_mut_ptr::<u8>() as *const u8,
+                        dst_pa.as_mut_ptr::<u8>(),
+                        PAGE_SIZE_4K as usize,
+                    );
+                }
+            }
+            dst.size = self.size;
         }
         Ok(dst)
     }
@@ -845,12 +889,89 @@ struct Checkout {
     secret_denials: u64,
 }
 
-/// 以固定 512 B 栈上中转缓冲逐块流式计算基线 VFS 文件双指纹（`inline(never)` 隔离栈帧，绝不为 `diff` 分配多 MiB 临时缓冲）。
+/// 单次 `apply_checkout` 可在内存中保留的 before-image 与自覆盖重定向快照字节总上限（4 MiB，4 KiB 分块可失败分配）。
+const MAX_APPLY_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+/// 4 KiB 分块可失败字节缓冲（绝不做 >4 KiB 连续堆分配，用于 `apply_checkout` 回滚与自覆盖重定向快照）。
+struct ChunkedBytes {
+    chunks: Vec<Vec<u8>>,
+}
+
+impl ChunkedBytes {
+    fn read_from_vfs(abs: &str, budget_remaining: &mut usize) -> Result<Self, CheckoutError> {
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(PAGE_SIZE_4K as usize)
+                .map_err(|_| CheckoutError::QuotaExceeded)?;
+            buf.resize(PAGE_SIZE_4K as usize, 0);
+            let n = vfs::read_at(abs, offset, &mut buf).map_err(CheckoutError::from)?;
+            if n == 0 {
+                break;
+            }
+            if n > *budget_remaining {
+                return Err(CheckoutError::QuotaExceeded);
+            }
+            *budget_remaining -= n;
+            buf.truncate(n);
+            chunks
+                .try_reserve(1)
+                .map_err(|_| CheckoutError::QuotaExceeded)?;
+            chunks.push(buf);
+            offset = offset.saturating_add(n as u64);
+            if n < PAGE_SIZE_4K as usize {
+                break;
+            }
+        }
+        Ok(Self { chunks })
+    }
+
+    fn write_to_vfs(&self, abs: &str, mode: u16) -> Result<(), CheckoutError> {
+        vfs::write_all_with_mode(abs, &[], mode).map_err(CheckoutError::from)?;
+        let mut offset = 0u64;
+        for c in &self.chunks {
+            if !c.is_empty() {
+                vfs::write_at(abs, offset, c).map_err(CheckoutError::from)?;
+                offset = offset.saturating_add(c.len() as u64);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 逐 4 KiB 块流式拷贝基线 VFS 文件（无多 MiB 连续分配，供目录重定向 `apply` 使用）。
 #[inline(never)]
-fn vfs_file_fingerprint_streaming(abs: &str) -> Result<(u64, u32), CheckoutError> {
+fn vfs_copy_streaming(src_abs: &str, dst_abs: &str, mode: u16) -> Result<(), CheckoutError> {
+    vfs::write_all_with_mode(dst_abs, &[], mode).map_err(CheckoutError::from)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(PAGE_SIZE_4K as usize)
+        .map_err(|_| CheckoutError::QuotaExceeded)?;
+    buf.resize(PAGE_SIZE_4K as usize, 0);
+    let mut offset = 0u64;
+    loop {
+        let n = vfs::read_at(src_abs, offset, &mut buf).map_err(CheckoutError::from)?;
+        if n == 0 {
+            break;
+        }
+        vfs::write_at(dst_abs, offset, &buf[..n]).map_err(CheckoutError::from)?;
+        offset = offset.saturating_add(n as u64);
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 以单个可失败 4 KiB 块缓冲逐块流式计算基线 VFS 文件长度与双指纹 `(size, fnv1a_64, crc32c)`（支持 >2 MiB 文件，绝不 OOM Panic）。
+#[inline(never)]
+fn vfs_file_fingerprint_streaming(abs: &str) -> Result<(u64, u64, u32), CheckoutError> {
     let mut fnv = FNV1A_OFFSET;
     let mut crc = 0xFFFF_FFFFu32;
-    let mut buf = [0u8; 512];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(PAGE_SIZE_4K as usize)
+        .map_err(|_| CheckoutError::QuotaExceeded)?;
+    buf.resize(PAGE_SIZE_4K as usize, 0);
     let mut offset = 0u64;
     loop {
         let n = vfs::read_at(abs, offset, &mut buf).map_err(CheckoutError::from)?;
@@ -868,7 +989,7 @@ fn vfs_file_fingerprint_streaming(abs: &str) -> Result<(u64, u32), CheckoutError
             break;
         }
     }
-    Ok((fnv, crc ^ 0xFFFF_FFFF))
+    Ok((offset, fnv, crc ^ 0xFFFF_FFFF))
 }
 
 impl Checkout {
@@ -936,9 +1057,11 @@ impl Checkout {
         Ok(())
     }
 
-    /// 沿单层 redirects 重写逻辑路径（支持 $O(1)$ 目录改名后无缝透传下层基线树）。
-    fn apply_redirects(rel: &str, redirects: &BTreeMap<String, String>) -> String {
-        // 最长前缀匹配（兼容嵌套目录改名）
+    /// 在单层 `redirects` 中查找最长前缀匹配 `(new_dir, old_dir)`。
+    fn find_longest_redirect<'a>(
+        rel: &str,
+        redirects: &'a BTreeMap<String, String>,
+    ) -> Option<(&'a str, &'a str)> {
         let mut best: Option<(&str, &str)> = None;
         for (new_dir, old_dir) in redirects.iter() {
             let matched = rel == new_dir.as_str()
@@ -955,51 +1078,76 @@ impl Checkout {
                 }
             }
         }
-        if let Some((new_dir, old_dir)) = best {
-            if rel == new_dir {
-                String::from(old_dir)
-            } else {
-                let tail = &rel[new_dir.len()..];
-                alloc::format!("{}{}", old_dir, tail)
-            }
+        best
+    }
+
+    /// 沿单层 redirects 重写逻辑路径（支持 $O(1)$ 目录改名后无缝透传下层基线树）。
+    fn apply_redirects(rel: &str, redirects: &BTreeMap<String, String>) -> String {
+        if let Some((new_dir, old_dir)) = Self::find_longest_redirect(rel, redirects) {
+            Self::rewrite_with_redirect(rel, new_dir, old_dir)
         } else {
             String::from(rel)
         }
     }
 
-    /// 检查给定路径的任一真祖先是否在指定层中被 Whiteout 或 `opaque` 目录屏蔽（阻断向下层穿透）。
-    fn is_blocked_by_ancestor(entries: &BTreeMap<String, LayerEntry>, path: &str) -> bool {
+    #[inline]
+    fn rewrite_with_redirect(rel: &str, new_dir: &str, old_dir: &str) -> String {
+        if rel == new_dir {
+            String::from(old_dir)
+        } else {
+            let tail = &rel[new_dir.len()..];
+            alloc::format!("{}{}", old_dir, tail)
+        }
+    }
+
+    /// 检查给定路径的真祖先是否在当前层阻断下层穿透：
+    /// - 任何 `Whiteout` 或 `LayerEntry::File(_)` 祖先始终阻断（杜绝文件覆盖旧目录后幽灵复活下层子文件）；
+    /// - 若存在显式重定向前缀 `redir_new_dir`，仅对 `redir_new_dir` 自身及严格位于其下的祖先检查 `opaque: true`，
+    ///   绝不让位于 `redir_new_dir` 之上的 `opaque` 父目录阻断已显式重定向的子树（如 `mkdir("newdir"); rename("src", "newdir/src")`）。
+    fn is_blocked_by_ancestor(
+        entries: &BTreeMap<String, LayerEntry>,
+        path: &str,
+        redir_new_dir: Option<&str>,
+    ) -> bool {
+        let min_opaque_len = redir_new_dir.map_or(0, str::len);
         let mut cur = path;
         while let Some(idx) = cur.rfind('/') {
             cur = &cur[..idx];
-            if matches!(
-                entries.get(cur),
-                Some(LayerEntry::Whiteout) | Some(LayerEntry::Dir { opaque: true, .. })
-            ) {
-                return true;
+            match entries.get(cur) {
+                Some(LayerEntry::Whiteout) | Some(LayerEntry::File(_)) => return true,
+                Some(LayerEntry::Dir { opaque: true, .. }) if cur.len() >= min_opaque_len => {
+                    return true;
+                }
+                _ => {}
             }
         }
         false
     }
 
-    /// 检查目录自身或其任一祖先是否在指定层中为 `opaque` 目录或 Whiteout（供 `readdir` 停止穿透）。
-    fn is_dir_opaque_or_whiteout(entries: &BTreeMap<String, LayerEntry>, dir_rel: &str) -> bool {
-        if !dir_rel.is_empty()
-            && matches!(
-                entries.get(dir_rel),
-                Some(LayerEntry::Whiteout) | Some(LayerEntry::Dir { opaque: true, .. })
-            )
-        {
-            return true;
+    /// 检查目录自身或其祖先是否在当前层阻断 `readdir` 向下层穿透（遵循与 `is_blocked_by_ancestor` 相同的重定向豁免语义）。
+    fn is_dir_blocked_in_layer(
+        entries: &BTreeMap<String, LayerEntry>,
+        dir_rel: &str,
+        redir_new_dir: Option<&str>,
+    ) -> bool {
+        let min_opaque_len = redir_new_dir.map_or(0, str::len);
+        if !dir_rel.is_empty() {
+            match entries.get(dir_rel) {
+                Some(LayerEntry::Whiteout) | Some(LayerEntry::File(_)) => return true,
+                Some(LayerEntry::Dir { opaque: true, .. }) if dir_rel.len() >= min_opaque_len => {
+                    return true;
+                }
+                _ => {}
+            }
         }
-        Self::is_blocked_by_ancestor(entries, dir_rel)
+        Self::is_blocked_by_ancestor(entries, dir_rel, redir_new_dir)
     }
 
     /// 解析已规范化 `rel` 跨越 Upper -> Frozen(top..bottom) -> Base 的视图归属。
     fn resolve_view<'a>(&'a self, rel: &str) -> ResolvedEntry<'a> {
         let mut cur = String::from(rel);
 
-        // 1. 先查可写 Upper
+        // 1. 先查可写 Upper（先查精确命中，再匹配最长 redirect 并仅在 redirect 之下/自身检查 opaque）
         if let Some(entry) = self.upper.entries.get(&cur) {
             return match entry {
                 LayerEntry::File(f) => ResolvedEntry::UpperFile(f),
@@ -1012,10 +1160,17 @@ impl Checkout {
                 LayerEntry::Whiteout => ResolvedEntry::Missing,
             };
         }
-        if Self::is_blocked_by_ancestor(&self.upper.entries, &cur) {
+        let upper_redir = Self::find_longest_redirect(&cur, &self.upper.redirects);
+        if Self::is_blocked_by_ancestor(
+            &self.upper.entries,
+            &cur,
+            upper_redir.map(|(n, _)| n),
+        ) {
             return ResolvedEntry::Missing;
         }
-        cur = Self::apply_redirects(&cur, &self.upper.redirects);
+        if let Some((new_dir, old_dir)) = upper_redir {
+            cur = Self::rewrite_with_redirect(&cur, new_dir, old_dir);
+        }
 
         // 2. 自顶向下遍历不可变 Frozen 层
         for layer in self.frozen_layers.iter().rev() {
@@ -1031,10 +1186,17 @@ impl Checkout {
                     LayerEntry::Whiteout => ResolvedEntry::Missing,
                 };
             }
-            if Self::is_blocked_by_ancestor(&layer.entries, &cur) {
+            let layer_redir = Self::find_longest_redirect(&cur, &layer.redirects);
+            if Self::is_blocked_by_ancestor(
+                &layer.entries,
+                &cur,
+                layer_redir.map(|(n, _)| n),
+            ) {
                 return ResolvedEntry::Missing;
             }
-            cur = Self::apply_redirects(&cur, &layer.redirects);
+            if let Some((new_dir, old_dir)) = layer_redir {
+                cur = Self::rewrite_with_redirect(&cur, new_dir, old_dir);
+            }
         }
 
         // 3. 落回基线文件系统（传递重映射后的基线相对路径 `cur`）
@@ -1084,8 +1246,19 @@ impl Checkout {
             }),
             ResolvedEntry::Missing => Err(CheckoutError::NotFound),
             ResolvedEntry::Base(base_rel) => {
+                let base_class = classify_path(&base_rel);
+                if base_class.is_hidden() {
+                    return Err(CheckoutError::NotFound);
+                }
+                if base_class.is_secret() && enforce_secret {
+                    self.secret_denials = self.secret_denials.saturating_add(1);
+                    STAT_SECRET_DENIALS.fetch_add(1, Ordering::AcqRel);
+                    return Err(CheckoutError::AccessDenied);
+                }
                 let abs = self.safe_base_abs_path(&base_rel)?;
-                if class.is_cache() && host_path_epoch(&abs) >= self.fence_epoch {
+                if (class.is_cache() || base_class.is_cache())
+                    && host_path_epoch(&abs) >= self.fence_epoch
+                {
                     self.cache_fence_masks = self.cache_fence_masks.saturating_add(1);
                     STAT_FENCE_MASKS.fetch_add(1, Ordering::AcqRel);
                     return Err(CheckoutError::NotFound);
@@ -1124,8 +1297,19 @@ impl Checkout {
             ResolvedEntry::LayerDir { .. } => Err(CheckoutError::InvalidPath),
             ResolvedEntry::Missing => Err(CheckoutError::NotFound),
             ResolvedEntry::Base(base_rel) => {
+                let base_class = classify_path(&base_rel);
+                if base_class.is_hidden() {
+                    return Err(CheckoutError::NotFound);
+                }
+                if base_class.is_secret() && enforce_secret {
+                    self.secret_denials = self.secret_denials.saturating_add(1);
+                    STAT_SECRET_DENIALS.fetch_add(1, Ordering::AcqRel);
+                    return Err(CheckoutError::AccessDenied);
+                }
                 let abs = self.safe_base_abs_path(&base_rel)?;
-                if class.is_cache() && host_path_epoch(&abs) >= self.fence_epoch {
+                if (class.is_cache() || base_class.is_cache())
+                    && host_path_epoch(&abs) >= self.fence_epoch
+                {
                     self.cache_fence_masks = self.cache_fence_masks.saturating_add(1);
                     STAT_FENCE_MASKS.fetch_add(1, Ordering::AcqRel);
                     return Err(CheckoutError::NotFound);
@@ -1155,13 +1339,19 @@ impl Checkout {
                 ResolvedEntry::Missing => return Err(CheckoutError::NotFound),
                 ResolvedEntry::Base(base_rel) => {
                     let class = classify_path(&rel_s);
-                    if class.is_secret() && enforce_secret {
+                    let base_class = classify_path(&base_rel);
+                    if class.is_hidden() || base_class.is_hidden() {
+                        return Err(CheckoutError::NotFound);
+                    }
+                    if (class.is_secret() || base_class.is_secret()) && enforce_secret {
                         self.secret_denials = self.secret_denials.saturating_add(1);
                         STAT_SECRET_DENIALS.fetch_add(1, Ordering::AcqRel);
                         return Err(CheckoutError::AccessDenied);
                     }
                     let abs = self.safe_base_abs_path(&base_rel)?;
-                    if class.is_cache() && host_path_epoch(&abs) >= self.fence_epoch {
+                    if (class.is_cache() || base_class.is_cache())
+                        && host_path_epoch(&abs) >= self.fence_epoch
+                    {
                         self.cache_fence_masks = self.cache_fence_masks.saturating_add(1);
                         STAT_FENCE_MASKS.fetch_add(1, Ordering::AcqRel);
                         return Err(CheckoutError::NotFound);
@@ -1172,10 +1362,25 @@ impl Checkout {
                     }
                     let stable_ino =
                         encode_file_id(self.slot, self.generation, IdSpace::Base, base_meta.ino);
-                    let raw = vfs::read_to_vec(&abs).map_err(CheckoutError::from)?;
                     let mut mf =
                         MemTierFile::new(base_meta.mode, stable_ino, self.owner_account.clone());
-                    mf.write_at(0, &raw)?;
+                    let mut chunk = Vec::new();
+                    chunk
+                        .try_reserve_exact(PAGE_SIZE_4K as usize)
+                        .map_err(|_| CheckoutError::QuotaExceeded)?;
+                    chunk.resize(PAGE_SIZE_4K as usize, 0);
+                    let mut off = 0u64;
+                    loop {
+                        let n = vfs::read_at(&abs, off, &mut chunk).map_err(CheckoutError::from)?;
+                        if n == 0 {
+                            break;
+                        }
+                        mf.write_at(off as usize, &chunk[..n])?;
+                        off = off.saturating_add(n as u64);
+                        if n < chunk.len() {
+                            break;
+                        }
+                    }
                     Some(mf)
                 }
             };
@@ -1352,12 +1557,12 @@ impl Checkout {
         if new_rel.starts_with(&old_prefix) {
             return Err(CheckoutError::InvalidPath);
         }
-        if classify_path(old_rel).is_hidden() || classify_path(new_rel).is_hidden() {
+        let old_class = classify_path(old_rel);
+        let new_class = classify_path(new_rel);
+        if old_class.is_hidden() || new_class.is_hidden() {
             return Err(CheckoutError::NotFound);
         }
-        if enforce_secret
-            && (classify_path(old_rel).is_secret() || classify_path(new_rel).is_secret())
-        {
+        if enforce_secret && (old_class.is_secret() || new_class.is_secret()) {
             self.secret_denials = self.secret_denials.saturating_add(1);
             STAT_SECRET_DENIALS.fetch_add(1, Ordering::AcqRel);
             return Err(CheckoutError::AccessDenied);
@@ -1367,19 +1572,32 @@ impl Checkout {
         self.ensure_parent_dir_exists(new_rel, enforce_secret)?;
 
         if old_meta.file_type == FileType::Dir {
+            // 严禁跨 PathClass 目录重命名（如把 Cache/Secret/Hidden 目录重命名为 Source 绕过 Fence/Secret 策略）
+            if old_class != new_class {
+                return Err(CheckoutError::AccessDenied);
+            }
             if self.lookup(new_rel, enforce_secret).is_ok() {
                 return Err(CheckoutError::AlreadyExists);
             }
             // $O(1)$ 目录逻辑重定向：
             // 1. 记录 old_rel 的原始 opaque 标志与重定向原点；
-            // 2. 迁移 Upper 中位于 old_rel 与 old_rel/* 的 entries 与 redirects；
-            // 3. 非 opaque 目录在 redirects 中登记 new_rel -> lower_origin（不搬运任何基线文件）；
-            // 4. 在 old_rel 放置 Whiteout 墓碑。
+            // 2. 清理目标路径 `new_norm` / `new_norm/*` 上可能残留的旧 Whiteout 与旧重定向；
+            // 3. 迁移 Upper 中位于 old_rel 与 old_rel/* 的 entries 与 redirects；
+            // 4. 非 opaque 目录在 redirects 中登记 new_rel -> lower_origin（不搬运任何基线文件）；
+            // 5. 无条件确保 `new_norm` 为 `LayerEntry::Dir`（绝不用 `.or_insert()` 残留旧 Whiteout），并在 old_rel 放置 Whiteout。
             let old_was_opaque = matches!(
                 self.upper.entries.get(old_rel),
                 Some(LayerEntry::Dir { opaque: true, .. })
             );
             let origin = Self::apply_redirects(old_rel, &self.upper.redirects);
+
+            let new_prefix = alloc::format!("{}/", new_rel);
+            self.upper
+                .redirects
+                .retain(|k, _| k.as_str() != new_rel && !k.starts_with(&new_prefix));
+            self.upper
+                .entries
+                .retain(|k, _| k.as_str() != new_rel && !k.starts_with(&new_prefix));
 
             let moved_keys: Vec<String> = self
                 .upper
@@ -1427,14 +1645,19 @@ impl Checkout {
                 self.upper.redirects.insert(new_norm.clone(), origin);
             }
 
-            self.upper
-                .entries
-                .entry(new_norm)
-                .or_insert(LayerEntry::Dir {
-                    mode: old_meta.mode,
-                    stable_ino: old_meta.ino,
-                    opaque: old_was_opaque,
-                });
+            if !matches!(
+                self.upper.entries.get(&new_norm),
+                Some(LayerEntry::Dir { .. })
+            ) {
+                self.upper.entries.insert(
+                    new_norm,
+                    LayerEntry::Dir {
+                        mode: old_meta.mode,
+                        stable_ino: old_meta.ino,
+                        opaque: old_was_opaque,
+                    },
+                );
+            }
             self.upper
                 .entries
                 .insert(old_norm, LayerEntry::Whiteout);
@@ -1442,6 +1665,16 @@ impl Checkout {
             return Ok(());
         }
 
+        // 文件重命名：禁止将 Secret/Cache/Hidden 跨类别改名为其他类别绕过策略
+        if old_class != new_class
+            && (old_class.is_secret()
+                || new_class.is_secret()
+                || old_class.is_cache()
+                || old_class.is_hidden()
+                || new_class.is_hidden())
+        {
+            return Err(CheckoutError::AccessDenied);
+        }
         // 文件重命名：禁止覆盖目录，触发 Copy-Up（若尚未在 Upper）并连同原 stable_ino 迁移至新路径 + 旧路径放 Whiteout
         if let Ok(dst_meta) = self.lookup(new_rel, enforce_secret)
             && dst_meta.file_type == FileType::Dir
@@ -1449,6 +1682,10 @@ impl Checkout {
             return Err(CheckoutError::InvalidPath);
         }
         let _ = self.ensure_upper_file_for_write(old_rel, enforce_secret)?;
+        let new_prefix = alloc::format!("{}/", new_rel);
+        self.upper
+            .redirects
+            .retain(|k, _| k.as_str() != new_rel && !k.starts_with(&new_prefix));
         if let Some(entry) = self.upper.entries.remove(old_rel) {
             self.upper.entries.insert(new_norm, entry);
             self.upper
@@ -1495,7 +1732,7 @@ impl Checkout {
         let mut scratch = String::new();
         let mut truncated = false;
 
-        // 1. 扫描 Upper 直接子项；若该目录或祖先在 Upper 为 opaque/Whiteout 则停止向下层穿透
+        // 1. 扫描 Upper 直接子项；先匹配最长 redirect，仅在 redirect 之下/自身检查 opaque（防 opaque 父目录阻断重定向子树）
         Self::collect_layer_children_bounded(
             &self.upper.entries,
             rel,
@@ -1509,10 +1746,19 @@ impl Checkout {
             max_entries,
             &mut truncated,
         )?;
-        let mut stop_lower = truncated || Self::is_dir_opaque_or_whiteout(&self.upper.entries, rel);
+        let upper_redir = Self::find_longest_redirect(rel, &self.upper.redirects);
+        let mut stop_lower = truncated
+            || Self::is_dir_blocked_in_layer(
+                &self.upper.entries,
+                rel,
+                upper_redir.map(|(n, _)| n),
+            );
 
-        // 2. 扫描 Frozen 层（自顶向下，经过 redirects 映射，遇 opaque/Whiteout 或达到上限立即停止）
-        let mut cur_dir = Self::apply_redirects(rel, &self.upper.redirects);
+        // 2. 扫描 Frozen 层（自顶向下，经过 redirects 映射，遇 opaque/Whiteout/File 或达到上限立即停止）
+        let mut cur_dir = match upper_redir {
+            Some((new_dir, old_dir)) => Self::rewrite_with_redirect(rel, new_dir, old_dir),
+            None => String::from(rel),
+        };
         if !stop_lower {
             let mut upper_dir_owned = String::new();
             upper_dir_owned
@@ -1535,17 +1781,29 @@ impl Checkout {
                     max_entries,
                     &mut truncated,
                 )?;
-                if truncated || Self::is_dir_opaque_or_whiteout(&layer.entries, &cur_dir) {
+                let layer_redir = Self::find_longest_redirect(&cur_dir, &layer.redirects);
+                if truncated
+                    || Self::is_dir_blocked_in_layer(
+                        &layer.entries,
+                        &cur_dir,
+                        layer_redir.map(|(n, _)| n),
+                    )
+                {
                     stop_lower = true;
                     break;
                 }
-                let next_dir = Self::apply_redirects(&cur_dir, &layer.redirects);
+                let next_dir = match layer_redir {
+                    Some((new_dir, old_dir)) => {
+                        Self::rewrite_with_redirect(&cur_dir, new_dir, old_dir)
+                    }
+                    None => cur_dir.clone(),
+                };
                 higher_dirs.push(cur_dir);
                 cur_dir = next_dir;
             }
         }
 
-        // 3. 仅当未被 opaque/Whiteout/上限阻断时通过流式 `vfs::readdir_visit` 合并基线目录子项
+        // 3. 仅当未被 opaque/Whiteout/File/上限阻断时通过流式 `vfs::readdir_visit` 合并基线目录子项
         if !stop_lower {
             let base_abs = self.safe_base_abs_path(&cur_dir)?;
             let slot = self.slot;
@@ -1555,6 +1813,7 @@ impl Checkout {
             let frozen_layers = &self.frozen_layers;
             let mut fence_masks = 0u64;
             let mut child_rel_buf = String::new();
+            let mut base_child_rel_buf = String::new();
             let mut child_abs_buf = String::new();
             let visit_res = vfs::readdir_visit(&base_abs, &mut |name, ino, file_type| {
                 if merged.contains_key(name) {
@@ -1590,11 +1849,27 @@ impl Checkout {
                 }
                 child_rel_buf.push_str(name);
 
+                base_child_rel_buf.clear();
+                let need_base_rel = if cur_dir.is_empty() {
+                    name.len()
+                } else {
+                    cur_dir.len() + 1 + name.len()
+                };
+                base_child_rel_buf
+                    .try_reserve(need_base_rel)
+                    .map_err(|_| VfsError::QuotaExceeded)?;
+                if !cur_dir.is_empty() {
+                    base_child_rel_buf.push_str(&cur_dir);
+                    base_child_rel_buf.push('/');
+                }
+                base_child_rel_buf.push_str(name);
+
                 let class = classify_path(&child_rel_buf);
-                if class.is_hidden() {
+                let base_class = classify_path(&base_child_rel_buf);
+                if class.is_hidden() || base_class.is_hidden() {
                     return Ok(true);
                 }
-                if class.is_cache() {
+                if class.is_cache() || base_class.is_cache() {
                     child_abs_buf.clear();
                     let need_abs = if base_abs == "/" {
                         1 + name.len()
@@ -1805,14 +2080,17 @@ impl Checkout {
             }
             ResolvedEntry::Base(base_rel) => {
                 if base_rel != rel {
+                    if !classify_path(&base_rel).is_source() {
+                        return Ok(None);
+                    }
                     let abs = self.safe_base_abs_path(&base_rel)?;
                     match vfs::stat(&abs) {
                         Ok(meta) => {
                             if meta.file_type == FileType::File {
-                                let (fnv, crc) = vfs_file_fingerprint_streaming(&abs)?;
+                                let (len, fnv, crc) = vfs_file_fingerprint_streaming(&abs)?;
                                 let src_mode = meta.mode & 0o7777;
                                 let unchanged = self.base.sources.get(rel).is_some_and(|b| {
-                                    b.size == meta.size
+                                    b.size == len
                                         && b.mode == src_mode
                                         && b.fnv64 == fnv
                                         && b.crc32c == crc
@@ -1843,7 +2121,13 @@ impl Checkout {
                     Ok(None)
                 }
             }
-            ResolvedEntry::LayerDir { .. } => Ok(None),
+            ResolvedEntry::LayerDir { .. } => {
+                if self.base.sources.contains_key(rel) {
+                    Ok(Some('D'))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -2072,8 +2356,8 @@ impl Checkout {
         Ok((summary, truncated))
     }
 
-    /// 将已经过 `MAX_REVIEWABLE_DIFFS` 硬上限校验的变更摘要物化为 `apply_checkout` 所需的 `SourceChange` 列表。
-    /// 对经目录重定向回落至基线的源文件，严格传播所有 `stat`/`read_to_vec` 错误，杜绝丢弃新建项却执行旧路径删除。
+    /// 将已经过 `MAX_REVIEWABLE_DIFFS` 硬上限校验的变更摘要构造成零内容拷贝的流式 `SourceChange` 计划。
+    /// 严禁物化整文件 `Vec<u8>`（彻底杜绝 >4 MiB OOM Panic），对重定向源严格传播错误并拦截非 `Source` 类别。
     fn materialize_source_changes(
         &self,
         summary: Vec<(char, String)>,
@@ -2085,12 +2369,12 @@ impl Checkout {
         for (tag, rel) in summary {
             match self.resolve_view(&rel) {
                 ResolvedEntry::UpperFile(f) | ResolvedEntry::FrozenFile(f) => {
-                    let bytes = f.to_vec();
-                    let (fnv, crc) = content_fingerprint(&bytes);
+                    let (fnv, crc) = f.fingerprint_streaming();
                     changes.push(SourceChange {
                         rel_path: rel,
                         kind: SourceChangeKind::ModifyOrCreate {
-                            bytes,
+                            source: SourceChangeSource::CheckoutMemTier,
+                            size: f.size as u64,
                             mode: f.mode,
                             fnv64: fnv,
                             crc32c: crc,
@@ -2099,15 +2383,18 @@ impl Checkout {
                 }
                 ResolvedEntry::Base(base_rel) => {
                     if base_rel != rel {
+                        if !classify_path(&base_rel).is_source() {
+                            continue;
+                        }
                         let abs = self.safe_base_abs_path(&base_rel)?;
                         match vfs::stat(&abs) {
                             Ok(meta) if meta.file_type == FileType::File => {
-                                let bytes = vfs::read_to_vec(&abs).map_err(CheckoutError::from)?;
-                                let (fnv, crc) = content_fingerprint(&bytes);
+                                let (len, fnv, crc) = vfs_file_fingerprint_streaming(&abs)?;
                                 changes.push(SourceChange {
                                     rel_path: rel,
                                     kind: SourceChangeKind::ModifyOrCreate {
-                                        bytes,
+                                        source: SourceChangeSource::BaseRedirect(abs),
+                                        size: len,
                                         mode: meta.mode,
                                         fnv64: fnv,
                                         crc32c: crc,
@@ -2120,7 +2407,9 @@ impl Checkout {
                             {
                                 changes.push(SourceChange {
                                     rel_path: rel,
-                                    kind: SourceChangeKind::Delete,
+                                    kind: SourceChangeKind::Delete {
+                                        replaced_by_dir: false,
+                                    },
                                 });
                             }
                             Err(e) => return Err(CheckoutError::from(e)),
@@ -2131,11 +2420,22 @@ impl Checkout {
                     if self.base.sources.contains_key(&rel) {
                         changes.push(SourceChange {
                             rel_path: rel,
-                            kind: SourceChangeKind::Delete,
+                            kind: SourceChangeKind::Delete {
+                                replaced_by_dir: false,
+                            },
                         });
                     }
                 }
-                ResolvedEntry::LayerDir { .. } => {}
+                ResolvedEntry::LayerDir { .. } => {
+                    if self.base.sources.contains_key(&rel) {
+                        changes.push(SourceChange {
+                            rel_path: rel,
+                            kind: SourceChangeKind::Delete {
+                                replaced_by_dir: true,
+                            },
+                        });
+                    }
+                }
             }
         }
         Ok(changes)
@@ -2167,14 +2467,23 @@ enum ResolvedEntry<'a> {
     Missing,
 }
 
+enum SourceChangeSource {
+    CheckoutMemTier,
+    BaseRedirect(String),
+    BufferedRedirect(ChunkedBytes),
+}
+
 enum SourceChangeKind {
     ModifyOrCreate {
-        bytes: Vec<u8>,
+        source: SourceChangeSource,
+        size: u64,
         mode: u16,
         fnv64: u64,
         crc32c: u32,
     },
-    Delete,
+    Delete {
+        replaced_by_dir: bool,
+    },
 }
 
 struct SourceChange {
@@ -2455,7 +2764,7 @@ fn capture_base_sources(base_root: &str) -> Result<BaseCapture, CheckoutError> {
     let mut stack: Vec<String> = Vec::new();
     stack.push(String::new());
 
-    // 有界目录遍历（最多 512 项，严格跳过 Cache/Local/Hidden 子树！）
+    // 有界目录遍历（最多捕获 512 项 `Source` 条目，严格跳过 Cache/Local/Hidden 子树且不消耗配额！）
     let mut visited = 0usize;
     while let Some(rel_dir) = stack.pop() {
         if visited >= 512 {
@@ -2472,17 +2781,20 @@ fn capture_base_sources(base_root: &str) -> Result<BaseCapture, CheckoutError> {
             continue;
         };
         for e in entries {
-            visited += 1;
+            if visited >= 512 {
+                break;
+            }
             let child_rel = if rel_dir.is_empty() {
                 e.name.clone()
             } else {
                 alloc::format!("{}/{}", rel_dir, e.name)
             };
             let class = classify_path(&child_rel);
-            // 关键优化：Cache / Local / Hidden 目录与文件彻底跳过，零扫描、零读取、零拷贝！
+            // 关键优化：Cache / Local / Hidden 目录与文件彻底跳过，零扫描、零读取、零拷贝、不占用 512 上限！
             if !class.is_source() {
                 continue;
             }
+            visited += 1;
             let child_abs = if norm == "/" {
                 alloc::format!("/{}", child_rel)
             } else {
@@ -2493,14 +2805,15 @@ fn capture_base_sources(base_root: &str) -> Result<BaseCapture, CheckoutError> {
                     stack.push(child_rel);
                 }
                 FileType::File => {
-                    if let Ok(bytes) = vfs::read_to_vec(&child_abs) {
-                        let mode = vfs::stat(&child_abs).map_or(0o644, |m| m.mode & 0o7777);
-                        let (fnv64, crc) = content_fingerprint(&bytes);
+                    if let Ok(meta) = vfs::stat(&child_abs)
+                        && let Ok((size, fnv64, crc)) = vfs_file_fingerprint_streaming(&child_abs)
+                    {
+                        let mode = meta.mode & 0o7777;
                         sources.insert(
                             child_rel,
                             CapturedSourceEntry {
                                 base_ino: e.ino,
-                                size: bytes.len() as u64,
+                                size,
                                 mode,
                                 fnv64,
                                 crc32c: crc,
@@ -2896,7 +3209,7 @@ pub fn fork_checkout_owned(
 
     // 先将源 Checkout 的非空 Upper 在 O(1) 内冻结为不可变层（严格执行 MAX_FROZEN_LAYERS 硬上限）
     let mut next_snap = reg.next_snap_id;
-    let (base, frozen_layers, fence_epoch) = {
+    let (base, frozen_layers, fence_epoch, src_next_synth_id) = {
         let src = reg.get_by_id_mut(src_wt_id)?;
         if !src.upper.is_empty() {
             src.snap(&mut next_snap)?;
@@ -2908,7 +3221,12 @@ pub fn fork_checkout_owned(
         for layer in &src.frozen_layers {
             cloned_layers.push(Arc::clone(layer));
         }
-        (Arc::clone(&src.base), cloned_layers, src.fence_epoch)
+        (
+            Arc::clone(&src.base),
+            cloned_layers,
+            src.fence_epoch,
+            src.next_synth_id,
+        )
     };
     reg.next_snap_id = next_snap;
 
@@ -2921,7 +3239,7 @@ pub fn fork_checkout_owned(
         owner_pid,
         fence_epoch,
         touched_seq: 1,
-        next_synth_id: 1000,
+        next_synth_id: src_next_synth_id,
         base,
         frozen_layers,
         upper: UpperLayer::new(),
@@ -2977,19 +3295,28 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
         return Ok(0);
     }
 
-    // 先执行新增/修改，再执行删除，使目录重命名等变更优先安全落盘新路径
+    // 三阶段排序：
+    // 0: 被同名目录替换的旧基线常规文件删除（确保先删文件再建同名目录及子文件）
+    // 1: 新增/修改（优先安全落盘新路径，保证普通目录重命名时基线旧文件仍可读）
+    // 2: 其余常规删除
     changes.sort_by_key(|c| match c.kind {
-        SourceChangeKind::ModifyOrCreate { .. } => 0u8,
-        SourceChangeKind::Delete => 1u8,
+        SourceChangeKind::Delete {
+            replaced_by_dir: true,
+        } => 0u8,
+        SourceChangeKind::ModifyOrCreate { .. } => 1u8,
+        SourceChangeKind::Delete {
+            replaced_by_dir: false,
+        } => 2u8,
     });
 
     struct BeforeImage {
         abs: String,
-        old_bytes: Option<Vec<u8>>,
+        old_data: Option<ChunkedBytes>,
         old_mode: u16,
     }
 
-    // 阶段一：严格三路冲突检测 + 采集每条受影响路径的 before-image（含原始文件权限 mode）
+    // 阶段一：严格流式三路冲突检测 + 有界 4 KiB 分块采集每条受影响路径的 before-image（绝不 OOM Panic）
+    let mut snapshot_budget = MAX_APPLY_SNAPSHOT_BYTES;
     let mut before_images: Vec<BeforeImage> = Vec::new();
     before_images
         .try_reserve(changes.len())
@@ -2997,20 +3324,17 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
     for ch in &changes {
         let abs = wt.safe_base_abs_path(&ch.rel_path)?;
         let base_cap = wt.base.sources.get(&ch.rel_path);
-        let (live_bytes, live_mode) = match vfs::stat(&abs) {
+        let (live_fp, live_mode) = match vfs::stat(&abs) {
             Ok(meta) => {
                 if meta.file_type == FileType::Dir {
                     return Err(CheckoutError::IsDir);
                 }
-                let bytes = vfs::read_to_vec(&abs).map_err(CheckoutError::from)?;
-                (Some(bytes), meta.mode)
+                let (live_len, l_fnv, l_crc) = vfs_file_fingerprint_streaming(&abs)?;
+                (Some((live_len, (l_fnv, l_crc))), meta.mode)
             }
             Err(VfsError::NotFound) => (None, 0o644),
             Err(e) => return Err(CheckoutError::from(e)),
         };
-        let live_fp = live_bytes
-            .as_deref()
-            .map(|v| (v.len() as u64, content_fingerprint(v)));
 
         let conflict = match (base_cap, live_fp) {
             (Some(b), Some((live_len, (l_fnv, l_crc)))) => {
@@ -3039,14 +3363,33 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
             return Err(CheckoutError::Conflict);
         }
 
+        let old_data = if live_fp.is_some() {
+            Some(ChunkedBytes::read_from_vfs(&abs, &mut snapshot_budget)?)
+        } else {
+            None
+        };
         before_images.push(BeforeImage {
             abs,
-            old_bytes: live_bytes,
+            old_data,
             old_mode: live_mode,
         });
     }
 
-    // 阶段二：无冲突，经 VFS / ext4 JBD2 WAL 落盘并核验完整性；任一步失败立即按 before-image 全量回滚
+    // 若存在 `BaseRedirect(src_abs)` 其 `src_abs` 同时是本次 apply 另一条变更的目标路径（如目录互换），
+    // 提前在写入前分块快照至 `BufferedRedirect`，防止被先写入的变更覆写。
+    for ch in &mut changes {
+        if let SourceChangeKind::ModifyOrCreate { source, .. } = &mut ch.kind
+            && let SourceChangeSource::BaseRedirect(src_abs) = source
+        {
+            let will_be_modified = before_images.iter().any(|bi| bi.abs == *src_abs);
+            if will_be_modified {
+                let snap = ChunkedBytes::read_from_vfs(src_abs, &mut snapshot_budget)?;
+                *source = SourceChangeSource::BufferedRedirect(snap);
+            }
+        }
+    }
+
+    // 阶段二：无冲突，经 VFS / ext4 JBD2 WAL 逐 4 KiB 块流式落盘并流式回读核验完整性；任一步失败立即全量回滚
     let mut created_dirs: Vec<String> = Vec::new();
     let mut applied = 0usize;
     let mut touched_count = 0usize;
@@ -3057,11 +3400,11 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
         touched_count = idx + 1;
         match &ch.kind {
             SourceChangeKind::ModifyOrCreate {
-                bytes,
+                source,
+                size: exp_size,
                 mode,
                 fnv64: exp_fnv,
                 crc32c: exp_crc,
-                ..
             } => {
                 if let Some(slash) = ch.rel_path.rfind('/') {
                     let parent_rel = &ch.rel_path[..slash];
@@ -3093,26 +3436,37 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
                         break;
                     }
                 }
-                if let Err(e) = vfs::write_all_with_mode(abs, bytes, *mode) {
-                    apply_err = Some(CheckoutError::from(e));
+                let write_res = match source {
+                    SourceChangeSource::CheckoutMemTier => match wt.resolve_view(&ch.rel_path) {
+                        ResolvedEntry::UpperFile(f) | ResolvedEntry::FrozenFile(f) => {
+                            f.write_to_vfs(abs, *mode)
+                        }
+                        _ => Err(CheckoutError::IoError),
+                    },
+                    SourceChangeSource::BaseRedirect(src_abs) => {
+                        vfs_copy_streaming(src_abs, abs, *mode)
+                    }
+                    SourceChangeSource::BufferedRedirect(buf) => buf.write_to_vfs(abs, *mode),
+                };
+                if let Err(e) = write_res {
+                    apply_err = Some(e);
                     break;
                 }
-                match vfs::read_to_vec(abs) {
-                    Ok(verify) => {
-                        let (v_fnv, v_crc) = content_fingerprint(&verify);
-                        if v_fnv != *exp_fnv || v_crc != *exp_crc {
+                match vfs_file_fingerprint_streaming(abs) {
+                    Ok((v_len, v_fnv, v_crc)) => {
+                        if v_len != *exp_size || v_fnv != *exp_fnv || v_crc != *exp_crc {
                             apply_err = Some(CheckoutError::IoError);
                             break;
                         }
                     }
                     Err(e) => {
-                        apply_err = Some(CheckoutError::from(e));
+                        apply_err = Some(e);
                         break;
                     }
                 }
                 applied += 1;
             }
-            SourceChangeKind::Delete => {
+            SourceChangeKind::Delete { .. } => {
                 if let Err(e) = vfs::unlink(abs) {
                     apply_err = Some(CheckoutError::from(e));
                     break;
@@ -3123,7 +3477,7 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
     }
 
     // 将 vfs::sync_all() 纳入同一事务错误路径：一旦刷盘失败必须完整执行 before-image 回滚，
-    // 尽力再次刷盘恢复基线且保持 wt.base 不变，防止残留半落盘写入导致后续重试误报 ECONFLICT
+    // 先删新建文件 -> 再删新建目录 -> 最后恢复原有文件内容（兼容文件被同名目录替换的回滚顺序）
     if apply_err.is_none()
         && let Err(e) = vfs::sync_all()
     {
@@ -3133,17 +3487,18 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
     if let Some(err) = apply_err {
         for i in (0..touched_count).rev() {
             let bi = &before_images[i];
-            match &bi.old_bytes {
-                Some(old) => {
-                    let _ = vfs::write_all_with_mode(&bi.abs, old, bi.old_mode);
-                }
-                None => {
-                    let _ = vfs::unlink(&bi.abs);
-                }
+            if bi.old_data.is_none() {
+                let _ = vfs::unlink(&bi.abs);
             }
         }
         for dir in created_dirs.iter().rev() {
             let _ = vfs::unlink(dir);
+        }
+        for i in (0..touched_count).rev() {
+            let bi = &before_images[i];
+            if let Some(ref old) = bi.old_data {
+                let _ = old.write_to_vfs(&bi.abs, bi.old_mode);
+            }
         }
         let _ = vfs::sync_all();
         return Err(err);
@@ -3156,10 +3511,11 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
     for (idx, ch) in changes.iter().enumerate() {
         match &ch.kind {
             SourceChangeKind::ModifyOrCreate {
-                bytes,
+                size,
                 mode,
                 fnv64,
                 crc32c,
+                ..
             } => {
                 let base_meta = vfs::stat(&before_images[idx].abs).ok();
                 let base_ino = base_meta.as_ref().map_or(0, |m| m.ino);
@@ -3170,14 +3526,14 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
                     ch.rel_path.clone(),
                     CapturedSourceEntry {
                         base_ino,
-                        size: bytes.len() as u64,
+                        size: *size,
                         mode: base_mode,
                         fnv64: *fnv64,
                         crc32c: *crc32c,
                     },
                 );
             }
-            SourceChangeKind::Delete => {
+            SourceChangeKind::Delete { .. } => {
                 new_base.sources.remove(&ch.rel_path);
             }
         }
@@ -3406,6 +3762,17 @@ pub fn verify_id_and_owner(wt_id: u64, expected_owner_pid: u32) -> Result<(), Ch
     Ok(())
 }
 
+/// 仅限 `qemu-test` 自检：使用 `WorktreeFs` 同款鉴权逻辑校验给定 Ring 3 进程对目标 Checkout 的访问权限。
+#[cfg(feature = "qemu-test")]
+pub fn debug_verify_worktree_auth(
+    wt_id: u64,
+    proc: &crate::user::UserProcess,
+) -> Result<(), VfsError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id).map_err(checkout_err_to_vfs)?;
+    WorktreeFs::check_user_proc_auth(wt, proc)
+}
+
 /// 直接在指定 `wt_id` 内执行文件/目录重命名（$O(1)$ 目录逻辑重定向）。
 pub fn rename_in_checkout(
     wt_id: u64,
@@ -3524,6 +3891,21 @@ impl WorktreeFs {
         sched::current_user_proc().is_some_and(|p| p.in_cap_mode())
     }
 
+    /// 校验当前 Ring 3 进程是否对指定 Checkout 具备属主/血缘或显式绑定权限（内核态调用直接放行）。
+    fn check_user_proc_auth(wt: &Checkout, proc: &crate::user::UserProcess) -> Result<(), VfsError> {
+        if !proc.is_authorized_for_wt_owner(wt.owner_pid) && proc.bound_wt_id() != wt.wt_id {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    fn check_current_user_auth(wt: &Checkout) -> Result<(), VfsError> {
+        if let Some(proc) = sched::current_user_proc() {
+            Self::check_user_proc_auth(wt, &proc)?;
+        }
+        Ok(())
+    }
+
     /// 在单次 `REGISTRY.lock()` 持有期内从 53-bit `expected_ino` 解码 `(slot, generation)` 并严格核验槽位活跃与代际匹配，
     /// 彻底杜绝槽位复用跨代串号与 bound I/O TOCTOU。
     fn get_bound_wt_mut<'a>(
@@ -3610,6 +3992,7 @@ impl Filesystem for WorktreeFs {
         let wt = reg
             .get_by_name_mut(wt_name)
             .map_err(checkout_err_to_vfs)?;
+        Self::check_current_user_auth(wt)?;
         wt.lookup(sub, enforce).map_err(checkout_err_to_vfs)
     }
 
@@ -3618,8 +4001,22 @@ impl Filesystem for WorktreeFs {
         let mut reg = REGISTRY.lock();
         reg.ensure_init();
         if wt_name.is_empty() {
+            let cur_proc = sched::current_user_proc();
             let mut list = Vec::new();
             for (name, &slot) in reg.by_name.iter() {
+                if let Some(ref proc) = cur_proc {
+                    let authorized = reg
+                        .slots
+                        .get(slot as usize)
+                        .and_then(|s| s.checkout.as_ref())
+                        .is_some_and(|wt| {
+                            proc.is_authorized_for_wt_owner(wt.owner_pid)
+                                || proc.bound_wt_id() == wt.wt_id
+                        });
+                    if !authorized {
+                        continue;
+                    }
+                }
                 let generation = reg
                     .slots
                     .get(slot as usize)
@@ -3636,6 +4033,7 @@ impl Filesystem for WorktreeFs {
         let wt = reg
             .get_by_name_mut(wt_name)
             .map_err(checkout_err_to_vfs)?;
+        Self::check_current_user_auth(wt)?;
         wt.readdir(sub, enforce).map_err(checkout_err_to_vfs)
     }
 
@@ -3649,6 +4047,7 @@ impl Filesystem for WorktreeFs {
         let wt = reg
             .get_by_name_mut(wt_name)
             .map_err(checkout_err_to_vfs)?;
+        Self::check_current_user_auth(wt)?;
         wt.read_at(sub, offset, buf, enforce)
             .map_err(checkout_err_to_vfs)
     }
@@ -3663,6 +4062,7 @@ impl Filesystem for WorktreeFs {
         let wt = reg
             .get_by_name_mut(wt_name)
             .map_err(checkout_err_to_vfs)?;
+        Self::check_current_user_auth(wt)?;
         wt.write_at(sub, offset, data, enforce)
             .map_err(checkout_err_to_vfs)
     }
@@ -3677,6 +4077,7 @@ impl Filesystem for WorktreeFs {
         let wt = reg
             .get_by_name_mut(wt_name)
             .map_err(checkout_err_to_vfs)?;
+        Self::check_current_user_auth(wt)?;
         wt.create(sub, mode, enforce).map_err(checkout_err_to_vfs)
     }
 
@@ -3690,6 +4091,7 @@ impl Filesystem for WorktreeFs {
         let wt = reg
             .get_by_name_mut(wt_name)
             .map_err(checkout_err_to_vfs)?;
+        Self::check_current_user_auth(wt)?;
         wt.mkdir(sub, mode, enforce).map_err(checkout_err_to_vfs)
     }
 
@@ -3703,6 +4105,7 @@ impl Filesystem for WorktreeFs {
         let wt = reg
             .get_by_name_mut(wt_name)
             .map_err(checkout_err_to_vfs)?;
+        Self::check_current_user_auth(wt)?;
         wt.unlink(sub, enforce).map_err(checkout_err_to_vfs)
     }
 
@@ -3716,6 +4119,7 @@ impl Filesystem for WorktreeFs {
         let wt = reg
             .get_by_name_mut(wt_name)
             .map_err(checkout_err_to_vfs)?;
+        Self::check_current_user_auth(wt)?;
         wt.truncate(sub, new_size, enforce)
             .map_err(checkout_err_to_vfs)
     }
@@ -3739,6 +4143,7 @@ impl Filesystem for WorktreeFs {
         let enforce = Self::current_enforce_secret();
         let mut reg = REGISTRY.lock();
         let wt = Self::get_bound_wt_mut(&mut reg, wt_name, expected_ino)?;
+        Self::check_current_user_auth(wt)?;
         let meta = wt.lookup(sub, enforce).map_err(checkout_err_to_vfs)?;
         if meta.ino != expected_ino {
             return Err(VfsError::Stale);
@@ -3760,6 +4165,7 @@ impl Filesystem for WorktreeFs {
         let enforce = Self::current_enforce_secret();
         let mut reg = REGISTRY.lock();
         let wt = Self::get_bound_wt_mut(&mut reg, wt_name, expected_ino)?;
+        Self::check_current_user_auth(wt)?;
         let meta = wt.lookup(sub, enforce).map_err(checkout_err_to_vfs)?;
         if meta.ino != expected_ino {
             return Err(VfsError::Stale);
@@ -3782,6 +4188,7 @@ impl Filesystem for WorktreeFs {
         let enforce = Self::current_enforce_secret();
         let mut reg = REGISTRY.lock();
         let wt = Self::get_bound_wt_mut(&mut reg, wt_name, expected_ino)?;
+        Self::check_current_user_auth(wt)?;
         let meta = wt.lookup(sub, enforce).map_err(checkout_err_to_vfs)?;
         if meta.ino != expected_ino {
             return Err(VfsError::Stale);
@@ -3798,6 +4205,7 @@ impl Filesystem for WorktreeFs {
         let enforce = Self::current_enforce_secret();
         let mut reg = REGISTRY.lock();
         let wt = Self::get_bound_wt_mut(&mut reg, wt_name, expected_ino)?;
+        Self::check_current_user_auth(wt)?;
         let meta = wt.lookup(sub, enforce).map_err(checkout_err_to_vfs)?;
         if meta.ino != expected_ino || meta.file_type != FileType::File {
             return Err(VfsError::Stale);

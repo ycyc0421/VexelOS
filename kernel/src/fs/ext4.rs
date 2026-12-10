@@ -15,7 +15,7 @@
 //! - **双阶段 JBD2 崩溃重放**：先完整扫描校验全部已提交事务与 `REVOKE` 撤销块（支持多描述符），
 //!   校验通过后再安装重放块并刷盘，最后才清理 `s_start`。
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -38,6 +38,7 @@ const EXT4_ROOT_INO: u32 = 2;
 const EXT4_JOURNAL_INO: u32 = 8;
 
 const EXT4_INDEX_FL: u32 = 0x0000_1000;
+const EXT4_HUGE_FILE_FL: u32 = 0x0004_0000;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const EXT4_EXT_MAGIC: u16 = 0xF30A;
 const EXT4_MAX_EXTENT_DEPTH: u16 = 5;
@@ -86,10 +87,12 @@ const JBD2_SUPERBLOCK_V1: u32 = 3;
 const JBD2_SUPERBLOCK_V2: u32 = 4;
 const JBD2_REVOKE_BLOCK: u32 = 5;
 
+const JBD2_FEATURE_COMPAT_CHECKSUM: u32 = 0x01;
 const JBD2_FEATURE_INCOMPAT_REVOKE: u32 = 0x01;
 const JBD2_FEATURE_INCOMPAT_64BIT: u32 = 0x02;
 const JBD2_FEATURE_INCOMPAT_ALLOW: u32 =
     JBD2_FEATURE_INCOMPAT_REVOKE | JBD2_FEATURE_INCOMPAT_64BIT;
+const JBD2_MAX_JOURNAL_BLOCKS: u32 = 65536;
 
 const JBD2_FLAG_ESCAPE: u32 = 1;
 const JBD2_FLAG_SAME_UUID: u32 = 2;
@@ -195,6 +198,7 @@ struct RawInode {
     flags: u32,
     dtime: u32,
     block: [u8; 60],
+    file_acl_lo: u32,
     extra_isize: u16,
 }
 
@@ -236,6 +240,11 @@ impl RawInode {
     #[inline]
     fn is_htree_dir(&self) -> bool {
         (self.flags & EXT4_INDEX_FL) != 0
+    }
+
+    #[inline]
+    fn is_huge_file(&self) -> bool {
+        (self.flags & EXT4_HUGE_FILE_FL) != 0
     }
 
     fn to_metadata(&self) -> Metadata {
@@ -393,6 +402,11 @@ impl Ext4Inner {
     }
 
     fn write_data_block(&mut self, blk: u64, data: &[u8]) -> Result<(), VfsError> {
+        if self.is_protected_metadata_block(blk) {
+            return Err(VfsError::Corrupt(
+                "ext4 refused data write to protected metadata block",
+            ));
+        }
         page_cache::write_block(self.dev_id, &self.dev, blk, data).map_err(VfsError::from)?;
         if !self.tx_data_blocks.contains(&blk) {
             self.tx_data_blocks.push(blk);
@@ -444,6 +458,23 @@ impl Ext4Inner {
         }
     }
 
+    fn reload_sb_and_groups_or_freeze_ro(&mut self) {
+        match Self::parse_superblock(self.dev_id, &self.dev) {
+            Ok(sb) => match Self::load_groups(self.dev_id, &self.dev, &sb) {
+                Ok(groups) => {
+                    self.sb = sb;
+                    self.groups = groups;
+                }
+                Err(_) => {
+                    self.read_only = true;
+                }
+            },
+            Err(_) => {
+                self.read_only = true;
+            }
+        }
+    }
+
     /// 中止事务时在 `PAGE_CACHE_IO` 序列化下彻底丢弃所有未提交脏元数据页（清除 `dirty` 与 `wal_pinned` 并重载干净 before-image），
     /// 严禁通用 `vfs::sync_all()` 将未提交脏元数据绕过 WAL 刷回磁盘主页；若无法干净重载则冻结只读。
     fn abort_tx(&mut self) {
@@ -455,34 +486,51 @@ impl Ext4Inner {
             let meta_blks = core::mem::take(&mut self.tx_meta_blocks);
             page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
             // 从盘上干净 before-image 重新同步内存超级块与块组描述符，防止内存计数漂移
-            match Self::parse_superblock(self.dev_id, &self.dev) {
-                Ok(sb) => match Self::load_groups(self.dev_id, &self.dev, &sb) {
-                    Ok(groups) => {
-                        self.sb = sb;
-                        self.groups = groups;
-                    }
-                    Err(_) => {
-                        self.read_only = true;
-                    }
-                },
-                Err(_) => {
-                    self.read_only = true;
-                }
-            }
+            self.reload_sb_and_groups_or_freeze_ro();
         }
+    }
+
+    /// 绕过 PageCache 直接在底层块设备物理块 0 上置位 `EXT4_INCOMPAT_RECOVER`（调用方负责随后与 `s_start` 一并刷盘），
+    /// 保持 PageCache 中尚未 checkpoint 的脏块 0 原样钉扎（避免提前泄露未提交空闲块计数）。
+    fn set_disk_sb_recover_raw(&self) -> Result<(), VfsError> {
+        let mut blk0 = vec![0u8; BLOCK_SIZE_4K];
+        self.dev.read_sectors(0, &mut blk0).map_err(VfsError::from)?;
+        let sb_off = EXT4_SUPER_OFFSET as usize;
+        let incompat = le32(&blk0, sb_off + 0x60) | EXT4_INCOMPAT_RECOVER;
+        put_le32(&mut blk0, sb_off + 0x60, incompat);
+        self.dev
+            .write_sectors(0, &blk0)
+            .map_err(VfsError::from)
+    }
+
+    /// 清除盘上 `EXT4_INCOMPAT_RECOVER` 并直写块 0（同步页缓存副本；若 `flush` 为 true 则立即执行硬件刷盘）。
+    fn clear_sb_recover_direct(&mut self, flush: bool) -> Result<(), VfsError> {
+        let mut blk0 = vec![0u8; BLOCK_SIZE_4K];
+        self.read_block(0, &mut blk0)?;
+        let sb_off = EXT4_SUPER_OFFSET as usize;
+        let incompat = le32(&blk0, sb_off + 0x60) & !EXT4_INCOMPAT_RECOVER;
+        put_le32(&mut blk0, sb_off + 0x60, incompat);
+        put_le16(&mut blk0, sb_off + 0x3A, 1);
+        page_cache::write_block_direct(self.dev_id, &self.dev, 0, &blk0)
+            .map_err(VfsError::from)?;
+        if flush {
+            page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
+        }
+        self.sb.incompat &= !EXT4_INCOMPAT_RECOVER;
+        Ok(())
     }
 
     /// 严格按 WAL 持久化顺序提交当前事务：
     /// 1. 刷盘 `data=ordered` 数据块 + 设备 flush；
     /// 2. 读取所有被钉扎的脏元数据主页镜像，写入 JBD2 描述符块（支持多描述符）与日志数据块 + flush；
     /// 3. 写入 JBD2 提交块 + flush；
-    /// 4. 更新 JBD2 超级块 `s_start` / `s_sequence` + flush（事务正式提交，主页尚未改写）；
-    /// 5. 解除元数据钉扎，将全部主页写回磁盘 + flush（checkpoint）；
-    /// 6. 推进 `s_sequence` 并清零 `s_start` + flush（恢复干净日志态供 `e2fsck -fn` 校验）。
+    /// 4. 置位盘上 `EXT4_INCOMPAT_RECOVER` + flush，再更新 JBD2 超级块 `s_start` / `s_sequence` + flush；
+    /// 5. 解除元数据钉扎，将全部主页写回磁盘 + flush（checkpoint，期间块 0 保持 `RECOVER=1`）；
+    /// 6. 推进 `s_sequence` 并清零 `s_start` + flush，最后清除 `EXT4_INCOMPAT_RECOVER` + flush（恢复干净态供 `e2fsck -fn` 校验）。
     fn commit_tx(&mut self) -> Result<(), VfsError> {
         if self.read_only {
             self.abort_tx();
-            return Ok(());
+            return Err(VfsError::ReadOnly);
         }
 
         // 1. data=ordered：先保证新写数据块落盘，再提交引用它们的元数据事务
@@ -503,6 +551,15 @@ impl Ext4Inner {
             return Ok(());
         }
 
+        if self.jbd2.present && self.tx_meta_blocks.contains(&0) {
+            // 确保 Checkpoint 写回块 0 期间盘上 `EXT4_INCOMPAT_RECOVER` 仍保持置位，直至 Step 6 清零 `s_start` 后统一清除
+            self.sb.incompat |= EXT4_INCOMPAT_RECOVER;
+            if let Err(e) = self.flush_superblock() {
+                self.abort_tx();
+                return Err(e);
+            }
+        }
+
         let mut meta_blks = core::mem::take(&mut self.tx_meta_blocks);
         meta_blks.sort_unstable();
         meta_blks.dedup();
@@ -514,6 +571,7 @@ impl Ext4Inner {
                 let mut buf = vec![0u8; BLOCK_SIZE_4K];
                 if let Err(e) = self.read_block(blk, &mut buf) {
                     page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                    self.reload_sb_and_groups_or_freeze_ro();
                     self.read_only = true;
                     return Err(e);
                 }
@@ -526,24 +584,33 @@ impl Ext4Inner {
             // 2a+3. 直接写 JBD2 描述符块+日志数据块 -> flush -> 写提交块 -> flush
             if let Err(e) = self.write_jbd2_txn_ordered(start, seq, &staged, true) {
                 page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.reload_sb_and_groups_or_freeze_ro();
                 self.read_only = true;
                 return Err(e);
             }
 
-            // 4. 发布 s_start -> flush（此后掉电均可由 replay_journal 完整重放）
-            self.jbd2.start = start;
-            if let Err(e) = self.write_jbd2_superblock_direct() {
-                // s_start 写入中途失败时部分扇区可能已落盘，必须立即冻结只读并丢弃未 Checkpoint 脏元数据页，
-                // 彻底阻断后续同 sequence 事务覆写日志以及通用 vfs::sync_all 绕过 WAL 刷盘主页！
+            // 4a. 在 `s_start != 0` 窗口之前于盘上置位 `EXT4_INCOMPAT_RECOVER` + flush
+            if let Err(e) = self.set_disk_sb_recover_raw() {
                 page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.reload_sb_and_groups_or_freeze_ro();
+                self.read_only = true;
+                return Err(e);
+            }
+
+            // 4b. 发布 s_start -> flush（仅在盘写与刷盘均成功后更新内存 jbd2.start）
+            if let Err(e) = self.write_jbd2_superblock_direct(seq, start) {
+                page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.reload_sb_and_groups_or_freeze_ro();
                 self.read_only = true;
                 return Err(e);
             }
             if let Err(e) = page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()) {
                 page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.reload_sb_and_groups_or_freeze_ro();
                 self.read_only = true;
                 return Err(VfsError::from(e));
             }
+            self.jbd2.start = start;
 
             // 5. Checkpoint：解除钉扎并将全部元数据主页写回磁盘 + flush
             //    一旦日志提交块与 s_start 已持久化，Checkpoint I/O 失败必须将卷切为 read_only=true，
@@ -553,27 +620,30 @@ impl Ext4Inner {
                 page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
             {
                 page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.reload_sb_and_groups_or_freeze_ro();
                 self.read_only = true;
                 return Err(VfsError::from(e));
             }
 
-            // 6. 全部主页安全落盘后再推进 sequence 并清零 s_start + flush
-            self.jbd2.start = 0;
-            self.jbd2.sequence = seq.wrapping_add(1);
-            if let Err(e) = self.write_jbd2_superblock_direct() {
+            // 6. 全部主页安全落盘后再推进 sequence 并清零 s_start、清除 `EXT4_INCOMPAT_RECOVER` 并统一硬件刷盘
+            let next_seq = seq.wrapping_add(1);
+            if let Err(e) = self.write_jbd2_superblock_direct(next_seq, 0) {
                 self.read_only = true;
                 return Err(e);
             }
-            if let Err(e) = page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()) {
+            if let Err(e) = self.clear_sb_recover_direct(true) {
                 self.read_only = true;
-                return Err(VfsError::from(e));
+                return Err(e);
             }
+            self.jbd2.start = 0;
+            self.jbd2.sequence = next_seq;
         } else {
             page_cache::unpin_wal_blocks(self.dev_id, &meta_blks);
             if let Err(e) =
                 page_cache::writeback_blocks_and_flush(self.dev_id, self.dev.as_ref(), &meta_blks)
             {
                 page_cache::abort_wal_blocks(self.dev_id, &meta_blks);
+                self.reload_sb_and_groups_or_freeze_ro();
                 self.read_only = true;
                 return Err(VfsError::from(e));
             }
@@ -824,8 +894,9 @@ impl Ext4Inner {
         self.read_bytes(EXT4_SUPER_OFFSET, &mut raw)?;
         put_le32(&mut raw, 0x0C, self.sb.free_blocks_count);
         put_le32(&mut raw, 0x10, self.sb.free_inodes_count);
-        // 保持干净状态标志 s_state = 1 (EXT4_VALID_FS)
+        // 保持干净状态标志 s_state = 1 (EXT4_VALID_FS) 并同步写回 s_feature_incompat (@ 0x60)
         put_le16(&mut raw, 0x3A, 1);
+        put_le32(&mut raw, 0x60, self.sb.incompat);
         self.write_meta_bytes(EXT4_SUPER_OFFSET, &raw)
     }
 
@@ -881,6 +952,7 @@ impl Ext4Inner {
         let flags = le32(&raw, 0x20);
         let mut block = [0u8; 60];
         block.copy_from_slice(&raw[0x28..0x64]);
+        let file_acl_lo = le32(&raw, 0x68);
         let size_hi = if (mode & S_IFMT) == S_IFREG {
             le32(&raw, 0x6C) as u64
         } else {
@@ -902,6 +974,7 @@ impl Ext4Inner {
             flags,
             dtime,
             block,
+            file_acl_lo,
             extra_isize,
         })
     }
@@ -1066,6 +1139,9 @@ impl Ext4Inner {
                     .and_then(|base| base.checked_add(local))
                     .and_then(|v| v.checked_add(1))
                     .ok_or(VfsError::Corrupt("ext4 inode number overflow"))?;
+                if ino < self.sb.first_ino {
+                    continue;
+                }
                 if ino > self.sb.inodes_count {
                     break;
                 }
@@ -1240,7 +1316,7 @@ impl Ext4Inner {
         put_le16(buf, off + 10, 0);
     }
 
-    /// 校验单个 Extent 节点内部条目的键有序性、无重叠性与物理块范围合法性。
+    /// 校验单个 Extent 节点内部条目的键有序性、无重叠性与物理块范围合法性（严禁落入块 0/超级块/BGDT 区间）。
     fn validate_extent_node(
         &self,
         node: &[u8],
@@ -1248,7 +1324,9 @@ impl Ext4Inner {
     ) -> Result<(u16, u16, u16), VfsError> {
         let (entries, max_entries, depth) = Self::parse_extent_header(node, expected_depth)?;
         let max_blk = self.sb.blocks_count as u64;
-        let first_blk = self.sb.first_data_block as u64;
+        let min_blk = 1u64
+            .checked_add(self.sb.bgdt_blocks)
+            .ok_or(VfsError::Corrupt("ext4 bgdt end overflow"))?;
         if depth == 0 {
             let mut prev_end: Option<u64> = None;
             for i in 0..entries as usize {
@@ -1268,7 +1346,7 @@ impl Ext4Inner {
                     .ee_start
                     .checked_add(leaf.ee_len as u64)
                     .ok_or(VfsError::Corrupt("ext4 extent physical overflow"))?;
-                if leaf.ee_start < first_blk || end_phys > max_blk {
+                if leaf.ee_start < min_blk || end_phys > max_blk {
                     return Err(VfsError::Corrupt("ext4 extent physical span out of bounds"));
                 }
                 prev_end = Some(end_logical);
@@ -1282,7 +1360,7 @@ impl Ext4Inner {
                 {
                     return Err(VfsError::Corrupt("ext4 extent index keys not strictly increasing"));
                 }
-                if eidx.ei_leaf < first_blk || eidx.ei_leaf >= max_blk {
+                if eidx.ei_leaf < min_blk || eidx.ei_leaf >= max_blk {
                     return Err(VfsError::Corrupt("ext4 extent child block out of bounds"));
                 }
                 prev_key = Some(eidx.ei_block);
@@ -2382,16 +2460,33 @@ impl Ext4Inner {
         let inode = self.read_inode(j_ino)?;
         let total_jblks = u32::try_from(inode.size.div_ceil(BLOCK_SIZE_4K as u64))
             .map_err(|_| VfsError::Corrupt("JBD2 journal size overflow"))?;
-        if total_jblks < 4 {
-            return Err(VfsError::Corrupt("JBD2 journal inode too small"));
+        if total_jblks < 4
+            || total_jblks > self.sb.blocks_count
+            || total_jblks > JBD2_MAX_JOURNAL_BLOCKS
+        {
+            return Err(VfsError::Corrupt("JBD2 journal size out of bounds"));
         }
-        let mut jblocks = Vec::with_capacity(total_jblks as usize);
+        let mut jblocks: Vec<u64> = Vec::new();
+        jblocks
+            .try_reserve(total_jblks as usize)
+            .map_err(|_| VfsError::NoSpace)?;
+        let mut seen_jblks: BTreeSet<u64> = BTreeSet::new();
         for l in 0..total_jblks {
             let Some(m) = self.map_logical_block(&inode, l)? else {
                 return Err(VfsError::Corrupt("JBD2 journal has unmapped hole"));
             };
             if m.unwritten {
                 return Err(VfsError::Corrupt("JBD2 journal has unwritten extent"));
+            }
+            if self.is_protected_metadata_block(m.phys_blk) {
+                return Err(VfsError::Corrupt(
+                    "JBD2 journal overlaps protected metadata block",
+                ));
+            }
+            if !seen_jblks.insert(m.phys_blk) {
+                return Err(VfsError::Corrupt(
+                    "JBD2 journal contains duplicate physical block",
+                ));
             }
             jblocks.push(m.phys_blk);
         }
@@ -2409,6 +2504,11 @@ impl Ext4Inner {
         let first_block = be32(&jsb, 20);
         let sequence = be32(&jsb, 24);
         let start = be32(&jsb, 28);
+        let compat = if btype == JBD2_SUPERBLOCK_V2 {
+            be32(&jsb, 36)
+        } else {
+            0
+        };
         let incompat = if btype == JBD2_SUPERBLOCK_V2 {
             be32(&jsb, 40)
         } else {
@@ -2432,9 +2532,17 @@ impl Ext4Inner {
             return Err(VfsError::Corrupt("JBD2 superblock ring bounds invalid"));
         }
 
-        // 拒绝未支持的 JBD2 特性（如 CSUM_V2/CSUM_V3/ASYNC_COMMIT/FAST_COMMIT），绝不修改 s_start
-        if (incompat & !JBD2_FEATURE_INCOMPAT_ALLOW) != 0 || ro_compat != 0 {
-            return Err(VfsError::Unsupported);
+        // 未支持的 JBD2 校验和/扩展特性（含 JBD2_FEATURE_COMPAT_CHECKSUM、CSUM_V2/CSUM_V3/ASYNC_COMMIT/FAST_COMMIT）：
+        // 若日志脏（s_start != 0 或 RECOVER 置位）则拒绝挂载且绝不修改 s_start；
+        // 若日志干净则强制降级为只读挂载（禁止写出无校验和 Commit 块，且与只读兼容文档一致）。
+        let jbd2_rw_unsupported = (compat & JBD2_FEATURE_COMPAT_CHECKSUM) != 0
+            || (incompat & !JBD2_FEATURE_INCOMPAT_ALLOW) != 0
+            || ro_compat != 0;
+        if jbd2_rw_unsupported {
+            if start != 0 || (self.sb.incompat & EXT4_INCOMPAT_RECOVER) != 0 {
+                return Err(VfsError::Unsupported);
+            }
+            self.read_only = true;
         }
 
         self.jbd2 = Jbd2Info {
@@ -2471,15 +2579,15 @@ impl Ext4Inner {
         }
     }
 
-    fn write_jbd2_superblock_direct(&self) -> Result<(), VfsError> {
+    fn write_jbd2_superblock_direct(&self, sequence: u32, start: u32) -> Result<(), VfsError> {
         if !self.jbd2.present || self.jbd2.journal_blocks.is_empty() {
             return Ok(());
         }
         let sb_phys = self.jbd2.journal_blocks[0];
         let mut jsb = vec![0u8; BLOCK_SIZE_4K];
         self.read_block(sb_phys, &mut jsb)?;
-        put_be32(&mut jsb, 24, self.jbd2.sequence);
-        put_be32(&mut jsb, 28, self.jbd2.start);
+        put_be32(&mut jsb, 24, sequence);
+        put_be32(&mut jsb, 28, start);
         page_cache::write_block_direct(self.dev_id, &self.dev, sb_phys, &jsb)
             .map_err(VfsError::from)
     }
@@ -2605,10 +2713,13 @@ impl Ext4Inner {
         let mut ignored_uncommitted = 0u32;
 
         // Pass 1: 只读扫描与完整合法性校验（绝不修改磁盘或 s_start）
+        // 遇到 Descriptor/Revoke 解析或边界错误时先记录在当前未提交事务上下文中：
+        // 仅当后续存在匹配的 `JBD2_COMMIT_BLOCK(expected_seq)` 时才报损坏；否则视作未提交撕裂尾并保留之前所有已提交事务！
         'txn_loop: while scanned < max_scan {
             let mut txn_writes: Vec<(u32, u64, bool)> = Vec::new();
             let mut txn_revokes: Vec<u64> = Vec::new();
             let mut saw_txn_block = false;
+            let mut txn_err: Option<VfsError> = None;
 
             loop {
                 if scanned >= max_scan {
@@ -2623,6 +2734,16 @@ impl Ext4Inner {
                 let magic = be32(&hdr, 0);
                 let btype = be32(&hdr, 4);
                 let seq = be32(&hdr, 8);
+
+                if txn_err.is_some() {
+                    // 当前事务已发现受损 Descriptor/Revoke：沿剩余日志槽前扫，仅检查是否存在匹配 COMMIT_BLOCK
+                    cur_jblk = self.jbd2_next_jblk(cur_jblk);
+                    scanned += 1;
+                    if magic == JBD2_MAGIC && btype == JBD2_COMMIT_BLOCK && seq == expected_seq {
+                        return Err(txn_err.unwrap());
+                    }
+                    continue;
+                }
 
                 if magic != JBD2_MAGIC || seq != expected_seq {
                     if saw_txn_block {
@@ -2652,23 +2773,26 @@ impl Ext4Inner {
                                 (lo, fl)
                             };
                             if (flags & !JBD2_FLAG_KNOWN_MASK) != 0 {
-                                return Err(VfsError::Unsupported);
+                                txn_err = Some(VfsError::Unsupported);
+                                break;
                             }
                             off += tag_size;
                             if (flags & JBD2_FLAG_SAME_UUID) == 0 {
                                 if off + 16 > BLOCK_SIZE_4K {
-                                    return Err(VfsError::Corrupt(
+                                    txn_err = Some(VfsError::Corrupt(
                                         "JBD2 descriptor tag UUID truncated",
                                     ));
+                                    break;
                                 }
                                 off += 16;
                             }
                             if target_blk >= self.sb.blocks_count as u64
                                 || self.jbd2.journal_blocks.contains(&target_blk)
                             {
-                                return Err(VfsError::Corrupt(
+                                txn_err = Some(VfsError::Corrupt(
                                     "JBD2 descriptor target block out of bounds",
                                 ));
+                                break;
                             }
                             if scanned >= max_scan {
                                 ignored_uncommitted += 1;
@@ -2684,8 +2808,8 @@ impl Ext4Inner {
                                 break;
                             }
                         }
-                        if !saw_last {
-                            return Err(VfsError::Corrupt("JBD2 descriptor missing LAST_TAG"));
+                        if txn_err.is_none() && !saw_last {
+                            txn_err = Some(VfsError::Corrupt("JBD2 descriptor missing LAST_TAG"));
                         }
                     }
                     JBD2_REVOKE_BLOCK => {
@@ -2696,27 +2820,32 @@ impl Ext4Inner {
                             || r_count > BLOCK_SIZE_4K
                             || !(r_count - 16).is_multiple_of(entry_sz)
                         {
-                            return Err(VfsError::Corrupt("JBD2 invalid revoke block r_count"));
-                        }
-                        let mut off = 16usize;
-                        while off < r_count {
-                            let rblk = if is_64bit {
-                                be64(&hdr, off)
-                            } else {
-                                be32(&hdr, off) as u64
-                            };
-                            if rblk >= self.sb.blocks_count as u64 {
-                                return Err(VfsError::Corrupt(
-                                    "JBD2 revoke target block out of bounds",
-                                ));
+                            txn_err = Some(VfsError::Corrupt("JBD2 invalid revoke block r_count"));
+                        } else {
+                            let mut off = 16usize;
+                            while off < r_count {
+                                let rblk = if is_64bit {
+                                    be64(&hdr, off)
+                                } else {
+                                    be32(&hdr, off) as u64
+                                };
+                                if rblk >= self.sb.blocks_count as u64 {
+                                    txn_err = Some(VfsError::Corrupt(
+                                        "JBD2 revoke target block out of bounds",
+                                    ));
+                                    break;
+                                }
+                                txn_revokes.push(rblk);
+                                off += entry_sz;
                             }
-                            txn_revokes.push(rblk);
-                            off += entry_sz;
                         }
                         cur_jblk = self.jbd2_next_jblk(cur_jblk);
                         scanned += 1;
                     }
                     JBD2_COMMIT_BLOCK => {
+                        if let Some(err) = txn_err {
+                            return Err(err);
+                        }
                         cur_jblk = self.jbd2_next_jblk(cur_jblk);
                         scanned += 1;
                         for rblk in txn_revokes {
@@ -2771,13 +2900,16 @@ impl Ext4Inner {
         let _ = page_cache::sync_device(self.dev_id, self.dev.as_ref())?;
         page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
 
+        self.write_jbd2_superblock_direct(expected_seq, 0)?;
+        page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
         self.jbd2.replayed_txns = committed_txns.len() as u32;
         self.jbd2.replayed_blocks = replayed_blks;
         self.jbd2.ignored_uncommitted = ignored_uncommitted;
         self.jbd2.start = 0;
         self.jbd2.sequence = expected_seq;
-        self.write_jbd2_superblock_direct()?;
-        page_cache::flush_device_hw(self.dev_id, self.dev.as_ref()).map_err(VfsError::from)?;
+
+        // 清除盘上 `EXT4_INCOMPAT_RECOVER` 并刷盘，确保后续 RO 挂载与 `e2fsck -fn` 看到干净超级块
+        self.clear_sb_recover_direct(true)?;
 
         // 重新加载并校验被日志重放更新后的超级块与块组描述符
         self.sb = Self::parse_superblock(self.dev_id, &self.dev)?;
@@ -2810,6 +2942,13 @@ impl Ext4Fs {
         };
         inner.load_jbd2()?;
 
+        // 无 JBD2 日志但超级块带 EXT4_INCOMPAT_RECOVER -> 损坏镜像，拒绝挂载
+        if !inner.jbd2.present && (inner.sb.incompat & EXT4_INCOMPAT_RECOVER) != 0 {
+            return Err(VfsError::Corrupt(
+                "ext4 EXT4_INCOMPAT_RECOVER set without JBD2 journal",
+            ));
+        }
+
         let needs_recovery =
             (inner.jbd2.present && inner.jbd2.start != 0)
                 || (inner.sb.incompat & EXT4_INCOMPAT_RECOVER) != 0;
@@ -2821,6 +2960,13 @@ impl Ext4Fs {
             }
             if inner.jbd2.present && inner.jbd2.start != 0 {
                 inner.replay_journal()?;
+            } else if (inner.sb.incompat & EXT4_INCOMPAT_RECOVER) != 0 {
+                // `RECOVER` 置位但 `s_start == 0`：清除遗留 `EXT4_INCOMPAT_RECOVER` 并刷盘
+                inner.clear_sb_recover_direct(true)?;
+            }
+            // 重放后重检 RW 特性白名单（防止重放后的超级块/块组引入不支持的 RW 特性）
+            if !Ext4Inner::rw_features_allowed(&inner.sb, &inner.groups, inner.dev.read_only()) {
+                inner.read_only = true;
             }
         }
 
@@ -2957,9 +3103,10 @@ impl Ext4Fs {
                     false,
                 )?;
 
-                g.jbd2.start = jstart;
-                g.write_jbd2_superblock_direct()?;
+                g.set_disk_sb_recover_raw()?;
+                g.write_jbd2_superblock_direct(seq0, jstart)?;
                 page_cache::flush_device_hw(ov_id, overlay.as_ref()).map_err(VfsError::from)?;
+                g.jbd2.start = jstart;
                 seq0
             };
 
@@ -2987,6 +3134,93 @@ impl Ext4Fs {
                 torn_data_rolled_back: torn_ok,
                 journal_clean_after: jinfo.start == 0,
             })
+        })();
+
+        page_cache::discard_device(ov_id);
+        unregister_device(ov_id);
+        res
+    }
+
+    /// 仅限 `qemu-test`：验证 M9b `EXT4_INCOMPAT_RECOVER` 生命周期（重放后自动清零）与
+    /// Pass 1 容忍未提交撕裂 `JBD2_DESCRIPTOR_BLOCK` 尾部（无 `LAST_TAG` / 无 `COMMIT_BLOCK`）且完整恢复先前已提交事务。
+    #[cfg(feature = "qemu-test")]
+    pub fn run_m9b_jbd2_regression_test(&self) -> Result<(), VfsError> {
+        self.sync()?;
+        let lower_dev = {
+            let g = self.inner.lock();
+            Arc::clone(&g.dev)
+        };
+
+        let overlay: Arc<dyn BlockDevice> =
+            Arc::new(OverlayBlockDevice::new("ext4-m9b-jbd2-reg", lower_dev));
+        let ov_id = register_device(Arc::clone(&overlay), "overlay-ram", "ext4");
+
+        let res = (|| -> Result<(), VfsError> {
+            let demo_fs = Ext4Fs::mount(ov_id, Arc::clone(&overlay))?;
+            demo_fs.create("m9b_committed.txt", 0o644)?;
+            demo_fs.write_at("m9b_committed.txt", 0, b"M9B-BASE-COMMITTED")?;
+            demo_fs.sync()?;
+
+            {
+                let g = demo_fs.inner.lock();
+                if !g.jbd2.present {
+                    return Err(VfsError::Unsupported);
+                }
+                let ino_c = g.resolve_path("m9b_committed.txt")?;
+                let pblk_c = g
+                    .map_logical_block(&ino_c, 0)?
+                    .ok_or(VfsError::Corrupt("missing m9b committed block"))?
+                    .phys_blk;
+
+                let mut blk_c = vec![0u8; BLOCK_SIZE_4K];
+                let msg = b"M9B-REPLAYED-OK!!!";
+                blk_c[..msg.len()].copy_from_slice(msg);
+
+                let seq0 = g.jbd2.sequence;
+                let jstart = g.jbd2.first_block;
+                // 事务 1（已提交）
+                let next_jblk = g.write_jbd2_txn_ordered(jstart, seq0, &[(pblk_c, blk_c)], true)?;
+
+                // 事务 2（撕裂 Descriptor 块：仅含头部 magic+DESCRIPTOR+seq0+1，后部全零 -> 无 LAST_TAG 且无 COMMIT_BLOCK）
+                let torn_desc_phys = g.jbd2.journal_blocks[next_jblk as usize];
+                let mut torn_desc = vec![0u8; BLOCK_SIZE_4K];
+                put_be32(&mut torn_desc, 0, JBD2_MAGIC);
+                put_be32(&mut torn_desc, 4, JBD2_DESCRIPTOR_BLOCK);
+                put_be32(&mut torn_desc, 8, seq0.wrapping_add(1));
+                page_cache::write_block_direct(ov_id, &overlay, torn_desc_phys, &torn_desc)
+                    .map_err(VfsError::from)?;
+
+                g.set_disk_sb_recover_raw()?;
+                g.write_jbd2_superblock_direct(seq0, jstart)?;
+                page_cache::flush_device_hw(ov_id, overlay.as_ref()).map_err(VfsError::from)?;
+            }
+
+            drop(demo_fs);
+            page_cache::discard_device(ov_id);
+
+            // 重挂载：必须容忍撕裂 Descriptor 尾、重放事务 1 并清零盘上 EXT4_INCOMPAT_RECOVER
+            let recovered = Ext4Fs::mount(ov_id, Arc::clone(&overlay))?;
+            let (_, _, _, _, jinfo) = recovered.summary();
+            if jinfo.replayed_txns != 1 || jinfo.ignored_uncommitted != 1 || jinfo.start != 0 {
+                return Err(VfsError::Corrupt("M9b JBD2 torn descriptor tail replay mismatch"));
+            }
+
+            let mut rbuf = [0u8; 32];
+            let n = recovered.read_at("m9b_committed.txt", 0, &mut rbuf)?;
+            if &rbuf[..n] != b"M9B-REPLAYED-OK!!!" {
+                return Err(VfsError::Corrupt("M9b JBD2 replayed payload mismatch"));
+            }
+
+            // 直接读取磁盘块 0 校验 EXT4_INCOMPAT_RECOVER 已清零
+            let mut blk0 = vec![0u8; BLOCK_SIZE_4K];
+            overlay.read_sectors(0, &mut blk0).map_err(VfsError::from)?;
+            let on_disk_incompat = le32(&blk0, EXT4_SUPER_OFFSET as usize + 0x60);
+            if (on_disk_incompat & EXT4_INCOMPAT_RECOVER) != 0 {
+                return Err(VfsError::Corrupt(
+                    "M9b EXT4_INCOMPAT_RECOVER not cleared after replay",
+                ));
+            }
+            Ok(())
         })();
 
         page_cache::discard_device(ov_id);
@@ -3067,7 +3301,7 @@ impl Ext4Fs {
         if ino.is_dir() {
             return Err(VfsError::IsDir);
         }
-        if !ino.is_reg() || !ino.uses_extents() {
+        if !ino.is_reg() || !ino.uses_extents() || ino.is_huge_file() {
             return Err(VfsError::Unsupported);
         }
         if data.is_empty() {
@@ -3086,7 +3320,7 @@ impl Ext4Fs {
         let end_lblk = u32::try_from((end - 1) / BLOCK_SIZE_4K as u64)
             .map_err(|_| VfsError::Unsupported)?;
 
-        // Phase 1: 预检所需新块并全部预先分配，遇中途 ENOSPC 立即回滚释放，零块泄漏
+        // Phase 1: 预检所需新块与未写入转换并校验受保护元数据区；任何分配/树分裂错误直接交由 `Ext4TxGuard::drop -> abort_tx()` 原子回滚
         enum BlockPlan {
             ExistingInit(u64),
             ExistingUnwritten(u64),
@@ -3094,47 +3328,51 @@ impl Ext4Fs {
         }
         let mut plans: Vec<(u32, BlockPlan)> = Vec::new();
         let mut need_new_data = 0u64;
+        let mut need_unwritten = 0u64;
         for lblk in start_lblk..=end_lblk {
             match g.map_logical_block(&ino, lblk)? {
-                Some(m) if !m.unwritten => plans.push((lblk, BlockPlan::ExistingInit(m.phys_blk))),
-                Some(m) => plans.push((lblk, BlockPlan::ExistingUnwritten(m.phys_blk))),
+                Some(m) if !m.unwritten => {
+                    if g.is_protected_metadata_block(m.phys_blk) {
+                        return Err(VfsError::Corrupt(
+                            "ext4 file extent targets protected metadata block",
+                        ));
+                    }
+                    plans.push((lblk, BlockPlan::ExistingInit(m.phys_blk)));
+                }
+                Some(m) => {
+                    if g.is_protected_metadata_block(m.phys_blk) {
+                        return Err(VfsError::Corrupt(
+                            "ext4 unwritten extent targets protected metadata block",
+                        ));
+                    }
+                    need_unwritten += 1;
+                    plans.push((lblk, BlockPlan::ExistingUnwritten(m.phys_blk)));
+                }
                 None => {
                     need_new_data += 1;
                     plans.push((lblk, BlockPlan::NewlyAllocated(0)));
                 }
             }
         }
-        // 为最坏情况的 Extent 树分裂（根升级 + 多叶分裂）预留元数据块余量，确保 ENOSPC 绝不在树写入中途发生
-        let tree_headroom = (need_new_data / 160) + 4;
-        if need_new_data > 0 && (g.sb.free_blocks_count as u64) < need_new_data + tree_headroom {
+        // 为最坏情况的 Extent 树分裂（含 ExistingUnwritten 1->3 拆分 + 根升级 + 多叶分裂）预留元数据块余量
+        let tree_headroom = ((need_new_data + need_unwritten.saturating_mul(2)) / 160) + 4;
+        if (need_new_data > 0 || need_unwritten > 0)
+            && (g.sb.free_blocks_count as u64) < need_new_data + tree_headroom
+        {
             return Err(VfsError::NoSpace);
         }
 
         let mut tx = g.start_tx();
-        let mut allocated_new: Vec<u64> = Vec::with_capacity(need_new_data as usize);
         for (_, plan) in &mut plans {
             if let BlockPlan::NewlyAllocated(p) = plan {
-                match tx.alloc_block(false) {
-                    Ok(phys) => {
-                        *p = phys;
-                        allocated_new.push(phys);
-                    }
-                    Err(e) => {
-                        for blk in allocated_new {
-                            let _ = tx.free_block(blk);
-                        }
-                        let _ = tx.commit();
-                        return Err(e);
-                    }
-                }
+                *p = tx.alloc_block(false)?;
             }
         }
 
-        // Phase 2: 写入数据块载荷 + 更新 Extent Tree（未写入区间先填零再转已初始化）
+        // Phase 2: 写入数据块载荷 + 更新 Extent Tree（任一步失败以 `?` 触发 `abort_tx()` 原子回滚，严禁提交半分裂树！）
         let mut done = 0usize;
         let mut cur_off = offset;
         let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
-        let mut inserted_count = 0usize;
 
         for (lblk, plan) in &plans {
             let in_blk = (cur_off % BLOCK_SIZE_4K as u64) as usize;
@@ -3152,28 +3390,13 @@ impl Ext4Fs {
                     blk_buf.fill(0);
                     blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
                     tx.write_data_block(pblk, &blk_buf)?;
-                    if let Err(e) = tx.extent_convert_unwritten(&mut ino, *lblk, pblk) {
-                        for &unlinked_p in &allocated_new[inserted_count..] {
-                            let _ = tx.free_block(unlinked_p);
-                        }
-                        let _ = tx.write_inode(&ino);
-                        let _ = tx.commit();
-                        return Err(e);
-                    }
+                    tx.extent_convert_unwritten(&mut ino, *lblk, pblk)?;
                 }
                 BlockPlan::NewlyAllocated(pblk) => {
                     blk_buf.fill(0);
                     blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
                     tx.write_data_block(pblk, &blk_buf)?;
-                    if let Err(e) = tx.extent_insert_block(&mut ino, *lblk, pblk) {
-                        for &unlinked_p in &allocated_new[inserted_count..] {
-                            let _ = tx.free_block(unlinked_p);
-                        }
-                        let _ = tx.write_inode(&ino);
-                        let _ = tx.commit();
-                        return Err(e);
-                    }
-                    inserted_count += 1;
+                    tx.extent_insert_block(&mut ino, *lblk, pblk)?;
                 }
             }
             done += chunk;
@@ -3223,9 +3446,9 @@ impl Ext4Fs {
 
         let is_dir = target.is_dir();
 
-        // 预检：必须在删除目录项前完整验证目录空性与目标 Inode 布局支持度，绝不产生孤儿 Inode
+        // 预检：必须在删除目录项前完整验证目录空性、xattr 块、huge_file 标志与目标 Inode 布局支持度，绝不产生孤儿 Inode 或 xattr 泄漏
         if is_dir {
-            if !target.uses_extents() {
+            if !target.uses_extents() || target.is_huge_file() || target.file_acl_lo != 0 {
                 return Err(VfsError::Unsupported);
             }
             if !g.dir_validate_and_is_empty(&target)? {
@@ -3233,6 +3456,9 @@ impl Ext4Fs {
             }
             g.validate_extent_tree(&target)?;
         } else if target.links_count <= 1 {
+            if target.file_acl_lo != 0 || target.is_huge_file() {
+                return Err(VfsError::Unsupported);
+            }
             if target.is_fast_symlink() {
                 // 快速符号链接无数据块，可安全直接释放 Inode
             } else if target.is_reg() || target.is_symlink() {
@@ -3405,6 +3631,7 @@ impl Filesystem for Ext4Fs {
             flags: EXT4_EXTENTS_FL,
             dtime: 0,
             block: [0u8; 60],
+            file_acl_lo: 0,
             extra_isize: extra,
         };
         Ext4Inner::init_empty_extent_root(&mut child);
@@ -3446,6 +3673,7 @@ impl Filesystem for Ext4Fs {
             flags: EXT4_EXTENTS_FL,
             dtime: 0,
             block: [0u8; 60],
+            file_acl_lo: 0,
             extra_isize: extra,
         };
         Ext4Inner::init_empty_extent_root(&mut child);
@@ -3492,7 +3720,10 @@ impl Filesystem for Ext4Fs {
         if ino.is_dir() {
             return Err(VfsError::IsDir);
         }
-        if !ino.is_reg() || !ino.uses_extents() {
+        if !ino.is_reg() || !ino.uses_extents() || ino.is_huge_file() {
+            return Err(VfsError::Unsupported);
+        }
+        if new_size == 0 && ino.file_acl_lo != 0 {
             return Err(VfsError::Unsupported);
         }
         if new_size > EXT4_MAX_FILE_BYTES {
@@ -3521,6 +3752,11 @@ impl Filesystem for Ext4Fs {
                 if let Some(m) = tx.map_logical_block(&ino, last_blk)?
                     && !m.unwritten
                 {
+                    if tx.is_protected_metadata_block(m.phys_blk) {
+                        return Err(VfsError::Corrupt(
+                            "ext4 truncate tail targets protected metadata block",
+                        ));
+                    }
                     let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
                     tx.read_block(m.phys_blk, &mut blk_buf)?;
                     blk_buf[tail_off..].fill(0);

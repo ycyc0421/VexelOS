@@ -177,7 +177,7 @@ fn serial_byte_to_key(b: u8) -> Option<KeyEvent> {
 
 fn replace_input_line(line: &mut String, new_text: &str) {
     for _ in 0..line.len() {
-        kprint!("\x08");
+        kprint!("\x08 \x08");
     }
     line.clear();
     line.push_str(new_text);
@@ -255,7 +255,7 @@ fn handle_key_event(
         }
         KeyEvent::Backspace => {
             if line.pop().is_some() {
-                kprint!("\x08");
+                kprint!("\x08 \x08");
             }
         }
         KeyEvent::Ctrl('l') => {
@@ -862,8 +862,9 @@ fn cmd_cat(path: Option<&str>) {
             return;
         }
 
-        // 固定 4 KiB 流式分块读取，绝不一次性缓冲超大文件触发 SLUB 4 MiB 上限
-        let mut buf = alloc::vec![0u8; CHUNK_BYTES];
+        // 固定 4 KiB 流式分块读取（带 4 字节 UTF-8 跨块续接缓冲，绝不因多字节字符跨块误判为二进制）
+        let mut buf = alloc::vec![0u8; CHUNK_BYTES + 4];
+        let mut carry = 0usize;
         let mut offset = 0u64;
         let mut total_read = 0u64;
         let mut displayed = 0usize;
@@ -871,8 +872,30 @@ fn cmd_cat(path: Option<&str>) {
         let mut printed_binary = false;
 
         loop {
-            let n = match vfs::read_at(target, offset, &mut buf) {
-                Ok(0) => break,
+            let n = match vfs::read_at(target, offset, &mut buf[carry..carry + CHUNK_BYTES]) {
+                Ok(0) => {
+                    if carry > 0 && displayed < MAX_DISPLAY && !printed_binary {
+                        printed_binary = true;
+                        if displayed == 0 {
+                            kprintln!(
+                                "\x1b[33m[binary file: {} bytes; showing hex prefix]\x1b[0m",
+                                meta.size.max(total_read)
+                            );
+                            for (i, b) in buf[..carry].iter().take(64).enumerate() {
+                                kprint!("{:02x} ", b);
+                                if (i + 1) % 16 == 0 {
+                                    kprintln!();
+                                }
+                            }
+                            kprintln!();
+                        } else {
+                            kprintln!("\n\x1b[33m[invalid UTF-8 tail truncated]\x1b[0m");
+                        }
+                        ended_with_nl = true;
+                        displayed = MAX_DISPLAY;
+                    }
+                    break;
+                }
                 Ok(n) => n,
                 Err(e) => {
                     kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e);
@@ -883,23 +906,38 @@ fn cmd_cat(path: Option<&str>) {
             offset = offset.saturating_add(n as u64);
 
             if displayed < MAX_DISPLAY && !printed_binary {
-                let take = n.min(MAX_DISPLAY - displayed);
-                let slice = &buf[..take];
+                let avail = carry + n;
+                let max_take = avail.min(MAX_DISPLAY - displayed);
+                let slice = &buf[..max_take];
                 match core::str::from_utf8(slice) {
                     Ok(text) => {
                         kprint!("{}", text);
                         ended_with_nl = text.ends_with('\n');
-                        displayed += take;
+                        displayed += max_take;
+                        carry = 0;
                     }
                     Err(err) => {
                         let valid_len = err.valid_up_to();
-                        if valid_len > 0 && displayed > 0 {
-                            if let Ok(text) = core::str::from_utf8(&slice[..valid_len]) {
-                                kprint!("{}", text);
-                                ended_with_nl = text.ends_with('\n');
-                                displayed += valid_len;
+                        if err.error_len().is_none() {
+                            // 仅末尾是不完整多字节 UTF-8 前缀
+                            if valid_len > 0 {
+                                if let Ok(text) = core::str::from_utf8(&slice[..valid_len]) {
+                                    kprint!("{}", text);
+                                    ended_with_nl = text.ends_with('\n');
+                                    displayed += valid_len;
+                                }
                             }
-                        } else {
+                            if max_take == avail {
+                                // 跨 4 KiB 块边界拆分：保留最多 3 字节残余与下一块拼接
+                                let rem = avail - valid_len;
+                                buf.copy_within(valid_len..avail, 0);
+                                carry = rem;
+                            } else {
+                                // 命中 MAX_DISPLAY 显示上限截断
+                                displayed = MAX_DISPLAY;
+                                carry = 0;
+                            }
+                        } else if displayed == 0 && valid_len == 0 {
                             printed_binary = true;
                             kprintln!(
                                 "\x1b[33m[binary file: {} bytes; showing hex prefix]\x1b[0m",
@@ -914,6 +952,22 @@ fn cmd_cat(path: Option<&str>) {
                             kprintln!();
                             ended_with_nl = true;
                             displayed = MAX_DISPLAY;
+                            carry = 0;
+                        } else {
+                            if valid_len > 0 {
+                                if let Ok(text) = core::str::from_utf8(&slice[..valid_len]) {
+                                    kprint!("{}", text);
+                                    ended_with_nl = text.ends_with('\n');
+                                }
+                            }
+                            if !ended_with_nl {
+                                kprintln!();
+                            }
+                            kprintln!("\x1b[33m[binary/invalid UTF-8 data truncated]\x1b[0m");
+                            printed_binary = true;
+                            ended_with_nl = true;
+                            displayed = MAX_DISPLAY;
+                            carry = 0;
                         }
                     }
                 }

@@ -40,6 +40,15 @@ const BTRFS_FIRST_CHUNK_TREE_OBJECTID: u64 = 256;
 
 const BTRFS_ROOT_SUBVOL_RDONLY: u64 = 1;
 
+// 支持的只读 Btrfs incompat 特性白名单（其余如 RAID56/METADATA_UUID/RAID1C34/ZONED/EXTENT_TREE_V2/压缩等均拒绝挂载）
+const BTRFS_FEATURE_INCOMPAT_SUPPORTED: u64 = (1 << 0) // MIXED_BACKREF
+    | (1 << 2) // MIXED_GROUPS
+    | (1 << 5) // BIG_METADATA
+    | (1 << 6) // EXTENDED_IREF
+    | (1 << 8) // SKINNY_METADATA
+    | (1 << 9) // NO_HOLES
+    | (1 << 15); // BLOCK_GROUP_TREE
+
 // Chunk 类型与 Profile 掩码（bits 3..=10）
 const BTRFS_BLOCK_GROUP_DUP: u64 = 1 << 5; // 0x20
 const BTRFS_BLOCK_GROUP_PROFILE_MASK: u64 =
@@ -255,6 +264,10 @@ impl BtrfsFs {
         if csum_type != 0 {
             return Err(VfsError::Unsupported);
         }
+        let incompat_flags = le64(&sb, 0xBC);
+        if (incompat_flags & !BTRFS_FEATURE_INCOMPAT_SUPPORTED) != 0 {
+            return Err(VfsError::Unsupported);
+        }
         let stored_crc = le32(&sb, 0);
         let calc_crc = crc32c(&sb[0x20..BTRFS_SUPER_SIZE]);
         if stored_crc != calc_crc {
@@ -388,7 +401,10 @@ impl BtrfsFs {
             }
         }
 
-        let mut subvols = Vec::new();
+        let mut latest_roots: alloc::collections::BTreeMap<
+            u64,
+            (u64, u64, u32, BtrfsSubvolInfo),
+        > = alloc::collections::BTreeMap::new();
         for (key, payload) in &root_items {
             if key.ty == KEY_ROOT_ITEM {
                 let tid = key.objectid;
@@ -406,11 +422,27 @@ impl BtrfsFs {
                 let root_dirid = le64(payload, 0xA8);
                 let root_bytenr = le64(payload, 0xB0);
                 let flags = le64(payload, 0xD0);
+                let refs = le32(payload, 0xD8);
                 let level = payload[0xEE];
                 if level > BTRFS_MAX_LEVEL {
                     return Err(VfsError::Corrupt("btrfs subvol root level out of range"));
                 }
-                let root_phys = fs.logical_to_physical_range(root_bytenr, fs.nodesize as u64)?;
+                // 同 tree_id 存在多版本 ROOT_ITEM 时，严格选取最新版本（优先更大 key.offset，次选更大 generation）
+                let is_newer = match latest_roots.get(&tid) {
+                    None => true,
+                    Some((prev_off, prev_gen, _, _)) => {
+                        (key.offset, generation) >= (*prev_off, *prev_gen)
+                    }
+                };
+                if !is_newer {
+                    continue;
+                }
+                // 已删除子卷（refs == 0）记录最新删除态以覆盖任何旧版本，最终过滤阶段剔除
+                let root_phys = if refs == 0 {
+                    0
+                } else {
+                    fs.logical_to_physical_range(root_bytenr, fs.nodesize as u64)?
+                };
                 let (parent_id, name, has_root_ref) = if let Some((_, pid, n)) =
                     subvol_refs.iter().find(|(cid, _, _)| *cid == tid)
                 {
@@ -420,21 +452,34 @@ impl BtrfsFs {
                 } else {
                     (0, format!("subvol-{}", tid), false)
                 };
-                subvols.push(BtrfsSubvolInfo {
-                    tree_id: tid,
-                    name,
-                    parent_tree_id: parent_id,
-                    root_bytenr,
-                    root_phys,
-                    root_dirid,
-                    level,
-                    generation,
-                    // 严格按磁盘真实标志位解码只读属性，绝不硬编码 true
-                    read_only: (flags & BTRFS_ROOT_SUBVOL_RDONLY) != 0,
-                    has_root_ref,
-                });
+                latest_roots.insert(
+                    tid,
+                    (
+                        key.offset,
+                        generation,
+                        refs,
+                        BtrfsSubvolInfo {
+                            tree_id: tid,
+                            name,
+                            parent_tree_id: parent_id,
+                            root_bytenr,
+                            root_phys,
+                            root_dirid,
+                            level,
+                            generation,
+                            // 严格按磁盘真实标志位解码只读属性，绝不硬编码 true
+                            read_only: (flags & BTRFS_ROOT_SUBVOL_RDONLY) != 0,
+                            has_root_ref,
+                        },
+                    ),
+                );
             }
         }
+        let mut subvols: Vec<BtrfsSubvolInfo> = latest_roots
+            .into_values()
+            .filter(|(_, _, refs, _)| *refs != 0)
+            .map(|(_, _, _, sv)| sv)
+            .collect();
         subvols.sort_by_key(|s| s.tree_id);
         fs.subvols = subvols;
 
@@ -454,8 +499,11 @@ impl BtrfsFs {
         Ok(fs)
     }
 
-    /// 完整 `[logical, logical + len)` 逻辑区间到物理地址的受检映射（校验不越 Chunk 末与盘末）。
+    /// 完整 `[logical, logical + len)` 逻辑区间到物理地址的受检映射（校验非零长度且不越 Chunk 末与盘末）。
     pub fn logical_to_physical_range(&self, logical: u64, len: u64) -> Result<u64, VfsError> {
+        if len == 0 {
+            return Err(VfsError::Corrupt("btrfs zero-length logical range"));
+        }
         let req_end = logical
             .checked_add(len)
             .ok_or(VfsError::Corrupt("btrfs logical range overflow"))?;
@@ -464,7 +512,7 @@ impl BtrfsFs {
                 .logical
                 .checked_add(c.length)
                 .ok_or(VfsError::Corrupt("btrfs chunk end overflow"))?;
-            if logical >= c.logical && req_end <= chunk_end {
+            if logical >= c.logical && logical < chunk_end && req_end <= chunk_end {
                 let offset_in_chunk = logical - c.logical;
                 let phys = c
                     .physical
@@ -949,7 +997,8 @@ impl BtrfsFs {
                         FT_REG_FILE => FileType::File,
                         _ => FileType::CharDev,
                     };
-                    if !visitor(name, loc.objectid, ft)? {
+                    let entry_ino = self.dir_entry_ino(loc);
+                    if !visitor(name, entry_ino, ft)? {
                         return Ok(false);
                     }
                 }
@@ -1005,6 +1054,24 @@ impl BtrfsFs {
 
     fn find_subvol(&self, tree_id: u64) -> Option<&BtrfsSubvolInfo> {
         self.subvols.iter().find(|s| s.tree_id == tree_id)
+    }
+
+    /// 统一解析目录项 inode：子卷挂载点返回其根目录 inode（`root_dirid` / 256），与 `lookup()`/`stat()` 严格一致，杜绝 `tree_id` 碰撞。
+    #[inline]
+    fn dir_entry_ino(&self, loc: BtrfsKey) -> u64 {
+        if loc.ty == KEY_ROOT_ITEM {
+            self.find_subvol(loc.objectid)
+                .map(|sv| {
+                    if sv.root_dirid != 0 {
+                        sv.root_dirid
+                    } else {
+                        BTRFS_FIRST_FREE_OBJECTID
+                    }
+                })
+                .unwrap_or(BTRFS_FIRST_FREE_OBJECTID)
+        } else {
+            loc.objectid
+        }
     }
 
     fn read_inode_meta(
@@ -1224,6 +1291,12 @@ impl BtrfsFs {
                 if payload.len() < 21 {
                     return Err(VfsError::Corrupt("btrfs EXTENT_DATA too short"));
                 }
+                let compression = payload[16];
+                let encryption = payload[17];
+                let other_encoding = le16(&payload, 18);
+                if compression != 0 || encryption != 0 || other_encoding != 0 {
+                    return Err(VfsError::Unsupported);
+                }
                 let etype = payload[20];
                 if etype == EXTENT_INLINE {
                     let ram_bytes = le64(&payload, 8);
@@ -1241,9 +1314,20 @@ impl BtrfsFs {
                         return Err(VfsError::Corrupt("btrfs regular EXTENT_DATA too short"));
                     }
                     let disk_bytenr = le64(&payload, 21);
+                    let disk_num_bytes = le64(&payload, 29);
                     let ext_off = le64(&payload, 37);
                     let num_bytes = le64(&payload, 45);
-                    if disk_bytenr == 0 || etype == EXTENT_PREALLOC {
+                    if disk_bytenr != 0 {
+                        let slice_end = ext_off
+                            .checked_add(num_bytes)
+                            .ok_or(VfsError::Corrupt("btrfs extent offset+len overflow"))?;
+                        if slice_end > disk_num_bytes {
+                            return Err(VfsError::Corrupt(
+                                "btrfs extent range exceeds disk_num_bytes",
+                            ));
+                        }
+                    }
+                    if disk_bytenr == 0 || etype == EXTENT_PREALLOC || num_bytes == 0 {
                         extents.push(BtrfsExtentInfo {
                             file_offset: k.offset,
                             inline: false,
@@ -1266,6 +1350,8 @@ impl BtrfsFs {
                             length: num_bytes,
                         });
                     }
+                } else {
+                    return Err(VfsError::Corrupt("btrfs unknown EXTENT_DATA type"));
                 }
             }
         }
@@ -1454,7 +1540,7 @@ impl Filesystem for BtrfsFs {
         for (name, loc, ft) in raw {
             out.push(DirEntry {
                 name,
-                ino: loc.objectid,
+                ino: self.dir_entry_ino(loc),
                 file_type: ft,
             });
         }
@@ -1511,12 +1597,17 @@ impl Filesystem for BtrfsFs {
                 return Err(VfsError::Corrupt("btrfs EXTENT_DATA too short"));
             }
             let compression = payload[16];
-            if compression != 0 {
+            let encryption = payload[17];
+            let other_encoding = le16(&payload, 18);
+            if compression != 0 || encryption != 0 || other_encoding != 0 {
                 return Err(VfsError::Unsupported);
             }
             let etype = payload[20];
             if etype == EXTENT_INLINE {
-                let inline_data = &payload[21..];
+                let ram_bytes = le64(&payload, 8);
+                let raw_inline = &payload[21..];
+                let bounded_len = (raw_inline.len() as u64).min(ram_bytes) as usize;
+                let inline_data = &raw_inline[..bounded_len];
                 let ext_start = k.offset;
                 let ext_end = ext_start
                     .checked_add(inline_data.len() as u64)
@@ -1530,15 +1621,26 @@ impl Filesystem for BtrfsFs {
                     buf[dst_off..dst_off + len]
                         .copy_from_slice(&inline_data[src_off..src_off + len]);
                 }
-            } else if etype == EXTENT_REG {
+            } else if etype == EXTENT_REG || etype == EXTENT_PREALLOC {
                 if payload.len() < 53 {
                     return Err(VfsError::Corrupt("btrfs regular EXTENT_DATA too short"));
                 }
                 let disk_bytenr = le64(&payload, 21);
+                let disk_num_bytes = le64(&payload, 29);
                 let ext_off = le64(&payload, 37);
                 let num_bytes = le64(&payload, 45);
-                if disk_bytenr == 0 {
-                    continue; // 稀疏空洞保持 0
+                if disk_bytenr != 0 {
+                    let slice_end = ext_off
+                        .checked_add(num_bytes)
+                        .ok_or(VfsError::Corrupt("btrfs extent offset+len overflow"))?;
+                    if slice_end > disk_num_bytes {
+                        return Err(VfsError::Corrupt(
+                            "btrfs extent range exceeds disk_num_bytes",
+                        ));
+                    }
+                }
+                if disk_bytenr == 0 || etype == EXTENT_PREALLOC || num_bytes == 0 {
+                    continue; // 稀疏空洞或预分配未写区间保持 0
                 }
                 let ext_start = k.offset;
                 let ext_end = ext_start
@@ -1563,6 +1665,8 @@ impl Filesystem for BtrfsFs {
                         &mut buf[dst_off..dst_off + len],
                     )?;
                 }
+            } else {
+                return Err(VfsError::Corrupt("btrfs unknown EXTENT_DATA type"));
             }
         }
         Ok(to_read)

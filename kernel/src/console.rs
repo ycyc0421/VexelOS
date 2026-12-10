@@ -462,9 +462,12 @@ struct GfxConsole {
     csi_param_count: usize,
     csi_cur_val: u16,
     csi_has_digits: bool,
+    csi_trailing_semi: bool,
     dirty_y_min: usize,
     dirty_y_max: usize,
     cursor_visible: bool,
+    cursor_col: usize,
+    cursor_row: usize,
     hud_enter_seq: u64,
 }
 
@@ -502,9 +505,12 @@ impl GfxConsole {
             csi_param_count: 0,
             csi_cur_val: 0,
             csi_has_digits: false,
+            csi_trailing_semi: false,
             dirty_y_min: usize::MAX,
             dirty_y_max: 0,
             cursor_visible: false,
+            cursor_col: 0,
+            cursor_row: 0,
             hud_enter_seq: 0,
         };
         console.clear_all();
@@ -628,7 +634,8 @@ impl GfxConsole {
         self.fill_rect_buf(0, STATUS_BAR_HEIGHT, w, h.saturating_sub(STATUS_BAR_HEIGHT), DEFAULT_BG);
         self.cur_col = 0;
         self.cur_row = 0;
-        if !is_batching() {
+        self.cursor_visible = false;
+        if !is_hud_active() && !is_batching() {
             self.flush();
         }
     }
@@ -689,16 +696,20 @@ impl GfxConsole {
         if !self.cursor_visible {
             return;
         }
-        let px = self.term_x + self.cur_col * CELL_W;
-        let py = self.term_y + self.cur_row * CELL_H;
+        let px = self.term_x + self.cursor_col * CELL_W;
+        let py = self.term_y + self.cursor_row * CELL_H;
         self.fill_rect_buf(px, py + FONT_HEIGHT - 2, CELL_W, 2, self.bg);
         self.cursor_visible = false;
     }
 
     fn draw_cursor(&mut self) {
-        let px = self.term_x + self.cur_col * CELL_W;
-        let py = self.term_y + self.cur_row * CELL_H;
+        let col = self.cur_col.min(self.cols.saturating_sub(1));
+        let row = self.cur_row.min(self.rows.saturating_sub(1));
+        let px = self.term_x + col * CELL_W;
+        let py = self.term_y + row * CELL_H;
         self.fill_rect_buf(px, py + FONT_HEIGHT - 2, CELL_W, 2, CURSOR_COLOR);
+        self.cursor_col = col;
+        self.cursor_row = row;
         self.cursor_visible = true;
     }
 
@@ -729,8 +740,11 @@ impl GfxConsole {
     }
 
     fn apply_sgr(&mut self) {
-        if self.csi_has_digits && self.csi_param_count < self.csi_params.len() {
-            self.csi_params[self.csi_param_count] = self.csi_cur_val;
+        if (self.csi_has_digits || self.csi_trailing_semi)
+            && self.csi_param_count < self.csi_params.len()
+        {
+            self.csi_params[self.csi_param_count] =
+                if self.csi_has_digits { self.csi_cur_val } else { 0 };
             self.csi_param_count += 1;
         }
         if self.csi_param_count == 0 {
@@ -794,6 +808,10 @@ impl GfxConsole {
                     self.csi_param_count = 0;
                     self.csi_cur_val = 0;
                     self.csi_has_digits = false;
+                    self.csi_trailing_semi = false;
+                } else if ch == '\x1b' {
+                    // ECMA-48：连续 ESC 保持在 Esc 状态，避免打断 `\x1b\x1b[32m`
+                    self.ansi_state = AnsiState::Esc;
                 } else {
                     self.ansi_state = AnsiState::Normal;
                 }
@@ -801,12 +819,17 @@ impl GfxConsole {
             }
             AnsiState::Csi => {
                 match ch {
+                    '\x1b' => {
+                        // ECMA-48：CSI 中途遇新 ESC 立即中止旧序列并切入新 Esc 状态（如 `\x1b[1\x1b[32m`）
+                        self.ansi_state = AnsiState::Esc;
+                    }
                     '0'..='9' => {
                         self.csi_cur_val = self
                             .csi_cur_val
                             .saturating_mul(10)
                             .saturating_add((ch as u8 - b'0') as u16);
                         self.csi_has_digits = true;
+                        self.csi_trailing_semi = false;
                     }
                     ';' => {
                         if self.csi_param_count < self.csi_params.len() {
@@ -816,6 +839,7 @@ impl GfxConsole {
                         }
                         self.csi_cur_val = 0;
                         self.csi_has_digits = false;
+                        self.csi_trailing_semi = true;
                     }
                     'm' => {
                         self.apply_sgr();
@@ -848,10 +872,15 @@ impl GfxConsole {
             '\x08' => {
                 if self.cur_col > 0 {
                     self.cur_col -= 1;
-                    let px = self.term_x + self.cur_col * CELL_W;
-                    let py = self.term_y + self.cur_row * CELL_H;
-                    self.draw_glyph_buf(px, py, ' ', self.fg, self.bg);
+                } else if self.cur_row > 0 {
+                    self.cur_row -= 1;
+                    self.cur_col = self.cols.saturating_sub(1);
+                } else {
+                    return;
                 }
+                let px = self.term_x + self.cur_col * CELL_W;
+                let py = self.term_y + self.cur_row * CELL_H;
+                self.draw_glyph_buf(px, py, ' ', self.fg, self.bg);
             }
             c if c.is_ascii() && !c.is_ascii_control() => {
                 if self.cur_col >= self.cols {
@@ -1094,9 +1123,15 @@ impl StackLine {
 
 impl Write for StackLine {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
         let avail = self.buf.len().saturating_sub(self.len);
-        let n = bytes.len().min(avail);
+        if avail == 0 {
+            return Ok(());
+        }
+        let bytes = s.as_bytes();
+        let mut n = bytes.len().min(avail);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
         self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
         self.len += n;
         Ok(())

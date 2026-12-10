@@ -517,14 +517,14 @@ pub fn sys_wt_stat(wt_id: u64, st: &mut UserWtStat) -> i64 {
 }
 
 #[inline]
-pub fn sys_wt_fence_bump(abs_path_nul: &[u8]) -> i64 {
+pub fn sys_wt_fence_bump(wt_id: u64, abs_path_nul: &[u8]) -> i64 {
     if !is_nul_terminated(abs_path_nul) {
         return EINVAL;
     }
     unsafe {
         syscall5(
             SYS_WT_CTL,
-            0,
+            wt_id,
             WT_OP_FENCE_BUMP,
             abs_path_nul.as_ptr() as u64,
             0,

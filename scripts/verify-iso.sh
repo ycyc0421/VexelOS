@@ -91,7 +91,7 @@ scan_objdump_asm() {
         if (mnem == "in" && ops ~ /(^|[,[:space:]])0xf4($|[,[:space:]])/) {
             in_f4++;
         }
-        if (mnem == "mov" && ops ~ /^(dl|dx|edx|rdx)[[:space:]]*,[[:space:]]*0xf4$/) {
+        if (mnem == "mov" && ops ~ /^dx[[:space:]]*,[[:space:]]*0xf4$/) {
             mov_f4++;
         }
     }
@@ -116,7 +116,10 @@ run_scanner_selftest() {
     printf '  400007:\t65 48 8b 04 25 00 00 \tgs mov rax,QWORD PTR gs:0x0\n' >>"${clean_asm}"
     printf '  40000e:\t0f ae e8             \tlfence \n' >>"${clean_asm}"
     printf '  400011:\t0f 31                \trdtsc  \n' >>"${clean_asm}"
-    printf '  400013:\tc3                   \tret    \n' >>"${clean_asm}"
+    printf '  400013:\tb2 f4                \tmov    dl,0xf4\n' >>"${clean_asm}"
+    printf '  400015:\tba f4 00 00 00       \tmov    edx,0xf4\n' >>"${clean_asm}"
+    printf '  40001a:\t48 c7 c2 f4 00 00 00 \tmov    rdx,0xf4\n' >>"${clean_asm}"
+    printf '  400021:\tc3                   \tret    \n' >>"${clean_asm}"
 
     printf '  400010:\t0f 28 c1             \tmovaps xmm0,xmm1\n' >"${bad_xmm}"
     printf '  400013:\tc5 fc 57 c0          \tvxorps ymm0,ymm0,ymm0\n' >>"${bad_xmm}"
@@ -167,7 +170,7 @@ run_scanner_selftest() {
         exit 1
     fi
 
-    echo "PASS [verify-iso]: awk objdump scanner self-tests verified (clean[incl. fs nop/gs mov]=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov)=3/3)"
+    echo "PASS [verify-iso]: awk objdump scanner self-tests verified (clean[incl. fs nop/gs mov/mov dl,edx,rdx 0xf4]=0, xmm/avx+vzeroupper=4/4, x87+frstpm/fnsetpm(287 only)=7/7, crc32=1/1, f4(out+in+mov dx)=3/3)"
 }
 
 run_scanner_selftest

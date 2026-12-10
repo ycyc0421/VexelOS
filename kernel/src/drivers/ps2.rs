@@ -55,9 +55,12 @@ pub enum KeyEvent {
 struct Ps2State {
     left_shift: bool,
     right_shift: bool,
-    ctrl: bool,
+    left_ctrl: bool,
+    right_ctrl: bool,
     caps_lock: bool,
     e0_prefix: bool,
+    /// `0xE1` Pause/Break 6 字节序列剩余需忽略字节数（防止污染 `pressed[0x1D]` 与左 Ctrl 状态）。
+    e1_skip: u8,
     pressed: [bool; 128],
     pressed_e0: [bool; 128],
     ring: [Option<(KeyEvent, bool)>; RING_CAPACITY],
@@ -71,9 +74,11 @@ impl Ps2State {
         Self {
             left_shift: false,
             right_shift: false,
-            ctrl: false,
+            left_ctrl: false,
+            right_ctrl: false,
             caps_lock: false,
             e0_prefix: false,
+            e1_skip: 0,
             pressed: [false; 128],
             pressed_e0: [false; 128],
             ring: [None; RING_CAPACITY],
@@ -86,6 +91,11 @@ impl Ps2State {
     #[inline]
     fn shift_active(&self) -> bool {
         self.left_shift || self.right_shift
+    }
+
+    #[inline]
+    fn ctrl_active(&self) -> bool {
+        self.left_ctrl || self.right_ctrl
     }
 
     fn push_event(&mut self, ev: KeyEvent, is_repeat: bool) {
@@ -177,6 +187,15 @@ impl Ps2State {
     }
 
     fn handle_scancode(&mut self, sc: u8) {
+        if self.e1_skip > 0 {
+            self.e1_skip -= 1;
+            return;
+        }
+        if sc == 0xE1 {
+            self.e0_prefix = false;
+            self.e1_skip = 5;
+            return;
+        }
         if sc == 0xE0 {
             self.e0_prefix = true;
             return;
@@ -195,7 +214,7 @@ impl Ps2State {
                 was
             };
             match code as u8 {
-                0x1D => self.ctrl = !released,
+                0x1D => self.right_ctrl = !released,
                 0x48 if !released => self.push_event(KeyEvent::Up, is_repeat),
                 0x50 if !released => self.push_event(KeyEvent::Down, is_repeat),
                 0x4B if !released => self.push_event(KeyEvent::Left, is_repeat),
@@ -228,7 +247,7 @@ impl Ps2State {
                 return;
             }
             0x1D => {
-                self.ctrl = !released;
+                self.left_ctrl = !released;
                 return;
             }
             0x3A => {
@@ -255,7 +274,7 @@ impl Ps2State {
             0x3F => self.push_event(KeyEvent::Function(5), is_repeat),
             _ => {
                 if let Some(ch) = decode_set1_ascii(code_u8, self.shift_active(), self.caps_lock) {
-                    if self.ctrl && ch.is_ascii_alphabetic() {
+                    if self.ctrl_active() && ch.is_ascii_alphabetic() {
                         self.push_event(KeyEvent::Ctrl(ch.to_ascii_lowercase()), is_repeat);
                     } else {
                         self.push_event(KeyEvent::Char(ch), is_repeat);
@@ -469,16 +488,41 @@ pub fn init() -> bool {
         }
         PS2_PRESENT.store(true, Ordering::Release);
 
-        // 1. 显式禁用 Port 1 (0xAD) 与 Port 2 辅口鼠标 (0xA7)，防止初始化期间鼠标包干扰
-        if let Err(IoWaitErr::FloatingBus) = wait_input_clear() {
-            return fail_ps2_init("floating bus before 0xAD", true);
+        // 1. 显式禁用 Port 1 (0xAD) 与 Port 2 辅口鼠标 (0xA7)，防止初始化期间鼠标包干扰（严格校验 IBF 超时与浮空总线）
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init(
+                if err == IoWaitErr::FloatingBus {
+                    "floating bus before 0xAD"
+                } else {
+                    "timeout before 0xAD"
+                },
+                err == IoWaitErr::FloatingBus,
+            );
         }
         outb(PS2_STATUS_CMD_PORT, CMD_DISABLE_PORT1);
 
-        if let Err(IoWaitErr::FloatingBus) = wait_input_clear() {
-            return fail_ps2_init("floating bus before 0xA7", true);
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init(
+                if err == IoWaitErr::FloatingBus {
+                    "floating bus before 0xA7"
+                } else {
+                    "timeout before 0xA7"
+                },
+                err == IoWaitErr::FloatingBus,
+            );
         }
         outb(PS2_STATUS_CMD_PORT, CMD_DISABLE_PORT2);
+
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init(
+                if err == IoWaitErr::FloatingBus {
+                    "floating bus after 0xA7"
+                } else {
+                    "timeout after 0xA7"
+                },
+                err == IoWaitErr::FloatingBus,
+            );
+        }
 
         // 2. 有界清空残留输出字节（含可能已积压的鼠标字节）
         if let Err(IoWaitErr::FloatingBus) = drain_output_buffer() {
@@ -579,8 +623,15 @@ pub fn init() -> bool {
         }
 
         // 7. 重新启用 Port 1 (0xAE)
-        if let Err(IoWaitErr::FloatingBus) = wait_input_clear() {
-            return fail_ps2_init("floating bus before 0xAE", true);
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init(
+                if err == IoWaitErr::FloatingBus {
+                    "floating bus before 0xAE"
+                } else {
+                    "timeout before 0xAE"
+                },
+                err == IoWaitErr::FloatingBus,
+            );
         }
         outb(PS2_STATUS_CMD_PORT, CMD_ENABLE_PORT1);
 

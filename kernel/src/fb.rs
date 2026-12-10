@@ -500,9 +500,15 @@ impl LineBuffer {
 
 impl Write for LineBuffer {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
         let avail = self.buf.len().saturating_sub(self.len);
-        let to_copy = bytes.len().min(avail);
+        if avail == 0 {
+            return Ok(());
+        }
+        let bytes = s.as_bytes();
+        let mut to_copy = bytes.len().min(avail);
+        while to_copy > 0 && !s.is_char_boundary(to_copy) {
+            to_copy -= 1;
+        }
         self.buf[self.len..self.len + to_copy].copy_from_slice(&bytes[..to_copy]);
         self.len += to_copy;
         Ok(())

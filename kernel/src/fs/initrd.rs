@@ -119,19 +119,32 @@ impl InitrdFs {
                 return Err(VfsError::Corrupt("USTAR non-zero data block padding"));
             }
 
-            let norm_rel = normalize_tar_path(&full_raw)?;
-            if !norm_rel.is_empty() {
-                // 确保所有父目录存在
-                ensure_parent_dirs(&mut nodes, &norm_rel, &mut next_ino);
+            let file_type = match typeflag {
+                b'5' => FileType::Dir,
+                b'2' => FileType::Symlink,
+                b'0' | 0 => FileType::File,
+                _ => return Err(VfsError::Corrupt("USTAR unsupported entry typeflag")),
+            };
+            if file_type == FileType::Dir && size != 0 {
+                return Err(VfsError::Corrupt("USTAR directory with non-zero payload"));
+            }
+            if file_type == FileType::Symlink && size != 0 {
+                return Err(VfsError::Corrupt("USTAR symlink with non-zero payload"));
+            }
 
-                let file_type = match typeflag {
-                    b'5' => FileType::Dir,
-                    b'2' => FileType::Symlink,
-                    b'0' | 0 => FileType::File,
-                    _ => return Err(VfsError::Corrupt("USTAR unsupported entry typeflag")),
-                };
-                if file_type == FileType::Dir && size != 0 {
-                    return Err(VfsError::Corrupt("USTAR directory with non-zero payload"));
+            let norm_rel = normalize_tar_path(&full_raw)?;
+            if norm_rel.is_empty() {
+                if file_type != FileType::Dir {
+                    return Err(VfsError::Corrupt("USTAR non-directory entry has empty path"));
+                }
+            } else {
+                // 确保所有父目录存在且不与已有非目录节点冲突
+                ensure_parent_dirs(&mut nodes, &norm_rel, &mut next_ino)?;
+
+                if let Some(existing) = nodes.get(&norm_rel)
+                    && existing.file_type != file_type
+                {
+                    return Err(VfsError::Corrupt("USTAR file/directory path collision"));
                 }
                 let data: &'static [u8] = if file_type == FileType::File {
                     &raw[data_start..data_end]
@@ -242,18 +255,28 @@ fn normalize_tar_path(raw: &str) -> Result<String, VfsError> {
     Ok(parts.join("/"))
 }
 
-fn ensure_parent_dirs(nodes: &mut BTreeMap<String, InitrdNode>, rel: &str, next_ino: &mut u64) {
+fn ensure_parent_dirs(
+    nodes: &mut BTreeMap<String, InitrdNode>,
+    rel: &str,
+    next_ino: &mut u64,
+) -> Result<(), VfsError> {
     let mut cur = String::new();
     let segs: Vec<&str> = rel.split('/').collect();
     if segs.len() <= 1 {
-        return;
+        return Ok(());
     }
     for seg in &segs[..segs.len() - 1] {
         if !cur.is_empty() {
             cur.push('/');
         }
         cur.push_str(seg);
-        if !nodes.contains_key(&cur) {
+        if let Some(existing) = nodes.get(&cur) {
+            if existing.file_type != FileType::Dir {
+                return Err(VfsError::Corrupt(
+                    "USTAR parent directory collides with existing file",
+                ));
+            }
+        } else {
             let ino = *next_ino;
             *next_ino += 1;
             nodes.insert(
@@ -267,6 +290,7 @@ fn ensure_parent_dirs(nodes: &mut BTreeMap<String, InitrdNode>, rel: &str, next_
             );
         }
     }
+    Ok(())
 }
 
 impl Filesystem for InitrdFs {
