@@ -237,13 +237,13 @@ unsafe fn detect_mac(base: usize, device_id: u16) -> Option<[u8; 6]> {
     unsafe { read_mac_from_ral_rah(base).or_else(|| read_mac_from_eeprom(base, device_id)) }
 }
 
-/// 将 BAR0 MMIO 空间映射到主内核 PML4 的专用虚拟窗口 [`E1000_MMIO_VA`]。
-fn map_mmio_window(bar0_phys: u64, size: u64) -> Result<usize, &'static str> {
+/// 将 BAR0 MMIO 空间映射到主内核 PML4 的专用虚拟窗口 [`E1000_MMIO_VA`]，返回 `(mmio_base, mapped_pages)`。
+fn map_mmio_window(bar0_phys: u64, size: u64) -> Result<(usize, u64), &'static str> {
     let aligned_pa = bar0_phys & !(PAGE_SIZE_4K - 1);
     let page_offset = (bar0_phys - aligned_pa) as usize;
-    let map_len = size.clamp(PAGE_SIZE_4K, E1000_MMIO_SIZE);
+    let map_len = size.min(E1000_MMIO_SIZE);
     let pages = ((map_len + page_offset as u64 + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K)
-        .min(E1000_MMIO_SIZE / PAGE_SIZE_4K);
+        .clamp(1, E1000_MMIO_SIZE / PAGE_SIZE_4K);
     let flags = PageFlags::PRESENT
         | PageFlags::WRITABLE
         | PageFlags::NO_CACHE
@@ -256,7 +256,7 @@ fn map_mmio_window(bar0_phys: u64, size: u64) -> Result<usize, &'static str> {
         let pa = PhysAddr::new(aligned_pa + i * PAGE_SIZE_4K);
         if vmm::map_4k_in(k_pml4, va, pa, flags).is_err() {
             for j in 0..i {
-                let _ = vmm::unmap_4k(VirtAddr::new(E1000_MMIO_VA + j * PAGE_SIZE_4K));
+                let _ = vmm::unmap_4k_in(k_pml4, VirtAddr::new(E1000_MMIO_VA + j * PAGE_SIZE_4K));
             }
             return Err("failed to map e1000 BAR0 MMIO window");
         }
@@ -268,14 +268,14 @@ fn map_mmio_window(bar0_phys: u64, size: u64) -> Result<usize, &'static str> {
         flags: VmaFlags::READ | VmaFlags::WRITE,
         name: "pci.e1000.mmio",
     });
-    Ok((E1000_MMIO_VA as usize) + page_offset)
+    Ok(((E1000_MMIO_VA as usize) + page_offset, pages))
 }
 
-fn unmap_mmio_window(size: u64) {
-    let map_len = size.clamp(PAGE_SIZE_4K, E1000_MMIO_SIZE);
-    let pages = ((map_len + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K).min(E1000_MMIO_SIZE / PAGE_SIZE_4K);
+fn unmap_mmio_window(mapped_pages: u64) {
+    let pages = mapped_pages.min(E1000_MMIO_SIZE / PAGE_SIZE_4K);
+    let k_pml4 = vmm::kernel_pml4_phys();
     for i in 0..pages {
-        let _ = vmm::unmap_4k(VirtAddr::new(E1000_MMIO_VA + i * PAGE_SIZE_4K));
+        let _ = vmm::unmap_4k_in(k_pml4, VirtAddr::new(E1000_MMIO_VA + i * PAGE_SIZE_4K));
     }
     let _ = vma::remove(E1000_MMIO_VA);
 }
@@ -288,8 +288,8 @@ pub fn init() -> bool {
         return false;
     };
 
-    let mmio_base = match map_mmio_window(pci_dev.bar_phys, pci_dev.bar_size) {
-        Ok(base) => base,
+    let (mmio_base, mapped_pages) = match map_mmio_window(pci_dev.bar_phys, pci_dev.bar_size) {
+        Ok(res) => res,
         Err(reason) => {
             pci::disable_mem_and_bus_master(&pci_dev);
             serial_println!("[VexelOS] NET: e1000 init skipped ({})", reason);
@@ -300,20 +300,20 @@ pub fn init() -> bool {
     // 分配 RX/TX 描述符环与数据包缓冲（全部物理连续、零碎片、启动期一次分配）
     let Some(rx_desc_pa) = buddy::alloc_frame_zeroed() else {
         pci::disable_mem_and_bus_master(&pci_dev);
-        unmap_mmio_window(pci_dev.bar_size);
+        unmap_mmio_window(mapped_pages);
         return false;
     };
     let Some(tx_desc_pa) = buddy::alloc_frame_zeroed() else {
         pci::disable_mem_and_bus_master(&pci_dev);
         buddy::free_frame(rx_desc_pa);
-        unmap_mmio_window(pci_dev.bar_size);
+        unmap_mmio_window(mapped_pages);
         return false;
     };
     let Some(rx_bufs_pa) = buddy::alloc_order(DMA_BUF_ORDER) else {
         pci::disable_mem_and_bus_master(&pci_dev);
         buddy::free_frame(tx_desc_pa);
         buddy::free_frame(rx_desc_pa);
-        unmap_mmio_window(pci_dev.bar_size);
+        unmap_mmio_window(mapped_pages);
         return false;
     };
     let Some(tx_bufs_pa) = buddy::alloc_order(DMA_BUF_ORDER) else {
@@ -321,7 +321,7 @@ pub fn init() -> bool {
         buddy::free_order(rx_bufs_pa, DMA_BUF_ORDER);
         buddy::free_frame(tx_desc_pa);
         buddy::free_frame(rx_desc_pa);
-        unmap_mmio_window(pci_dev.bar_size);
+        unmap_mmio_window(mapped_pages);
         return false;
     };
 
@@ -358,7 +358,7 @@ pub fn init() -> bool {
             buddy::free_order(rx_bufs_pa, DMA_BUF_ORDER);
             buddy::free_frame(tx_desc_pa);
             buddy::free_frame(rx_desc_pa);
-            unmap_mmio_window(pci_dev.bar_size);
+            unmap_mmio_window(mapped_pages);
             NIC_PRESENT.store(false, Ordering::Release);
             return false;
         }

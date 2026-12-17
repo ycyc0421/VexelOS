@@ -71,6 +71,7 @@ const PORT_REG_CMD: usize = 0x18;
 const PORT_REG_TFD: usize = 0x20;
 const PORT_REG_SIG: usize = 0x24;
 const PORT_REG_SSTS: usize = 0x28;
+const PORT_REG_SCTL: usize = 0x2C;
 const PORT_REG_SERR: usize = 0x30;
 const PORT_REG_CI: usize = 0x38;
 
@@ -99,10 +100,13 @@ const TFD_STS_DRQ: u32 = 1 << 3;
 const TFD_STS_DF: u32 = 1 << 5;
 const TFD_STS_BSY: u32 = 1 << 7;
 
-// SATA 端口签名与链路状态
+// SATA 端口签名与链路状态 / 控制位
 const SATA_SIG_ATA: u32 = 0x0000_0101;
+const SSTS_DET_MASK: u32 = 0x0F;
 const SSTS_DET_PRESENT: u32 = 0x3;
 const SSTS_IPM_ACTIVE: u32 = 0x1;
+const SCTL_DET_MASK: u32 = 0x0F;
+const SCTL_DET_COMRESET: u32 = 0x1;
 
 // FIS 类型与 ATA 命令码
 const FIS_TYPE_REG_H2D: u8 = 0x27;
@@ -117,8 +121,13 @@ const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
 const MAX_LBA28_SECTORS: u64 = 0x0FFF_FFFF;
 const MAX_LBA48_SECTORS: u64 = (1u64 << 48) - 1;
 
-/// 有界等待常量（防止异常硬件永久挂死）。
+/// 有界等待常量（防止异常硬件永久挂死，同时严格满足 AHCI 1.3.1 时序下限）。
 const PORT_STOP_MAX_ITERS: u32 = 500_000;
+const PORT_ENGINE_STOP_MS: u64 = 500; // AHCI 1.3.1 §10.1.2 PxCMD.CR / FR 停机等待预算 (>= 500 ms)
+const PORT_COMRESET_PULSE_MS: u64 = 2; // AHCI 1.3.1 §10.4.2 PxSCTL.DET=1 COMRESET 脉冲宽度 (>= 1 ms)
+const PORT_COMRESET_WAIT_MS: u64 = 500; // COMRESET 后链路恢复与 TFD 就绪等待预算
+const PORT_WAIT_FALLBACK_TSC_PER_MS: u64 = 5_000_000; // PIT 未标定时按 5.0 GHz 保守兜底，绝不提前超时
+const PORT_WAIT_MAX_FALLBACK_ITERS: u64 = 500_000_000; // TSC 停滞时的绝对迭代安全上界
 const CMD_TIMEOUT_TICKS: u64 = 1500; // 15 秒墙钟上限（与 ATA FLUSH 一致）
 const CMD_POLL_MAX_ITERS: u64 = 40_000_000;
 
@@ -363,13 +372,13 @@ pub fn wake_waiters(port_mask: u32) {
     }
 }
 
-/// 将 AHCI BAR5 (ABAR) 物理 MMIO 空间以强 UC/WT/NX 映射至 [`AHCI_MMIO_VA`]。
-fn map_mmio_window(bar_phys: u64, bar_size: u64) -> Result<(usize, usize), &'static str> {
+/// 将 AHCI BAR5 (ABAR) 物理 MMIO 空间以强 UC/WT/NX 映射至 [`AHCI_MMIO_VA`]，返回 `(hba_base, effective_len, mapped_pages)`。
+fn map_mmio_window(bar_phys: u64, bar_size: u64) -> Result<(usize, usize, u64), &'static str> {
     let aligned_pa = bar_phys & !(PAGE_SIZE_4K - 1);
     let page_offset = (bar_phys - aligned_pa) as usize;
-    let map_len = bar_size.clamp(PAGE_SIZE_4K, AHCI_MMIO_SIZE);
+    let map_len = bar_size.min(AHCI_MMIO_SIZE);
     let pages = ((map_len + page_offset as u64 + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K)
-        .min(AHCI_MMIO_SIZE / PAGE_SIZE_4K);
+        .clamp(1, AHCI_MMIO_SIZE / PAGE_SIZE_4K);
     let flags = PageFlags::PRESENT
         | PageFlags::WRITABLE
         | PageFlags::NO_CACHE
@@ -394,13 +403,13 @@ fn map_mmio_window(bar_phys: u64, bar_size: u64) -> Result<(usize, usize), &'sta
         flags: VmaFlags::READ | VmaFlags::WRITE,
         name: "pci.ahci.abar",
     });
-    let effective_len = ((pages * PAGE_SIZE_4K) as usize).saturating_sub(page_offset);
-    Ok(((AHCI_MMIO_VA as usize) + page_offset, effective_len))
+    let effective_len = (((pages * PAGE_SIZE_4K) as usize).saturating_sub(page_offset))
+        .min(bar_size as usize);
+    Ok(((AHCI_MMIO_VA as usize) + page_offset, effective_len, pages))
 }
 
-fn unmap_mmio_window(bar_size: u64) {
-    let map_len = bar_size.clamp(PAGE_SIZE_4K, AHCI_MMIO_SIZE);
-    let pages = ((map_len + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K).min(AHCI_MMIO_SIZE / PAGE_SIZE_4K);
+fn unmap_mmio_window(mapped_pages: u64) {
+    let pages = mapped_pages.min(AHCI_MMIO_SIZE / PAGE_SIZE_4K);
     let k_pml4 = vmm::kernel_pml4_phys();
     for i in 0..pages {
         let _ = vmm::unmap_4k_in(k_pml4, VirtAddr::new(AHCI_MMIO_VA + i * PAGE_SIZE_4K));
@@ -408,48 +417,146 @@ fn unmap_mmio_window(bar_size: u64) {
     let _ = vma::remove(AHCI_MMIO_VA);
 }
 
-/// 停止指定 AHCI 端口的命令引擎与 FIS 接收（`clear ST -> wait CR==0 -> clear FRE -> wait FR==0`）。
+#[inline]
+fn tsc_cycles_for_ms(min_ms: u64) -> u64 {
+    let per_ms = if pit::is_calibrated() {
+        (pit::tsc_per_tick() / 10).max(100_000)
+    } else {
+        PORT_WAIT_FALLBACK_TSC_PER_MS
+    };
+    per_ms.saturating_mul(min_ms)
+}
+
+/// 基于 PIT 墙钟滴答 + RDTSC 周期预算 + 充足兜底自旋上限的有界条件等待（保证至少等待 `min_ms` 毫秒后才判定超时）。
+fn wait_port_cond<F: FnMut() -> bool>(min_ms: u64, mut cond: F) -> bool {
+    if cond() {
+        return true;
+    }
+    let min_ticks = (min_ms + 9) / 10 + 1;
+    let min_tsc = tsc_cycles_for_ms(min_ms);
+    let start_tick = pit::ticks();
+    let mut last_tick = start_tick;
+    let mut stall_tsc = 0u64;
+    let mut total_tsc = 0u64;
+    let mut prev_tsc = arch::cpu::rdtsc_ordered();
+    let mut iters = 0u64;
+
+    loop {
+        if cond() {
+            return true;
+        }
+        iters = iters.saturating_add(1);
+        if (iters & 0xFF) == 0 {
+            let now_tsc = arch::cpu::rdtsc_ordered();
+            let step = now_tsc.saturating_sub(prev_tsc).min(100_000_000);
+            prev_tsc = now_tsc;
+            total_tsc = total_tsc.saturating_add(step);
+
+            if arch::are_interrupts_enabled() {
+                let cur_tick = pit::ticks();
+                if cur_tick != last_tick {
+                    last_tick = cur_tick;
+                    stall_tsc = 0;
+                } else {
+                    stall_tsc = stall_tsc.saturating_add(step);
+                }
+                if cur_tick.saturating_sub(start_tick) >= min_ticks && total_tsc >= min_tsc / 2 {
+                    break;
+                }
+                if stall_tsc >= 5_000_000_000 && total_tsc >= min_tsc {
+                    break;
+                }
+            } else if total_tsc >= min_tsc {
+                break;
+            }
+        }
+        if iters >= PORT_WAIT_MAX_FALLBACK_ITERS {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    cond()
+}
+
+/// 保证至少持续 `min_ms` 毫秒的有界硬件延时（用于 AHCI COMRESET `PxSCTL.DET = 1` 脉冲保持）。
+fn delay_at_least_ms(min_ms: u64) {
+    let min_tsc = tsc_cycles_for_ms(min_ms.saturating_add(1));
+    let min_ticks = (min_ms + 9) / 10 + 1;
+    let start_tick = pit::ticks();
+    let mut total_tsc = 0u64;
+    let mut prev_tsc = arch::cpu::rdtsc_ordered();
+    let mut iters = 0u64;
+
+    loop {
+        iters = iters.saturating_add(1);
+        if (iters & 0x3F) == 0 {
+            let now_tsc = arch::cpu::rdtsc_ordered();
+            let step = now_tsc.saturating_sub(prev_tsc).min(100_000_000);
+            prev_tsc = now_tsc;
+            total_tsc = total_tsc.saturating_add(step);
+            if total_tsc >= min_tsc {
+                break;
+            }
+            if total_tsc == 0
+                && arch::are_interrupts_enabled()
+                && pit::ticks().saturating_sub(start_tick) >= min_ticks
+            {
+                break;
+            }
+        }
+        if iters >= PORT_WAIT_MAX_FALLBACK_ITERS {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// 停止指定 AHCI 端口的命令引擎与 FIS 接收（`clear ST -> wait CR==0 (>=500ms) -> clear FRE -> wait FR==0 (>=500ms)`）。
+///
+/// 遵循 AHCI 1.3.1 §10.1.2：无论 `CR` 是否超时均继续清除 `PORT_CMD_FRE` 并等待 `FR == 0`；
+/// 仅在 `(PxCMD & (PORT_CMD_CR | PORT_CMD_FR)) == 0` 时确认停稳，立即关闭 `PORT_REG_IE`、
+/// 清零 `PORT_REG_CLB/CLBU/FB/FBU` 并返回 `true`。
 unsafe fn stop_port(port_base: usize) -> bool {
     unsafe {
         let mut cmd = mmio_read(port_base, PORT_REG_CMD);
-        cmd &= !PORT_CMD_ST;
-        mmio_write(port_base, PORT_REG_CMD, cmd);
-        let mut cr_cleared = false;
-        for _ in 0..PORT_STOP_MAX_ITERS {
-            if (mmio_read(port_base, PORT_REG_CMD) & PORT_CMD_CR) == 0 {
-                cr_cleared = true;
-                break;
-            }
-            core::hint::spin_loop();
+        if (cmd & PORT_CMD_ST) != 0 {
+            cmd &= !PORT_CMD_ST;
+            mmio_write(port_base, PORT_REG_CMD, cmd);
         }
-        if !cr_cleared {
-            return false;
-        }
+        let _ = wait_port_cond(PORT_ENGINE_STOP_MS, || {
+            (mmio_read(port_base, PORT_REG_CMD) & PORT_CMD_CR) == 0
+        });
 
         cmd = mmio_read(port_base, PORT_REG_CMD);
-        cmd &= !PORT_CMD_FRE;
-        mmio_write(port_base, PORT_REG_CMD, cmd);
-        for _ in 0..PORT_STOP_MAX_ITERS {
-            if (mmio_read(port_base, PORT_REG_CMD) & PORT_CMD_FR) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
+        if (cmd & (PORT_CMD_FRE | PORT_CMD_ST)) != 0 {
+            cmd &= !(PORT_CMD_FRE | PORT_CMD_ST);
+            mmio_write(port_base, PORT_REG_CMD, cmd);
         }
-        false
+        let _ = wait_port_cond(PORT_ENGINE_STOP_MS, || {
+            (mmio_read(port_base, PORT_REG_CMD) & PORT_CMD_FR) == 0
+        });
+
+        let final_cmd = mmio_read(port_base, PORT_REG_CMD);
+        if (final_cmd & (PORT_CMD_CR | PORT_CMD_FR)) == 0 {
+            mmio_write(port_base, PORT_REG_IE, 0);
+            mmio_write(port_base, PORT_REG_CLB, 0);
+            mmio_write(port_base, PORT_REG_CLBU, 0);
+            mmio_write(port_base, PORT_REG_FB, 0);
+            mmio_write(port_base, PORT_REG_FBU, 0);
+            fence(Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 }
 
 /// 启动指定 AHCI 端口的 FIS 接收与命令处理引擎（`wait CR==0 -> set FRE -> set ST`）。
 unsafe fn start_port(port_base: usize) -> bool {
     unsafe {
-        let mut cr_idle = false;
-        for _ in 0..PORT_STOP_MAX_ITERS {
-            if (mmio_read(port_base, PORT_REG_CMD) & PORT_CMD_CR) == 0 {
-                cr_idle = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
+        let cr_idle = wait_port_cond(PORT_ENGINE_STOP_MS, || {
+            (mmio_read(port_base, PORT_REG_CMD) & PORT_CMD_CR) == 0
+        });
         if !cr_idle {
             return false;
         }
@@ -472,12 +579,135 @@ struct AhciPortDma {
     cmd_hdr_va: *mut HbaCmdHeader,
     cmd_tbl_va: *mut HbaCmdTable,
     dma_buf_va: *mut u8,
+    wedged: bool,
+    dma_unstopped: bool,
 }
 
 // DMA 指针均指向本端口独占的内核 HHDM / 专用 MMIO 槽，且由 `AhciDisk::lock` 串行化访问。
 unsafe impl Send for AhciPortDma {}
 
 impl AhciPortDma {
+    /// 遵循 AHCI 1.3.1 §6.2.2 / §10.4.2 的运行期错误/超时端口恢复（含必要 COMRESET）。
+    ///
+    /// 若 `stop_port` 未能停稳 HBA DMA 引擎，则标记 `dma_unstopped = true` 与 `wedged = true`，
+    /// 永久禁止后续任何请求复用 `dma_buf_va` 或再次下发命令。
+    fn recover_port(&mut self) -> bool {
+        if self.dma_unstopped {
+            self.wedged = true;
+            return false;
+        }
+
+        unsafe {
+            let mut stopped = stop_port(self.port_base);
+            PORT_IRQ_FATAL[self.port_idx].store(0, Ordering::SeqCst);
+            mmio_write(self.port_base, PORT_REG_SERR, 0xFFFF_FFFF);
+            mmio_write(self.port_base, PORT_REG_IS, 0xFFFF_FFFF);
+
+            let tfd = mmio_read(self.port_base, PORT_REG_TFD);
+            if !stopped || (tfd & (TFD_STS_BSY | TFD_STS_DRQ)) != 0 {
+                // 执行 >= 1 ms PxSCTL.DET = 1 -> 0 硬件 COMRESET 复位 SATA 链路与设备在途状态机
+                let sctl = mmio_read(self.port_base, PORT_REG_SCTL);
+                mmio_write(
+                    self.port_base,
+                    PORT_REG_SCTL,
+                    (sctl & !SCTL_DET_MASK) | SCTL_DET_COMRESET,
+                );
+                let _ = mmio_read(self.port_base, PORT_REG_SCTL);
+                delay_at_least_ms(PORT_COMRESET_PULSE_MS);
+                mmio_write(self.port_base, PORT_REG_SCTL, sctl & !SCTL_DET_MASK);
+                let _ = mmio_read(self.port_base, PORT_REG_SCTL);
+
+                let link_up = wait_port_cond(PORT_COMRESET_WAIT_MS, || {
+                    (mmio_read(self.port_base, PORT_REG_SSTS) & SSTS_DET_MASK) == SSTS_DET_PRESENT
+                });
+                mmio_write(self.port_base, PORT_REG_SERR, 0xFFFF_FFFF);
+                mmio_write(self.port_base, PORT_REG_IS, 0xFFFF_FFFF);
+
+                if !stopped {
+                    // 若首次 stop_port 未成功，绝不允许在未确认停稳的情况下继续复用 dma_buf_va；
+                    // 仅当 COMRESET 后再次 stop_port 确认 CR==0 && FR==0 时才允许恢复，否则永久锁死隔离。
+                    stopped = stop_port(self.port_base);
+                    if !stopped {
+                        mmio_write(self.port_base, PORT_REG_IE, 0);
+                        self.dma_unstopped = true;
+                        self.wedged = true;
+                        serial_println!(
+                            "[VexelOS] AHCI: ERROR port {} failed to stop DMA after COMRESET; marking port wedged",
+                            self.port_idx
+                        );
+                        return false;
+                    }
+                }
+
+                if !link_up {
+                    self.wedged = true;
+                    serial_println!(
+                        "[VexelOS] AHCI: ERROR port {} link did not recover after COMRESET; marking port wedged",
+                        self.port_idx
+                    );
+                    return false;
+                }
+
+                let tfd_idle = wait_port_cond(PORT_COMRESET_WAIT_MS, || {
+                    (mmio_read(self.port_base, PORT_REG_TFD) & (TFD_STS_BSY | TFD_STS_DRQ)) == 0
+                });
+                if !tfd_idle {
+                    self.wedged = true;
+                    serial_println!(
+                        "[VexelOS] AHCI: ERROR port {} TFD remained BSY/DRQ after COMRESET; marking port wedged",
+                        self.port_idx
+                    );
+                    return false;
+                }
+            }
+
+            // stop_port 已清零 CLB/FB/IE，在确认停稳且 TFD 空闲后重新装载本端口 DMA 基址与中断掩码并重启引擎
+            let clb_pa = self.clb_fb_pa.as_u64();
+            let fb_pa = clb_pa + FB_OFFSET_IN_PAGE;
+            mmio_write(self.port_base, PORT_REG_CLB, clb_pa as u32);
+            mmio_write(self.port_base, PORT_REG_CLBU, (clb_pa >> 32) as u32);
+            mmio_write(self.port_base, PORT_REG_FB, fb_pa as u32);
+            mmio_write(self.port_base, PORT_REG_FBU, (fb_pa >> 32) as u32);
+            mmio_write(self.port_base, PORT_REG_SERR, 0xFFFF_FFFF);
+            mmio_write(self.port_base, PORT_REG_IS, 0xFFFF_FFFF);
+            PORT_IRQ_FATAL[self.port_idx].store(0, Ordering::SeqCst);
+            mmio_write(self.port_base, PORT_REG_IE, PORT_IE_ENABLE_MASK);
+            fence(Ordering::SeqCst);
+
+            if !start_port(self.port_base)
+                || (mmio_read(self.port_base, PORT_REG_CMD) & PORT_CMD_ST) == 0
+            {
+                if !stop_port(self.port_base) {
+                    mmio_write(self.port_base, PORT_REG_IE, 0);
+                    self.dma_unstopped = true;
+                }
+                self.wedged = true;
+                serial_println!(
+                    "[VexelOS] AHCI: ERROR port {} start_port failed during recovery; marking port wedged",
+                    self.port_idx
+                );
+                return false;
+            }
+        }
+
+        self.wedged = false;
+        true
+    }
+
+    /// 统一校验端口未处于 `wedged` 隔离态且 `PxCMD.ST != 0`（若 `!wedged && ST == 0` 先尝试一次 `recover_port`）。
+    #[inline]
+    fn ensure_ready(&mut self) -> Result<(), BlockError> {
+        if self.wedged || self.dma_unstopped {
+            return Err(BlockError::IoError);
+        }
+        let cmd = unsafe { mmio_read(self.port_base, PORT_REG_CMD) };
+        if (cmd & PORT_CMD_ST) == 0 && !self.recover_port() {
+            self.wedged = true;
+            return Err(BlockError::IoError);
+        }
+        Ok(())
+    }
+
     /// 执行单条 AHCI Slot 0 命令（`READ DMA EXT` / `WRITE DMA EXT` / `FLUSH CACHE EXT` / `IDENTIFY`）。
     fn exec_cmd(
         &mut self,
@@ -491,19 +721,25 @@ impl AhciPortDma {
         if byte_len > DMA_BOUNCE_BYTES {
             return Err(BlockError::InvalidBuffer);
         }
+        self.ensure_ready()?;
 
-        // 1. 有界等待驱动器空闲（BSY==0 && DRQ==0 && CI slot 0 == 0）
+        // 1. 有界等待驱动器空闲（ST!=0 && BSY==0 && DRQ==0 && CI slot 0 == 0）
         let mut idle = false;
         for _ in 0..PORT_STOP_MAX_ITERS {
+            let cmd = unsafe { mmio_read(self.port_base, PORT_REG_CMD) };
             let tfd = unsafe { mmio_read(self.port_base, PORT_REG_TFD) };
             let ci = unsafe { mmio_read(self.port_base, PORT_REG_CI) };
-            if (tfd & (TFD_STS_BSY | TFD_STS_DRQ)) == 0 && (ci & 1) == 0 {
+            if (cmd & PORT_CMD_ST) != 0
+                && (tfd & (TFD_STS_BSY | TFD_STS_DRQ)) == 0
+                && (ci & 1) == 0
+            {
                 idle = true;
                 break;
             }
             core::hint::spin_loop();
         }
         if !idle {
+            let _ = self.recover_port();
             return Err(BlockError::Timeout);
         }
 
@@ -590,8 +826,7 @@ impl AhciPortDma {
                     if px_is != 0 {
                         mmio_write(self.port_base, PORT_REG_IS, px_is);
                     }
-                    let _ = stop_port(self.port_base);
-                    let _ = start_port(self.port_base);
+                    let _ = self.recover_port();
                     return Err(BlockError::IoError);
                 }
                 let ci = mmio_read(self.port_base, PORT_REG_CI);
@@ -617,12 +852,11 @@ impl AhciPortDma {
 
                 iters = iters.saturating_add(1);
                 let timed_out = (arch::are_interrupts_enabled()
-                    && (iters & 0x3FF) == 0
-                    && pit::ticks().wrapping_sub(start_tick) >= CMD_TIMEOUT_TICKS)
+                    && (can_sleep || (iters & 0x3FF) == 0)
+                    && pit::ticks().saturating_sub(start_tick) >= CMD_TIMEOUT_TICKS)
                     || iters >= CMD_POLL_MAX_ITERS;
                 if timed_out {
-                    let _ = stop_port(self.port_base);
-                    let _ = start_port(self.port_base);
+                    let _ = self.recover_port();
                     return Err(BlockError::Timeout);
                 }
             }
@@ -630,8 +864,7 @@ impl AhciPortDma {
             fence(Ordering::SeqCst);
             let tfd = mmio_read(self.port_base, PORT_REG_TFD);
             if (tfd & (TFD_STS_ERR | TFD_STS_DF)) != 0 {
-                let _ = stop_port(self.port_base);
-                let _ = start_port(self.port_base);
+                let _ = self.recover_port();
                 return Err(BlockError::IoError);
             }
         }
@@ -642,6 +875,24 @@ impl AhciPortDma {
         buddy::free_order(self.dma_buf_pa, DMA_BOUNCE_ORDER);
         buddy::free_frame(self.ctba_pa);
         buddy::free_frame(self.clb_fb_pa);
+    }
+
+    /// 端口初始化中途失败的安全回收：仅在 `stop_port` 确认 DMA 完全停稳且未发生不可停滞标记时释放 Buddy 页；
+    /// 若硬件 DMA 仍未停稳，则永久隔离（quarantine）这 10 个物理页并关闭端口中断，彻底杜绝 Bus Master DMA UAF。
+    fn teardown_on_init_failure(self, reason: &str) {
+        let stopped = !self.dma_unstopped && unsafe { stop_port(self.port_base) };
+        unsafe {
+            mmio_write(self.port_base, PORT_REG_IE, 0);
+        }
+        if stopped {
+            self.free_dma_pages();
+        } else {
+            serial_println!(
+                "[VexelOS] AHCI: WARNING port {} DMA engine did not stop after {}; quarantining 10 DMA frames to prevent Bus Master UAF",
+                self.port_idx,
+                reason
+            );
+        }
     }
 }
 
@@ -683,9 +934,11 @@ impl BlockDevice for AhciDisk {
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
         let total = validate_sector_io(self.sectors, lba, buf.len())?;
         let mut dma = self.dma.lock();
+        dma.ensure_ready()?;
 
         let mut done = 0u64;
         while done < total {
+            dma.ensure_ready()?;
             let chunk = (total - done).min(MAX_DMA_SECTORS);
             let cur_lba = lba + done;
             let byte_len = (chunk as usize) * SECTOR_SIZE;
@@ -722,9 +975,13 @@ impl BlockDevice for AhciDisk {
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
         let total = validate_sector_io(self.sectors, lba, buf.len())?;
         let mut dma = self.dma.lock();
+        dma.ensure_ready()?;
 
         let mut done = 0u64;
         while done < total {
+            // 必须在向常驻弹跳缓冲 dma_buf_va 拷贝待写扇区前确认端口未 wedged 且 PxCMD.ST != 0，
+            // 防止前序超时未停稳的读 DMA 与本次写数据在物理缓冲上发生竞态污染。
+            dma.ensure_ready()?;
             let chunk = (total - done).min(MAX_DMA_SECTORS);
             let cur_lba = lba + done;
             let byte_len = (chunk as usize) * SECTOR_SIZE;
@@ -761,6 +1018,7 @@ impl BlockDevice for AhciDisk {
 
     fn flush(&self) -> Result<(), BlockError> {
         let mut dma = self.dma.lock();
+        dma.ensure_ready()?;
         let cmd = if self.lba48 {
             ATA_CMD_FLUSH_CACHE_EXT
         } else {
@@ -871,6 +1129,19 @@ fn init_sata_port(
     let clb_pa = clb_fb_pa.as_u64();
     let fb_pa = clb_pa + FB_OFFSET_IN_PAGE;
 
+    let mut dma = AhciPortDma {
+        port_idx,
+        port_base,
+        clb_fb_pa,
+        ctba_pa,
+        dma_buf_pa,
+        cmd_hdr_va: clb_fb_pa.as_mut_ptr::<HbaCmdHeader>(),
+        cmd_tbl_va: ctba_pa.as_mut_ptr::<HbaCmdTable>(),
+        dma_buf_va,
+        wedged: false,
+        dma_unstopped: false,
+    };
+
     unsafe {
         mmio_write(port_base, PORT_REG_CLB, clb_pa as u32);
         mmio_write(port_base, PORT_REG_CLBU, (clb_pa >> 32) as u32);
@@ -882,37 +1153,19 @@ fn init_sata_port(
         fence(Ordering::SeqCst);
 
         if !start_port(port_base) {
-            mmio_write(port_base, PORT_REG_IE, 0);
-            buddy::free_order(dma_buf_pa, DMA_BOUNCE_ORDER);
-            buddy::free_frame(ctba_pa);
-            buddy::free_frame(clb_fb_pa);
+            dma.teardown_on_init_failure("start_port timeout");
             return None;
         }
     }
 
-    let mut dma = AhciPortDma {
-        port_idx,
-        port_base,
-        clb_fb_pa,
-        ctba_pa,
-        dma_buf_pa,
-        cmd_hdr_va: clb_fb_pa.as_mut_ptr::<HbaCmdHeader>(),
-        cmd_tbl_va: ctba_pa.as_mut_ptr::<HbaCmdTable>(),
-        dma_buf_va,
-    };
-
     // 发送 ATA IDENTIFY DEVICE (0xEC) DMA 探测磁盘真实容量与型号
     if let Err(err) = dma.exec_cmd(ATA_CMD_IDENTIFY, 0, 1, 0x00, SECTOR_SIZE, false) {
         serial_println!(
-            "[VexelOS] AHCI: port {} IDENTIFY DMA failed ({}); releasing resources",
+            "[VexelOS] AHCI: port {} IDENTIFY DMA failed ({}); tearing down port",
             port_idx,
             err
         );
-        unsafe {
-            let _ = stop_port(port_base);
-            mmio_write(port_base, PORT_REG_IE, 0);
-        }
-        dma.free_dma_pages();
+        dma.teardown_on_init_failure("IDENTIFY DMA failure");
         return None;
     }
 
@@ -925,11 +1178,7 @@ fn init_sata_port(
     }
 
     let Some((lba48, sectors, model)) = parse_identify_words(&ident) else {
-        unsafe {
-            let _ = stop_port(port_base);
-            mmio_write(port_base, PORT_REG_IE, 0);
-        }
-        dma.free_dma_pages();
+        dma.teardown_on_init_failure("rejected IDENTIFY geometry");
         return None;
     };
 
@@ -960,14 +1209,15 @@ pub fn probe_all() -> Vec<AhciDisk> {
         return Vec::new();
     };
 
-    let (hba_base, mapped_len) = match map_mmio_window(pci_dev.bar_phys, pci_dev.bar_size) {
-        Ok(res) => res,
-        Err(reason) => {
-            pci::disable_mem_and_bus_master(&pci_dev);
-            serial_println!("[VexelOS] AHCI: init skipped ({})", reason);
-            return Vec::new();
-        }
-    };
+    let (hba_base, mapped_len, mapped_pages) =
+        match map_mmio_window(pci_dev.bar_phys, pci_dev.bar_size) {
+            Ok(res) => res,
+            Err(reason) => {
+                pci::disable_mem_and_bus_master(&pci_dev);
+                serial_println!("[VexelOS] AHCI: init skipped ({})", reason);
+                return Vec::new();
+            }
+        };
 
     let (cap, pi, vs, s64a, candidate_ports) = unsafe {
         // 1. 启用 AHCI 模式（GHC.AE bit 31）
@@ -1030,7 +1280,7 @@ pub fn probe_all() -> Vec<AhciDisk> {
     // 若未检测到任何 SATA 磁盘（如仅挂接 ATAPI CD-ROM + Legacy ATA / ISO-Only 模式），
     // 零页分配、零中断改动并干净回收 MMIO 映射与 PCI Bus Master。
     if candidate_ports.is_empty() {
-        unmap_mmio_window(pci_dev.bar_size);
+        unmap_mmio_window(mapped_pages);
         pci::disable_mem_and_bus_master(&pci_dev);
         return Vec::new();
     }
@@ -1081,7 +1331,7 @@ pub fn probe_all() -> Vec<AhciDisk> {
         pci::teardown_device_irq(&pci_dev, irq_mode);
         AHCI_MMIO_BASE.store(0, Ordering::Release);
         AHCI_IRQ_MODE.store(IRQ_MODE_POLL, Ordering::Release);
-        unmap_mmio_window(pci_dev.bar_size);
+        unmap_mmio_window(mapped_pages);
         pci::disable_mem_and_bus_master(&pci_dev);
         return Vec::new();
     }

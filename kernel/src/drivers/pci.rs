@@ -51,8 +51,8 @@ const LAPIC_MSI_ADDR_BASE: u32 = 0xFEE0_0000;
 
 /// Intel e1000 BAR0 最小合法 MMIO 窗口大小（128 KiB，覆盖全部寄存器）及合理上限（64 MiB）。
 const E1000_MIN_BAR0_SIZE: u64 = 0x2_0000;
-/// AHCI ABAR (BAR5) 最小合法 MMIO 窗口大小（4 KiB）及合理上限（64 MiB）。
-const AHCI_MIN_BAR5_SIZE: u64 = 0x1000;
+/// AHCI ABAR (BAR5) 最小合法 MMIO 窗口大小（`0x180` = `0x100` 全局寄存器 + 至少 1 个端口 `0x80`，兼容 `< 4 KiB` 真机 ABAR）及合理上限（64 MiB）。
+const AHCI_MIN_BAR5_SIZE: u64 = 0x180;
 const MAX_MMIO_BAR_SIZE: u64 = 64 * 1024 * 1024;
 /// x86-64 48-bit 物理地址上界。
 const MAX_PHYS_ADDR_48B: u64 = 1u64 << 48;
