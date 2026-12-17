@@ -288,6 +288,7 @@ fn checkout_err_to_errno(e: CheckoutError) -> i64 {
         CheckoutError::TooManyChanges => E2BIG,
         CheckoutError::Stale => ESTALE,
         CheckoutError::Conflict => ECONFLICT,
+        CheckoutError::Busy => EBUSY,
         CheckoutError::ReadOnly => EROFS,
         CheckoutError::IoError => EIO,
     }
@@ -538,14 +539,30 @@ fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
             let mut total = 0usize;
             while total < len {
                 let chunk = (len - total).min(IO_BOUNCE_SIZE);
-                let n = match f.fs.read_bound(&f.rel_path, f.ino, f.offset, &mut kbuf[..chunk]) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        return if total > 0 {
-                            total as i64
-                        } else {
-                            vfs_err_to_errno(e)
-                        };
+                let n = {
+                    let OpenFileInner {
+                        ref fs,
+                        ref rel_path,
+                        ino,
+                        offset: cur_off,
+                        ref mut proc_snapshot,
+                        ..
+                    } = *f;
+                    match fs.read_bound_with_snapshot(
+                        rel_path,
+                        ino,
+                        cur_off,
+                        &mut kbuf[..chunk],
+                        proc_snapshot,
+                    ) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            return if total > 0 {
+                                total as i64
+                            } else {
+                                vfs_err_to_errno(e)
+                            };
+                        }
                     }
                 };
                 if n == 0 {
@@ -768,6 +785,17 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
                 proc.cap_table.lock().cancel_reserved_fd(fd);
                 return EACCES;
             }
+            // 单 Inode W^X 防别名不变量：目标 ext4 文件存在活跃 PROT_EXEC 映射期间拒绝一切可写打开（无论是否带 O_TRUNC）
+            if want_write
+                && resolved.mountpoint == "/mnt/ext4"
+                && let Some(ext4) = crate::fs::mounted_ext4()
+                && let Ok(ino_u32) = u32::try_from(m.ino)
+                && ext4.is_inode_exec_mmap_active(ino_u32)
+            {
+                cap::release_token(token_id);
+                proc.cap_table.lock().cancel_reserved_fd(fd);
+                return EBUSY;
+            }
             if want_write && want_trunc {
                 if let Err(e) = resolved.fs.truncate(&resolved.rel_path, 0) {
                     cap::release_token(token_id);
@@ -812,6 +840,7 @@ fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
         file_type: meta.file_type,
         offset: 0,
         open_flags: flags,
+        proc_snapshot: None,
     })));
     proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
     fd as i64
@@ -1019,6 +1048,11 @@ fn sys_mmap_file(
         return EROFS;
     }
 
+    // 4. 在全局 APPLY_LOCK (TaskMutex) 门闩内完成元数据校验与活跃 mmap 注册，
+    //    严格服从 APPLY_LOCK -> Ext4Fs::inner -> AddressSpace -> mmap_active_inodes 锁序，
+    //    杜绝并发 apply_checkout 多文件写回半途被 SYS_MMAP_FILE 钉扎导致回滚撕裂。
+    let _apply_gate = checkout::lock_apply_gate();
+
     let (ino_u32, dev_id, dev, file_size) = match ext4.open_mmap_info(&rel_path, ino) {
         Ok(info) => info,
         Err(e) => return vfs_err_to_errno(e),
@@ -1034,6 +1068,13 @@ fn sys_mmap_file(
         return EINVAL;
     }
 
+    let raw_abs = if rel_path.is_empty() {
+        String::from("/mnt/ext4")
+    } else {
+        alloc::format!("/mnt/ext4/{}", rel_path)
+    };
+    let norm_abs = vfs::normalize_path(&raw_abs).unwrap_or(raw_abs);
+
     let mut vma_prot = VmaFlags::EMPTY;
     if (prot & PROT_READ) != 0 {
         vma_prot |= VmaFlags::READ;
@@ -1047,6 +1088,7 @@ fn sys_mmap_file(
 
     let mut as_guard = proc.address_space.lock();
     match as_guard.alloc_file_vma(
+        &norm_abs,
         ext4,
         dev_id,
         dev,
@@ -1057,7 +1099,13 @@ fn sys_mmap_file(
         vma_prot,
         is_shared,
     ) {
-        Ok(va) => va as i64,
+        Ok(va) => {
+            drop(as_guard);
+            if is_shared && want_write {
+                checkout::note_host_path_change(&norm_abs);
+            }
+            va as i64
+        }
         Err(VmmError::PermissionDenied) => EACCES,
         Err(VmmError::InvalidFlags | VmmError::UnalignedAddress) => EINVAL,
         Err(VmmError::OutOfMemory) => {
@@ -1257,6 +1305,7 @@ fn sys_cap_derive(proc: &UserProcess, fd_raw: u64, mask_bits: u32) -> i64 {
                 file_type: orig.file_type,
                 offset: 0,
                 open_flags: orig.open_flags,
+                proc_snapshot: None,
             })))
         }
         other => other,
@@ -1459,6 +1508,7 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
         }
         SANDBOX_OP_GET_ROLE => sched::current_agent_role() as i64,
         SANDBOX_OP_SET_MEM_QUOTA => {
+            buddy::drain_deferred_refcount_releases();
             let Ok(limit) = u32::try_from(arg1) else {
                 return EINVAL;
             };
@@ -1522,6 +1572,7 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
             }
         }
         SANDBOX_OP_GET_MEM_STAT => {
+            buddy::drain_deferred_refcount_releases();
             let (zpages, _) = buddy::zero_on_free_stats();
             let st = UserSandboxMemStat {
                 quota_pages: proc
@@ -1569,6 +1620,7 @@ fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64) -> i64 {
             0
         }
         SANDBOX_OP_BIND_WT => {
+            buddy::drain_deferred_refcount_releases();
             if proc.in_cap_mode() {
                 // Capsicum 公理：进入 cap_mode 后先于参数校验拦截一切与当前绑定不同的绑定/解绑（含 arg1 == 0 或 cur == 0）
                 let cur = proc.bound_wt_id();
@@ -2207,6 +2259,7 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
         file_type: opened.meta.file_type,
         offset: 0,
         open_flags: flags,
+        proc_snapshot: None,
     })));
     proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
     fd as i64
@@ -2403,6 +2456,18 @@ fn finish_exec_image(
         envp,
     ) {
         Ok(l) => l,
+        Err(ElfError::QuotaExceeded) => {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::MemQuotaDenied,
+                -1,
+                0,
+                CapRights::EMPTY,
+                CapRights::EXEC,
+                "execve/fexecve mem_quota_pages exceeded",
+            );
+            return ENOMEM;
+        }
         Err(ElfError::OutOfMemory) => return ENOMEM,
         Err(_) => return EINVAL,
     };
@@ -2694,6 +2759,7 @@ fn sys_ipc_send(
                     file_type: orig.file_type,
                     offset: 0,
                     open_flags: orig.open_flags,
+                    proc_snapshot: None,
                 })))
             }
             other => other,

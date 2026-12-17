@@ -1244,7 +1244,18 @@ fn cmd_cat(path: Option<&str>) {
         const CHUNK_BYTES: usize = 4096;
         const MAX_DISPLAY: usize = 4096;
 
-        let meta = match vfs::stat(target) {
+        let resolved = match vfs::resolve_from("/", target) {
+            Ok(r) => r,
+            Err(e) => {
+                kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e);
+                return;
+            }
+        };
+        if resolved.trailing_slash {
+            kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, vfs::VfsError::NotDir);
+            return;
+        }
+        let meta = match resolved.fs.lookup(&resolved.rel_path) {
             Ok(m) => m,
             Err(e) => {
                 kprintln!("\x1b[31mcat '{}':\x1b[0m {}", target, e);
@@ -1256,8 +1267,9 @@ fn cmd_cat(path: Option<&str>) {
             return;
         }
 
-        // 固定 4 KiB 流式分块读取（带 4 字节 UTF-8 跨块续接缓冲，绝不因多字节字符跨块误判为二进制）
+        // 固定 4 KiB 流式分块读取（带每会话专属 proc_snap 快照与 4 字节 UTF-8 跨块续接缓冲）
         let mut buf = alloc::vec![0u8; CHUNK_BYTES + 4];
+        let mut proc_snap: Option<alloc::string::String> = None;
         let mut carry = 0usize;
         let mut offset = 0u64;
         let mut total_read = 0u64;
@@ -1266,7 +1278,13 @@ fn cmd_cat(path: Option<&str>) {
         let mut printed_binary = false;
 
         loop {
-            let n = match vfs::read_at(target, offset, &mut buf[carry..carry + CHUNK_BYTES]) {
+            let n = match resolved.fs.read_bound_with_snapshot(
+                &resolved.rel_path,
+                meta.ino,
+                offset,
+                &mut buf[carry..carry + CHUNK_BYTES],
+                &mut proc_snap,
+            ) {
                 Ok(0) => {
                     if carry > 0 && displayed < MAX_DISPLAY && !printed_binary {
                         printed_binary = true;
@@ -1847,6 +1865,7 @@ fn cmd_demo_mmap() {
             {
                 let as_lock = crate::sync::IrqSpinLock::new(as_obj);
                 let va_res = as_lock.lock().alloc_file_vma(
+                    probe_path,
                     alloc::sync::Arc::clone(&ext4),
                     dev_id,
                     dev,

@@ -3053,6 +3053,15 @@ impl ActiveMmapInodeTable {
         false
     }
 
+    fn is_exec_active(&self, ino: u32) -> bool {
+        for i in 0..self.len {
+            if self.entries[i].ino == ino && self.entries[i].exec_refs > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     fn count(&self) -> usize {
         self.len
     }
@@ -3132,6 +3141,12 @@ impl Ext4Fs {
     #[inline]
     pub fn is_inode_mmap_active(&self, ino: u32) -> bool {
         self.mmap_active_inodes.lock().is_active(ino)
+    }
+
+    /// 查询指定 Inode 当前是否存在活跃的 `PROT_EXEC` `mmap` 映射（`exec_refs > 0`）。
+    #[inline]
+    pub fn is_inode_exec_mmap_active(&self, ino: u32) -> bool {
+        self.mmap_active_inodes.lock().is_exec_active(ino)
     }
 
     /// 返回当前处于活跃 `mmap` 映射状态的 Inode 数量（供遥测与零泄漏自检使用）。
@@ -4077,6 +4092,10 @@ impl Ext4Fs {
         }
         if !ino.is_reg() || !ino.uses_extents() || ino.is_huge_file() {
             return Err(VfsError::Unsupported);
+        }
+        // 单 Inode W^X 防别名不变量：目标文件存在活跃 PROT_EXEC 映射期间严禁原地写入覆盖运行中 NX=0 页缓存帧
+        if self.is_inode_exec_mmap_active(ino.ino) {
+            return Err(VfsError::Busy);
         }
         if data.is_empty() {
             return Ok(0);

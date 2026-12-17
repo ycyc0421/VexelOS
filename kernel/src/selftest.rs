@@ -6273,6 +6273,7 @@ pub fn test_m14_file_mmap_and_crash_inject() {
         let va = as_lock
             .lock()
             .alloc_file_vma(
+                probe_path,
                 alloc::sync::Arc::clone(&ext4),
                 dev_id,
                 alloc::sync::Arc::clone(&dev),
@@ -6342,6 +6343,7 @@ pub fn test_m14_file_mmap_and_crash_inject() {
         let va2 = as_lock
             .lock()
             .alloc_file_vma(
+                probe_path,
                 alloc::sync::Arc::clone(&ext4),
                 dev_id,
                 alloc::sync::Arc::clone(&dev),
@@ -6589,6 +6591,7 @@ pub fn test_m14_file_mmap_and_crash_inject() {
             let va_p = as_lock
                 .lock()
                 .alloc_file_vma(
+                    q_path,
                     alloc::sync::Arc::clone(&ext4),
                     q_dev_id,
                     alloc::sync::Arc::clone(&q_dev),
@@ -6770,6 +6773,7 @@ pub fn test_m14_file_mmap_and_crash_inject() {
             let va_ms = parent_as
                 .lock()
                 .alloc_file_vma(
+                    ms_path,
                     alloc::sync::Arc::clone(&ext4),
                     ms_dev_id,
                     alloc::sync::Arc::clone(&ms_dev),
@@ -6808,6 +6812,614 @@ pub fn test_m14_file_mmap_and_crash_inject() {
         assert_eq!(page_cache::mmap_pinned_pages(), 0);
         assert_eq!(ext4.active_mmap_inodes_count(), 0);
         vfs::unlink(ms_path).expect("M14 cleanup msync probe");
+
+        let emit_cmp_rax_i32_or_exit =
+            |buf: &mut alloc::vec::Vec<u8>, expected: i32, fail_code: u8| {
+                buf.extend_from_slice(&[0x48, 0x3D]); // cmp rax, imm32 (sign-extended)
+                buf.extend_from_slice(&expected.to_le_bytes());
+                emit_fail_if_ne(buf, fail_code);
+            };
+
+        // 2.5d [P0-03]: PROT_EXEC mmap 活跃期间，SYS_WRITE 与一切可写 SYS_OPEN (O_WRONLY/O_RDWR/O_TRUNC) 均返回 EBUSY (-16)，munmap 后恢复可写
+        {
+            let p03_path = "/mnt/ext4/.m14_probe_p03.bin";
+            let _ = vfs::unlink(p03_path);
+            let seed = alloc::vec![0x90u8; 4096];
+            vfs::write_all_with_mode(p03_path, &seed, 0o755).expect("M14 P0-03 seed 0o755");
+
+            let mut c = alloc::vec::Vec::<u8>::new();
+            c.extend_from_slice(&[0x48, 0x83, 0xEC, 0x40]); // sub rsp, 64
+            // [rsp+0..4] = "P03!"
+            c.extend_from_slice(&[0xC7, 0x04, 0x24, b'P', b'0', b'3', b'!']);
+
+            // 1) open(p03_path, O_RDWR=2, 0) -> r12 (先在无 PROT_EXEC 映射时拿到可写 FD)
+            c.push(0xBF);
+            let patch_p1 = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0xBE, 2, 0, 0, 0, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 1);
+            c.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
+
+            // 2) open(p03_path, O_RDONLY|O_EXEC=0x10000, 0) -> r13
+            c.push(0xBF);
+            let patch_p2 = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[
+                0xBE, 0x00, 0x00, 0x01, 0x00, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05,
+            ]);
+            emit_fail_if_neg(&mut c, 2);
+            c.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
+
+            // 3) mmap_file(r13, 0, 4096, PROT_READ|PROT_EXEC=5, MAP_PRIVATE=2) -> r14
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x31, 0xF6, 0xBA, 0x00, 0x10, 0x00, 0x00]);
+            c.extend_from_slice(&[0x41, 0xBA, 5, 0, 0, 0, 0x41, 0xB8, 2, 0, 0, 0]);
+            c.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_le_zero(&mut c, 3);
+            c.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax
+
+            // 4) 已持有可写 FD 调用 SYS_WRITE(r12, rsp, 4) -> 必须返回 EBUSY (-16)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x48, 0x89, 0xE6, 0xBA, 4, 0, 0, 0]);
+            c.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, -16, 4);
+
+            // 5) 新调用 SYS_OPEN(p03_path, O_WRONLY=1) / O_RDWR=2 / O_RDWR|O_TRUNC=0x202 -> 全部返回 EBUSY (-16)
+            let mut patch_opens = [0usize; 4];
+            for (idx, &oflags) in [1u32, 2u32, 0x202u32].iter().enumerate() {
+                c.push(0xBF);
+                patch_opens[idx] = c.len();
+                c.extend_from_slice(&[0, 0, 0, 0]);
+                c.push(0xBE);
+                c.extend_from_slice(&oflags.to_le_bytes());
+                c.extend_from_slice(&[0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+                emit_cmp_rax_i32_or_exit(&mut c, -16, 5 + (idx as u8));
+            }
+
+            // 6) munmap(r14, 4096) == 0 后，SYS_WRITE(r12, rsp, 4) == 4 且新可写 SYS_OPEN(O_WRONLY) 立即成功
+            c.extend_from_slice(&[0x4C, 0x89, 0xF7, 0xBE, 0x00, 0x10, 0x00, 0x00]);
+            c.extend_from_slice(&[0xB8, 11, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 0, 9);
+
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x48, 0x89, 0xE6, 0xBA, 4, 0, 0, 0]);
+            c.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 4, 10);
+
+            c.push(0xBF);
+            patch_opens[3] = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0xBE, 1, 0, 0, 0, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 11);
+            c.extend_from_slice(&[0x48, 0x89, 0xC7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close new fd
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close r12
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close r13
+            c.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+
+            let p03_va = 0x0040_0000u32 + (c.len() as u32);
+            c.extend_from_slice(b"/mnt/ext4/.m14_probe_p03.bin\0");
+            for off in [
+                patch_p1,
+                patch_p2,
+                patch_opens[0],
+                patch_opens[1],
+                patch_opens[2],
+                patch_opens[3],
+            ] {
+                c[off..off + 4].copy_from_slice(&p03_va.to_le_bytes());
+            }
+
+            let p03_elf = build_synthetic_elf64(&c);
+            let (_, p03_rc) = user::run_elf_bytes_and_wait("m14-p03-exec-wx", &p03_elf)
+                .expect("M14 P0-03 run m14-p03-exec-wx");
+            assert_eq!(
+                p03_rc, 0,
+                "M14 P0-03 PROT_EXEC write/open EBUSY regression failed at step {}",
+                p03_rc
+            );
+            let mut head = [0u8; 4];
+            assert_eq!(vfs::read_at(p03_path, 0, &mut head).expect("P0-03 verify write"), 4);
+            assert_eq!(&head, b"P03!");
+            assert_eq!(page_cache::mmap_pinned_pages(), 0);
+            assert_eq!(ext4.active_mmap_inodes_count(), 0);
+            vfs::unlink(p03_path).expect("M14 P0-03 cleanup");
+        }
+
+        // 2.5e [P1-01 / P1-02]: 宿主 MAP_SHARED|PROT_WRITE 内存写触发活跃 /wt Checkout Change-Time Fence 遮蔽，
+        //      且活跃 mmap 期间 WT_OP_APPLY 在 Phase 1 原子返回 EBUSY (-16) 绝不污染同批其他文件
+        {
+            use crate::fs::checkout;
+
+            let wt_base = "/mnt/ext4/.m14_probe_wt";
+            let cache_host = "/mnt/ext4/.m14_probe_wt/dep.o";
+            let src_a_host = "/mnt/ext4/.m14_probe_wt/a.txt";
+            let src_b_host = "/mnt/ext4/.m14_probe_wt/b.txt";
+            let _ = vfs::unlink(cache_host);
+            let _ = vfs::unlink(src_a_host);
+            let _ = vfs::unlink(src_b_host);
+            let _ = vfs::unlink(wt_base);
+            vfs::mkdir(wt_base, 0o755).expect("M14 P1-01/02 mkdir wt_base");
+
+            let mut seed_cache = alloc::vec![0u8; 4096];
+            seed_cache[..8].copy_from_slice(b"CACHE-V1");
+            vfs::write_all(cache_host, &seed_cache).expect("M14 P1-01 seed dep.o");
+
+            let mut seed_a = alloc::vec![b'.'; 4096];
+            seed_a[..10].copy_from_slice(b"SRC-A-ORIG");
+            vfs::write_all(src_a_host, &seed_a).expect("M14 P1-02 seed a.txt");
+
+            let mut seed_b = alloc::vec![b'.'; 4096];
+            seed_b[..10].copy_from_slice(b"SRC-B-ORIG");
+            vfs::write_all(src_b_host, &seed_b).expect("M14 P1-02 seed b.txt");
+
+            let mut c = alloc::vec::Vec::<u8>::new();
+            c.extend_from_slice(&[0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 128
+
+            // 1) r12 = SYS_WT_CREATE("m14p11", "/mnt/ext4/.m14_probe_wt", 0) (nr=210)
+            c.push(0xBF);
+            let patch_wt_name = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.push(0xBE);
+            let patch_wt_base = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xD2, 0xB8, 210, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_le_zero(&mut c, 1);
+            c.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax (wt_id)
+
+            // 2) 宿主变更前：WT_OP_OPEN(wt_id, 1, "dep.o", O_RDONLY=0, 0) 成功透传读取
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 1, 0, 0, 0]);
+            c.push(0xBA);
+            let patch_rel_dep1 = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0]); // xor r10d,r10d; xor r8d,r8d
+            c.extend_from_slice(&[0xB8, 211, 0, 0, 0, 0x0F, 0x05]); // SYS_WT_CTL
+            emit_fail_if_neg(&mut c, 2);
+            c.extend_from_slice(&[0x48, 0x89, 0xC7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close
+
+            // 3) 宿主打开 "/mnt/ext4/.m14_probe_wt/dep.o" O_RDWR=2 -> r13，MAP_SHARED|PROT_WRITE 映射并直接内存写入
+            c.push(0xBF);
+            let patch_host_dep = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0xBE, 2, 0, 0, 0, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 3);
+            c.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x31, 0xF6, 0xBA, 0x00, 0x10, 0x00, 0x00]);
+            c.extend_from_slice(&[0x41, 0xBA, 3, 0, 0, 0, 0x41, 0xB8, 1, 0, 0, 0]);
+            c.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_le_zero(&mut c, 4);
+            c.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax
+            c.extend_from_slice(&[0x48, 0xB8]);
+            c.extend_from_slice(b"CACHE-V2");
+            c.extend_from_slice(&[0x49, 0x89, 0x06]); // mov [r14], rax
+
+            // 4) 即使尚未 munmap/msync，活跃 Checkout 访问 "dep.o" 必须立即被 Change-Time Fence 遮蔽返回 ENOENT (-2)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 1, 0, 0, 0]);
+            c.push(0xBA);
+            let patch_rel_dep2 = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0]);
+            c.extend_from_slice(&[0xB8, 211, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, -2, 5);
+
+            // munmap(r14, 4096) == 0, close(r13)
+            c.extend_from_slice(&[0x4C, 0x89, 0xF7, 0xBE, 0x00, 0x10, 0x00, 0x00]);
+            c.extend_from_slice(&[0xB8, 11, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 0, 6);
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+
+            // 5) 在 Checkout 内修改 "a.txt" 与 "b.txt"
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 1, 0, 0, 0]);
+            c.push(0xBA);
+            let patch_rel_a = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0, 0x45, 0x31, 0xC0]); // O_WRONLY=1
+            c.extend_from_slice(&[0xB8, 211, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 7);
+            c.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, fd_a
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF]); // rdi = fd_a
+            c.push(0xBE);
+            let patch_new_a = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0xBA, 10, 0, 0, 0, 0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 10, 8);
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 1, 0, 0, 0]);
+            c.push(0xBA);
+            let patch_rel_b = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0, 0x45, 0x31, 0xC0]); // O_WRONLY=1
+            c.extend_from_slice(&[0xB8, 211, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 9);
+            c.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, fd_b
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF]);
+            c.push(0xBE);
+            let patch_new_b = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0xBA, 10, 0, 0, 0, 0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 10, 10);
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+
+            // 6) 在宿主侧仅对 "b.txt" 建立只读 mmap 钉扎（"a.txt" 未映射且字典序排在 "b.txt" 之前）
+            c.push(0xBF);
+            let patch_host_b = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xF6, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]); // O_RDONLY
+            emit_fail_if_neg(&mut c, 11);
+            c.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, host_b_fd
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x31, 0xF6, 0xBA, 0x00, 0x10, 0x00, 0x00]);
+            c.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0, 0x41, 0xB8, 2, 0, 0, 0]); // PROT_READ, MAP_PRIVATE
+            c.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_le_zero(&mut c, 12);
+            c.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, va_b
+
+            // 7) 调用 WT_OP_APPLY=5：必须在 Phase 1 原子拦截返回 EBUSY (-16)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 5, 0, 0, 0, 0x31, 0xD2]);
+            c.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0]);
+            c.extend_from_slice(&[0xB8, 211, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, -16, 13);
+
+            // 8) 立刻校验宿主 "/mnt/ext4/.m14_probe_wt/a.txt" 未被半途污染（前 10 字节仍为 "SRC-A-ORIG"）
+            c.push(0xBF);
+            let patch_host_a = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xF6, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 14);
+            c.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, host_a_fd
+            c.extend_from_slice(&[0x4C, 0x89, 0xFF, 0x48, 0x89, 0xE6, 0xBA, 10, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xC0, 0x0F, 0x05]); // SYS_READ
+            emit_cmp_rax_i32_or_exit(&mut c, 10, 15);
+            c.extend_from_slice(&[0x4C, 0x89, 0xFF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close r15
+            // 比较 [rsp+6..10] == "ORIG" (而非 "NEW!")
+            c.extend_from_slice(&[0x81, 0x7C, 0x24, 0x06, b'O', b'R', b'I', b'G']);
+            emit_fail_if_ne(&mut c, 16);
+
+            // 9) 解除 b.txt 的 mmap 钉扎后再次 WT_OP_APPLY -> 原子提交 2 个文件返回 2，随后同步销毁 Checkout
+            c.extend_from_slice(&[0x4C, 0x89, 0xF7, 0xBE, 0x00, 0x10, 0x00, 0x00]);
+            c.extend_from_slice(&[0xB8, 11, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 0, 17);
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close r13
+
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 5, 0, 0, 0, 0x31, 0xD2]);
+            c.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0]);
+            c.extend_from_slice(&[0xB8, 211, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 2, 18);
+
+            // WT_OP_DISCARD=6, arg1=2 (sync_free=true)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 6, 0, 0, 0, 0xBA, 2, 0, 0, 0]);
+            c.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0]);
+            c.extend_from_slice(&[0xB8, 211, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 0, 19);
+
+            c.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+
+            let push_str = |buf: &mut alloc::vec::Vec<u8>, s: &[u8]| -> u32 {
+                let va = 0x0040_0000u32 + (buf.len() as u32);
+                buf.extend_from_slice(s);
+                va
+            };
+            let va_wt_name = push_str(&mut c, b"m14p11\0");
+            let va_wt_base = push_str(&mut c, b"/mnt/ext4/.m14_probe_wt\0");
+            let va_rel_dep = push_str(&mut c, b"dep.o\0");
+            let va_host_dep = push_str(&mut c, b"/mnt/ext4/.m14_probe_wt/dep.o\0");
+            let va_rel_a = push_str(&mut c, b"a.txt\0");
+            let va_rel_b = push_str(&mut c, b"b.txt\0");
+            let va_new_a = push_str(&mut c, b"SRC-A-NEW!");
+            let va_new_b = push_str(&mut c, b"SRC-B-NEW!");
+            let va_host_a = push_str(&mut c, b"/mnt/ext4/.m14_probe_wt/a.txt\0");
+            let va_host_b = push_str(&mut c, b"/mnt/ext4/.m14_probe_wt/b.txt\0");
+
+            c[patch_wt_name..patch_wt_name + 4].copy_from_slice(&va_wt_name.to_le_bytes());
+            c[patch_wt_base..patch_wt_base + 4].copy_from_slice(&va_wt_base.to_le_bytes());
+            c[patch_rel_dep1..patch_rel_dep1 + 4].copy_from_slice(&va_rel_dep.to_le_bytes());
+            c[patch_rel_dep2..patch_rel_dep2 + 4].copy_from_slice(&va_rel_dep.to_le_bytes());
+            c[patch_host_dep..patch_host_dep + 4].copy_from_slice(&va_host_dep.to_le_bytes());
+            c[patch_rel_a..patch_rel_a + 4].copy_from_slice(&va_rel_a.to_le_bytes());
+            c[patch_rel_b..patch_rel_b + 4].copy_from_slice(&va_rel_b.to_le_bytes());
+            c[patch_new_a..patch_new_a + 4].copy_from_slice(&va_new_a.to_le_bytes());
+            c[patch_new_b..patch_new_b + 4].copy_from_slice(&va_new_b.to_le_bytes());
+            c[patch_host_a..patch_host_a + 4].copy_from_slice(&va_host_a.to_le_bytes());
+            c[patch_host_b..patch_host_b + 4].copy_from_slice(&va_host_b.to_le_bytes());
+
+            let wt_elf = build_synthetic_elf64(&c);
+            let (_, wt_rc) = user::run_elf_bytes_and_wait("m14-p11-p12-wt", &wt_elf)
+                .expect("M14 P1-01/02 run m14-p11-p12-wt");
+            assert_eq!(
+                wt_rc, 0,
+                "M14 P1-01/02 MAP_SHARED fence & WT_OP_APPLY Phase 1 EBUSY regression failed at step {}",
+                wt_rc
+            );
+            let mut verify_a = [0u8; 10];
+            let mut verify_b = [0u8; 10];
+            assert_eq!(vfs::read_at(src_a_host, 0, &mut verify_a).expect("read applied a.txt"), 10);
+            assert_eq!(vfs::read_at(src_b_host, 0, &mut verify_b).expect("read applied b.txt"), 10);
+            assert_eq!(&verify_a, b"SRC-A-NEW!");
+            assert_eq!(&verify_b, b"SRC-B-NEW!");
+
+            vfs::unlink(cache_host).expect("cleanup dep.o");
+            vfs::unlink(src_a_host).expect("cleanup a.txt");
+            vfs::unlink(src_b_host).expect("cleanup b.txt");
+            vfs::unlink(wt_base).expect("cleanup wt_base");
+            checkout::clear_host_change_log_prefix(wt_base);
+        }
+
+        // 2.5f [P1-03]: 有限配额沙箱调用 SYS_FEXECVE 加载超出剩余配额的 ELF 被精准拦截返回 ENOMEM (-12) 且零物理页/账本泄漏
+        {
+            let big_elf_path = "/mnt/ext4/.m14_probe_big.elf";
+            let _ = vfs::unlink(big_elf_path);
+
+            // 构造双 PT_LOAD 合法 ELF64：1 页 R|X .text + 16 页 R|W .bss + 4 页栈 = 21 页需求，磁盘体积仅 ~4.1 KiB
+            let stub_code: &[u8] = &[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE];
+            let mut big_img = alloc::vec![0u8; 0x1000 + stub_code.len()];
+            big_img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+            big_img[4] = 2;
+            big_img[5] = 1;
+            big_img[6] = 1;
+            big_img[16..18].copy_from_slice(&2u16.to_le_bytes());
+            big_img[18..20].copy_from_slice(&62u16.to_le_bytes());
+            big_img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            big_img[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes());
+            big_img[32..40].copy_from_slice(&64u64.to_le_bytes());
+            big_img[52..54].copy_from_slice(&64u16.to_le_bytes());
+            big_img[54..56].copy_from_slice(&56u16.to_le_bytes());
+            big_img[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+            // PHDR 0: PF_R|PF_X @ 0x0040_0000 (1 page)
+            big_img[64..68].copy_from_slice(&1u32.to_le_bytes());
+            big_img[68..72].copy_from_slice(&5u32.to_le_bytes());
+            big_img[72..80].copy_from_slice(&0x1000u64.to_le_bytes());
+            big_img[80..88].copy_from_slice(&0x0040_0000u64.to_le_bytes());
+            big_img[88..96].copy_from_slice(&0x0040_0000u64.to_le_bytes());
+            big_img[96..104].copy_from_slice(&(stub_code.len() as u64).to_le_bytes());
+            big_img[104..112].copy_from_slice(&(stub_code.len() as u64).to_le_bytes());
+            big_img[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+            // PHDR 1: PF_R|PF_W .bss @ 0x0041_0000 (16 pages = 65536 bytes, p_filesz = 0)
+            big_img[120..124].copy_from_slice(&1u32.to_le_bytes());
+            big_img[124..128].copy_from_slice(&6u32.to_le_bytes());
+            big_img[128..136].copy_from_slice(&0x1000u64.to_le_bytes());
+            big_img[136..144].copy_from_slice(&0x0041_0000u64.to_le_bytes());
+            big_img[144..152].copy_from_slice(&0x0041_0000u64.to_le_bytes());
+            big_img[152..160].copy_from_slice(&0u64.to_le_bytes());
+            big_img[160..168].copy_from_slice(&(16u64 * 4096).to_le_bytes());
+            big_img[168..176].copy_from_slice(&0x1000u64.to_le_bytes());
+            big_img[0x1000..0x1000 + stub_code.len()].copy_from_slice(stub_code);
+            vfs::write_all_with_mode(big_elf_path, &big_img, 0o755)
+                .expect("M14 P1-03 write big_elf");
+
+            let audit_before_p13 = cap::audit_stats();
+            let mut c = alloc::vec::Vec::<u8>::new();
+            c.extend_from_slice(&[0x48, 0x83, 0xEC, 0x60]); // sub rsp, 96
+            // [rsp+0] = 0 (NULL ptr for empty argv/envp)
+            c.extend_from_slice(&[0x48, 0xC7, 0x04, 0x24, 0, 0, 0, 0]);
+            // 1) open(big_elf_path, O_RDONLY|O_EXEC=0x10000, 0) -> r12
+            c.push(0xBF);
+            let patch_big_path = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[
+                0xBE, 0x00, 0x00, 0x01, 0x00, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05,
+            ]);
+            emit_fail_if_neg(&mut c, 1);
+            c.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
+            // 2) SYS_SANDBOX_CTL(SANDBOX_OP_SET_MEM_QUOTA=3, 8, 0) == 8
+            c.extend_from_slice(&[0xBF, 3, 0, 0, 0, 0xBE, 8, 0, 0, 0, 0x31, 0xD2]);
+            c.extend_from_slice(&[0xB8, 204, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 8, 2);
+            // 3) SYS_CAP_ENTER() == 0 (nr=203)
+            c.extend_from_slice(&[0xB8, 203, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 0, 3);
+            // 4) SYS_FEXECVE(r12, rsp, rsp) (nr=205) -> 必须返回 ENOMEM (-12) 且原沙箱完好存活
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x48, 0x89, 0xE6, 0x48, 0x89, 0xE2]);
+            c.extend_from_slice(&[0xB8, 205, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, -12, 4);
+            // 5) SYS_SANDBOX_CTL(SANDBOX_OP_GET_MEM_STAT=4, rsp+16, 0) == 0 -> used_pages([rsp+20]) == 0 && vm_pages([rsp+24]) == 0
+            c.extend_from_slice(&[0xBF, 4, 0, 0, 0, 0x48, 0x8D, 0x74, 0x24, 0x10, 0x31, 0xD2]);
+            c.extend_from_slice(&[0xB8, 204, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 0, 5);
+            c.extend_from_slice(&[0x83, 0x7C, 0x24, 0x14, 0]); // cmp dword [rsp+20], 0 (used_pages)
+            emit_fail_if_ne(&mut c, 6);
+            c.extend_from_slice(&[0x83, 0x7C, 0x24, 0x18, 0]); // cmp dword [rsp+24], 0 (vm_pages)
+            emit_fail_if_ne(&mut c, 7);
+            // close(r12), exit(0)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+            c.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+
+            let big_va = 0x0040_0000u32 + (c.len() as u32);
+            c.extend_from_slice(b"/mnt/ext4/.m14_probe_big.elf\0");
+            c[patch_big_path..patch_big_path + 4].copy_from_slice(&big_va.to_le_bytes());
+
+            let p13_elf = build_synthetic_elf64(&c);
+            let (_, p13_rc) = user::run_elf_bytes_and_wait("m14-p13-fexecve", &p13_elf)
+                .expect("M14 P1-03 run m14-p13-fexecve");
+            assert_eq!(
+                p13_rc, 0,
+                "M14 P1-03 finite-quota SYS_FEXECVE regression failed at step {}",
+                p13_rc
+            );
+            let audit_after_p13 = cap::audit_stats();
+            assert!(
+                audit_after_p13.total_events > audit_before_p13.total_events,
+                "M14 P1-03 SYS_FEXECVE quota denial must record MemQuotaDenied audit event"
+            );
+            vfs::unlink(big_elf_path).expect("M14 P1-03 cleanup big_elf");
+        }
+
+        // 2.5g [P2-02]: 多打开句柄交错分块读取同一 /proc/* 文件且中途提前关闭其中一个句柄时无串流撕裂且内核堆零滞留
+        {
+            sched::reap_exited();
+            buddy::drain_deferred_refcount_releases();
+            let slub_p22_before = slub::snapshot();
+
+            // 1) Ring 3 多 FD 交错分块读取 /proc/slabinfo + 中途提前 close(fd2)/close(fd3)，校验 fd1 首尾完整无撕裂
+            let mut c = alloc::vec::Vec::<u8>::new();
+            c.extend_from_slice(&[0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 128
+            // fd1 = open("/proc/slabinfo", O_RDONLY=0) -> r12
+            c.push(0xBF);
+            let patch_proc1 = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xF6, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 1);
+            c.extend_from_slice(&[0x49, 0x89, 0xC4]); // r12 = fd1
+            // fd2 = open("/proc/slabinfo", O_RDONLY=0) -> r13
+            c.push(0xBF);
+            let patch_proc2 = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xF6, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 2);
+            c.extend_from_slice(&[0x49, 0x89, 0xC5]); // r13 = fd2
+            // fd3 = open("/proc/schedstat", O_RDONLY=0) -> r14
+            c.push(0xBF);
+            let patch_proc3 = c.len();
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xF6, 0x31, 0xD2, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+            emit_fail_if_neg(&mut c, 3);
+            c.extend_from_slice(&[0x49, 0x89, 0xC6]); // r14 = fd3
+
+            // read(fd1, rsp, 23) == 23
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x48, 0x89, 0xE6, 0xBA, 23, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xC0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 23, 4);
+            // read(fd2, rsp+32, 19) == 19, read(fd3, rsp+64, 31) == 31
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x48, 0x8D, 0x74, 0x24, 0x20, 0xBA, 19, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xC0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 19, 5);
+            c.extend_from_slice(&[0x4C, 0x89, 0xF7, 0x48, 0x8D, 0x74, 0x24, 0x40, 0xBA, 31, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xC0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 31, 6);
+            // 中途提前关闭 fd2 与 fd3（未读到 EOF）！
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 0, 7);
+            c.extend_from_slice(&[0x4C, 0x89, 0xF7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 0, 8);
+            // 继续读取 fd1 第 2 块 (read(fd1, rsp+23, 9) == 9)，拼出前 32 字节必须精确等于 "slabinfo - version: 2.1 (VexelOS"
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0x48, 0x8D, 0x74, 0x24, 23, 0xBA, 9, 0, 0, 0]);
+            c.extend_from_slice(&[0x31, 0xC0, 0x0F, 0x05]);
+            emit_cmp_rax_i32_or_exit(&mut c, 9, 9);
+            c.extend_from_slice(&[0x81, 0x7C, 0x24, 24, b'(', b'V', b'e', b'x']);
+            emit_fail_if_ne(&mut c, 10);
+            // 中途也直接提前关闭 fd1 并退出，验证零堆滞留！
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]);
+            c.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+
+            let va_slab = 0x0040_0000u32 + (c.len() as u32);
+            c.extend_from_slice(b"/proc/slabinfo\0");
+            let va_sched = 0x0040_0000u32 + (c.len() as u32);
+            c.extend_from_slice(b"/proc/schedstat\0");
+            c[patch_proc1..patch_proc1 + 4].copy_from_slice(&va_slab.to_le_bytes());
+            c[patch_proc2..patch_proc2 + 4].copy_from_slice(&va_slab.to_le_bytes());
+            c[patch_proc3..patch_proc3 + 4].copy_from_slice(&va_sched.to_le_bytes());
+
+            let p22_elf = build_synthetic_elf64(&c);
+            let (_, p22_rc) = user::run_elf_bytes_and_wait("m14-p22-procfs", &p22_elf)
+                .expect("M14 P2-02 run m14-p22-procfs");
+            drop(p22_elf);
+            drop(c);
+            assert_eq!(
+                p22_rc, 0,
+                "M14 P2-02 Ring 3 multi-FD /proc interleaved read failed at step {}",
+                p22_rc
+            );
+
+            // 2) 内核侧双 OpenFileInner 交错逐 17 字节分块读完整 /proc/schedstat + 中途提前 drop 句柄 B，验证全流零撕裂
+            {
+                let r = vfs::resolve_from("/", "/proc/schedstat").expect("resolve /proc/schedstat");
+                let m = r.fs.lookup(&r.rel_path).expect("lookup /proc/schedstat");
+                let mut h_a = cap::OpenFileInner {
+                    fs: alloc::sync::Arc::clone(&r.fs),
+                    mountpoint: r.mountpoint.clone(),
+                    rel_path: r.rel_path.clone(),
+                    ino: m.ino,
+                    file_type: m.file_type,
+                    offset: 0,
+                    open_flags: 0,
+                    proc_snapshot: None,
+                };
+                let mut h_b = cap::OpenFileInner {
+                    fs: r.fs,
+                    mountpoint: r.mountpoint,
+                    rel_path: r.rel_path,
+                    ino: m.ino,
+                    file_type: m.file_type,
+                    offset: 0,
+                    open_flags: 0,
+                    proc_snapshot: None,
+                };
+                let mut stream_a = alloc::vec::Vec::<u8>::new();
+                let mut tmp_a = [0u8; 17];
+                let mut tmp_b = [0u8; 13];
+
+                let na0 = h_a
+                    .fs
+                    .read_bound_with_snapshot(
+                        &h_a.rel_path,
+                        h_a.ino,
+                        h_a.offset,
+                        &mut tmp_a,
+                        &mut h_a.proc_snapshot,
+                    )
+                    .expect("P2-02 h_a chunk 0");
+                h_a.offset += na0 as u64;
+                stream_a.extend_from_slice(&tmp_a[..na0]);
+                let expected_full = alloc::string::String::from(
+                    h_a.proc_snapshot
+                        .as_deref()
+                        .expect("P2-02 h_a must retain its own snapshot"),
+                );
+
+                // 主动让出 CPU 推进调度器统计，随后用 h_b 从 offset=0 生成新快照并中途提前 drop(h_b)
+                sched::yield_now();
+                let nb0 = h_b
+                    .fs
+                    .read_bound_with_snapshot(
+                        &h_b.rel_path,
+                        h_b.ino,
+                        h_b.offset,
+                        &mut tmp_b,
+                        &mut h_b.proc_snapshot,
+                    )
+                    .expect("P2-02 h_b chunk 0");
+                assert_eq!(nb0, tmp_b.len());
+                assert!(h_b.proc_snapshot.is_some());
+                drop(h_b); // 中途提前关闭句柄 B！
+
+                // h_a 继续逐 17 字节分块读至 EOF：必须与 h_a 首次捕获快照逐字节 100% 一致，绝不受 h_b 覆盖或窃取！
+                loop {
+                    let n = h_a
+                        .fs
+                        .read_bound_with_snapshot(
+                            &h_a.rel_path,
+                            h_a.ino,
+                            h_a.offset,
+                            &mut tmp_a,
+                            &mut h_a.proc_snapshot,
+                        )
+                        .expect("P2-02 h_a continuation");
+                    if n == 0 {
+                        break;
+                    }
+                    h_a.offset += n as u64;
+                    stream_a.extend_from_slice(&tmp_a[..n]);
+                }
+                assert!(
+                    h_a.proc_snapshot.is_none(),
+                    "P2-02 h_a snapshot must auto-clear on EOF"
+                );
+                assert_eq!(
+                    stream_a.as_slice(),
+                    expected_full.as_bytes(),
+                    "P2-02 interleaved /proc/schedstat stream tore across concurrent handles!"
+                );
+            }
+
+            sched::reap_exited();
+            buddy::drain_deferred_refcount_releases();
+            let slub_p22_after = slub::snapshot();
+            assert_eq!(
+                slub_p22_after.total_active_objects, slub_p22_before.total_active_objects,
+                "M14 P2-02 early-closed /proc FDs retained SLUB objects ({} -> {})",
+                slub_p22_before.total_active_objects, slub_p22_after.total_active_objects
+            );
+            assert_eq!(
+                slub_p22_after.large_active_pages, slub_p22_before.large_active_pages,
+                "M14 P2-02 early-closed /proc FDs retained large Buddy pages ({} -> {})",
+                slub_p22_before.large_active_pages, slub_p22_after.large_active_pages
+            );
+        }
     }
 
     // 3. 运行确定性块层掉电 & 4K 跨扇区撕裂写故障注入基准（严格零页缓存/零 Buddy/零 SLUB 泄漏）

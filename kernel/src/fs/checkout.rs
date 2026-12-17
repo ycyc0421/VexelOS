@@ -283,6 +283,7 @@ pub enum CheckoutError {
     QuotaExceeded,
     Stale,
     Conflict,
+    Busy,
     ReadOnly,
     SlotsFull,
     LimitExceeded,
@@ -302,7 +303,7 @@ impl From<VfsError> for CheckoutError {
             VfsError::NoSpace | VfsError::QuotaExceeded => Self::QuotaExceeded,
             VfsError::PermissionDenied => Self::AccessDenied,
             VfsError::Stale => Self::Stale,
-            VfsError::Busy => Self::Conflict,
+            VfsError::Busy => Self::Busy,
             VfsError::IoError | VfsError::Unsupported | VfsError::Corrupt(_) => Self::IoError,
         }
     }
@@ -388,14 +389,19 @@ fn record_host_change_bounded(norm: String, epoch: u64) {
     log.insert(norm, epoch);
 }
 
-/// 推进全局 `CHANGE_EPOCH` 并记录宿主路径 `abs_path` 的最新变更世代（供 VFS 写路径与 `WT_OP_FENCE_BUMP` 调用）。
+#[inline]
+fn current_change_epoch() -> u64 {
+    CHANGE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// 推进全局 `CHANGE_EPOCH` 并记录宿主路径 `abs_path` 的最新变更世代（供 VFS 写路径、`MAP_SHARED` 可写映射与 `WT_OP_FENCE_BUMP` 调用）。
 pub fn note_host_path_change(abs_path: &str) -> u64 {
     if abs_path == "/wt" || abs_path.starts_with("/wt/") {
-        return CHANGE_EPOCH.load(Ordering::Acquire);
+        return CHANGE_EPOCH.load(Ordering::SeqCst);
     }
-    let epoch = CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    // 仅在存在活跃 Checkout 或显式追踪时写入变更表，避免启动早期无谓堆分配
-    if ACTIVE_CHECKOUT_COUNT.load(Ordering::Acquire) > 0
+    let epoch = CHANGE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    // 与 create_checkout_owned 的 SeqCst 递增形成严格 Dekker 序，消除首个 Checkout 0->1 栅栏采样竞态
+    if ACTIVE_CHECKOUT_COUNT.load(Ordering::SeqCst) > 0
         && let Ok(norm) = vfs::normalize_path(abs_path)
     {
         record_host_change_bounded(norm, epoch);
@@ -2711,10 +2717,15 @@ impl CheckoutRegistry {
     }
 }
 
-/// 全局 `apply` 串行化互斥锁（锁序严格在 `REGISTRY` 之前，消除并发 `apply` 的三路校验与落盘 TOCTOU）。
+/// 全局 `apply` 串行化互斥锁（锁序严格在 `REGISTRY` 与 `AddressSpace` 之前，消除并发 `apply` / `SYS_MMAP_FILE` TOCTOU）。
 static APPLY_LOCK: TaskMutex<()> = TaskMutex::new(());
 static REGISTRY: TaskMutex<CheckoutRegistry> = TaskMutex::new(CheckoutRegistry::new());
 static MOUNTED_WORKTREE_FS: IrqSpinLock<Option<Arc<WorktreeFs>>> = IrqSpinLock::new(None);
+
+/// 获取全局 `APPLY_LOCK` 门闩守卫（供 `SYS_MMAP_FILE` 与 `apply_checkout` 序列化，严格遵守 `APPLY_LOCK -> AddressSpace -> mmap_active_inodes` 锁序）。
+pub fn lock_apply_gate() -> crate::sync::rt_mutex::TaskMutexGuard<'static, ()> {
+    APPLY_LOCK.lock()
+}
 
 /// 注册挂载于 `/wt` 的 [`WorktreeFs`] 单例，供 [`open_file_by_id`] 零分配复用。
 pub fn register_mounted_fs(fs: Arc<WorktreeFs>) {
@@ -2842,6 +2853,31 @@ pub fn create_checkout(
     create_checkout_owned(name, base_root, owner_account, 0)
 }
 
+struct ActiveCheckoutCountGuard {
+    armed: bool,
+}
+
+impl ActiveCheckoutCountGuard {
+    #[inline]
+    fn enter() -> Self {
+        ACTIVE_CHECKOUT_COUNT.fetch_add(1, Ordering::SeqCst);
+        Self { armed: true }
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveCheckoutCountGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            ACTIVE_CHECKOUT_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// 带属主 PID 的 Checkout 创建入口（供 Ring 3 `SYS_WT_CREATE` 绑定创建者血缘）。
 pub fn create_checkout_owned(
     name: &str,
@@ -2850,8 +2886,10 @@ pub fn create_checkout_owned(
     owner_pid: u32,
 ) -> Result<u64, CheckoutError> {
     validate_checkout_name(name)?;
+    // 严格先以 SeqCst 递增 ACTIVE_CHECKOUT_COUNT 再采样 fence_epoch，闭合首个 Checkout 0->1 栅栏丢失窗口
+    let mut active_guard = ActiveCheckoutCountGuard::enter();
     let capture = Arc::new(capture_base_sources(base_root)?);
-    let fence_epoch = CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    let fence_epoch = current_change_epoch();
 
     let mut reg = REGISTRY.lock();
     reg.ensure_init();
@@ -2881,7 +2919,7 @@ pub fn create_checkout_owned(
 
     reg.slots[slot as usize].checkout = Some(wt);
     reg.by_name.insert(String::from(name), slot);
-    ACTIVE_CHECKOUT_COUNT.fetch_add(1, Ordering::AcqRel);
+    active_guard.disarm();
     STAT_TOTAL_CREATED.fetch_add(1, Ordering::AcqRel);
     Ok(wt_id)
 }
@@ -3231,7 +3269,7 @@ pub fn fork_checkout_owned(
 
     reg.slots[slot as usize].checkout = Some(child);
     reg.by_name.insert(String::from(new_name), slot);
-    ACTIVE_CHECKOUT_COUNT.fetch_add(1, Ordering::AcqRel);
+    ACTIVE_CHECKOUT_COUNT.fetch_add(1, Ordering::SeqCst);
     STAT_TOTAL_CREATED.fetch_add(1, Ordering::AcqRel);
     STAT_TOTAL_FORKS.fetch_add(1, Ordering::AcqRel);
     Ok(wt_id)
@@ -3308,6 +3346,14 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
             Ok(meta) => {
                 if meta.file_type == FileType::Dir {
                     return Err(CheckoutError::IsDir);
+                }
+                // Phase 1 活跃 mmap 预检（持 APPLY_LOCK 且未改写任何磁盘块前）：严禁覆写/截断/删除正被 mmap 钉扎的 ext4 文件
+                if (abs == "/mnt/ext4" || abs.starts_with("/mnt/ext4/"))
+                    && let Some(ext4) = crate::fs::mounted_ext4()
+                    && let Ok(ino_u32) = u32::try_from(meta.ino)
+                    && ext4.is_inode_mmap_active(ino_u32)
+                {
+                    return Err(CheckoutError::Busy);
                 }
                 let (live_len, l_fnv, l_crc) = vfs_file_fingerprint_streaming(&abs)?;
                 (Some((live_len, (l_fnv, l_crc))), meta.mode)
@@ -3577,7 +3623,7 @@ pub fn discard_checkout(
         if reg.by_name.is_empty() {
             reg.by_name.clear();
         }
-        ACTIVE_CHECKOUT_COUNT.fetch_sub(1, Ordering::AcqRel);
+        ACTIVE_CHECKOUT_COUNT.fetch_sub(1, Ordering::SeqCst);
 
         TrashItem {
             upper: removed.upper,
@@ -3927,6 +3973,7 @@ fn checkout_err_to_vfs(e: CheckoutError) -> VfsError {
         | CheckoutError::SlotsFull
         | CheckoutError::TooManyChanges => VfsError::QuotaExceeded,
         CheckoutError::LimitExceeded => VfsError::NoSpace,
+        CheckoutError::Busy => VfsError::Busy,
         CheckoutError::Conflict | CheckoutError::IoError => VfsError::IoError,
     }
 }

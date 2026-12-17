@@ -10,7 +10,7 @@
 
 use core::mem::size_of;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::boot::{MAX_MEMORY_REGIONS, MemoryRegion, MemoryRegionKind};
 use crate::mm::addr::{PAGE_SHIFT_4K, PAGE_SIZE_4K, PhysAddr, align_down, align_up};
@@ -1242,75 +1242,198 @@ pub fn try_alloc_user_frame_zeroed(headroom_frames: usize) -> Result<Option<Phys
     }
 }
 
-/// `#PF` CoW 路径遇到 Buddy 锁争用而延迟归还引用的定长无锁槽位（在任务上下文安全排空）。
-const DEFERRED_REF_SLOTS: usize = 32;
-static DEFERRED_REF_RELEASES: [AtomicU64; DEFERRED_REF_SLOTS] =
-    [const { AtomicU64::new(0) }; DEFERRED_REF_SLOTS];
-static DEFERRED_REF_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+/// `#PF` CoW / 按需调页路径遇到 Buddy 锁争用而延迟归还引用的 512 槽预留队列（严格单原子预留守恒，零丢页）。
+const DEFERRED_REF_SLOTS: usize = 512;
 
-/// 记录因 `#PF` 非阻塞锁争用未能立即递减的物理帧引用，稍后于任务上下文安全排空回收。
-pub fn defer_page_refcount_release(phys: PhysAddr) -> bool {
-    let raw = phys.as_u64();
-    if raw == 0 {
-        return false;
-    }
-    for slot in &DEFERRED_REF_RELEASES {
-        if slot
-            .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return true;
-        }
-    }
-    DEFERRED_REF_OVERFLOW.fetch_add(1, Ordering::AcqRel);
-    crate::serial_println!(
-        "[Buddy][ERROR] deferred refcount release queue overflow for pa={:#018x} (overflow={})",
-        raw,
-        DEFERRED_REF_OVERFLOW.load(Ordering::Acquire)
-    );
-    false
+struct DeferredRefQueue {
+    buf: [u64; DEFERRED_REF_SLOTS],
+    len: usize,
 }
 
-/// 在 `#PF` 异常回滚路径将未绑定额外配额的刚分配帧延后回收（排空时仅释放物理帧，不扣减 `SandboxMemAccount`）。
-pub fn defer_frame_free_untagged(phys: PhysAddr) -> bool {
+impl DeferredRefQueue {
+    const fn new() -> Self {
+        Self {
+            buf: [0; DEFERRED_REF_SLOTS],
+            len: 0,
+        }
+    }
+}
+
+static DEFERRED_REF_RELEASES: IrqSpinLock<DeferredRefQueue> =
+    IrqSpinLock::new(DeferredRefQueue::new());
+/// 已预留与已入队的延迟物理帧释放槽位总数（严格满足 `q.len + active_reservations == DEFERRED_REF_RESERVED <= DEFERRED_REF_SLOTS`）。
+static DEFERRED_REF_RESERVED: AtomicUsize = AtomicUsize::new(0);
+
+/// 供 `#PF` 在修改 PTE 前原子预留 1 个延迟帧释放槽位（队列满返回 `false`，由调用方返回 `Retry` 协助排空）。
+pub fn try_reserve_deferred_ref_release() -> bool {
+    DEFERRED_REF_RESERVED
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < DEFERRED_REF_SLOTS).then_some(cur + 1)
+        })
+        .is_ok()
+}
+
+/// `#PF` 未用到先前预留的延迟帧释放槽位（如直接释放成功或中途回滚）时归还预留计数。
+pub fn cancel_deferred_ref_release_reservation() {
+    let prev = DEFERRED_REF_RESERVED.fetch_sub(1, Ordering::AcqRel);
+    debug_assert!(prev > 0);
+}
+
+/// 在已持有 1 个预留槽位的前提下，将因 `#PF` 锁争用未能立即递减引用的物理帧提交入队（必有空槽，100% 无丢弃）。
+pub fn commit_deferred_ref_release_from_pf(phys: PhysAddr) {
+    let raw = phys.as_u64() & !1;
+    if raw == 0 {
+        cancel_deferred_ref_release_reservation();
+        return;
+    }
+    let mut q = DEFERRED_REF_RELEASES.lock();
+    debug_assert!(q.len < DEFERRED_REF_SLOTS);
+    if q.len < DEFERRED_REF_SLOTS {
+        let idx = q.len;
+        q.buf[idx] = raw;
+        q.len += 1;
+    } else {
+        DEFERRED_REF_RESERVED.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// 在已持有 1 个预留槽位的前提下，将未绑定额外配额的回滚物理帧（`bit 0 = 1` 标记跳过配额退还）提交入队。
+pub fn commit_deferred_frame_free_untagged_from_pf(phys: PhysAddr) {
     let raw = phys.as_u64();
     if raw == 0 || !phys.is_aligned(PAGE_SIZE_4K) {
-        return false;
+        cancel_deferred_ref_release_reservation();
+        return;
     }
     let tagged = raw | 1;
-    for slot in &DEFERRED_REF_RELEASES {
-        if slot
-            .compare_exchange(0, tagged, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return true;
-        }
+    let mut q = DEFERRED_REF_RELEASES.lock();
+    debug_assert!(q.len < DEFERRED_REF_SLOTS);
+    if q.len < DEFERRED_REF_SLOTS {
+        let idx = q.len;
+        q.buf[idx] = tagged;
+        q.len += 1;
+    } else {
+        DEFERRED_REF_RESERVED.fetch_sub(1, Ordering::Release);
     }
-    DEFERRED_REF_OVERFLOW.fetch_add(1, Ordering::AcqRel);
-    crate::serial_println!(
-        "[Buddy][ERROR] deferred untagged frame free queue overflow for pa={:#018x} (overflow={})",
-        raw,
-        DEFERRED_REF_OVERFLOW.load(Ordering::Acquire)
-    );
-    false
 }
 
-/// 在任务上下文中排空所有延迟的 CoW 页引用递减请求（若帧归零释放且携带 `PG_VM_QUOTA_CHARGED`，精确归还原属账本）。
-pub fn drain_deferred_refcount_releases() {
-    for slot in &DEFERRED_REF_RELEASES {
-        let raw = slot.swap(0, Ordering::AcqRel);
-        if raw != 0 {
-            let skip_quota = (raw & 1) != 0;
-            let pa = PhysAddr::new(raw & !1);
-            let (new_rc, freed_acct) = dec_page_refcount_and_free_tagged(pa);
+/// 供 `#PF` `UserPfOutcome::Retry` 路径非阻塞协助排空延迟帧释放队列，杜绝极端多核争用下满队停滞。
+pub fn try_drain_deferred_ref_releases_nonblocking() {
+    if DEFERRED_REF_RESERVED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(mut guard) = BUDDY.try_lock() else {
+        return;
+    };
+    if !guard.initialized {
+        return;
+    }
+    let mut batch = [0u64; 16];
+    let count = {
+        let Some(mut q) = DEFERRED_REF_RELEASES.try_lock() else {
+            return;
+        };
+        let mut taken = 0usize;
+        while taken < batch.len() && q.len > 0 {
+            let cand = q.buf[q.len - 1];
+            let skip_quota = (cand & 1) != 0;
             if !skip_quota
-                && new_rc == 0
-                && let Some(acct_id) = freed_acct
+                && !crate::mm::address_space::SandboxMemAccount::try_reserve_deferred_vm_refund()
             {
-                crate::mm::address_space::SandboxMemAccount::release_vm_by_id(acct_id, 1);
+                break;
+            }
+            q.len -= 1;
+            batch[taken] = cand;
+            taken += 1;
+        }
+        if taken == 0 {
+            return;
+        }
+        DEFERRED_REF_RESERVED.fetch_sub(taken, Ordering::Release);
+        taken
+    };
+
+    let mut refunds = [0u32; 16];
+    for i in 0..count {
+        let raw = batch[i];
+        let skip_quota = (raw & 1) != 0;
+        let pa = PhysAddr::new(raw & !1);
+        if pa.is_aligned(PAGE_SIZE_4K) {
+            let pfn = pa.pfn();
+            if pfn < guard.total_pfn_slots {
+                let m = guard.meta_mut(pfn);
+                if (m.flags & PG_USABLE) != 0
+                    && m.state == PageState::Allocated
+                    && m.order == 0
+                    && m.refcount > 0
+                {
+                    m.refcount -= 1;
+                    if m.refcount == 0 {
+                        let acct = if !skip_quota && (m.flags & PG_VM_QUOTA_CHARGED) != 0 {
+                            m.prev
+                        } else {
+                            0
+                        };
+                        guard.free_order(pa, 0, false);
+                        refunds[i] = acct;
+                    }
+                }
             }
         }
     }
+    drop(guard);
+
+    for i in 0..count {
+        let skip_quota = (batch[i] & 1) != 0;
+        if skip_quota {
+            continue;
+        }
+        let acct_id = refunds[i];
+        if acct_id != 0 && acct_id != PFN_NONE {
+            if crate::mm::address_space::SandboxMemAccount::try_release_vm_by_id(acct_id, 1) {
+                crate::mm::address_space::SandboxMemAccount::cancel_deferred_vm_refund_reservation();
+            } else {
+                crate::mm::address_space::SandboxMemAccount::commit_deferred_vm_refund_from_pf(
+                    acct_id, 1,
+                );
+            }
+        } else {
+            crate::mm::address_space::SandboxMemAccount::cancel_deferred_vm_refund_reservation();
+        }
+    }
+}
+
+/// 在任务上下文中排空所有延迟的 CoW 页引用递减请求与跨核延迟账本退费缓冲。
+pub fn drain_deferred_refcount_releases() {
+    loop {
+        let mut batch = [0u64; 32];
+        let count = {
+            let mut q = DEFERRED_REF_RELEASES.lock();
+            if q.len == 0 {
+                break;
+            }
+            let take = q.len.min(batch.len());
+            for slot in batch.iter_mut().take(take) {
+                q.len -= 1;
+                *slot = q.buf[q.len];
+            }
+            DEFERRED_REF_RESERVED.fetch_sub(take, Ordering::Release);
+            take
+        };
+        for &raw in batch.iter().take(count) {
+            if raw != 0 {
+                let skip_quota = (raw & 1) != 0;
+                let pa = PhysAddr::new(raw & !1);
+                let (new_rc, freed_acct) = dec_page_refcount_and_free_tagged(pa);
+                if !skip_quota
+                    && new_rc == 0
+                    && let Some(acct_id) = freed_acct
+                {
+                    crate::mm::address_space::SandboxMemAccount::release_vm_by_id(acct_id, 1);
+                }
+            }
+        }
+    }
+    crate::mm::address_space::SandboxMemAccount::drain_deferred_vm_refunds();
 }
 
 /// 获取 `/proc/buddyinfo` 风格统计快照。

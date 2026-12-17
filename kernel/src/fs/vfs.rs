@@ -213,6 +213,18 @@ pub trait Filesystem: Send + Sync {
         }
         self.read_at(rel_path, offset, buf)
     }
+    /// 支持每打开句柄专属动态快照的绑定读取（默认转发至 [`Filesystem::read_bound`]；
+    /// `ProcFs` 覆写此方法将动态遥测快照存入每句柄专属 `snapshot`，零全局状态、零并发撕裂、关 FD 自动释放）。
+    fn read_bound_with_snapshot(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+        _snapshot: &mut Option<String>,
+    ) -> Result<usize, VfsError> {
+        self.read_bound(rel_path, expected_ino, offset, buf)
+    }
     /// 按已绑定的稳定 `(rel_path, expected_ino)` 写入数据（拒绝路径替换重定向）。
     fn write_bound(
         &self,
@@ -583,9 +595,12 @@ pub fn read_to_vec(path: &str) -> Result<Vec<u8>, VfsError> {
     }
     let mut out = Vec::with_capacity((meta.size as usize).min(64 * 1024));
     let mut chunk = alloc::vec![0u8; 4096];
+    let mut snap: Option<String> = None;
     let mut off = 0u64;
     loop {
-        let n = r.fs.read_at(&r.rel_path, off, &mut chunk)?;
+        let n = r
+            .fs
+            .read_bound_with_snapshot(&r.rel_path, meta.ino, off, &mut chunk, &mut snap)?;
         if n == 0 {
             break;
         }

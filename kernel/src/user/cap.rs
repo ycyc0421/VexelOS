@@ -448,7 +448,7 @@ pub fn release_token(id: CapTokenId) {
     CAP_TREE.lock().release(id);
 }
 
-/// 稳定打开文件描述（绑定打开时的文件系统挂载实例、相对路径与 Inode 身份，并由可休眠 `TaskMutex` / `RtMutex` 串行化游标偏移）。
+/// 稳定打开文件描述（绑定打开时的文件系统挂载实例、相对路径、Inode 身份与每句柄专属 `/proc` 动态快照，由可休眠 `TaskMutex` 串行化游标偏移）。
 pub struct OpenFileInner {
     pub fs: Arc<dyn Filesystem>,
     #[allow(dead_code)]
@@ -460,6 +460,7 @@ pub struct OpenFileInner {
     pub offset: u64,
     #[allow(dead_code)]
     pub open_flags: u32,
+    pub proc_snapshot: Option<String>,
 }
 
 /// 跨 `fork()` 安全共享的稳定打开文件描述句柄。

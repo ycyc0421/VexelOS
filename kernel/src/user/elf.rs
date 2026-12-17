@@ -55,6 +55,7 @@ pub enum ElfError {
     WriteExecuteViolation,
     OverlappingSegments,
     InvalidEntryPoint,
+    QuotaExceeded,
     OutOfMemory,
     MapFailed,
 }
@@ -71,6 +72,7 @@ impl ElfError {
             Self::WriteExecuteViolation => "ELF segment violates strict W^X (PF_W|PF_X)",
             Self::OverlappingSegments => "ELF PT_LOAD segments overlap",
             Self::InvalidEntryPoint => "ELF entry point outside executable PT_LOAD byte range",
+            Self::QuotaExceeded => "sandbox memory quota exceeded while loading ELF64",
             Self::OutOfMemory => "out of physical memory or ELF page budget exceeded",
             Self::MapFailed => "page table mapping failed loading ELF64",
         }
@@ -268,12 +270,33 @@ pub fn load_elf64_into(
         return Err(ElfError::InvalidEntryPoint);
     }
 
+    let charge_quota = mem_account.quota_pages().is_some();
+    let account_id = mem_account.id();
     let mut addr_space = AddressSpace::new_user_with_account(mem_account, false)
         .map_err(|_| ElfError::OutOfMemory)?;
     let mut segments_loaded = 0usize;
     let mut pages_mapped = 0usize;
     let mut total_budget_pages = 0usize;
     let mut entry_in_exec_segment = false;
+
+    let alloc_elf_frame = |as_ref: &AddressSpace| -> Result<crate::mm::addr::PhysAddr, ElfError> {
+        if charge_quota {
+            as_ref
+                .mem_account()
+                .try_charge_vm(1)
+                .map_err(|_| ElfError::QuotaExceeded)?;
+            match buddy::alloc_user_frame_for_account(KERNEL_BUDDY_HEADROOM_FRAMES, false, account_id)
+            {
+                Some(pa) => Ok(pa),
+                None => {
+                    as_ref.mem_account().release_vm(1);
+                    Err(ElfError::OutOfMemory)
+                }
+            }
+        } else {
+            buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES).ok_or(ElfError::OutOfMemory)
+        }
+    };
 
     for i in 0..e_phnum {
         let ph = ph_off_usize + i * ELF64_PHDR_SIZE;
@@ -377,8 +400,7 @@ pub fn load_elf64_into(
 
         let mut page_va = page_start;
         while page_va < page_end {
-            let frame_pa = buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES)
-                .ok_or(ElfError::OutOfMemory)?;
+            let frame_pa = alloc_elf_frame(&addr_space)?;
             let page_next = page_va + PAGE_SIZE_4K;
 
             // 计算该页与文件初始化内容 `[p_vaddr, p_vaddr + p_filesz)` 的交集（其余自动保持全零，涵盖 .bss）
@@ -402,7 +424,13 @@ pub fn load_elf64_into(
                 .is_err()
             {
                 buddy::free_frame(frame_pa);
+                if charge_quota {
+                    addr_space.mem_account().release_vm(1);
+                }
                 return Err(ElfError::MapFailed);
+            }
+            if charge_quota {
+                addr_space.record_charged_vm_page();
             }
             pages_mapped += 1;
             page_va = page_next;
@@ -452,14 +480,19 @@ pub fn load_elf64_into(
         PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
     for i in 0..USER_STACK_PAGES {
         let page_va = VirtAddr::new(stack_base + i * PAGE_SIZE_4K);
-        let frame_pa = buddy::alloc_user_frame_zeroed(KERNEL_BUDDY_HEADROOM_FRAMES)
-            .ok_or(ElfError::OutOfMemory)?;
+        let frame_pa = alloc_elf_frame(&addr_space)?;
         if addr_space
             .map_user_page(page_va, frame_pa, stack_flags)
             .is_err()
         {
             buddy::free_frame(frame_pa);
+            if charge_quota {
+                addr_space.mem_account().release_vm(1);
+            }
             return Err(ElfError::MapFailed);
+        }
+        if charge_quota {
+            addr_space.record_charged_vm_page();
         }
         pages_mapped += 1;
     }

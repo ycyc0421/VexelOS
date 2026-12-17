@@ -19,7 +19,6 @@ use crate::fs::page_cache;
 use crate::fs::vfs::{self, DirEntry, FileType, Filesystem, Metadata, StatFs, VfsError};
 use crate::mm::{buddy, slub};
 use crate::sched;
-use crate::sync::IrqSpinLock;
 
 const PROC_ENTRIES: [(&str, u64); 6] = [
     ("meminfo", 2),
@@ -30,11 +29,7 @@ const PROC_ENTRIES: [(&str, u64); 6] = [
     ("cacheinfo", 7),
 ];
 
-/// 为跨多次 `read_at` 分块读取的 `/proc` 文件暂存单次快照（读到末尾立即释放，零常驻堆泄漏，防分块撕裂）。
-static PROC_SNAPSHOTS: IrqSpinLock<[Option<String>; 6]> =
-    IrqSpinLock::new([None, None, None, None, None, None]);
-
-/// 动态 `/proc` 文件系统实例。
+/// 动态 `/proc` 文件系统实例（无任何全局快照缓存；分块读取快照严格下沉至每个打开文件句柄 `OpenFileInner` 生命周期内）。
 pub struct ProcFs;
 
 impl ProcFs {
@@ -58,44 +53,46 @@ impl ProcFs {
         }
     }
 
-    fn read_entry_snapshotted(
-        key: &str,
-        idx: usize,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<usize, VfsError> {
-        let off = offset as usize;
-        if off == 0 {
-            let content = Self::render_file(key).ok_or(VfsError::NotFound)?;
-            let bytes = content.as_bytes();
-            let n = bytes.len().min(buf.len());
-            buf[..n].copy_from_slice(&bytes[..n]);
-            let mut snaps = PROC_SNAPSHOTS.lock();
-            if n < bytes.len() {
-                snaps[idx] = Some(content);
-            } else {
-                snaps[idx] = None;
-            }
-            return Ok(n);
-        }
-
-        // offset > 0：优先从上一次 `offset == 0` 捕获的同份快照续读，读完后立即释放
-        let cached = {
-            let mut snaps = PROC_SNAPSHOTS.lock();
-            snaps[idx].take()
-        };
-        let content = match cached {
-            Some(s) => s,
-            None => Self::render_file(key).ok_or(VfsError::NotFound)?,
-        };
+    fn read_entry_stateless(key: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let content = Self::render_file(key).ok_or(VfsError::NotFound)?;
         let bytes = content.as_bytes();
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(0);
+        };
         if off >= bytes.len() {
             return Ok(0);
         }
         let n = (bytes.len() - off).min(buf.len());
         buf[..n].copy_from_slice(&bytes[off..off + n]);
-        if off + n < bytes.len() {
-            PROC_SNAPSHOTS.lock()[idx] = Some(content);
+        Ok(n)
+    }
+
+    fn read_entry_with_handle_snapshot(
+        key: &str,
+        offset: u64,
+        buf: &mut [u8],
+        snapshot: &mut Option<String>,
+    ) -> Result<usize, VfsError> {
+        let Ok(off) = usize::try_from(offset) else {
+            *snapshot = None;
+            return Ok(0);
+        };
+        if off == 0 || snapshot.is_none() {
+            let content = Self::render_file(key).ok_or(VfsError::NotFound)?;
+            *snapshot = Some(content);
+        }
+        let bytes = snapshot
+            .as_ref()
+            .map(|s| s.as_bytes())
+            .unwrap_or(&[]);
+        if off >= bytes.len() {
+            *snapshot = None;
+            return Ok(0);
+        }
+        let n = (bytes.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[off..off + n]);
+        if off + n >= bytes.len() {
+            *snapshot = None;
         }
         Ok(n)
     }
@@ -341,8 +338,8 @@ impl Filesystem for ProcFs {
         if key.is_empty() {
             return Err(VfsError::IsDir);
         }
-        let (idx, _) = Self::entry_index(key).ok_or(VfsError::NotFound)?;
-        Self::read_entry_snapshotted(key, idx, offset, buf)
+        let _ = Self::entry_index(key).ok_or(VfsError::NotFound)?;
+        Self::read_entry_stateless(key, offset, buf)
     }
 
     fn read_bound(
@@ -360,10 +357,33 @@ impl Filesystem for ProcFs {
                 Err(VfsError::NotFound)
             };
         }
-        let (idx, ino) = Self::entry_index(key).ok_or(VfsError::NotFound)?;
+        let (_, ino) = Self::entry_index(key).ok_or(VfsError::NotFound)?;
         if ino != expected_ino {
             return Err(VfsError::NotFound);
         }
-        Self::read_entry_snapshotted(key, idx, offset, buf)
+        Self::read_entry_stateless(key, offset, buf)
+    }
+
+    fn read_bound_with_snapshot(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+        snapshot: &mut Option<String>,
+    ) -> Result<usize, VfsError> {
+        let key = rel_path.trim_matches('/');
+        if key.is_empty() {
+            return if expected_ino == 1 {
+                Err(VfsError::IsDir)
+            } else {
+                Err(VfsError::NotFound)
+            };
+        }
+        let (_, ino) = Self::entry_index(key).ok_or(VfsError::NotFound)?;
+        if ino != expected_ino {
+            return Err(VfsError::NotFound);
+        }
+        Self::read_entry_with_handle_snapshot(key, offset, buf, snapshot)
     }
 }

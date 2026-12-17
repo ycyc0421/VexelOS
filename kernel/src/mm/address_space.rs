@@ -11,7 +11,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::cpu;
 use crate::mm::addr::{
@@ -184,6 +184,36 @@ pub enum TightenChargeError {
     QuotaExceeded,
 }
 
+const DEFERRED_VM_REFUND_SLOTS: usize = 512;
+
+#[derive(Clone, Copy)]
+struct DeferredVmRefund {
+    account_id: u32,
+    pages: u32,
+}
+
+struct DeferredVmRefundQueue {
+    buf: [DeferredVmRefund; DEFERRED_VM_REFUND_SLOTS],
+    len: usize,
+}
+
+impl DeferredVmRefundQueue {
+    const fn new() -> Self {
+        Self {
+            buf: [DeferredVmRefund {
+                account_id: 0,
+                pages: 0,
+            }; DEFERRED_VM_REFUND_SLOTS],
+            len: 0,
+        }
+    }
+}
+
+static DEFERRED_VM_REFUNDS: IrqSpinLock<DeferredVmRefundQueue> =
+    IrqSpinLock::new(DeferredVmRefundQueue::new());
+/// 已预留与已入队的延迟跨账本 VM 退费槽位总数（严格满足 `q.len + active_reservations == DEFERRED_VM_REFUND_RESERVED <= DEFERRED_VM_REFUND_SLOTS`）。
+static DEFERRED_VM_REFUND_RESERVED: AtomicUsize = AtomicUsize::new(0);
+
 /// 每沙箱无锁统一内存配额账本（将虚拟内存匿名页/CoW 私有页与 Checkout Memory Tier 写缓冲页纳入同一笔硬账）。
 ///
 /// 全程采用原子 CAS/FetchAdd，支持在 `#PF` 关中断路径、系统调用与 VFS Checkout 写入路径中零锁争用校验。
@@ -231,14 +261,118 @@ impl SandboxMemAccount {
 
     /// 将 `Arc<SandboxMemAccount>` 幂等登记至全局弱引用表，支持跨进程释放 `PG_VM_QUOTA_CHARGED` 页帧时精准归还。
     pub fn register(account: &Arc<Self>) {
+        Self::drain_deferred_vm_refunds();
         let id = account.account_id;
         let weak = Arc::downgrade(account);
         let old = ACCOUNT_REGISTRY.lock().register(id, weak);
         drop(old);
     }
 
+    /// 供 `#PF` CoW 在修改 PTE 前原子预留 1 个延迟账本退费槽位（满队返回 `false`，交由调用方返回 `Retry`）。
+    pub fn try_reserve_deferred_vm_refund() -> bool {
+        DEFERRED_VM_REFUND_RESERVED
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < DEFERRED_VM_REFUND_SLOTS).then_some(cur + 1)
+            })
+            .is_ok()
+    }
+
+    /// `#PF` CoW 未用到先前预留的延迟账本退费槽位时归还预留计数。
+    pub fn cancel_deferred_vm_refund_reservation() {
+        let prev = DEFERRED_VM_REFUND_RESERVED.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0);
+    }
+
+    /// 在已持有 1 个预留槽位的前提下，将因 `ACCOUNT_REGISTRY` 锁争用未能立即退还的跨账本配额提交入队（零丢弃）。
+    pub fn commit_deferred_vm_refund_from_pf(account_id: u32, pages: u32) {
+        if account_id == 0 || account_id == buddy::PFN_NONE || pages == 0 {
+            Self::cancel_deferred_vm_refund_reservation();
+            return;
+        }
+        let mut q = DEFERRED_VM_REFUNDS.lock();
+        debug_assert!(q.len < DEFERRED_VM_REFUND_SLOTS);
+        if q.len < DEFERRED_VM_REFUND_SLOTS {
+            let idx = q.len;
+            q.buf[idx] = DeferredVmRefund { account_id, pages };
+            q.len += 1;
+        } else {
+            DEFERRED_VM_REFUND_RESERVED.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// 非阻塞协助排空延迟跨账本退费队列（供 `#PF` `Retry` 及账本原子查询/扣费快路径调用，零自旋阻塞）。
+    pub fn try_drain_deferred_vm_refunds_nonblocking() {
+        if DEFERRED_VM_REFUND_RESERVED.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(reg) = ACCOUNT_REGISTRY.try_lock() else {
+            return;
+        };
+        let Some(mut q) = DEFERRED_VM_REFUNDS.try_lock() else {
+            return;
+        };
+        let take = q.len.min(16);
+        if take == 0 {
+            return;
+        }
+        let mut targets: [Option<(Arc<Self>, u32)>; 16] = [const { None }; 16];
+        for slot in targets.iter_mut().take(take) {
+            q.len -= 1;
+            let item = q.buf[q.len];
+            if let Some(acct) = reg.upgrade(item.account_id) {
+                *slot = Some((acct, item.pages));
+            }
+        }
+        DEFERRED_VM_REFUND_RESERVED.fetch_sub(take, Ordering::Release);
+        drop(q);
+        drop(reg);
+
+        for (acct, pages) in targets.into_iter().flatten() {
+            acct.release_vm(pages);
+        }
+    }
+
+    /// 在任务上下文完整排空所有延迟的跨账本虚存页退费记录。
+    pub fn drain_deferred_vm_refunds() {
+        if DEFERRED_VM_REFUND_RESERVED.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        loop {
+            let mut batch = [DeferredVmRefund {
+                account_id: 0,
+                pages: 0,
+            }; 32];
+            let count = {
+                let mut q = DEFERRED_VM_REFUNDS.lock();
+                if q.len == 0 {
+                    return;
+                }
+                let take = q.len.min(batch.len());
+                for item in batch.iter_mut().take(take) {
+                    q.len -= 1;
+                    *item = q.buf[q.len];
+                }
+                DEFERRED_VM_REFUND_RESERVED.fetch_sub(take, Ordering::Release);
+                take
+            };
+            let mut targets: [Option<(Arc<Self>, u32)>; 32] = [const { None }; 32];
+            {
+                let reg = ACCOUNT_REGISTRY.lock();
+                for (i, item) in batch.iter().take(count).enumerate() {
+                    if let Some(acct) = reg.upgrade(item.account_id) {
+                        targets[i] = Some((acct, item.pages));
+                    }
+                }
+            }
+            for (acct, pages) in targets.into_iter().flatten() {
+                acct.release_vm(pages);
+            }
+        }
+    }
+
     /// 按原始 `account_id` 跨进程归还已释放的 `PG_VM_QUOTA_CHARGED` 虚存页（若目标账本已销毁则静默忽略）。
     pub fn release_vm_by_id(account_id: u32, pages: u32) {
+        Self::drain_deferred_vm_refunds();
         if account_id == 0 || account_id == buddy::PFN_NONE || pages == 0 {
             return;
         }
@@ -289,11 +423,13 @@ impl SandboxMemAccount {
 
     #[inline]
     pub fn used_pages(&self) -> u32 {
+        Self::try_drain_deferred_vm_refunds_nonblocking();
         self.used_pages.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn vm_pages(&self) -> u32 {
+        Self::try_drain_deferred_vm_refunds_nonblocking();
         self.vm_pages.load(Ordering::Acquire)
     }
 
@@ -309,6 +445,7 @@ impl SandboxMemAccount {
 
     /// 单调收紧沙箱硬内存配额（只紧不松：若尝试调大配额或解除限制则返回 `Err(())`）。
     pub fn tighten_quota(&self, new_limit: u32) -> Result<u32, ()> {
+        Self::try_drain_deferred_vm_refunds_nonblocking();
         if new_limit == 0 || new_limit == MEM_QUOTA_UNLIMITED {
             return Err(());
         }
@@ -337,6 +474,7 @@ impl SandboxMemAccount {
         new_limit: u32,
         extra_wt_pages: u32,
     ) -> Result<u32, TightenChargeError> {
+        Self::try_drain_deferred_vm_refunds_nonblocking();
         if new_limit == 0 || new_limit == MEM_QUOTA_UNLIMITED {
             return Err(TightenChargeError::InvalidOrLoosening);
         }
@@ -407,6 +545,7 @@ impl SandboxMemAccount {
         if pages == 0 {
             return Ok(());
         }
+        Self::try_drain_deferred_vm_refunds_nonblocking();
         let quota = self.quota_pages.load(Ordering::Acquire);
         loop {
             let cur = self.used_pages.load(Ordering::Acquire);
@@ -487,6 +626,7 @@ impl SandboxMemAccount {
 
 impl Drop for SandboxMemAccount {
     fn drop(&mut self) {
+        Self::drain_deferred_vm_refunds();
         let old = ACCOUNT_REGISTRY.lock().unregister(self.account_id);
         drop(old);
         if self.quota_pages.load(Ordering::Acquire) != MEM_QUOTA_UNLIMITED {
@@ -574,10 +714,11 @@ pub enum UaccessResolve {
     NeedFilePageIn(u64),
 }
 
-/// 单个文件映射 VMA 的后端元数据（绑定 `Ext4Fs`、块设备、Inode、文件偏移、权限属性与已钉扎页缓存块映射）。
+/// 单个文件映射 VMA 的后端元数据（绑定规范化宿主路径、`Ext4Fs`、块设备、Inode、文件偏移、权限属性与已钉扎页缓存块映射）。
 #[derive(Clone)]
 pub struct FileVmaMeta {
     pub start: u64,
+    pub abs_path: Arc<str>,
     pub ext4: Arc<crate::fs::ext4::Ext4Fs>,
     pub dev_id: u32,
     pub dev: Arc<dyn crate::drivers::block::BlockDevice>,
@@ -718,6 +859,12 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// 记录一页已在 `SandboxMemAccount` 预扣并标记 `PG_VM_QUOTA_CHARGED` 的用户页（供 `elf::load_elf64_into` 有限配额路径使用）。
+    #[inline]
+    pub fn record_charged_vm_page(&mut self) {
+        self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+    }
+
     /// 为 `SYS_MMAP_ANON` 注册按需调页匿名用户 VMA（懒分配物理页，首次访问触发 `#PF`）。
     pub fn alloc_anon_vma(
         &mut self,
@@ -793,6 +940,7 @@ impl AddressSpace {
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_file_vma(
         &mut self,
+        abs_path: &str,
         ext4: Arc<crate::fs::ext4::Ext4Fs>,
         dev_id: u32,
         dev: Arc<dyn crate::drivers::block::BlockDevice>,
@@ -892,6 +1040,7 @@ impl AddressSpace {
                     cand,
                     FileVmaMeta {
                         start: cand,
+                        abs_path: Arc::from(abs_path),
                         ext4,
                         dev_id,
                         dev,
@@ -940,6 +1089,7 @@ impl AddressSpace {
 
         let mut file_meta = self.file_mappings.remove(&addr);
         let _ = self.vmas.remove(addr);
+        let mut harvested_shared_dirty = false;
 
         let mut va = addr;
         while va < end {
@@ -952,10 +1102,14 @@ impl AddressSpace {
                     if let Some(ref mut meta) = file_meta
                         && let Some(phys_blk) = meta.pinned_blocks.remove(&va)
                     {
+                        let shared_dirty = meta.shared && meta.writable && pte_dirty;
+                        if shared_dirty {
+                            harvested_shared_dirty = true;
+                        }
                         crate::fs::page_cache::unpin_mmap_only(
                             meta.dev_id,
                             phys_blk,
-                            meta.shared && meta.writable && pte_dirty,
+                            shared_dirty,
                         );
                         self.mem_account.release_vm(1);
                     }
@@ -978,6 +1132,9 @@ impl AddressSpace {
             for (_, phys_blk) in meta.pinned_blocks {
                 crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, false);
                 self.mem_account.release_vm(1);
+            }
+            if harvested_shared_dirty {
+                crate::fs::checkout::note_host_path_change(&meta.abs_path);
             }
             meta.ext4
                 .dec_mmap_inode(meta.ino, meta.shared && meta.writable, meta.executable);
@@ -1016,12 +1173,16 @@ impl AddressSpace {
                     return Err(VmmError::NotMapped);
                 };
                 let mut dirty_blks = Vec::new();
+                let mut saw_hw_dirty = false;
                 for (&page_va, &phys_blk) in meta.pinned_blocks.range(addr..end) {
                     let hw_dirty = if meta.writable {
                         vmm::test_and_clear_dirty_4k_in(self.pml4_phys, VirtAddr::new(page_va))
                     } else {
                         false
                     };
+                    if hw_dirty {
+                        saw_hw_dirty = true;
+                    }
                     let cache_dirty = crate::fs::page_cache::is_block_dirty(meta.dev_id, phys_blk);
                     let shared_live_peers = is_sync
                         && crate::fs::page_cache::block_mmap_pin_count(meta.dev_id, phys_blk) > 1;
@@ -1029,6 +1190,9 @@ impl AddressSpace {
                         let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
                         dirty_blks.push(phys_blk);
                     }
+                }
+                if saw_hw_dirty {
+                    crate::fs::checkout::note_host_path_change(&meta.abs_path);
                 }
                 Ok(Some((meta.dev_id, Arc::clone(&meta.dev), dirty_blks)))
             }
@@ -1164,10 +1328,15 @@ impl AddressSpace {
         // 先收割父进程所有可写 FileShared PTE 的硬件 DIRTY 位到 PageCache，防止子进程克隆清零 DIRTY 后丢失写回
         for meta in self.file_mappings.values() {
             if meta.shared && meta.writable {
+                let mut any_dirty = false;
                 for (&page_va, &phys_blk) in &meta.pinned_blocks {
                     if vmm::test_and_clear_dirty_4k_in(self.pml4_phys, VirtAddr::new(page_va)) {
                         let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
+                        any_dirty = true;
                     }
+                }
+                if any_dirty {
+                    crate::fs::checkout::note_host_path_change(&meta.abs_path);
                 }
             }
         }
@@ -1444,13 +1613,14 @@ impl AddressSpace {
         if precharged {
             self.mem_account.release_vm(1);
         }
-        // `uaccess` 经 HHDM 直写 `FileShared` 帧不经过用户 PTE，需主动将页缓存块标脏以确保 `msync`/`sync` 写回
+        // `uaccess` 经 HHDM 直写 `FileShared` 帧不经过用户 PTE，需主动将页缓存块标脏并推进宿主变更栅栏以确保 `msync`/`sync`/`/wt` 一致
         if is_write
             && area.kind == VmaKind::FileShared
             && let Some(meta) = self.file_mappings.get(&area.start)
             && let Some(&phys_blk) = meta.pinned_blocks.get(&page_va.as_u64())
         {
             let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
+            crate::fs::checkout::note_host_path_change(&meta.abs_path);
         }
         Ok(UaccessResolve::Ready(cur_pa))
     }
@@ -1600,19 +1770,51 @@ impl AddressSpace {
                 }
             }
 
-            // FilePrivate 页缓存钉扎页 CoW 前：先原子预留延迟解钉槽位，确保 PTE 替换成功后解钉 100% 不丢失；
-            // 且该页已于 pinned_blocks 扣过 1 页 VM 配额，替换后无缝转移至新帧 PG_VM_QUOTA_CHARGED（绝不重复扣费）
+            // 在改写硬件 PTE 之前，统一原子预留所有可能触发的延迟队列槽位（PageCache 解钉 + Buddy 帧引用释放 + 跨账本退费）：
+            // 若任一队列已满则不改 PTE、退回预扣并返回 Retry 协助排空，数学上彻底根绝 SMP 争用丢页/丢配额。
             if is_file_pinned && !crate::fs::page_cache::try_reserve_deferred_mmap_unpin() {
+                if precharged {
+                    self.mem_account.release_vm(1);
+                }
                 return Ok(UserPfOutcome::Retry);
             }
+            if !buddy::try_reserve_deferred_ref_release() {
+                if is_file_pinned {
+                    crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
+                }
+                if precharged {
+                    self.mem_account.release_vm(1);
+                }
+                return Ok(UserPfOutcome::Retry);
+            }
+            if !SandboxMemAccount::try_reserve_deferred_vm_refund() {
+                buddy::cancel_deferred_ref_release_reservation();
+                if is_file_pinned {
+                    crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
+                }
+                if precharged {
+                    self.mem_account.release_vm(1);
+                }
+                return Ok(UserPfOutcome::Retry);
+            }
+            let cancel_all_cow_reservations = |file_pinned: bool| {
+                SandboxMemAccount::cancel_deferred_vm_refund_reservation();
+                buddy::cancel_deferred_ref_release_reservation();
+                if file_pinned {
+                    crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
+                }
+            };
+
             let need_charge = !precharged && !is_file_pinned;
             if need_charge {
                 if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+                    cancel_all_cow_reservations(is_file_pinned);
                     return Ok(UserPfOutcome::Denied(
                         "user resident page quota exceeded on CoW #PF",
                     ));
                 }
                 if self.mem_account.try_charge_vm(1).is_err() {
+                    cancel_all_cow_reservations(is_file_pinned);
                     return Ok(UserPfOutcome::QuotaExceeded("mem_quota_pages exceeded on CoW #PF"));
                 }
             }
@@ -1624,18 +1826,14 @@ impl AddressSpace {
             let new_pa = match alloc_res {
                 Ok(Some(pa)) => pa,
                 Ok(None) => {
-                    if is_file_pinned {
-                        crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
-                    }
+                    cancel_all_cow_reservations(is_file_pinned);
                     if precharged || need_charge {
                         self.mem_account.release_vm(1);
                     }
                     return Err("out of memory/headroom during CoW #PF");
                 }
                 Err(()) => {
-                    if is_file_pinned {
-                        crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
-                    }
+                    cancel_all_cow_reservations(is_file_pinned);
                     if precharged || need_charge {
                         self.mem_account.release_vm(1);
                     }
@@ -1652,15 +1850,19 @@ impl AddressSpace {
             if let Err(err) =
                 vmm::try_remap_cow_4k_in_from_pf(self.pml4_phys, page_va, Some(new_pa), new_flags)
             {
+                SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                 if is_file_pinned {
                     crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
-                    if !buddy::try_free_frame(new_pa) {
-                        let _ = buddy::defer_frame_free_untagged(new_pa);
+                    if buddy::try_free_frame(new_pa) {
+                        buddy::cancel_deferred_ref_release_reservation();
+                    } else {
+                        buddy::commit_deferred_frame_free_untagged_from_pf(new_pa);
                     }
-                } else if buddy::try_free_frame(new_pa)
-                    || !buddy::defer_page_refcount_release(new_pa)
-                {
+                } else if buddy::try_free_frame(new_pa) {
+                    buddy::cancel_deferred_ref_release_reservation();
                     self.mem_account.release_vm(1);
+                } else {
+                    buddy::commit_deferred_ref_release_from_pf(new_pa);
                 }
                 return match err {
                     VmmError::LockContended => Ok(UserPfOutcome::Retry),
@@ -1683,19 +1885,23 @@ impl AddressSpace {
             }
             match buddy::try_dec_page_refcount_and_free_tagged(old_pa) {
                 Ok((0, Some(acct))) => {
+                    buddy::cancel_deferred_ref_release_reservation();
                     if acct == self.mem_account.id() {
+                        SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                         self.mem_account.release_vm(1);
+                    } else if SandboxMemAccount::try_release_vm_by_id(acct, 1) {
+                        SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                     } else {
-                        let _ = SandboxMemAccount::try_release_vm_by_id(acct, 1);
+                        SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct, 1);
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    buddy::cancel_deferred_ref_release_reservation();
+                    SandboxMemAccount::cancel_deferred_vm_refund_reservation();
+                }
                 Err(()) => {
-                    crate::serial_println!(
-                        "[MM][WARN] CoW #PF deferred refcount release for pa={:#018x} due to Buddy contention",
-                        old_pa.as_u64()
-                    );
-                    let _ = buddy::defer_page_refcount_release(old_pa);
+                    SandboxMemAccount::cancel_deferred_vm_refund_reservation();
+                    buddy::commit_deferred_ref_release_from_pf(old_pa);
                 }
             }
             inc_cow_fault_count();
@@ -1713,7 +1919,11 @@ impl AddressSpace {
             if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
                 return Ok(UserPfOutcome::Denied("user resident page quota exceeded"));
             }
+            if !buddy::try_reserve_deferred_ref_release() {
+                return Ok(UserPfOutcome::Retry);
+            }
             if self.mem_account.try_charge_vm(1).is_err() {
+                buddy::cancel_deferred_ref_release_reservation();
                 return Ok(UserPfOutcome::QuotaExceeded("mem_quota_pages exceeded on demand #PF"));
             }
             let alloc_res = buddy::try_alloc_user_frame_for_account(
@@ -1724,10 +1934,12 @@ impl AddressSpace {
             let frame_pa = match alloc_res {
                 Ok(Some(pa)) => pa,
                 Ok(None) => {
+                    buddy::cancel_deferred_ref_release_reservation();
                     self.mem_account.release_vm(1);
                     return Err("out of memory/headroom during user demand #PF");
                 }
                 Err(()) => {
+                    buddy::cancel_deferred_ref_release_reservation();
                     self.mem_account.release_vm(1);
                     return Ok(UserPfOutcome::Retry);
                 }
@@ -1736,8 +1948,11 @@ impl AddressSpace {
             if let Err(err) =
                 vmm::try_map_4k_in_from_pf(self.pml4_phys, page_va, frame_pa, page_flags)
             {
-                if buddy::try_free_frame(frame_pa) || !buddy::defer_page_refcount_release(frame_pa) {
+                if buddy::try_free_frame(frame_pa) {
+                    buddy::cancel_deferred_ref_release_reservation();
                     self.mem_account.release_vm(1);
+                } else {
+                    buddy::commit_deferred_ref_release_from_pf(frame_pa);
                 }
                 return match err {
                     VmmError::LockContended => Ok(UserPfOutcome::Retry),
@@ -1745,6 +1960,7 @@ impl AddressSpace {
                     _ => Ok(UserPfOutcome::Denied("user demand map failed")),
                 };
             }
+            buddy::cancel_deferred_ref_release_reservation();
             self.resident_pages += 1;
             self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
             return Ok(UserPfOutcome::DemandPaged);
@@ -1760,6 +1976,7 @@ impl Drop for AddressSpace {
         // 物理页帧的 Buddy refcount 递减统一由下方 destroy_user_address_space 遍历叶 PTE 完成，绝不双减。
         let mut pinned_released: u32 = 0;
         for (_, meta) in core::mem::take(&mut self.file_mappings) {
+            let mut harvested_shared_dirty = false;
             for (page_va, phys_blk) in meta.pinned_blocks {
                 let pte_dirty = if meta.shared && meta.writable {
                     let walk = vmm::walk_va_in(self.pml4_phys, VirtAddr::new(page_va));
@@ -1767,8 +1984,14 @@ impl Drop for AddressSpace {
                 } else {
                     false
                 };
+                if pte_dirty {
+                    harvested_shared_dirty = true;
+                }
                 crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, pte_dirty);
                 pinned_released = pinned_released.saturating_add(1);
+            }
+            if harvested_shared_dirty {
+                crate::fs::checkout::note_host_path_change(&meta.abs_path);
             }
             meta.ext4
                 .dec_mmap_inode(meta.ino, meta.shared && meta.writable, meta.executable);
@@ -1797,14 +2020,26 @@ pub fn handle_file_page_in(
     is_write: bool,
 ) -> Result<(), FilePfError> {
     let page_va = page_va & !(PAGE_SIZE_4K - 1);
-    let (area, ext4, dev_id, dev, ino, file_offset, shared, writable, executable, logical_blk) = {
+    let (
+        area,
+        abs_path,
+        ext4,
+        dev_id,
+        dev,
+        ino,
+        file_offset,
+        shared,
+        writable,
+        executable,
+        logical_blk,
+    ) = {
         let as_guard = as_lock.lock();
         let Some(area) = as_guard.vmas.find(page_va) else {
             return Err(FilePfError::Denied("file VMA disappeared before page-in"));
         };
         if !matches!(area.kind, VmaKind::FileShared | VmaKind::FilePrivate) {
             return Err(FilePfError::Denied("non-file VMA in file page-in"));
-        }
+        };
         if !area.flags.contains(VmaFlags::USER | VmaFlags::READ) {
             return Err(FilePfError::Denied("file VMA not readable"));
         }
@@ -1833,6 +2068,7 @@ pub fn handle_file_page_in(
         };
         (
             area,
+            Arc::clone(&meta.abs_path),
             Arc::clone(&meta.ext4),
             meta.dev_id,
             Arc::clone(&meta.dev),
@@ -1854,6 +2090,7 @@ pub fn handle_file_page_in(
                     && m.shared == shared
                     && m.writable == writable
                     && m.executable == executable
+                    && m.abs_path.as_ref() == abs_path.as_ref()
             })
     };
 
@@ -1907,6 +2144,10 @@ pub fn handle_file_page_in(
             as_guard.charged_vm_pages = as_guard.charged_vm_pages.saturating_add(1);
             if let Some(meta) = as_guard.file_mappings.get_mut(&area.start) {
                 meta.pinned_blocks.insert(page_va, phys_blk);
+            }
+            drop(as_guard);
+            if writable || for_shared_write {
+                crate::fs::checkout::note_host_path_change(&abs_path);
             }
             return Ok(());
         }
