@@ -6,6 +6,8 @@
 //! 杜绝未对齐 `u16`/`u32` `write_volatile` 及越界/溢出未定义行为。
 
 use core::fmt::{self, Write};
+use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::{AtomicBool, Ordering};
 use limine::framebuffer::{Framebuffer, MemoryModel};
 
 use crate::font::{self, FONT_HEIGHT, FONT_WIDTH};
@@ -512,5 +514,283 @@ impl Write for LineBuffer {
         self.buf[self.len..self.len + to_copy].copy_from_slice(&bytes[..to_copy]);
         self.len += to_copy;
         Ok(())
+    }
+}
+
+/// 只读紧急帧缓冲快照（在单核早期启动阶段一次性写入，供 Panic / 致命 IST 异常零锁、零堆、零 `GS_BASE` 直写显存）。
+#[derive(Clone, Copy)]
+struct EmergencyFb {
+    base_addr: usize,
+    width: usize,
+    height: usize,
+    pitch: usize,
+    bpp: u16,
+    bytes_per_pixel: usize,
+    write_mode: PixelWriteMode,
+    red_shift: u8,
+    red_size: u8,
+    green_shift: u8,
+    green_size: u8,
+    blue_shift: u8,
+    blue_size: u8,
+}
+
+impl EmergencyFb {
+    const fn empty() -> Self {
+        Self {
+            base_addr: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            bpp: 0,
+            bytes_per_pixel: 0,
+            write_mode: PixelWriteMode::Bytes,
+            red_shift: 0,
+            red_size: 0,
+            green_shift: 0,
+            green_size: 0,
+            blue_shift: 0,
+            blue_size: 0,
+        }
+    }
+
+    #[inline]
+    fn pack_color(&self, color: Color) -> u32 {
+        let r = scale_channel(color.r, self.red_size) << (self.red_shift as u32);
+        let g = scale_channel(color.g, self.green_size) << (self.green_shift as u32);
+        let b = scale_channel(color.b, self.blue_size) << (self.blue_shift as u32);
+        r | g | b
+    }
+
+    #[inline]
+    fn put_pixel_raw(&self, x: usize, y: usize, packed: u32) {
+        if x >= self.width || y >= self.height || self.bpp == 0 {
+            return;
+        }
+        let offset = y * self.pitch + x * self.bytes_per_pixel;
+        unsafe {
+            let ptr = (self.base_addr as *mut u8).add(offset);
+            match self.write_mode {
+                PixelWriteMode::AlignedU32 => {
+                    ptr.cast::<u32>().write_volatile(packed);
+                }
+                PixelWriteMode::AlignedU16 => {
+                    ptr.cast::<u16>().write_volatile(packed as u16);
+                }
+                PixelWriteMode::Bytes => {
+                    for byte_idx in 0..self.bytes_per_pixel {
+                        ptr.add(byte_idx)
+                            .write_volatile(((packed >> (byte_idx * 8)) & 0xFF) as u8);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_rect_raw(&self, x: usize, y: usize, w: usize, h: usize, packed: u32) {
+        let x_end = x.saturating_add(w).min(self.width);
+        let y_end = y.saturating_add(h).min(self.height);
+        if x >= x_end || y >= y_end {
+            return;
+        }
+        for py in y..y_end {
+            for px in x..x_end {
+                self.put_pixel_raw(px, py, packed);
+            }
+        }
+    }
+
+    fn draw_ascii_bytes(&self, x: usize, y: usize, bytes: &[u8], fg_packed: u32, bg_packed: u32) {
+        if y.saturating_add(FONT_HEIGHT) > self.height {
+            return;
+        }
+        let mut cursor_x = x;
+        for &b in bytes {
+            let Some(next_x) = cursor_x.checked_add(FONT_WIDTH) else {
+                break;
+            };
+            if next_x > self.width {
+                break;
+            }
+            let ch = if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '?'
+            };
+            let glyph = font::glyph_for(ch);
+            for (row, &bits) in glyph.iter().enumerate() {
+                let py = y + row;
+                for col in 0..FONT_WIDTH {
+                    let is_on = (bits & (0x80 >> col)) != 0;
+                    self.put_pixel_raw(cursor_x + col, py, if is_on { fg_packed } else { bg_packed });
+                }
+            }
+            cursor_x = next_x;
+        }
+    }
+}
+
+static mut EMERGENCY_FB: EmergencyFb = EmergencyFb::empty();
+static EMERGENCY_FB_READY: AtomicBool = AtomicBool::new(false);
+static EMERGENCY_FB_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// 在早期图形初始化阶段保存只读 [`EmergencyFb`] 显存参数快照（幂等、仅在单核早期写入一次）。
+pub fn install_emergency_fb(canvas: &FramebufferCanvas<'_>) {
+    if EMERGENCY_FB_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let base_addr = canvas.base_ptr as usize;
+    if base_addr < 0xffff_8000_0000_0000 || canvas.width == 0 || canvas.height == 0 {
+        return;
+    }
+    let snap = EmergencyFb {
+        base_addr,
+        width: canvas.width,
+        height: canvas.height,
+        pitch: canvas.pitch,
+        bpp: canvas.fb.bpp(),
+        bytes_per_pixel: canvas.bytes_per_pixel,
+        write_mode: canvas.write_mode,
+        red_shift: canvas.red_shift,
+        red_size: canvas.red_size,
+        green_shift: canvas.green_shift,
+        green_size: canvas.green_size,
+        blue_shift: canvas.blue_shift,
+        blue_size: canvas.blue_size,
+    };
+    unsafe {
+        addr_of_mut!(EMERGENCY_FB).write(snap);
+    }
+    EMERGENCY_FB_READY.store(true, Ordering::Release);
+}
+
+/// 零堆分配单行清洗缓冲：将控制字符折叠为空格并截断至固定 ASCII 字节切片，供紧急横幅安全渲染。
+struct EmergencySanitizedBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> EmergencySanitizedBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [b' '; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> Write for EmergencySanitizedBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for ch in s.chars() {
+            if self.len >= N {
+                break;
+            }
+            let out = match ch {
+                '\n' | '\r' | '\t' => b' ',
+                c if (' '..='~').contains(&c) => c as u8,
+                _ => b'?',
+            };
+            if out == b' ' && self.len > 0 && self.buf[self.len - 1] == b' ' {
+                continue;
+            }
+            self.buf[self.len] = out;
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
+/// 在无 `COM1` 串口或图形模式下直接在 GOP 屏幕顶部绘制醒目红底白字紧急崩溃横幅。
+///
+/// 安全保证：
+/// - 仅通过单个 `AtomicBool` CAS 门闩防并发/重入（竞争失败立即跳过，绝不自旋死锁）；
+/// - 零 `TaskMutex`、零 `IrqSpinLock`、零堆分配、零 `GS_BASE` (`PerCpu`) 依赖，纯标量 `write_volatile` 直写。
+pub fn write_emergency_panic_banner(
+    tag: &str,
+    line1: fmt::Arguments<'_>,
+    line2: fmt::Arguments<'_>,
+) {
+    if !EMERGENCY_FB_READY.load(Ordering::Acquire) {
+        return;
+    }
+    if EMERGENCY_FB_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let efb = unsafe { addr_of!(EMERGENCY_FB).read() };
+    if efb.base_addr < 0xffff_8000_0000_0000 || efb.width < FONT_WIDTH * 8 || efb.height < FONT_HEIGHT {
+        return;
+    }
+
+    let bg_packed = efb.pack_color(Color::rgb(0xB8, 0x14, 0x14));
+    let border_packed = efb.pack_color(Color::rgb(0xFF, 0xDF, 0x50));
+    let title_fg = efb.pack_color(Color::rgb(0xFF, 0xF6, 0xC0));
+    let body_fg = efb.pack_color(Color::rgb(0xFF, 0xFF, 0xFF));
+
+    let banner_h = 86usize.min(efb.height);
+    efb.fill_rect_raw(0, 0, efb.width, banner_h, bg_packed);
+    if banner_h >= 4 {
+        efb.fill_rect_raw(0, banner_h - 2, efb.width, 2, border_packed);
+    }
+
+    let pad_x = 12usize.min(efb.width / 4);
+    let max_cols = efb.width.saturating_sub(pad_x * 2) / FONT_WIDTH;
+    if max_cols == 0 {
+        return;
+    }
+
+    let mut hdr = EmergencySanitizedBuf::<160>::new();
+    let _ = write!(hdr, "[VexelOS] FATAL KERNEL CRASH ({}) - SYSTEM HALTED", tag);
+    let hdr_bytes = hdr.as_bytes();
+    efb.draw_ascii_bytes(
+        pad_x,
+        6,
+        &hdr_bytes[..hdr_bytes.len().min(max_cols)],
+        title_fg,
+        bg_packed,
+    );
+
+    let mut row1 = EmergencySanitizedBuf::<192>::new();
+    let _ = row1.write_fmt(line1);
+    let r1_bytes = row1.as_bytes();
+    efb.draw_ascii_bytes(
+        pad_x,
+        26,
+        &r1_bytes[..r1_bytes.len().min(max_cols)],
+        body_fg,
+        bg_packed,
+    );
+
+    let mut row2 = EmergencySanitizedBuf::<320>::new();
+    let _ = row2.write_fmt(line2);
+    let r2_bytes = row2.as_bytes();
+    let first_len = r2_bytes.len().min(max_cols);
+    efb.draw_ascii_bytes(pad_x, 44, &r2_bytes[..first_len], body_fg, bg_packed);
+
+    if r2_bytes.len() > first_len {
+        let rest = &r2_bytes[first_len..];
+        efb.draw_ascii_bytes(
+            pad_x,
+            62,
+            &rest[..rest.len().min(max_cols)],
+            body_fg,
+            bg_packed,
+        );
+    } else {
+        let footer = b"System halted safely; inspect crash diagnostic above or COM1 serial log.";
+        efb.draw_ascii_bytes(
+            pad_x,
+            62,
+            &footer[..footer.len().min(max_cols)],
+            title_fg,
+            bg_packed,
+        );
     }
 }

@@ -48,8 +48,6 @@ const LAPIC_SVR_ENABLE: u32 = 1 << 8;
 const LAPIC_ICR_PENDING: u32 = 1 << 12;
 /// ICR Level = Assert (`bit 14`)。
 const LAPIC_ICR_LEVEL_ASSERT: u32 = 1 << 14;
-/// ICR Destination Shorthand = All Excluding Self (`0b11 << 18`)。
-const LAPIC_ICR_SHORTHAND_ALL_EXCL_SELF: u32 = 0b11 << 18;
 /// LVT Mask 位 (`bit 16`)。
 const LAPIC_LVT_MASKED: u32 = 1 << 16;
 /// LVT Timer Periodic 模式 (`0b01 << 17`)。
@@ -440,13 +438,12 @@ fn wait_icr_idle() {
     }
 }
 
-/// 向指定 `dest_lapic_id` 发送单播固定向量 IPI。
-#[allow(dead_code)]
-pub fn send_ipi(dest_lapic_id: u32, vector: u8) {
-    if !is_enabled() {
+/// 在已关中断上下文中向指定 8-bit xAPIC `dest_lapic_id` 发送单播固定向量 IPI。
+#[inline]
+unsafe fn send_ipi_raw_unlocked(dest_lapic_id: u32, vector: u8) {
+    if dest_lapic_id > 0xFF {
         return;
     }
-    crate::sync::irq_disable_push();
     wait_icr_idle();
     fence(Ordering::SeqCst);
     unsafe {
@@ -455,47 +452,62 @@ pub fn send_ipi(dest_lapic_id: u32, vector: u8) {
     }
     wait_icr_idle();
     fence(Ordering::SeqCst);
+}
+
+/// 向指定 `dest_lapic_id` 发送单播固定向量 IPI。
+#[allow(dead_code)]
+pub fn send_ipi(dest_lapic_id: u32, vector: u8) {
+    if !is_enabled() || dest_lapic_id > 0xFF {
+        return;
+    }
+    crate::sync::irq_disable_push();
+    unsafe {
+        send_ipi_raw_unlocked(dest_lapic_id, vector);
+    }
     crate::sync::irq_disable_pop();
 }
 
-/// 向除当前 CPU 外的全部在线核心广播固定向量 IPI（`All Excluding Self`）。
+/// 向除当前 CPU 外的全部已纳管在线核心（`0..MAX_CPUS` 且 `pcpu.online`）逐核单播发送固定向量 IPI，
+/// 杜绝硬件 `ALL_EXCL_SELF` 物理总线广播在 `> MAX_CPUS` 机器上误击未引导核心。
 pub fn send_ipi_all_excluding_self(vector: u8) {
     if !is_enabled() {
         return;
     }
     crate::sync::irq_disable_push();
-    wait_icr_idle();
-    fence(Ordering::SeqCst);
-    unsafe {
-        lapic_write(LAPIC_REG_ICR_HIGH, 0);
-        lapic_write(
-            LAPIC_REG_ICR_LOW,
-            (vector as u32) | LAPIC_ICR_LEVEL_ASSERT | LAPIC_ICR_SHORTHAND_ALL_EXCL_SELF,
-        );
+    let self_id = percpu::current_cpu_id();
+    for cpu_id in 0..percpu::MAX_CPUS {
+        if cpu_id == self_id {
+            continue;
+        }
+        if let Some(pcpu) = percpu::get(cpu_id)
+            && pcpu.online.load(Ordering::Acquire)
+        {
+            unsafe {
+                send_ipi_raw_unlocked(pcpu.lapic_id, vector);
+            }
+        }
     }
-    wait_icr_idle();
-    fence(Ordering::SeqCst);
     crate::sync::irq_disable_pop();
 }
 
-/// Panic / 致命 IST (`#MC`/`#DF`) 专用无 `gs` 依赖 IPI 广播路径：
-/// 仅执行裸 `cli`（绝不触碰依赖 `GS_BASE` 的 `irq_disable_push`），确保 Ring 3 IST 致命停机绝不二次缺页。
+/// Panic / 致命 IST (`#MC`/`#DF`) 专用无 `GS_BASE` 依赖单播 IPI 停机路径：
+/// 仅执行裸 `cli` 并直接读取本地 xAPIC `LAPIC_REG_ID` 跳过自身，仅向 `0..MAX_CPUS` 中已纳管在线兄弟核单播发送 IPI。
 pub fn send_ipi_all_excluding_self_panic(vector: u8) {
     crate::arch::cli();
     if !is_enabled() {
         return;
     }
-    wait_icr_idle();
-    fence(Ordering::SeqCst);
-    unsafe {
-        lapic_write(LAPIC_REG_ICR_HIGH, 0);
-        lapic_write(
-            LAPIC_REG_ICR_LOW,
-            (vector as u32) | LAPIC_ICR_LEVEL_ASSERT | LAPIC_ICR_SHORTHAND_ALL_EXCL_SELF,
-        );
+    let self_lapic_id = unsafe { (lapic_read(LAPIC_REG_ID) >> 24) & 0xFF };
+    for cpu_id in 0..percpu::MAX_CPUS {
+        if let Some(pcpu) = percpu::get(cpu_id)
+            && pcpu.online.load(Ordering::Acquire)
+            && pcpu.lapic_id != self_lapic_id
+        {
+            unsafe {
+                send_ipi_raw_unlocked(pcpu.lapic_id, vector);
+            }
+        }
     }
-    wait_icr_idle();
-    fence(Ordering::SeqCst);
 }
 
 /// 通过 IOAPIC 路由一条 PCI Legacy INTx 外部中断（Active-Low、Level-Triggered、Fixed 物理目标至 `dest_lapic_id`）。

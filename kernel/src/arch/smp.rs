@@ -158,7 +158,7 @@ fn execute_local_tlb_flush(
 /// 保证即使某核心在 `IF=0` 下自旋等锁也能即时响应并确认 TLB Shootdown，根除 ABBA 死锁。
 #[inline]
 pub fn poll_pending_tlb_shootdown() {
-    if !SMP_ACTIVE.load(Ordering::Relaxed) {
+    if !SMP_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     // 严格先关中断再读取 percpu::current()，杜绝关中断前抢占迁移导致读取陈旧 CPU 的 PerCpu
@@ -244,12 +244,11 @@ fn do_tlb_shootdown(
         .tlb_ack_seq
         .store(target_seq, Ordering::Release);
 
-    // 有界等待所有其他在线 CPU 完成本地失效并推进 tlb_ack_seq >= target_seq
-    let max_id = total_cpu_count().min(MAX_CPUS);
+    // 有界等待所有其他已纳管在线 CPU 完成本地失效并推进 tlb_ack_seq >= target_seq
     let mut iters: u64 = 0;
     'wait_all: loop {
         let mut all_acked = true;
-        for cpu_id in 0..max_id {
+        for cpu_id in 0..MAX_CPUS {
             if cpu_id == self_id {
                 continue;
             }
@@ -386,6 +385,21 @@ fn alloc_ap_guarded_stack(slot_index: usize, guard_name: &'static str, stack_nam
     Some(stack_top)
 }
 
+/// 回滚释放指定槽位已分配的 AP 受保护栈映射、VMA 记录与 Buddy 物理帧（用于 AP 多栈分配中途 OOM 清理）。
+fn free_ap_guarded_stack(slot_index: usize) {
+    let guard_addr = SMP_AP_STACK_REGION_BASE + (slot_index as u64) * TASK_STACK_SLOT_STRIDE;
+    let stack_base = guard_addr + PAGE_SIZE_4K;
+    let k_pml4 = vmm::kernel_pml4_phys();
+    let _ = vma::remove(stack_base);
+    let _ = vma::remove(guard_addr);
+    for i in 0..TASK_STACK_PAGES {
+        let va = VirtAddr::new(stack_base + i * PAGE_SIZE_4K);
+        if let Ok(pa) = vmm::unmap_4k_in(k_pml4, va) {
+            buddy::free_frame(pa);
+        }
+    }
+}
+
 /// Limine `MpRequest` AP 裸入口：同步 BSP 控制寄存器与 `CR3`，随后切换至受保护核栈进入 [`ap_rust_main`]。
 unsafe extern "C" fn ap_entry(limine_cpu: &limine::mp::Cpu) -> ! {
     arch::cli();
@@ -452,6 +466,8 @@ extern "C" fn ap_rust_main(cpu_id: usize, lapic_id_u64: u64) -> ! {
     me.tlb_ack_seq.store(cur_seq, Ordering::Release);
     me.online.store(true, Ordering::Release);
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
+    // 即使慢速 AP 晚于 BSP 200-tick 等待窗口才完成上线，也必须立即置位 SMP_ACTIVE 以启用跨核 TLB Shootdown
+    SMP_ACTIVE.store(true, Ordering::Release);
 
     while !crate::sched::is_active() {
         arch::cli();
@@ -501,6 +517,13 @@ pub fn init() {
         if limine_cpu.lapic_id == bsp_lapic_id {
             continue;
         }
+        if limine_cpu.lapic_id > 0xFF {
+            serial_println!(
+                "[SMP] Skipping AP with lapic_id={:#x} (> 0xFF; x2APIC required for >8-bit APIC ID)",
+                limine_cpu.lapic_id
+            );
+            continue;
+        }
         if next_cpu_id >= MAX_CPUS {
             break;
         }
@@ -515,14 +538,20 @@ pub fn init() {
         };
         let Some(ist1_top) = alloc_ap_guarded_stack(base_slot + 1, "ap.ist1.guard", "ap.ist1") else {
             serial_println!("[SMP] Failed to allocate IST1 stack for AP {}", cpu_id);
+            free_ap_guarded_stack(base_slot);
             break;
         };
         let Some(ist2_top) = alloc_ap_guarded_stack(base_slot + 2, "ap.ist2.guard", "ap.ist2") else {
             serial_println!("[SMP] Failed to allocate IST2 stack for AP {}", cpu_id);
+            free_ap_guarded_stack(base_slot + 1);
+            free_ap_guarded_stack(base_slot);
             break;
         };
         let Some(ist3_top) = alloc_ap_guarded_stack(base_slot + 3, "ap.ist3.guard", "ap.ist3") else {
             serial_println!("[SMP] Failed to allocate IST3 stack for AP {}", cpu_id);
+            free_ap_guarded_stack(base_slot + 2);
+            free_ap_guarded_stack(base_slot + 1);
+            free_ap_guarded_stack(base_slot);
             break;
         };
 

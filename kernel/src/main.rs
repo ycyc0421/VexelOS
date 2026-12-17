@@ -78,6 +78,7 @@ pub extern "C" fn _start() -> ! {
         match FramebufferCanvas::new(fb_owned) {
             Ok(c) => {
                 fb_range = Some((c.base_addr(), c.total_bytes() as u64));
+                fb::install_emergency_fb(&c);
                 Some(c)
             }
             Err(reason) => {
@@ -455,7 +456,7 @@ pub fn hlt_loop() -> ! {
     }
 }
 
-/// `no_std` 全局 Panic 处理器：向兄弟核广播 `IPI_HALT` 并向串口输出诊断信息后停机（冒烟模式下返回错误码 35）。
+/// `no_std` 全局 Panic 处理器：向已纳管兄弟核单播 `IPI_HALT`、输出串口诊断并同步在 GOP 屏幕顶部绘制红底白字崩溃横幅后停机。
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     arch::cli();
@@ -463,6 +464,19 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         arch::apic::send_ipi_all_excluding_self_panic(arch::idt::VEC_IPI_HALT);
     }
     serial::write_diag_raw(core::format_args!("[VexelOS] KERNEL PANIC: {}\n", info));
+    if let Some(loc) = info.location() {
+        fb::write_emergency_panic_banner(
+            "KERNEL PANIC",
+            core::format_args!("Location: {}:{}:{}", loc.file(), loc.line(), loc.column()),
+            core::format_args!("Message:  {}", info.message()),
+        );
+    } else {
+        fb::write_emergency_panic_banner(
+            "KERNEL PANIC",
+            core::format_args!("Location: <unknown>"),
+            core::format_args!("Message:  {}", info.message()),
+        );
+    }
     #[cfg(feature = "qemu-test")]
     {
         qemu_exit(0x11); // QEMU exit code = (0x11 << 1) | 1 = 35 (failure)

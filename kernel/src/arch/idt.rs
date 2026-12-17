@@ -12,7 +12,7 @@
 use core::arch::{asm, naked_asm};
 use core::mem::size_of;
 use core::ptr::addr_of;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{apic, cpu, gdt, percpu, pic, pit, smp};
 use crate::{drivers, mm, serial_println};
@@ -514,6 +514,7 @@ extern "C" fn ist_diag_dispatch(frame: &TrapFrame) {
             ));
         }
         18 => {
+            freeze_sibling_cpus_on_fatal();
             let count = MC_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
             crate::serial::write_diag_raw(core::format_args!(
                 "[IDT][IST3] FATAL #MC Machine Check (count={}, cs={:#x}, rip={:#018x}, rsp={:#018x}, rflags={:#018x})\n",
@@ -523,9 +524,21 @@ extern "C" fn ist_diag_dispatch(frame: &TrapFrame) {
                 frame.rsp,
                 frame.rflags
             ));
+            crate::fb::write_emergency_panic_banner(
+                "IST3 #MC",
+                core::format_args!(
+                    "Exception: #MC Machine Check (vec=18, count={}) CS={:#x}",
+                    count, frame.cs
+                ),
+                core::format_args!(
+                    "RIP={:#018x} RSP={:#018x} RFLAGS={:#018x}",
+                    frame.rip, frame.rsp, frame.rflags
+                ),
+            );
             fatal_exception_halt();
         }
         8 => {
+            freeze_sibling_cpus_on_fatal();
             crate::serial::write_diag_raw(core::format_args!(
                 "[IDT][IST1] FATAL #DF Double Fault: err={:#x} cs={:#x} rip={:#018x} rsp={:#018x} rflags={:#018x}\n",
                 frame.error_code,
@@ -534,14 +547,37 @@ extern "C" fn ist_diag_dispatch(frame: &TrapFrame) {
                 frame.rsp,
                 frame.rflags
             ));
+            crate::fb::write_emergency_panic_banner(
+                "IST1 #DF",
+                core::format_args!(
+                    "Exception: #DF Double Fault (vec=8) ERR={:#x} CS={:#x}",
+                    frame.error_code, frame.cs
+                ),
+                core::format_args!(
+                    "RIP={:#018x} RSP={:#018x} RFLAGS={:#018x}",
+                    frame.rip, frame.rsp, frame.rflags
+                ),
+            );
             fatal_exception_halt();
         }
         other => {
+            freeze_sibling_cpus_on_fatal();
             crate::serial::write_diag_raw(core::format_args!(
                 "[IDT][IST] FATAL unexpected IST vector={} rip={:#018x}\n",
                 other,
                 frame.rip
             ));
+            crate::fb::write_emergency_panic_banner(
+                "IST FATAL",
+                core::format_args!(
+                    "Exception: Unexpected IST vector={} ERR={:#x}",
+                    other, frame.error_code
+                ),
+                core::format_args!(
+                    "RIP={:#018x} RSP={:#018x} CS={:#x}",
+                    frame.rip, frame.rsp, frame.cs
+                ),
+            );
             fatal_exception_halt();
         }
     }
@@ -607,6 +643,7 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 crate::user::cap::try_record_user_fault(pid, 0, frame.rip, name);
                 crate::user::terminate_current_user_task(-4);
             }
+            freeze_sibling_cpus_on_fatal();
             serial_println!(
                 "[IDT] FATAL CPU EXCEPTION [{}] (vec={}): err={:#x} rip={:#018x} cs={:#x} rsp={:#018x} ss={:#x} rflags={:#018x}",
                 exception_name(frame.vector),
@@ -617,6 +654,20 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 frame.rsp,
                 frame.ss,
                 frame.rflags
+            );
+            crate::fb::write_emergency_panic_banner(
+                "CPU EXCEPTION",
+                core::format_args!(
+                    "Exception: {} (vec={}) ERR={:#x} CS={:#x}",
+                    exception_name(frame.vector),
+                    frame.vector,
+                    frame.error_code,
+                    frame.cs
+                ),
+                core::format_args!(
+                    "RIP={:#018x} RSP={:#018x} RFLAGS={:#018x}",
+                    frame.rip, frame.rsp, frame.rflags
+                ),
             );
             fatal_exception_halt();
         }
@@ -641,6 +692,7 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 );
                 crate::user::terminate_current_user_task(-11);
             }
+            freeze_sibling_cpus_on_fatal();
             serial_println!(
                 "[IDT] FATAL CPU EXCEPTION [{}] (vec={}): err={:#x} rip={:#018x} cs={:#x} rsp={:#018x} ss={:#x} rflags={:#018x}",
                 exception_name(frame.vector),
@@ -651,6 +703,20 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 frame.rsp,
                 frame.ss,
                 frame.rflags
+            );
+            crate::fb::write_emergency_panic_banner(
+                "CPU EXCEPTION",
+                core::format_args!(
+                    "Exception: {} (vec={}) ERR={:#x} CS={:#x}",
+                    exception_name(frame.vector),
+                    frame.vector,
+                    frame.error_code,
+                    frame.cs
+                ),
+                core::format_args!(
+                    "RIP={:#018x} RSP={:#018x} RFLAGS={:#018x}",
+                    frame.rip, frame.rsp, frame.rflags
+                ),
             );
             fatal_exception_halt();
         }
@@ -812,6 +878,7 @@ fn handle_page_fault(frame: &TrapFrame) {
 
     // 检测到嵌套/重入 #PF：绝不再尝试获取 VMA/VMM/Buddy 锁，避免递归与死锁
     if depth > 1 {
+        freeze_sibling_cpus_on_fatal();
         if depth == 2 {
             serial_println!(
                 "[IDT] FATAL RECURSIVE #PF (depth={}): cr2={:#018x} err={:#x} rip={:#018x} rsp={:#018x}",
@@ -820,6 +887,17 @@ fn handle_page_fault(frame: &TrapFrame) {
                 err,
                 frame.rip,
                 frame.rsp
+            );
+            crate::fb::write_emergency_panic_banner(
+                "RECURSIVE #PF",
+                core::format_args!(
+                    "Exception: Recursive #PF (vec=14, depth={}) CR2={:#018x} ERR={:#x}",
+                    depth, cr2, err
+                ),
+                core::format_args!(
+                    "RIP={:#018x} RSP={:#018x} CS={:#x}",
+                    frame.rip, frame.rsp, frame.cs
+                ),
             );
         }
         fatal_exception_halt();
@@ -945,8 +1023,9 @@ fn handle_page_fault(frame: &TrapFrame) {
     }
 }
 
-/// 输出详尽的 `#PF` 诊断信息（CR2、解码的 P/W/U/R/I、VMA 查询、`walk_va` 四级跟踪与寄存器现场）。
+/// 输出详尽的 `#PF` 诊断信息（CR2、解码的 P/W/U/R/I、VMA 查询、`walk_va` 四级跟踪与寄存器现场），并同步绘制 GOP 紧急崩溃横幅。
 fn dump_page_fault_diagnostics(frame: &TrapFrame, cr2: u64, reason: &str) {
+    freeze_sibling_cpus_on_fatal();
     let err = frame.error_code;
     let p = (err & (1 << 0)) != 0;
     let w = (err & (1 << 1)) != 0;
@@ -1023,13 +1102,38 @@ fn dump_page_fault_diagnostics(frame: &TrapFrame, cr2: u64, reason: &str) {
         serial_println!("  Page Walk:         SKIPPED (VMM lock held on interrupted stack)");
     }
     serial_println!("============================================================");
+    crate::fb::write_emergency_panic_banner(
+        "KERNEL #PF",
+        core::format_args!(
+            "Exception: #PF Page Fault (vec=14) CR2={:#018x} ERR={:#06x} ({})",
+            cr2, err, reason
+        ),
+        core::format_args!(
+            "RIP={:#018x} RSP={:#018x} CS={:#x} RFLAGS={:#018x}",
+            frame.rip, frame.rsp, frame.cs, frame.rflags
+        ),
+    );
 }
 
-/// 不可恢复异常的安全停机处理（多核时先向兄弟核广播 `IPI_HALT`；`qemu-test` 下立即返回失败码 35）。
-fn fatal_exception_halt() -> ! {
-    if smp::online_cpu_count() > 1 && apic::is_enabled() {
+static FATAL_SIBLINGS_HALTED: AtomicBool = AtomicBool::new(false);
+
+/// 在输出致命异常诊断与绘制紧急 GOP 横幅前一次性冻结全部已纳管兄弟核，防止兄弟核并发刷屏覆盖崩溃横幅。
+#[inline]
+fn freeze_sibling_cpus_on_fatal() {
+    crate::arch::cli();
+    if FATAL_SIBLINGS_HALTED
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+        && smp::online_cpu_count() > 1
+        && apic::is_enabled()
+    {
         apic::send_ipi_all_excluding_self_panic(VEC_IPI_HALT);
     }
+}
+
+/// 不可恢复异常的安全停机处理（多核时先向已纳管兄弟核单播 `IPI_HALT`；`qemu-test` 下立即返回失败码 35）。
+fn fatal_exception_halt() -> ! {
+    freeze_sibling_cpus_on_fatal();
     #[cfg(feature = "qemu-test")]
     {
         crate::qemu_exit(0x11);
