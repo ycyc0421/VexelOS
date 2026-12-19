@@ -681,13 +681,19 @@ pub fn terminate_current_user_task(exit_code: i32) -> ! {
     });
 }
 
-/// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（可选注入进程私有 Prompt），返回新进程 PID。
-pub fn exec_elf_from_bytes_with_prompt(
+/// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（可选注入 System V `argv` 与进程私有 Prompt），返回新进程 PID。
+pub fn exec_elf_from_bytes_with_args_and_prompt(
     name: &str,
     raw: &[u8],
+    argv: &[alloc::string::String],
     prompt: Option<&str>,
 ) -> Result<Tid, &'static str> {
-    let loaded = elf::load_elf64(raw).map_err(|e| e.as_str())?;
+    let loaded = if argv.is_empty() {
+        elf::load_elf64(raw).map_err(|e| e.as_str())?
+    } else {
+        let mem_account = Arc::new(SandboxMemAccount::new_unlimited());
+        elf::load_elf64_into(raw, mem_account, false, argv, &[]).map_err(|e| e.as_str())?
+    };
 
     let pml4_phys = loaded.address_space.pml4_phys();
     let pcid = loaded.address_space.pcid();
@@ -736,19 +742,37 @@ pub fn exec_elf_from_bytes_with_prompt(
     Ok(tid)
 }
 
+/// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（可选注入进程私有 Prompt），返回新进程 PID。
+pub fn exec_elf_from_bytes_with_prompt(
+    name: &str,
+    raw: &[u8],
+    prompt: Option<&str>,
+) -> Result<Tid, &'static str> {
+    exec_elf_from_bytes_with_args_and_prompt(name, raw, &[], prompt)
+}
+
 /// 从静态 ELF64 字节缓冲构建隔离地址空间并派生 Ring 3 任务（内联 TCB 入口帧，零 128B 堆闭包），返回新进程 PID。
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn exec_elf_from_bytes(name: &str, raw: &[u8]) -> Result<Tid, &'static str> {
     exec_elf_from_bytes_with_prompt(name, raw, None)
 }
 
-/// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务（可选注入私有 Prompt），返回新进程 PID。
-pub fn exec_elf_from_vfs_with_prompt(path: &str, prompt: Option<&str>) -> Result<Tid, &'static str> {
+/// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务（可选注入 `argv` 与私有 Prompt），返回新进程 PID。
+pub fn exec_elf_from_vfs_with_args_and_prompt(
+    path: &str,
+    argv: &[alloc::string::String],
+    prompt: Option<&str>,
+) -> Result<Tid, &'static str> {
     let raw = vfs::read_to_vec(path).map_err(|_| "failed to read ELF binary from VFS")?;
     let short_name = path.rsplit('/').next().unwrap_or("user-elf");
-    let res = exec_elf_from_bytes_with_prompt(short_name, &raw, prompt);
+    let res = exec_elf_from_bytes_with_args_and_prompt(short_name, &raw, argv, prompt);
     drop(raw);
     res
+}
+
+/// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务（可选注入私有 Prompt），返回新进程 PID。
+pub fn exec_elf_from_vfs_with_prompt(path: &str, prompt: Option<&str>) -> Result<Tid, &'static str> {
+    exec_elf_from_vfs_with_args_and_prompt(path, &[], prompt)
 }
 
 /// 从 VFS 路径读取静态 ELF64 镜像、构建隔离地址空间并派生 Ring 3 任务，返回新进程 PID。
@@ -831,14 +855,24 @@ pub fn run_elf_and_wait(path: &str) -> Result<(Tid, i32), &'static str> {
     Ok((waited_pid, exit_code))
 }
 
-/// 前台运行指定 VFS 路径的 Ring 3 ELF64 程序并在进入 Ring 3 前将私有 Prompt 仅注入该进程（退出后随进程确定性擦除）。
-pub fn run_elf_with_prompt_and_wait(path: &str, prompt: &str) -> Result<(Tid, i32), &'static str> {
+/// 前台运行指定 VFS 路径的 Ring 3 ELF64 程序并在进入 Ring 3 前注入 `argv` 与私有 Prompt（退出后确定性擦除）。
+pub fn run_elf_with_args_and_prompt_and_wait(
+    path: &str,
+    argv: &[alloc::string::String],
+    prompt: &str,
+) -> Result<(Tid, i32), &'static str> {
     let parent_pid = sched::current_tid();
-    let pid = exec_elf_from_vfs_with_prompt(path, Some(prompt))?;
+    let pid = exec_elf_from_vfs_with_args_and_prompt(path, argv, Some(prompt))?;
     let (waited_pid, exit_code) = waitpid_peek_for_parent(parent_pid, pid as i64, None)
         .map_err(|_| "waitpid failed for spawned Ring 3 process")?;
     consume_zombie(parent_pid, waited_pid, None);
     Ok((waited_pid, exit_code))
+}
+
+/// 前台运行指定 VFS 路径的 Ring 3 ELF64 程序并在进入 Ring 3 前将私有 Prompt 仅注入该进程（退出后随进程确定性擦除）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+pub fn run_elf_with_prompt_and_wait(path: &str, prompt: &str) -> Result<(Tid, i32), &'static str> {
+    run_elf_with_args_and_prompt_and_wait(path, &[], prompt)
 }
 
 /// 仅限 `qemu-test`：运行内存构造的合成 ELF64 探测程序并等待其退出与彻底回收。

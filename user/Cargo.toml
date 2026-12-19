@@ -53,4 +53,8 @@ path = "src/bin/mmap_demo.rs"
 name = "contract_demo"
 path = "src/bin/contract_demo.rs"
 
+[[bin]]
+name = "sh"
+path = "src/bin/sh.rs"
+
 [dependencies]
