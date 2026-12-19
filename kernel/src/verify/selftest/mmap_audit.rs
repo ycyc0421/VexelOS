@@ -1035,3 +1035,766 @@ pub(super) fn run_m14_audit_regressions(ext4: &Arc<Ext4Fs>) {
         }
     }
 }
+
+#[inline(never)]
+fn alloc_boxed_user_as() -> alloc::boxed::Box<IrqSpinLock<AddressSpace>> {
+    alloc::boxed::Box::new(IrqSpinLock::new(
+        AddressSpace::new_user().expect("Slice A AddressSpace::new_user"),
+    ))
+}
+
+#[inline(never)]
+fn mount_arc_ext4(dev_id: u32, dev: Arc<dyn block::BlockDevice>) -> Arc<Ext4Fs> {
+    Arc::new(Ext4Fs::mount(dev_id, dev).expect("Slice A mount sandbox ext4"))
+}
+
+#[inline(never)]
+fn slub_active_counts() -> (usize, usize) {
+    let s = slub::snapshot();
+    (s.total_active_objects, s.large_active_pages)
+}
+
+#[inline(never)]
+fn slice_a_test_p1_1() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use crate::drivers::block::{
+        BLOCK_SIZE_4K, BlockDevice, BlockError, RamDisk, register_device, unregister_device,
+    };
+
+    struct P11ReadFailDev {
+        ram: RamDisk,
+        fail_reads: AtomicBool,
+    }
+    impl BlockDevice for P11ReadFailDev {
+        fn name(&self) -> &str {
+            "slice-a-p11-dev"
+        }
+        fn sector_count(&self) -> u64 {
+            self.ram.sector_count()
+        }
+        fn read_only(&self) -> bool {
+            false
+        }
+        fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+            if self.fail_reads.load(Ordering::Acquire) {
+                return Err(BlockError::IoError);
+            }
+            self.ram.read_sectors(lba, buf)
+        }
+        fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+            self.ram.write_sectors(lba, buf)
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            self.ram.flush()
+        }
+    }
+
+    vfs::sync_all().expect("Slice A P1-1 pre-sync");
+    let orig_policy = page_cache::current_policy();
+    let orig_cap = page_cache::stats().capacity;
+
+    let p11_dev = Arc::new(P11ReadFailDev {
+        ram: RamDisk::new_zeroed("slice-a-p11-ram", 8 * BLOCK_SIZE_4K),
+        fail_reads: AtomicBool::new(false),
+    });
+    let p11_trait: Arc<dyn BlockDevice> = p11_dev.clone();
+    let p11_id = register_device(p11_trait.clone(), "ramdisk-test", "raw");
+
+    page_cache::set_policy(page_cache::CachePolicy::Lru);
+    page_cache::set_capacity(4).expect("Slice A P1-1 shrink capacity to 4");
+
+    let mut tmp_blk = alloc::vec![0u8; BLOCK_SIZE_4K];
+    for blk in 0..4u64 {
+        page_cache::read_block(p11_id, &p11_trait, blk, &mut tmp_blk)
+            .expect("Slice A P1-1 warm 4-page cache");
+    }
+    let victim_pa = page_cache::query_block_frame_pa(p11_id, 0)
+        .expect("Slice A P1-1 victim block 0 must reside in PageCache");
+    // 模拟 #PF CoW 已解钉 PageCache (mmap_pinned == 0) 但 Buddy 引用仍在 DEFERRED_REF_RELEASES 中 (refcount == 2)
+    assert_eq!(
+        buddy::inc_page_refcount(victim_pa),
+        2,
+        "Slice A P1-1 victim frame refcount must be 2"
+    );
+    for blk in 1..4u64 {
+        page_cache::read_block(p11_id, &p11_trait, blk, &mut tmp_blk)
+            .expect("Slice A P1-1 refresh blocks 1..3");
+    }
+
+    p11_dev.fail_reads.store(true, Ordering::Release);
+    let read_err = page_cache::read_block(p11_id, &p11_trait, 4, &mut tmp_blk);
+    assert_eq!(
+        read_err,
+        Err(BlockError::IoError),
+        "Slice A P1-1 read failure rollback must return IoError without Panic"
+    );
+    assert_eq!(
+        buddy::try_page_refcount(victim_pa),
+        Ok(1),
+        "Slice A P1-1 rollback must decrement victim refcount 2 -> 1 without premature free"
+    );
+    assert_eq!(
+        buddy::dec_page_refcount_and_free(victim_pa),
+        0,
+        "Slice A P1-1 simulated deferred ref release must drop refcount 1 -> 0 and free frame"
+    );
+
+    page_cache::set_capacity(orig_cap).expect("Slice A P1-1 restore capacity");
+    page_cache::set_policy(orig_policy);
+    page_cache::discard_device(p11_id);
+    unregister_device(p11_id);
+}
+
+#[inline(never)]
+fn slice_a_test_p2_1() {
+    use crate::drivers::block::{
+        BLOCK_SIZE_4K, BlockDevice, RamDisk, register_device, unregister_device,
+    };
+
+    let p21_dev: Arc<dyn BlockDevice> =
+        Arc::new(RamDisk::new_zeroed("slice-a-p21-ram", 2 * BLOCK_SIZE_4K));
+    let p21_id = register_device(p21_dev.clone(), "ramdisk-test", "raw");
+
+    let pinned_pa = page_cache::pin_block_frame(p21_id, &p21_dev, 0)
+        .expect("Slice A P2-1 pin_block_frame");
+    assert!(page_cache::mark_block_dirty(p21_id, 0));
+    assert!(page_cache::is_block_dirty(p21_id, 0));
+    assert_eq!(page_cache::block_mmap_pin_count(p21_id, 0), 1);
+
+    assert!(
+        page_cache::try_reserve_deferred_mmap_unpin(),
+        "Slice A P2-1 reserve deferred unpin"
+    );
+    page_cache::commit_deferred_mmap_unpin_from_pf(p21_id, 0);
+    assert_eq!(buddy::dec_page_refcount_and_free(pinned_pa), 1);
+
+    page_cache::discard_block(p21_id, 0);
+    assert!(
+        !page_cache::is_block_dirty(p21_id, 0),
+        "Slice A P2-1 discard_block must clear dirty state after deferred unpin"
+    );
+    assert!(
+        page_cache::query_block_frame_pa(p21_id, 0).is_none(),
+        "Slice A P2-1 discard_block must evict unpinned block"
+    );
+    assert_eq!(page_cache::mmap_pinned_pages(), 0);
+
+    page_cache::discard_device(p21_id);
+    unregister_device(p21_id);
+}
+
+#[inline(never)]
+fn slice_a_test_p1_2(lower_dev: &Arc<dyn block::BlockDevice>) {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use crate::drivers::block::{
+        BLOCK_SIZE_4K, BlockDevice, BlockError, OverlayBlockDevice, register_device,
+        unregister_device,
+    };
+    use crate::fs::vfs::Filesystem;
+
+    struct P12WriteFailDev {
+        inner: Arc<OverlayBlockDevice>,
+        armed: AtomicBool,
+        flushes_seen: AtomicU32,
+        fail_after_flushes: AtomicU32,
+    }
+    impl BlockDevice for P12WriteFailDev {
+        fn name(&self) -> &str {
+            "slice-a-p12-fault"
+        }
+        fn sector_count(&self) -> u64 {
+            self.inner.sector_count()
+        }
+        fn read_only(&self) -> bool {
+            false
+        }
+        fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+            self.inner.read_sectors(lba, buf)
+        }
+        fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+            if self.armed.load(Ordering::Acquire)
+                && self.flushes_seen.load(Ordering::Acquire)
+                    >= self.fail_after_flushes.load(Ordering::Acquire)
+            {
+                return Err(BlockError::IoError);
+            }
+            self.inner.write_sectors(lba, buf)
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            if self.armed.load(Ordering::Acquire) {
+                self.flushes_seen.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.flush()
+        }
+    }
+
+    let ov = Arc::new(OverlayBlockDevice::new(
+        "slice-a-p12-ov",
+        Arc::clone(lower_dev),
+    ));
+    let fdev = Arc::new(P12WriteFailDev {
+        inner: ov,
+        armed: AtomicBool::new(false),
+        flushes_seen: AtomicU32::new(0),
+        fail_after_flushes: AtomicU32::new(0),
+    });
+    let fdev_trait: Arc<dyn BlockDevice> = fdev.clone();
+    let ov_id = register_device(fdev_trait.clone(), "fault-overlay", "ext4");
+
+    {
+        let sb_fs = mount_arc_ext4(ov_id, fdev_trait.clone());
+        sb_fs
+            .create("p12_probe.bin", 0o644)
+            .expect("Slice A P1-2 create p12_probe.bin");
+        let mut seed = alloc::vec![0x42u8; BLOCK_SIZE_4K];
+        seed[..24].copy_from_slice(b"CLEAN-BEFORE-IMAGE-P12!!");
+        sb_fs
+            .write_at("p12_probe.bin", 0, &seed)
+            .expect("Slice A P1-2 write clean seed");
+        sb_fs.sync().expect("Slice A P1-2 sync seed");
+
+        let pmeta = sb_fs.lookup("p12_probe.bin").expect("Slice A P1-2 lookup");
+        let (ino_u32, _, _, fsz) = sb_fs
+            .open_mmap_info("p12_probe.bin", pmeta.ino)
+            .expect("Slice A P1-2 open_mmap_info");
+        let pblk0 = sb_fs
+            .resolve_mmap_block(ino_u32, 0, false)
+            .expect("Slice A P1-2 resolve_mmap_block")
+            .expect("Slice A P1-2 block 0 allocated");
+
+        let as_lock = alloc_boxed_user_as();
+
+        // Part A: 干净 mmap_pinned 页遭遇 WAL write_at Step 1 失败 -> 立即重载盘上干净 before-image
+        let va_ro = as_lock
+            .lock()
+            .alloc_file_vma(
+                "/mnt/ext4/p12_probe.bin",
+                Arc::clone(&sb_fs),
+                ov_id,
+                Arc::clone(&fdev_trait),
+                ino_u32,
+                0,
+                4096,
+                fsz,
+                VmaFlags::READ,
+                false,
+            )
+            .expect("Slice A P1-2 alloc FilePrivate RO");
+        address_space::handle_file_page_in(&as_lock, va_ro, false)
+            .expect("Slice A P1-2 page-in FilePrivate RO");
+        assert_eq!(page_cache::block_mmap_pin_count(ov_id, pblk0), 1);
+        assert!(!page_cache::is_block_dirty(ov_id, pblk0));
+
+        fdev.flushes_seen.store(0, Ordering::Release);
+        fdev.fail_after_flushes.store(0, Ordering::Release);
+        fdev.armed.store(true, Ordering::Release);
+
+        let ghost = alloc::vec![0xEEu8; BLOCK_SIZE_4K];
+        assert!(
+            sb_fs.write_at("p12_probe.bin", 0, &ghost).is_err(),
+            "Slice A P1-2 fault-injected write_at must fail"
+        );
+        fdev.armed.store(false, Ordering::Release);
+
+        assert!(
+            !page_cache::is_block_dirty(ov_id, pblk0),
+            "Slice A P1-2 reloaded block must be clean"
+        );
+        assert_eq!(page_cache::wal_pinned_count(ov_id), 0);
+        let mut mmap_read = [0u8; 24];
+        uaccess::copy_from_user(&as_lock, va_ro, &mut mmap_read)
+            .expect("Slice A P1-2 uaccess read after abort");
+        assert_eq!(
+            &mmap_read, b"CLEAN-BEFORE-IMAGE-P12!!",
+            "Slice A P1-2 mmap_pinned frame leaked uncommitted WAL bytes!"
+        );
+        let mut fs_read = [0u8; 24];
+        assert_eq!(sb_fs.read_at("p12_probe.bin", 0, &mut fs_read), Ok(24));
+        assert_eq!(
+            &fs_read, b"CLEAN-BEFORE-IMAGE-P12!!",
+            "Slice A P1-2 PageCache read_at leaked uncommitted WAL bytes!"
+        );
+        as_lock
+            .lock()
+            .munmap_range(va_ro, 4096)
+            .expect("Slice A P1-2 munmap RO");
+
+        // Part B: 活跃可写 MAP_SHARED 承载未刷盘脏修改 -> WAL 事务先行刷盘既有脏页，随后事务失败回滚时不抹掉 MAP_SHARED 修改
+        let va_rw = as_lock
+            .lock()
+            .alloc_file_vma(
+                "/mnt/ext4/p12_probe.bin",
+                Arc::clone(&sb_fs),
+                ov_id,
+                Arc::clone(&fdev_trait),
+                ino_u32,
+                0,
+                4096,
+                fsz,
+                VmaFlags::READ | VmaFlags::WRITE,
+                true,
+            )
+            .expect("Slice A P1-2 alloc FileShared RW");
+        uaccess::copy_to_user(&as_lock, va_rw, b"MAP-SHARED-DIRTY-PRE-TX!")
+            .expect("Slice A P1-2 dirty MAP_SHARED before WAL tx");
+        assert!(page_cache::is_block_dirty(ov_id, pblk0));
+
+        fdev.flushes_seen.store(0, Ordering::Release);
+        fdev.fail_after_flushes.store(1, Ordering::Release);
+        fdev.armed.store(true, Ordering::Release);
+
+        let ghost2 = alloc::vec![0xDDu8; BLOCK_SIZE_4K];
+        assert!(
+            sb_fs.write_at("p12_probe.bin", 0, &ghost2).is_err(),
+            "Slice A P1-2 WAL write_at after pre-flush must fail on Step 1"
+        );
+        fdev.armed.store(false, Ordering::Release);
+
+        uaccess::copy_from_user(&as_lock, va_rw, &mut mmap_read)
+            .expect("Slice A P1-2 uaccess read FileShared after abort");
+        assert_eq!(
+            &mmap_read, b"MAP-SHARED-DIRTY-PRE-TX!",
+            "Slice A P1-2 abort_wal_blocks must preserve pre-existing MAP_SHARED dirty edit"
+        );
+        assert_eq!(sb_fs.read_at("p12_probe.bin", 0, &mut fs_read), Ok(24));
+        assert_eq!(&fs_read, b"MAP-SHARED-DIRTY-PRE-TX!");
+        as_lock
+            .lock()
+            .munmap_range(va_rw, 4096)
+            .expect("Slice A P1-2 munmap RW");
+        assert_eq!(sb_fs.active_mmap_inodes_count(), 0);
+    }
+
+    page_cache::discard_device(ov_id);
+    unregister_device(ov_id);
+}
+
+#[inline(never)]
+fn slice_a_test_p1_3(lower_dev: &Arc<dyn block::BlockDevice>) {
+    use crate::drivers::block::{
+        BLOCK_SIZE_4K, BlockDevice, OverlayBlockDevice, register_device, unregister_device,
+    };
+    use crate::fs::vfs::Filesystem;
+
+    let ov: Arc<dyn BlockDevice> = Arc::new(OverlayBlockDevice::new(
+        "slice-a-p13-jbd2",
+        Arc::clone(lower_dev),
+    ));
+    let ov_id = register_device(Arc::clone(&ov), "overlay-ram", "ext4");
+
+    {
+        let demo_fs = mount_arc_ext4(ov_id, Arc::clone(&ov));
+        demo_fs
+            .create("jbd2_del_reused.txt", 0o644)
+            .expect("Slice A P1-3 create del_reused");
+        demo_fs
+            .write_at(
+                "jbd2_del_reused.txt",
+                0,
+                b"REALLOCATED-ORDERED-DATA-SURVIVES!",
+            )
+            .expect("Slice A P1-3 write del_reused");
+        demo_fs
+            .create("jbd2_live_meta.txt", 0o644)
+            .expect("Slice A P1-3 create live_meta");
+        demo_fs
+            .write_at("jbd2_live_meta.txt", 0, b"LIVE-BEFORE-REPLAY----------------")
+            .expect("Slice A P1-3 write live_meta");
+        demo_fs.sync().expect("Slice A P1-3 sync baseline");
+
+        let m_del = demo_fs.lookup("jbd2_del_reused.txt").unwrap();
+        let m_live = demo_fs.lookup("jbd2_live_meta.txt").unwrap();
+        let pblk_del = demo_fs
+            .resolve_mmap_block(m_del.ino as u32, 0, false)
+            .unwrap()
+            .unwrap();
+        let pblk_live = demo_fs
+            .resolve_mmap_block(m_live.ino as u32, 0, false)
+            .unwrap()
+            .unwrap();
+        let (_, _, _, _, jinfo) = demo_fs.summary();
+        assert!(jinfo.present, "Slice A P1-3 ext4 fixture must have JBD2 journal");
+
+        drop(demo_fs);
+        page_cache::discard_device(ov_id);
+
+        let next_jblk = |cur: u32| -> u32 {
+            if cur + 1 >= jinfo.max_len {
+                jinfo.first_block
+            } else {
+                cur + 1
+            }
+        };
+        let is_64bit = (jinfo.incompat & 0x02) != 0;
+        let j_desc = jinfo.first_block;
+        let j_data_del = next_jblk(j_desc);
+        let j_data_live = next_jblk(j_data_del);
+        let j_commit = next_jblk(j_data_live);
+
+        let mut desc = alloc::vec![0u8; BLOCK_SIZE_4K];
+        desc[0..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
+        desc[4..8].copy_from_slice(&1u32.to_be_bytes()); // JBD2_DESCRIPTOR_BLOCK
+        desc[8..12].copy_from_slice(&jinfo.sequence.to_be_bytes());
+        let mut off = 12usize;
+        if is_64bit {
+            desc[off..off + 4].copy_from_slice(&((pblk_del & 0xFFFF_FFFF) as u32).to_be_bytes());
+            desc[off + 6..off + 8].copy_from_slice(&0x0004u16.to_be_bytes()); // JBD2_FLAG_DELETED
+            desc[off + 8..off + 12].copy_from_slice(&((pblk_del >> 32) as u32).to_be_bytes());
+            off += 12;
+        } else {
+            desc[off..off + 4].copy_from_slice(&(pblk_del as u32).to_be_bytes());
+            desc[off + 6..off + 8].copy_from_slice(&0x0004u16.to_be_bytes()); // JBD2_FLAG_DELETED
+            off += 8;
+        }
+        desc[off..off + 16].copy_from_slice(&jinfo.uuid);
+        off += 16;
+        if is_64bit {
+            desc[off..off + 4]
+                .copy_from_slice(&((pblk_live & 0xFFFF_FFFF) as u32).to_be_bytes());
+            desc[off + 6..off + 8].copy_from_slice(&0x000Au16.to_be_bytes()); // SAME_UUID | LAST_TAG
+            desc[off + 8..off + 12].copy_from_slice(&((pblk_live >> 32) as u32).to_be_bytes());
+        } else {
+            desc[off..off + 4].copy_from_slice(&(pblk_live as u32).to_be_bytes());
+            desc[off + 6..off + 8].copy_from_slice(&0x000Au16.to_be_bytes()); // SAME_UUID | LAST_TAG
+        }
+
+        let mut poison_blk = alloc::vec![0u8; BLOCK_SIZE_4K];
+        poison_blk[..34].copy_from_slice(b"STALE-DELETED-METADATA-POISON!!!!!");
+
+        let mut live_blk = alloc::vec![0u8; BLOCK_SIZE_4K];
+        live_blk[..34].copy_from_slice(b"JBD2-LIVE-TAG-AFTER-DELETED-OK!!!!");
+
+        let mut commit = alloc::vec![0u8; BLOCK_SIZE_4K];
+        commit[0..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
+        commit[4..8].copy_from_slice(&2u32.to_be_bytes()); // JBD2_COMMIT_BLOCK
+        commit[8..12].copy_from_slice(&jinfo.sequence.to_be_bytes());
+
+        ov.write_sectors(jinfo.journal_blocks[j_desc as usize] * 8, &desc)
+            .unwrap();
+        ov.write_sectors(jinfo.journal_blocks[j_data_del as usize] * 8, &poison_blk)
+            .unwrap();
+        ov.write_sectors(jinfo.journal_blocks[j_data_live as usize] * 8, &live_blk)
+            .unwrap();
+        ov.write_sectors(jinfo.journal_blocks[j_commit as usize] * 8, &commit)
+            .unwrap();
+
+        let mut jsb = alloc::vec![0u8; BLOCK_SIZE_4K];
+        ov.read_sectors(jinfo.journal_blocks[0] * 8, &mut jsb)
+            .unwrap();
+        jsb[24..28].copy_from_slice(&jinfo.sequence.to_be_bytes());
+        jsb[28..32].copy_from_slice(&j_desc.to_be_bytes());
+        ov.write_sectors(jinfo.journal_blocks[0] * 8, &jsb).unwrap();
+
+        let mut blk0 = alloc::vec![0u8; BLOCK_SIZE_4K];
+        ov.read_sectors(0, &mut blk0).unwrap();
+        let incompat =
+            u32::from_le_bytes(blk0[1024 + 0x60..1024 + 0x64].try_into().unwrap()) | 0x0004;
+        blk0[1024 + 0x60..1024 + 0x64].copy_from_slice(&incompat.to_le_bytes());
+        ov.write_sectors(0, &blk0).unwrap();
+        ov.flush().unwrap();
+
+        let rec_fs = mount_arc_ext4(ov_id, Arc::clone(&ov));
+        let (_, _, _, _, rec_jinfo) = rec_fs.summary();
+        assert_eq!(rec_jinfo.replayed_txns, 1, "Slice A P1-3 expected 1 replayed txn");
+        assert_eq!(
+            rec_jinfo.replayed_blocks, 1,
+            "Slice A P1-3 JBD2_FLAG_DELETED block MUST NOT be replayed (expected 1 block)"
+        );
+        assert_eq!(rec_jinfo.start, 0);
+
+        let mut check_del = [0u8; 34];
+        assert_eq!(
+            rec_fs.read_at("jbd2_del_reused.txt", 0, &mut check_del),
+            Ok(34)
+        );
+        assert_eq!(
+            &check_del, b"REALLOCATED-ORDERED-DATA-SURVIVES!",
+            "Slice A P1-3 JBD2_FLAG_DELETED overwrote reallocated physical block!"
+        );
+
+        let mut check_live = [0u8; 34];
+        assert_eq!(
+            rec_fs.read_at("jbd2_live_meta.txt", 0, &mut check_live),
+            Ok(34)
+        );
+        assert_eq!(
+            &check_live, b"JBD2-LIVE-TAG-AFTER-DELETED-OK!!!!",
+            "Slice A P1-3 journal cursor misaligned after JBD2_FLAG_DELETED tag!"
+        );
+    }
+
+    page_cache::discard_device(ov_id);
+    unregister_device(ov_id);
+}
+
+#[inline(never)]
+fn slice_a_seed_polluted_tail(ext4: &Arc<Ext4Fs>, p22_path: &str, p22_rel: &str) -> (u32, u64) {
+    use crate::drivers::block::BLOCK_SIZE_4K;
+
+    let _ = vfs::unlink(p22_path);
+    let prefix = alloc::vec![0x55u8; 100];
+    vfs::write_all(p22_path, &prefix).expect("Slice A P2-2 write 100B prefix");
+    let meta = vfs::stat(p22_path).expect("Slice A P2-2 stat");
+    assert_eq!(meta.size, 100);
+    let (ino_u32, dev_id, dev, fsz) = ext4
+        .open_mmap_info(p22_rel, meta.ino)
+        .expect("Slice A P2-2 open_mmap_info");
+    let pblk0 = ext4
+        .resolve_mmap_block(ino_u32, 0, false)
+        .expect("Slice A P2-2 resolve_mmap_block")
+        .expect("Slice A P2-2 block 0 allocated");
+    let as_lock = alloc_boxed_user_as();
+    let va = as_lock
+        .lock()
+        .alloc_file_vma(
+            p22_path,
+            Arc::clone(ext4),
+            dev_id,
+            Arc::clone(&dev),
+            ino_u32,
+            0,
+            4096,
+            fsz,
+            VmaFlags::READ | VmaFlags::WRITE,
+            true,
+        )
+        .expect("Slice A P2-2 alloc FileShared");
+    let tail_poison = alloc::vec![0xAAu8; BLOCK_SIZE_4K - 100];
+    uaccess::copy_to_user(&as_lock, va + 100, &tail_poison)
+        .expect("Slice A P2-2 pollute MAP_SHARED page tail [100..4096)");
+    let (_, flush_dev, dirty_blks) = as_lock
+        .lock()
+        .prepare_msync(va, 4096, true)
+        .expect("Slice A P2-2 prepare_msync")
+        .expect("Slice A P2-2 FileShared Some");
+    page_cache::writeback_blocks_and_flush(dev_id, flush_dev.as_ref(), &dirty_blks)
+        .expect("Slice A P2-2 flush polluted tail to disk");
+    drop(as_lock);
+    assert_eq!(ext4.active_mmap_inodes_count(), 0);
+    (dev_id, pblk0)
+}
+
+#[inline(never)]
+fn slice_a_test_p2_2(ext4: &Arc<Ext4Fs>) {
+    let p22_path = "/mnt/ext4/.m14_probe_p22.bin";
+    let p22_rel = ".m14_probe_p22.bin";
+
+    // (a) truncate 扩容: 100 -> 1024
+    let (dev_id, pblk0) = slice_a_seed_polluted_tail(ext4, p22_path, p22_rel);
+    vfs::truncate(p22_path, 1024).expect("Slice A P2-2 truncate expand 100 -> 1024");
+    let back_trunc = vfs::read_to_vec(p22_path).expect("Slice A P2-2 read after truncate");
+    assert_eq!(back_trunc.len(), 1024);
+    assert!(back_trunc[..100].iter().all(|&b| b == 0x55));
+    assert!(
+        back_trunc[100..1024].iter().all(|&b| b == 0),
+        "Slice A P2-2 truncate expand leaked non-zero MAP_SHARED page tail!"
+    );
+    page_cache::discard_block(dev_id, pblk0);
+    let back_trunc_disk =
+        vfs::read_to_vec(p22_path).expect("Slice A P2-2 disk read after truncate");
+    assert!(back_trunc_disk[100..1024].iter().all(|&b| b == 0));
+
+    // (b) 同块 write_at 越过旧 EOF: old_size = 100, offset = 512
+    let (dev_id, pblk0) = slice_a_seed_polluted_tail(ext4, p22_path, p22_rel);
+    vfs::write_at(p22_path, 512, b"SAME_BLK_EOF")
+        .expect("Slice A P2-2 same-block sparse write_at");
+    page_cache::discard_block(dev_id, pblk0);
+    let back_same = vfs::read_to_vec(p22_path).expect("Slice A P2-2 read same-block sparse");
+    assert_eq!(back_same.len(), 524);
+    assert!(back_same[..100].iter().all(|&b| b == 0x55));
+    assert!(
+        back_same[100..512].iter().all(|&b| b == 0),
+        "Slice A P2-2 same-block write_at past EOF leaked stale tail bytes!"
+    );
+    assert_eq!(&back_same[512..524], b"SAME_BLK_EOF");
+
+    // (c) 跨块 write_at 越过旧 EOF: old_size = 100, offset = 5000 (lblk 1)
+    let (dev_id, pblk0) = slice_a_seed_polluted_tail(ext4, p22_path, p22_rel);
+    vfs::write_at(p22_path, 5000, b"CROSS_BLK_EOF")
+        .expect("Slice A P2-2 cross-block sparse write_at");
+    page_cache::discard_block(dev_id, pblk0);
+    let back_cross = vfs::read_to_vec(p22_path).expect("Slice A P2-2 read cross-block sparse");
+    assert_eq!(back_cross.len(), 5013);
+    assert!(back_cross[..100].iter().all(|&b| b == 0x55));
+    assert!(
+        back_cross[100..5000].iter().all(|&b| b == 0),
+        "Slice A P2-2 cross-block write_at past EOF leaked stale tail bytes in old last block!"
+    );
+    assert_eq!(&back_cross[5000..5013], b"CROSS_BLK_EOF");
+
+    vfs::unlink(p22_path).expect("Slice A P2-2 cleanup");
+}
+
+#[inline(never)]
+fn slice_a_test_p2_3() {
+    use crate::agent::checkout;
+    use crate::fs::vfs::FileType;
+
+    let base = "/mnt/ext4/.m14_probe_p23";
+    let foo_host = "/mnt/ext4/.m14_probe_p23/foo";
+    let foo_bar_host = "/mnt/ext4/.m14_probe_p23/foo/bar.txt";
+    let dir_host = "/mnt/ext4/.m14_probe_p23/dir";
+    let dir_child_host = "/mnt/ext4/.m14_probe_p23/dir/inside.txt";
+
+    let _ = vfs::unlink(foo_bar_host);
+    let _ = vfs::unlink(foo_host);
+    let _ = vfs::unlink(dir_child_host);
+    let _ = vfs::unlink(dir_host);
+    let _ = vfs::unlink(base);
+
+    vfs::mkdir(base, 0o755).expect("Slice A P2-3 mkdir base");
+    vfs::write_all(foo_host, b"baseline regular file foo\n")
+        .expect("Slice A P2-3 seed regular file foo");
+    vfs::mkdir(dir_host, 0o755).expect("Slice A P2-3 mkdir dir");
+    vfs::write_all(dir_child_host, b"baseline dir child\n")
+        .expect("Slice A P2-3 seed dir/inside.txt");
+
+    // (a) Checkout 内删常规文件 foo -> 建同名目录 foo/bar.txt -> apply_checkout 必须成功
+    let wt1 = checkout::create_checkout("slice_a_p23_f2d", base, None)
+        .expect("Slice A P2-3 create wt1");
+    vfs::unlink("/wt/slice_a_p23_f2d/foo").expect("Slice A P2-3 wt unlink foo");
+    vfs::mkdir("/wt/slice_a_p23_f2d/foo", 0o755).expect("Slice A P2-3 wt mkdir foo");
+    vfs::write_all(
+        "/wt/slice_a_p23_f2d/foo/bar.txt",
+        b"replaced by dir child!\n",
+    )
+    .expect("Slice A P2-3 wt write foo/bar.txt");
+
+    let applied = checkout::apply_checkout(wt1)
+        .expect("Slice A P2-3 apply_checkout replaced_by_dir MUST succeed");
+    assert_eq!(applied, 2, "Slice A P2-3 expected 2 applied changes (D foo + A foo/bar.txt)");
+    assert_eq!(
+        vfs::stat(foo_host).expect("Slice A P2-3 stat host foo").file_type,
+        FileType::Dir
+    );
+    assert_eq!(
+        vfs::read_to_vec(foo_bar_host)
+            .expect("Slice A P2-3 read host foo/bar.txt")
+            .as_slice(),
+        b"replaced by dir child!\n"
+    );
+    checkout::discard_checkout(wt1, None, true).expect("Slice A P2-3 discard wt1");
+
+    // (b) 宿主并发将基线目录 dir 替换为同名常规文件 dir -> apply_checkout 必须返回 Conflict (ECONFLICT)
+    let wt2 = checkout::create_checkout("slice_a_p23_d2f", base, None)
+        .expect("Slice A P2-3 create wt2");
+    vfs::write_all(
+        "/wt/slice_a_p23_d2f/dir/inside.txt",
+        b"branch modified child\n",
+    )
+    .expect("Slice A P2-3 wt edit dir/inside.txt");
+
+    vfs::unlink(dir_child_host).expect("Slice A P2-3 host unlink dir/inside.txt");
+    vfs::unlink(dir_host).expect("Slice A P2-3 host rmdir dir");
+    vfs::write_all(dir_host, b"host replaced dir with regular file\n")
+        .expect("Slice A P2-3 host create regular file dir");
+
+    let audit_before = cap::audit_stats();
+    let conflict_res = checkout::apply_checkout(wt2);
+    assert_eq!(
+        conflict_res,
+        Err(checkout::CheckoutError::Conflict),
+        "Slice A P2-3 host dir->file conflict MUST return CheckoutError::Conflict (ECONFLICT)"
+    );
+    let audit_after = cap::audit_stats();
+    assert!(
+        audit_after.conflict_denials > audit_before.conflict_denials,
+        "Slice A P2-3 host dir->file conflict MUST record ConflictDenied audit event"
+    );
+    assert_eq!(
+        vfs::read_to_vec(dir_host).unwrap().as_slice(),
+        b"host replaced dir with regular file\n"
+    );
+    checkout::discard_checkout(wt2, None, true).expect("Slice A P2-3 discard wt2");
+
+    vfs::unlink(foo_bar_host).expect("Slice A P2-3 cleanup foo/bar.txt");
+    vfs::unlink(foo_host).expect("Slice A P2-3 cleanup foo dir");
+    vfs::unlink(dir_host).expect("Slice A P2-3 cleanup dir file");
+    vfs::unlink(base).expect("Slice A P2-3 cleanup base");
+    checkout::clear_host_change_log_prefix(base);
+}
+
+#[inline(never)]
+pub(super) fn run_slice_a_stage2_regressions(ext4: &Arc<Ext4Fs>) {
+    use crate::agent::checkout;
+    use crate::fs::vfs::Filesystem;
+    use crate::kprintln;
+
+    checkout::gc_drain();
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    assert_eq!(page_cache::mmap_pinned_pages(), 0);
+    assert_eq!(ext4.active_mmap_inodes_count(), 0);
+
+    let b_before = buddy::stats().free_frames;
+    let slab_before = buddy::stats().slab_frames;
+    let (slub_obj_before, slub_large_before) = slub_active_counts();
+    let pc_before = page_cache::stats().cached_pages;
+    let rd_before = block::ramdisk_overlay_frames();
+    let acct_before = address_space::SandboxMemAccount::registered_count();
+
+    slice_a_test_p1_1();
+    slice_a_test_p2_1();
+
+    ext4.sync().expect("Slice A sync base ext4");
+    let welcome_meta = vfs::stat("/mnt/ext4/welcome.txt").expect("Slice A stat welcome.txt");
+    let (_w_ino, _w_dev_id, lower_dev, _w_sz) = ext4
+        .open_mmap_info("welcome.txt", welcome_meta.ino)
+        .expect("Slice A open_mmap_info welcome.txt");
+
+    slice_a_test_p1_2(&lower_dev);
+    slice_a_test_p1_3(&lower_dev);
+    drop(lower_dev);
+
+    slice_a_test_p2_2(ext4);
+    slice_a_test_p2_3();
+
+    // 全项零泄漏断言（Buddy / SLUB / PageCache / RamDisk Overlay / Inode / SandboxMemAccount）
+    checkout::gc_drain();
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    let b_stats_after = buddy::stats();
+    let (slub_obj_after, slub_large_after) = slub_active_counts();
+    let pc_after = page_cache::stats().cached_pages;
+    let rd_after = block::ramdisk_overlay_frames();
+    let acct_after = address_space::SandboxMemAccount::registered_count();
+
+    let buddy_leaked = ((b_before as isize) - (b_stats_after.free_frames as isize))
+        - ((b_stats_after.slab_frames as isize) - (slab_before as isize))
+        - ((pc_after as isize) - (pc_before as isize))
+        - ((rd_after as isize) - (rd_before as isize));
+    let slub_leaked = (slub_obj_after as isize) - (slub_obj_before as isize);
+    let slub_large_leaked = (slub_large_after as isize) - (slub_large_before as isize);
+
+    assert_eq!(
+        buddy_leaked, 0,
+        "Slice A Stage 2 regressions leaked Buddy frames ({})",
+        buddy_leaked
+    );
+    assert_eq!(
+        slub_leaked, 0,
+        "Slice A Stage 2 regressions leaked SLUB objects ({})",
+        slub_leaked
+    );
+    assert_eq!(
+        slub_large_leaked, 0,
+        "Slice A Stage 2 regressions leaked SLUB large pages ({})",
+        slub_large_leaked
+    );
+    assert_eq!(
+        rd_after, rd_before,
+        "Slice A Stage 2 regressions leaked RamDisk overlay frames ({} -> {})",
+        rd_before, rd_after
+    );
+    assert_eq!(
+        acct_after, acct_before,
+        "Slice A Stage 2 regressions leaked SandboxMemAccount entries ({} -> {})",
+        acct_before, acct_after
+    );
+    assert_eq!(page_cache::mmap_pinned_pages(), 0);
+    assert_eq!(ext4.active_mmap_inodes_count(), 0);
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m Slice A Stage 2 Storage & Merge Regressions: P1-1..P1-3 + P2-1..P2-3 verified (zero_leak=ok)"
+    );
+}

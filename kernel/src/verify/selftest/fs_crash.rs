@@ -581,15 +581,11 @@ pub fn test_m11_ahci_dma_and_e1000_irq() {
 /// 4. 校验 `uaccess` 对未触碰 `FileShared` VMA 自动调页并标脏 `PageCache` 块，验证 `mmap_pinned == 0` 与 `active_mmap_inodes == 0`；
 /// 5. 运行 `Ext4Fs::run_crash_consistency_bench()` 验证块层整块掉电 + 4K 跨扇区撕裂写零损坏、JBD2 重放与回滚计数及零泄漏。
 #[cfg(feature = "qemu-test")]
+#[inline(never)]
 pub fn test_m14_file_mmap_and_crash_inject() {
     use crate::drivers::block;
-    use crate::fs::{self, page_cache, vfs::{self, VfsError}};
-    use crate::mm::address_space::{self, AddressSpace};
-    use crate::mm::addr::VirtAddr;
-    use crate::mm::vma::VmaFlags;
-    use crate::mm::vmm;
-    use crate::sync::IrqSpinLock;
-    use crate::user::{self, cap, uaccess};
+    use crate::fs::{self, page_cache, vfs};
+    use crate::user::{self, cap};
 
     let ext4 = fs::mounted_ext4().expect("M14 selftest requires mounted /mnt/ext4");
     assert_eq!(
@@ -613,122 +609,7 @@ pub fn test_m14_file_mmap_and_crash_inject() {
     let exit_before = user::debug_exit_table_counts();
 
     // 1. 物理帧逐位同一性 + EBUSY 保护（unlink / truncate）+ uaccess 标脏传播
-    let probe_path = "/mnt/ext4/.m14_probe.bin";
-    let probe_rel = ".m14_probe.bin";
-    let _ = vfs::unlink(probe_path);
-    {
-        let mut seed = alloc::vec![0x41u8; 4096];
-        seed[..16].copy_from_slice(b"M14-PHYS-FUSION!");
-        vfs::write_all(probe_path, &seed).expect("M14 seed probe file");
-    }
-    let probe_meta = vfs::stat(probe_path).expect("M14 stat probe file");
-    let (ino_u32, dev_id, dev, file_size) = ext4
-        .open_mmap_info(probe_rel, probe_meta.ino)
-        .expect("M14 open_mmap_info");
-    let phys_blk = ext4
-        .resolve_mmap_block(ino_u32, 0, false)
-        .expect("M14 resolve_mmap_block")
-        .expect("M14 probe block must be allocated");
-
-    let matched_pa: u64;
-    {
-        let as_lock = IrqSpinLock::new(
-            AddressSpace::new_user().expect("M14 probe AddressSpace::new_user"),
-        );
-        let va = as_lock
-            .lock()
-            .alloc_file_vma(
-                probe_path,
-                alloc::sync::Arc::clone(&ext4),
-                dev_id,
-                alloc::sync::Arc::clone(&dev),
-                ino_u32,
-                0,
-                4096,
-                file_size,
-                VmaFlags::READ | VmaFlags::WRITE,
-                true,
-            )
-            .expect("M14 alloc_file_vma");
-
-        // 活跃映射期间：unlink 与 truncate (O_TRUNC) 必须返回 VfsError::Busy (EBUSY)
-        assert_eq!(ext4.active_mmap_inodes_count(), 1);
-        assert_eq!(
-            vfs::unlink(probe_path),
-            Err(VfsError::Busy),
-            "M14 unlink on active mmap inode must fail with Busy"
-        );
-        assert_eq!(
-            vfs::truncate(probe_path, 0),
-            Err(VfsError::Busy),
-            "M14 truncate/O_TRUNC on active mmap inode must fail with Busy"
-        );
-
-        // uaccess 直接写入尚未触发 Ring 3 #PF 的 FileShared VMA -> 自动调入并标脏 PageCache
-        let ua_msg = b"M14-UACCESS-DIRTY";
-        uaccess::copy_to_user(&as_lock, va, ua_msg).expect("M14 uaccess copy_to_user FileShared");
-        let mut ua_back = [0u8; 17];
-        uaccess::copy_from_user(&as_lock, va, &mut ua_back)
-            .expect("M14 uaccess copy_from_user FileShared");
-        assert_eq!(&ua_back, ua_msg, "M14 uaccess readback mismatch");
-
-        // 逐位验证 VMM PTE 物理帧 == PageCache 物理帧，且 PageCache 已被标脏并钉扎
-        let pml4 = as_lock.lock().pml4_phys();
-        let walk = vmm::walk_va_in(pml4, VirtAddr::new(va));
-        let pc_pa = page_cache::query_block_frame_pa(dev_id, phys_blk)
-            .expect("M14 block must be resident in PageCache");
-        assert!(walk.mapped, "M14 FileShared page must be mapped");
-        assert_eq!(
-            walk.phys_addr,
-            Some(pc_pa),
-            "M14 VMM phys_addr MUST bit-for-bit match PageCache frame_pa!"
-        );
-        matched_pa = pc_pa.as_u64();
-        assert!(
-            page_cache::is_block_dirty(dev_id, phys_blk),
-            "M14 uaccess write to FileShared must mark PageCache block dirty"
-        );
-        assert_eq!(page_cache::mmap_pinned_pages(), 1);
-
-        // 通过 VFS read_at 读取同一文件：必须即时看到 uaccess 写入内容（零拷贝一致）
-        let mut vfs_back = [0u8; 17];
-        let n = vfs::read_at(probe_path, 0, &mut vfs_back).expect("M14 vfs read_at probe");
-        assert_eq!(n, ua_msg.len());
-        assert_eq!(&vfs_back, ua_msg, "M14 VFS read must see FileShared mutation");
-
-        // 解除映射后：mmap_pinned 归零、active_inodes 归零，unlink 立即成功
-        as_lock
-            .lock()
-            .munmap_range(va, 4096)
-            .expect("M14 munmap_range");
-        assert_eq!(page_cache::mmap_pinned_pages(), 0);
-        assert_eq!(ext4.active_mmap_inodes_count(), 0);
-
-        // 也验证 handle_file_page_in 直接调页 + AddressSpace::drop 自动清理
-        let va2 = as_lock
-            .lock()
-            .alloc_file_vma(
-                probe_path,
-                alloc::sync::Arc::clone(&ext4),
-                dev_id,
-                alloc::sync::Arc::clone(&dev),
-                ino_u32,
-                0,
-                4096,
-                file_size,
-                VmaFlags::READ,
-                false,
-            )
-            .expect("M14 alloc_file_vma FilePrivate");
-        address_space::handle_file_page_in(&as_lock, va2, false)
-            .expect("M14 handle_file_page_in FilePrivate RO");
-        assert_eq!(page_cache::mmap_pinned_pages(), 1);
-        assert_eq!(ext4.active_mmap_inodes_count(), 1);
-    }
-    // AddressSpace Drop 后必须全自动归零
-    assert_eq!(page_cache::mmap_pinned_pages(), 0);
-    assert_eq!(ext4.active_mmap_inodes_count(), 0);
-    vfs::unlink(probe_path).expect("M14 unlink must succeed immediately after munmap/drop");
+    let matched_pa = m14_step1_phys_fusion_and_ebusy(&ext4);
 
     // 2. 运行 Ring 3 /bin/mmap_demo.elf 并校验 SYS_MSYNC(MS_SYNC) 跨 page_cache::discard_block 持久落盘
     let (_, demo_rc) =
@@ -772,6 +653,7 @@ pub fn test_m14_file_mmap_and_crash_inject() {
 
     // 2.5 M14 Audit Regressions (delegated to mmap_audit submodule)
     super::mmap_audit::run_m14_audit_regressions(&ext4);
+    super::mmap_audit::run_slice_a_stage2_regressions(&ext4);
 
     // 3. 运行确定性块层掉电 & 4K 跨扇区撕裂写故障注入基准（严格零页缓存/零 Buddy/零 SLUB 泄漏）
     let pc_before_crash = page_cache::stats().cached_pages;
@@ -891,4 +773,134 @@ pub fn test_m14_file_mmap_and_crash_inject() {
         report.jbd2_replays,
         report.torn_rollbacks
     );
+}
+
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+fn m14_step1_phys_fusion_and_ebusy(ext4: &alloc::sync::Arc<crate::fs::ext4::Ext4Fs>) -> u64 {
+    use crate::fs::{page_cache, vfs::{self, VfsError}};
+    use crate::mm::address_space::{self, AddressSpace};
+    use crate::mm::addr::VirtAddr;
+    use crate::mm::vma::VmaFlags;
+    use crate::mm::vmm;
+    use crate::sync::IrqSpinLock;
+    use crate::user::uaccess;
+
+    let probe_path = "/mnt/ext4/.m14_probe.bin";
+    let probe_rel = ".m14_probe.bin";
+    let _ = vfs::unlink(probe_path);
+    {
+        let mut seed = alloc::vec![0x41u8; 4096];
+        seed[..16].copy_from_slice(b"M14-PHYS-FUSION!");
+        vfs::write_all(probe_path, &seed).expect("M14 seed probe file");
+    }
+    let probe_meta = vfs::stat(probe_path).expect("M14 stat probe file");
+    let (ino_u32, dev_id, dev, file_size) = ext4
+        .open_mmap_info(probe_rel, probe_meta.ino)
+        .expect("M14 open_mmap_info");
+    let phys_blk = ext4
+        .resolve_mmap_block(ino_u32, 0, false)
+        .expect("M14 resolve_mmap_block")
+        .expect("M14 probe block must be allocated");
+
+    let matched_pa: u64;
+    {
+        let as_lock = IrqSpinLock::new(
+            AddressSpace::new_user().expect("M14 probe AddressSpace::new_user"),
+        );
+        let va = as_lock
+            .lock()
+            .alloc_file_vma(
+                probe_path,
+                alloc::sync::Arc::clone(ext4),
+                dev_id,
+                alloc::sync::Arc::clone(&dev),
+                ino_u32,
+                0,
+                4096,
+                file_size,
+                VmaFlags::READ | VmaFlags::WRITE,
+                true,
+            )
+            .expect("M14 alloc_file_vma");
+
+        // 活跃映射期间：unlink 与 truncate (O_TRUNC) 必须返回 VfsError::Busy (EBUSY)
+        assert_eq!(ext4.active_mmap_inodes_count(), 1);
+        assert_eq!(
+            vfs::unlink(probe_path),
+            Err(VfsError::Busy),
+            "M14 unlink on active mmap inode must fail with Busy"
+        );
+        assert_eq!(
+            vfs::truncate(probe_path, 0),
+            Err(VfsError::Busy),
+            "M14 truncate/O_TRUNC on active mmap inode must fail with Busy"
+        );
+
+        // uaccess 直接写入尚未触发 Ring 3 #PF 的 FileShared VMA -> 自动调入并标脏 PageCache
+        let ua_msg = b"M14-UACCESS-DIRTY";
+        uaccess::copy_to_user(&as_lock, va, ua_msg).expect("M14 uaccess copy_to_user FileShared");
+        let mut ua_back = [0u8; 17];
+        uaccess::copy_from_user(&as_lock, va, &mut ua_back)
+            .expect("M14 uaccess copy_from_user FileShared");
+        assert_eq!(&ua_back, ua_msg, "M14 uaccess readback mismatch");
+
+        // 逐位验证 VMM PTE 物理帧 == PageCache 物理帧，且 PageCache 已被标脏并钉扎
+        let pml4 = as_lock.lock().pml4_phys();
+        let walk = vmm::walk_va_in(pml4, VirtAddr::new(va));
+        let pc_pa = page_cache::query_block_frame_pa(dev_id, phys_blk)
+            .expect("M14 block must be resident in PageCache");
+        assert!(walk.mapped, "M14 FileShared page must be mapped");
+        assert_eq!(
+            walk.phys_addr,
+            Some(pc_pa),
+            "M14 VMM phys_addr MUST bit-for-bit match PageCache frame_pa!"
+        );
+        matched_pa = pc_pa.as_u64();
+        assert!(
+            page_cache::is_block_dirty(dev_id, phys_blk),
+            "M14 uaccess write to FileShared must mark PageCache block dirty"
+        );
+        assert_eq!(page_cache::mmap_pinned_pages(), 1);
+
+        // 通过 VFS read_at 读取同一文件：必须即时看到 uaccess 写入内容（零拷贝一致）
+        let mut vfs_back = [0u8; 17];
+        let n = vfs::read_at(probe_path, 0, &mut vfs_back).expect("M14 vfs read_at probe");
+        assert_eq!(n, ua_msg.len());
+        assert_eq!(&vfs_back, ua_msg, "M14 VFS read must see FileShared mutation");
+
+        // 解除映射后：mmap_pinned 归零、active_inodes 归零，unlink 立即成功
+        as_lock
+            .lock()
+            .munmap_range(va, 4096)
+            .expect("M14 munmap_range");
+        assert_eq!(page_cache::mmap_pinned_pages(), 0);
+        assert_eq!(ext4.active_mmap_inodes_count(), 0);
+
+        // 也验证 handle_file_page_in 直接调页 + AddressSpace::drop 自动清理
+        let va2 = as_lock
+            .lock()
+            .alloc_file_vma(
+                probe_path,
+                alloc::sync::Arc::clone(ext4),
+                dev_id,
+                alloc::sync::Arc::clone(&dev),
+                ino_u32,
+                0,
+                4096,
+                file_size,
+                VmaFlags::READ,
+                false,
+            )
+            .expect("M14 alloc_file_vma FilePrivate");
+        address_space::handle_file_page_in(&as_lock, va2, false)
+            .expect("M14 handle_file_page_in FilePrivate RO");
+        assert_eq!(page_cache::mmap_pinned_pages(), 1);
+        assert_eq!(ext4.active_mmap_inodes_count(), 1);
+    }
+    // AddressSpace Drop 后必须全自动归零
+    assert_eq!(page_cache::mmap_pinned_pages(), 0);
+    assert_eq!(ext4.active_mmap_inodes_count(), 0);
+    vfs::unlink(probe_path).expect("M14 unlink must succeed immediately after munmap/drop");
+    matched_pa
 }
