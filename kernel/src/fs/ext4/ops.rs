@@ -512,27 +512,29 @@ impl Ext4Fs {
             return Err(VfsError::NoSpace);
         }
 
-        // 若目标已有数据块在事务开启前已承载未刷盘的 MAP_SHARED 修改，先行落盘，防止事务中止重载 before-image 时静默丢失既有修改
+        // 若目标已有数据块在事务开启前已承载未刷盘的 MAP_SHARED 修改，通过单锁原子判定先行标脏落盘，
+        // 消除与并发 SYS_MUNMAP -> unpin_mmap_only(..., true) 的 TOCTOU 窗口，防止事务中止时静默丢失既有修改
         let shared_write_active = self.is_inode_shared_write_mmap_active(ino.ino);
         let mut pre_flush: Vec<u64> = Vec::new();
         if let Some(pblk) = prev_tail_zero_pblk
-            && (page_cache::is_block_dirty(g.dev_id, pblk)
-                || (shared_write_active
-                    && page_cache::block_mmap_pin_count(g.dev_id, pblk) > 0))
+            && page_cache::mark_dirty_if_dirty_or_shared_pinned(
+                g.dev_id,
+                pblk,
+                shared_write_active,
+            )
         {
-            let _ = page_cache::mark_block_dirty(g.dev_id, pblk);
             pre_flush.push(pblk);
         }
         for &(_, ref plan) in &plans {
             if let BlockPlan::ExistingInit(pblk) = *plan
-                && (page_cache::is_block_dirty(g.dev_id, pblk)
-                    || (shared_write_active
-                        && page_cache::block_mmap_pin_count(g.dev_id, pblk) > 0))
+                && page_cache::mark_dirty_if_dirty_or_shared_pinned(
+                    g.dev_id,
+                    pblk,
+                    shared_write_active,
+                )
+                && !pre_flush.contains(&pblk)
             {
-                let _ = page_cache::mark_block_dirty(g.dev_id, pblk);
-                if !pre_flush.contains(&pblk) {
-                    pre_flush.push(pblk);
-                }
+                pre_flush.push(pblk);
             }
         }
         if !pre_flush.is_empty() {
@@ -939,7 +941,7 @@ impl Filesystem for Ext4Fs {
                 && let Some(m) = g.map_logical_block(&ino, lblk)?
                 && !m.unwritten
                 && !g.is_protected_metadata_block(m.phys_blk)
-                && page_cache::is_block_dirty(g.dev_id, m.phys_blk)
+                && page_cache::mark_dirty_if_dirty_or_shared_pinned(g.dev_id, m.phys_blk, false)
             {
                 page_cache::writeback_blocks_and_flush(
                     g.dev_id,

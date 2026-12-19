@@ -1464,34 +1464,64 @@ pub fn try_drain_deferred_ref_releases_nonblocking() {
     }
 }
 
-/// 在任务上下文中排空所有延迟的 CoW 页引用递减请求与跨核延迟账本退费缓冲。
+/// 在任务上下文中按严格无环单向锁序 `BUDDY -> DEFERRED_REF_RELEASES` 原子排空所有延迟的 CoW 页引用递减请求
+/// 与跨核延迟账本退费缓冲，消除 `reap_idle_nonblocking` 与前台零泄漏快照并发排空时的 SMP 可见性撕裂。
 pub fn drain_deferred_refcount_releases() {
-    loop {
-        let mut batch = [0u64; 32];
-        let count = {
-            let mut q = DEFERRED_REF_RELEASES.lock();
-            if q.len == 0 {
-                break;
-            }
-            let take = q.len.min(batch.len());
-            for slot in batch.iter_mut().take(take) {
-                q.len -= 1;
-                *slot = q.buf[q.len];
-            }
-            DEFERRED_REF_RESERVED.fetch_sub(take, Ordering::Release);
-            take
-        };
-        for &raw in batch.iter().take(count) {
-            if raw != 0 {
-                let skip_quota = (raw & 1) != 0;
-                let pa = PhysAddr::new(raw & !1);
-                let (new_rc, freed_acct) = dec_page_refcount_and_free_tagged(pa);
-                if !skip_quota
-                    && new_rc == 0
-                    && let Some(acct_id) = freed_acct
-                {
-                    crate::mm::address_space::SandboxMemAccount::release_vm_by_id(acct_id, 1);
+    if DEFERRED_REF_RESERVED.load(Ordering::Acquire) > 0 {
+        loop {
+            let mut refunds = [0u32; 32];
+            let mut refund_cnt = 0usize;
+            let done = {
+                let mut guard = BUDDY.lock();
+                let mut q = DEFERRED_REF_RELEASES.lock();
+                if q.len == 0 {
+                    true
+                } else {
+                    let take = q.len.min(32);
+                    for _ in 0..take {
+                        q.len -= 1;
+                        let raw = q.buf[q.len];
+                        if raw != 0 {
+                            let skip_quota = (raw & 1) != 0;
+                            let pa = PhysAddr::new(raw & !1);
+                            if pa.is_aligned(PAGE_SIZE_4K) && guard.initialized {
+                                let pfn = pa.pfn();
+                                if pfn < guard.total_pfn_slots {
+                                    let m = guard.meta_mut(pfn);
+                                    if (m.flags & PG_USABLE) != 0
+                                        && m.state == PageState::Allocated
+                                        && m.order == 0
+                                        && m.refcount > 0
+                                    {
+                                        m.refcount -= 1;
+                                        if m.refcount == 0 {
+                                            let acct = if !skip_quota
+                                                && (m.flags & PG_VM_QUOTA_CHARGED) != 0
+                                            {
+                                                m.prev
+                                            } else {
+                                                0
+                                            };
+                                            guard.free_order(pa, 0, false);
+                                            if acct != 0 && acct != PFN_NONE {
+                                                refunds[refund_cnt] = acct;
+                                                refund_cnt += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DEFERRED_REF_RESERVED.fetch_sub(take, Ordering::Release);
+                    q.len == 0
                 }
+            };
+            for &acct_id in &refunds[..refund_cnt] {
+                crate::mm::address_space::SandboxMemAccount::release_vm_by_id(acct_id, 1);
+            }
+            if done {
+                break;
             }
         }
     }

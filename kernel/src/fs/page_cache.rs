@@ -238,6 +238,10 @@ struct CacheEntry {
     key: PageKey,
     dev: Arc<dyn BlockDevice>,
     frame_pa: PhysAddr,
+    /// 缓存帧内容是否有效（与磁盘已提交镜像或最新合法写入一致）。
+    /// 当 `abort_wal_blocks_under_io` 回滚期间读盘失败且该槽位仍被钉扎（如 `mmap_pinned > 0`）无法立即摘除时，
+    /// 置 `valid = false`（并强制 `dirty = false`），阻止后续读/部分写/`mmap` 命中未提交字节并禁止任何路径标脏写回。
+    valid: bool,
     dirty: bool,
     referenced: bool,
     last_access: u64,
@@ -317,7 +321,7 @@ fn block_io_span(dev: &dyn BlockDevice, block_no: u64) -> Result<(u64, usize), B
     Ok((lba, secs * SECTOR_SIZE))
 }
 
-/// 在不持 `PAGE_CACHE` 自旋锁的开中断环境下从底层设备读取块至指定物理帧。
+/// 在不持 `PAGE_CACHE` 自旋锁的开中断环境下从底层设备读取块至指定物理帧（仅用于尚未挂入 `pc.index` 的独占帧）。
 fn load_block_into_frame_unlocked(
     dev: &dyn BlockDevice,
     block_no: u64,
@@ -327,6 +331,21 @@ fn load_block_into_frame_unlocked(
     let buf = frame_as_mut_slice(frame_pa);
     buf.fill(0);
     dev.read_sectors(lba, &mut buf[..bytes])
+}
+
+/// 在不持 `PAGE_CACHE` 自旋锁的开中断环境下从底层设备读取块至 4 KiB 堆中转缓冲；
+/// 仅当 `read_sectors` 返回 `Ok(())` 时再由调用方拷入已驻留 `frame_pa`，杜绝读盘失败或重载期间原地抹零直播 `mmap` 帧。
+fn load_block_into_staging_unlocked(
+    dev: &dyn BlockDevice,
+    block_no: u64,
+    staging: &mut [u8],
+) -> Result<(), BlockError> {
+    if staging.len() != BLOCK_SIZE_4K {
+        return Err(BlockError::InvalidBuffer);
+    }
+    let (lba, bytes) = block_io_span(dev, block_no)?;
+    staging.fill(0);
+    dev.read_sectors(lba, &mut staging[..bytes])
 }
 
 /// 在不持 `PAGE_CACHE` 自旋锁的开中断环境下将物理帧有效扇区写回底层设备。
@@ -381,7 +400,7 @@ impl PageCache {
     }
 
     fn dirty_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.dirty).count()
+        self.entries.iter().filter(|e| e.valid && e.dirty).count()
     }
 
     fn stats(&self) -> PageCacheStats {
@@ -397,10 +416,15 @@ impl PageCache {
         }
     }
 
-    /// 从所有未钉扎槽位中按当前策略挑选待淘汰槽位（若全部槽位均被钉扎则返回 `None`）。
+    /// 从所有未钉扎槽位中按当前策略挑选待淘汰槽位（优先回收 `!valid` 失效槽位；若全部槽位均被钉扎则返回 `None`）。
     fn pick_unpinned_victim(&mut self) -> Option<usize> {
         if self.entries.is_empty() {
             return None;
+        }
+        for (i, e) in self.entries.iter().enumerate() {
+            if !e.is_pinned() && !e.valid {
+                return Some(i);
+            }
         }
         match self.policy {
             CachePolicy::Lru => {
@@ -513,41 +537,58 @@ pub fn cancel_deferred_mmap_unpin_reservation() {
 }
 
 /// 将延迟队列中待处理的 `mmap_pinned` 解钉项原子排空至 `PAGE_CACHE`
-/// （严格遵守无环单向锁序 `PAGE_CACHE -> DEFERRED_MMAP_UNPINS`，消除 SMP 并发排空可见性撕裂）。
+/// （严格遵守无环单向锁序 `PAGE_CACHE -> DEFERRED_MMAP_UNPINS`，消除 SMP 并发排空可见性撕裂；
+/// 若失效槽位解钉后不再被任何引用钉扎，在释放两把自旋锁后统一归还 Buddy 物理帧）。
 fn drain_deferred_mmap_unpins() {
     if DEFERRED_MMAP_RESERVED.load(Ordering::Acquire) == 0 {
         return;
     }
     loop {
-        let mut pc = PAGE_CACHE.lock();
-        let mut q = DEFERRED_MMAP_UNPINS.lock();
-        if q.len == 0 {
-            return;
-        }
-        let take = q.len.min(32);
-        for _ in 0..take {
-            q.len -= 1;
-            let item = q.buf[q.len];
-            let key = PageKey {
-                dev_id: item.dev_id,
-                block_no: item.block_no,
-            };
-            if let Some(slot) = pc.index.get(&key) {
-                if item.mark_dirty {
-                    pc.entries[slot].dirty = true;
-                }
-                pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
+        let mut to_free = [PhysAddr::new(0); 32];
+        let mut free_cnt = 0usize;
+        let done = {
+            let mut pc = PAGE_CACHE.lock();
+            let mut q = DEFERRED_MMAP_UNPINS.lock();
+            if q.len == 0 {
+                return;
             }
+            let take = q.len.min(32);
+            for _ in 0..take {
+                q.len -= 1;
+                let item = q.buf[q.len];
+                let key = PageKey {
+                    dev_id: item.dev_id,
+                    block_no: item.block_no,
+                };
+                if let Some(slot) = pc.index.get(&key) {
+                    if item.mark_dirty && pc.entries[slot].valid {
+                        pc.entries[slot].dirty = true;
+                    }
+                    pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
+                    if !pc.entries[slot].valid && !pc.entries[slot].is_pinned() {
+                        pc.entries[slot].dirty = false;
+                        let pa = pc.entries[slot].frame_pa;
+                        pc.index.remove(&key);
+                        pc.remove_slot_swap(slot);
+                        to_free[free_cnt] = pa;
+                        free_cnt += 1;
+                    }
+                }
+            }
+            DEFERRED_MMAP_RESERVED.fetch_sub(take, Ordering::Release);
+            q.len == 0
+        };
+        for &pa in &to_free[..free_cnt] {
+            let _ = buddy::dec_page_refcount_and_free(pa);
         }
-        DEFERRED_MMAP_RESERVED.fetch_sub(take, Ordering::Release);
-        if q.len == 0 {
+        if done {
             return;
         }
     }
 }
 
 /// 供 `#PF` `UserPfOutcome::Retry` 自旋路径调用：全程非阻塞 `try_lock` 协助排空延迟解钉队列，
-/// 保证在任意多核高争用下满队都能即时疏通且绝不产生锁序死锁。
+/// 保证在任意多核高争用下满队都能即时疏通且绝不产生锁序死锁（`#PF` 内绝不锁 `BUDDY`）。
 pub fn try_drain_deferred_mmap_unpins_nonblocking() {
     if DEFERRED_MMAP_RESERVED.load(Ordering::Acquire) == 0 {
         return;
@@ -570,7 +611,7 @@ pub fn try_drain_deferred_mmap_unpins_nonblocking() {
             block_no: item.block_no,
         };
         if let Some(slot) = pc.index.get(&key) {
-            if item.mark_dirty {
+            if item.mark_dirty && pc.entries[slot].valid {
                 pc.entries[slot].dirty = true;
             }
             pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
@@ -587,7 +628,7 @@ fn writeback_key_under_io(key: PageKey, allow_wal_pinned: bool) -> Result<bool, 
             return Ok(false);
         };
         let entry = &mut pc.entries[slot];
-        if !entry.dirty || (entry.wal_pinned && !allow_wal_pinned) {
+        if !entry.valid || !entry.dirty || (entry.wal_pinned && !allow_wal_pinned) {
             return Ok(false);
         }
         entry.io_pinned += 1;
@@ -599,7 +640,7 @@ fn writeback_key_under_io(key: PageKey, allow_wal_pinned: bool) -> Result<bool, 
     let mut pc = PAGE_CACHE.lock();
     if let Some(slot) = pc.index.get(&key) {
         pc.entries[slot].io_pinned = pc.entries[slot].io_pinned.saturating_sub(1);
-        if io_res.is_ok() {
+        if io_res.is_ok() && pc.entries[slot].valid {
             pc.entries[slot].dirty = false;
             pc.writebacks = pc.writebacks.saturating_add(1);
             if !dev.read_only() {
@@ -621,7 +662,7 @@ fn evict_one_unpinned_under_io() -> Result<Option<PhysAddr>, BlockError> {
                 return Ok(None);
             };
             let entry = &pc.entries[victim];
-            if entry.dirty {
+            if entry.valid && entry.dirty {
                 (Some(entry.key), None)
             } else {
                 let old_key = entry.key;
@@ -725,18 +766,76 @@ where
 {
     let key = PageKey { dev_id, block_no };
 
-    // 1. 快速命中路径（纳秒级内存操作）
-    {
+    // 1. 快速命中路径（纳秒级内存操作）；若命中失效槽位（`!entry.valid`），原地整块覆写或经堆中转缓冲重读磁盘恢复同一 `frame_pa`
+    let need_reload_existing = {
         let mut pc = PAGE_CACHE.lock();
         if let Some(slot) = pc.index.get(&key) {
-            pc.hits = pc.hits.saturating_add(1);
-            let seq = pc.next_seq();
-            let entry = &mut pc.entries[slot];
-            entry.last_access = seq;
-            entry.referenced = true;
-            return Ok(f(entry));
+            if pc.entries[slot].valid {
+                pc.hits = pc.hits.saturating_add(1);
+                let seq = pc.next_seq();
+                let entry = &mut pc.entries[slot];
+                entry.last_access = seq;
+                entry.referenced = true;
+                return Ok(f(entry));
+            }
+            pc.misses = pc.misses.saturating_add(1);
+            if skip_disk_read {
+                let seq = pc.next_seq();
+                let entry = &mut pc.entries[slot];
+                entry.as_mut_slice().fill(0);
+                entry.valid = true;
+                entry.dirty = false;
+                entry.last_access = seq;
+                entry.referenced = true;
+                return Ok(f(entry));
+            }
+            pc.entries[slot].io_pinned = pc.entries[slot].io_pinned.saturating_add(1);
+            true
+        } else {
+            pc.misses = pc.misses.saturating_add(1);
+            false
         }
-        pc.misses = pc.misses.saturating_add(1);
+    };
+
+    if need_reload_existing {
+        let mut staging = alloc::vec![0u8; BLOCK_SIZE_4K];
+        let io_res = load_block_into_staging_unlocked(dev.as_ref(), block_no, &mut staging);
+        let mut late_free: Option<PhysAddr> = None;
+        let out = {
+            let mut pc = PAGE_CACHE.lock();
+            if let Some(slot) = pc.index.get(&key) {
+                pc.entries[slot].io_pinned = pc.entries[slot].io_pinned.saturating_sub(1);
+                match io_res {
+                    Ok(()) => {
+                        let seq = pc.next_seq();
+                        let entry = &mut pc.entries[slot];
+                        entry.as_mut_slice().copy_from_slice(&staging);
+                        entry.valid = true;
+                        entry.dirty = false;
+                        entry.last_access = seq;
+                        entry.referenced = true;
+                        Ok(f(entry))
+                    }
+                    Err(e) => {
+                        pc.entries[slot].valid = false;
+                        pc.entries[slot].dirty = false;
+                        if !pc.entries[slot].is_pinned() {
+                            let pa = pc.entries[slot].frame_pa;
+                            pc.index.remove(&key);
+                            pc.remove_slot_swap(slot);
+                            late_free = Some(pa);
+                        }
+                        Err(e)
+                    }
+                }
+            } else {
+                Err(io_res.err().unwrap_or(BlockError::IoError))
+            }
+        };
+        if let Some(pa) = late_free {
+            let _ = buddy::dec_page_refcount_and_free(pa);
+        }
+        return out;
     }
 
     // 1.5 在开中断路径完成索引桶与 entries 预分配，确保进入 IrqSpinLock 后零堆分配
@@ -806,6 +905,7 @@ where
         key,
         dev: Arc::clone(dev),
         frame_pa,
+        valid: true,
         dirty: false,
         referenced: true,
         last_access: seq,
@@ -945,6 +1045,7 @@ pub fn write_block_direct(
     let key = PageKey { dev_id, block_no };
     if let Some(slot) = pc.index.get(&key) {
         pc.entries[slot].as_mut_slice().copy_from_slice(data);
+        pc.entries[slot].valid = true;
         pc.entries[slot].dirty = false;
     }
     pc.writebacks = pc.writebacks.saturating_add(1);
@@ -1104,25 +1205,24 @@ fn abort_wal_blocks_under_io(dev_id: u32, blocks: &[u64]) {
     }
     drain_deferred_mmap_unpins();
     let mut frames_to_free: Vec<PhysAddr> = Vec::with_capacity(blocks.len());
-    let mut to_reload: Vec<(PageKey, Arc<dyn BlockDevice>, PhysAddr)> =
-        Vec::with_capacity(blocks.len());
+    let mut to_reload: Vec<(PageKey, Arc<dyn BlockDevice>)> = Vec::with_capacity(blocks.len());
     {
         let mut pc = PAGE_CACHE.lock();
         for &block_no in blocks {
             let key = PageKey { dev_id, block_no };
             if let Some(slot) = pc.index.get(&key) {
                 pc.entries[slot].wal_pinned = false;
+                pc.entries[slot].dirty = false;
                 if pc.entries[slot].io_pinned == 0 && pc.entries[slot].mmap_pinned == 0 {
-                    pc.entries[slot].dirty = false;
                     let frame_pa = pc.entries[slot].frame_pa;
                     pc.index.remove(&key);
                     pc.remove_slot_swap(slot);
                     frames_to_free.push(frame_pa);
-                } else if !to_reload.iter().any(|(k, _, _)| *k == key) {
+                } else if !to_reload.iter().any(|(k, _)| *k == key) {
+                    pc.entries[slot].valid = false;
                     pc.entries[slot].io_pinned += 1;
                     let dev = Arc::clone(&pc.entries[slot].dev);
-                    let frame_pa = pc.entries[slot].frame_pa;
-                    to_reload.push((key, dev, frame_pa));
+                    to_reload.push((key, dev));
                 }
             }
         }
@@ -1130,24 +1230,32 @@ fn abort_wal_blocks_under_io(dev_id: u32, blocks: &[u64]) {
     for pa in frames_to_free {
         let _ = buddy::dec_page_refcount_and_free(pa);
     }
-    for (key, dev, frame_pa) in to_reload {
+    if to_reload.is_empty() {
+        return;
+    }
+    let mut staging = alloc::vec![0u8; BLOCK_SIZE_4K];
+    for (key, dev) in to_reload {
         let reload_ok =
-            load_block_into_frame_unlocked(dev.as_ref(), key.block_no, frame_pa).is_ok();
+            load_block_into_staging_unlocked(dev.as_ref(), key.block_no, &mut staging).is_ok();
         let late_free = {
             let mut pc = PAGE_CACHE.lock();
             if let Some(slot) = pc.index.get(&key) {
                 pc.entries[slot].io_pinned = pc.entries[slot].io_pinned.saturating_sub(1);
+                pc.entries[slot].dirty = false;
                 if reload_ok {
-                    pc.entries[slot].dirty = false;
+                    pc.entries[slot].as_mut_slice().copy_from_slice(&staging);
+                    pc.entries[slot].valid = true;
                     None
-                } else if pc.entries[slot].io_pinned == 0 && pc.entries[slot].mmap_pinned == 0 {
-                    pc.entries[slot].dirty = false;
-                    let pa = pc.entries[slot].frame_pa;
-                    pc.index.remove(&key);
-                    pc.remove_slot_swap(slot);
-                    Some(pa)
                 } else {
-                    None
+                    pc.entries[slot].valid = false;
+                    if !pc.entries[slot].is_pinned() {
+                        let pa = pc.entries[slot].frame_pa;
+                        pc.index.remove(&key);
+                        pc.remove_slot_swap(slot);
+                        Some(pa)
+                    } else {
+                        None
+                    }
                 }
             } else {
                 None
@@ -1208,13 +1316,14 @@ pub fn wal_pinned_count(dev_id: u32) -> usize {
         .count()
 }
 
-/// 查询指定设备物理块在页缓存中是否仍为脏页（供 `msync` 与 `free_block` 清除脏标志自检使用）。
+/// 查询指定设备物理块在页缓存中是否仍为有效脏页（供 `msync` 与 `free_block` 清除脏标志自检使用）。
 pub fn is_block_dirty(dev_id: u32, block_no: u64) -> bool {
+    drain_deferred_mmap_unpins();
     let pc = PAGE_CACHE.lock();
     let key = PageKey { dev_id, block_no };
     pc.index
         .get(&key)
-        .is_some_and(|slot| pc.entries[slot].dirty)
+        .is_some_and(|slot| pc.entries[slot].valid && pc.entries[slot].dirty)
 }
 
 /// 统计当前全部页缓存条目累计的 `mmap_pinned` 引用总数（自动排空延迟队列，供零泄漏遥测与自检使用）。
@@ -1278,37 +1387,67 @@ pub fn inc_mmap_pin_only(dev_id: u32, block_no: u64) -> Option<PhysAddr> {
     Some(entry.frame_pa)
 }
 
-/// 仅递减 `entry.mmap_pinned`（可选标脏），不触碰 Buddy 引用计数（用于 PTE 已由 VMM 递减 Buddy refcount 的路径：
-/// `SYS_MUNMAP`、`AddressSpace::drop`、`uaccess` CoW）。
+/// 仅递减 `entry.mmap_pinned`（仅在槽位有效时允许标脏），不触碰调用方 PTE 对应的 Buddy 引用计数
+/// （用于 PTE 已由 VMM 递减 Buddy refcount 的路径：`SYS_MUNMAP`、`AddressSpace::drop`、`uaccess` CoW）；
+/// 若槽位已处于 `!entry.valid` 失效态且解钉后不再有任何钉扎引用，则在释放 `PAGE_CACHE` 锁后一并摘除并归还页缓存持有的 Buddy 引用。
 pub fn unpin_mmap_only(dev_id: u32, block_no: u64, mark_dirty: bool) {
     drain_deferred_mmap_unpins();
-    let mut pc = PAGE_CACHE.lock();
-    let key = PageKey { dev_id, block_no };
-    if let Some(slot) = pc.index.get(&key) {
-        if mark_dirty {
-            pc.entries[slot].dirty = true;
-        }
-        pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
-    }
-}
-
-/// 完整回滚一次尚未写入用户 PTE 的 `pin_block_frame`（同时递减 `mmap_pinned` 与 Buddy `refcount`）。
-pub fn unpin_mmap_block(dev_id: u32, block_no: u64, mark_dirty: bool) {
-    drain_deferred_mmap_unpins();
-    let frame_pa = {
+    let invalid_free_pa = {
         let mut pc = PAGE_CACHE.lock();
         let key = PageKey { dev_id, block_no };
         if let Some(slot) = pc.index.get(&key) {
-            if mark_dirty {
+            if mark_dirty && pc.entries[slot].valid {
                 pc.entries[slot].dirty = true;
             }
             pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
-            Some(pc.entries[slot].frame_pa)
+            if !pc.entries[slot].valid && !pc.entries[slot].is_pinned() {
+                pc.entries[slot].dirty = false;
+                let pa = pc.entries[slot].frame_pa;
+                pc.index.remove(&key);
+                pc.remove_slot_swap(slot);
+                Some(pa)
+            } else {
+                None
+            }
         } else {
             None
         }
     };
-    if let Some(pa) = frame_pa {
+    if let Some(pa) = invalid_free_pa {
+        let _ = buddy::dec_page_refcount_and_free(pa);
+    }
+}
+
+/// 完整回滚一次尚未写入用户 PTE 的 `pin_block_frame`（同时递减 `mmap_pinned` 与 Buddy `refcount`）；
+/// 对 `!entry.valid` 槽位拒绝标脏，并在解钉后无任何钉扎时于锁外同步释放页缓存自身帧引用。
+pub fn unpin_mmap_block(dev_id: u32, block_no: u64, mark_dirty: bool) {
+    drain_deferred_mmap_unpins();
+    let (pin_pa, evicted_invalid_pa) = {
+        let mut pc = PAGE_CACHE.lock();
+        let key = PageKey { dev_id, block_no };
+        if let Some(slot) = pc.index.get(&key) {
+            if mark_dirty && pc.entries[slot].valid {
+                pc.entries[slot].dirty = true;
+            }
+            pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
+            let pa = pc.entries[slot].frame_pa;
+            let evicted = if !pc.entries[slot].valid && !pc.entries[slot].is_pinned() {
+                pc.entries[slot].dirty = false;
+                pc.index.remove(&key);
+                pc.remove_slot_swap(slot);
+                Some(pa)
+            } else {
+                None
+            };
+            (Some(pa), evicted)
+        } else {
+            (None, None)
+        }
+    };
+    if let Some(pa) = pin_pa {
+        let _ = buddy::dec_page_refcount_and_free(pa);
+    }
+    if let Some(pa) = evicted_invalid_pa {
         let _ = buddy::dec_page_refcount_and_free(pa);
     }
 }
@@ -1341,16 +1480,40 @@ pub fn commit_deferred_mmap_unpin_from_pf(dev_id: u32, block_no: u64) {
     }
 }
 
-/// 将页缓存中的 `(dev_id, block_no)` 显式标记为脏页（供 `SYS_MSYNC` 与 `uaccess` 写入 `MAP_SHARED` 调用）。
+/// 将页缓存中的有效槽位 `(dev_id, block_no)` 显式标记为脏页（供 `SYS_MSYNC` 与 `uaccess` 写入 `MAP_SHARED` 调用）；
+/// 对 `!entry.valid` 的失效槽位拒绝标脏并返回 `false`。
 pub fn mark_block_dirty(dev_id: u32, block_no: u64) -> bool {
     let mut pc = PAGE_CACHE.lock();
     let key = PageKey { dev_id, block_no };
-    if let Some(slot) = pc.index.get(&key) {
+    if let Some(slot) = pc.index.get(&key)
+        && pc.entries[slot].valid
+    {
         pc.entries[slot].dirty = true;
         true
     } else {
         false
     }
+}
+
+/// 单锁原子 `pre_flush` 预检辅助函数：先排空延迟 `mmap` 解钉队列，随后在**单次 `PAGE_CACHE.lock()` 临界区**内
+/// 判断 `(dev_id, block_no)` 是否有效且已脏，或在活跃可写 `MAP_SHARED` 映射下仍被钉扎（`mmap_pinned > 0`）；
+/// 若成立则当场标记 `entry.dirty = true` 并返回 `true`，彻底消除事务前 `pre_flush` 与并发 `SYS_MUNMAP` 的 TOCTOU 窗口。
+pub fn mark_dirty_if_dirty_or_shared_pinned(
+    dev_id: u32,
+    block_no: u64,
+    shared_write_active: bool,
+) -> bool {
+    drain_deferred_mmap_unpins();
+    let mut pc = PAGE_CACHE.lock();
+    let key = PageKey { dev_id, block_no };
+    if let Some(slot) = pc.index.get(&key) {
+        let entry = &mut pc.entries[slot];
+        if entry.valid && (entry.dirty || (shared_write_active && entry.mmap_pinned > 0)) {
+            entry.dirty = true;
+            return true;
+        }
+    }
+    false
 }
 
 /// 查询当前驻留于页缓存中的 `(dev_id, block_no)` 对应的真实 4 KiB 物理帧地址（供零拷贝物理帧同一性验证）。
@@ -1398,7 +1561,7 @@ pub fn sync_device(dev_id: u32, dev: &dyn BlockDevice) -> Result<usize, BlockErr
         let pc = PAGE_CACHE.lock();
         pc.entries
             .iter()
-            .filter(|e| e.key.dev_id == dev_id && e.dirty && !e.wal_pinned)
+            .filter(|e| e.key.dev_id == dev_id && e.valid && e.dirty && !e.wal_pinned)
             .map(|e| e.key)
             .collect()
     };
@@ -1428,7 +1591,7 @@ pub fn sync_all() -> Result<usize, BlockError> {
         let pc = PAGE_CACHE.lock();
         pc.entries
             .iter()
-            .filter(|e| e.dirty && !e.wal_pinned)
+            .filter(|e| e.valid && e.dirty && !e.wal_pinned)
             .map(|e| e.key)
             .collect()
     };
@@ -1467,7 +1630,7 @@ pub fn invalidate_clean_device(dev_id: u32) -> Result<(), BlockError> {
         if pc
             .entries
             .iter()
-            .any(|e| e.key.dev_id == dev_id && (e.dirty || e.is_pinned()))
+            .any(|e| e.key.dev_id == dev_id && ((e.valid && e.dirty) || e.is_pinned()))
         {
             return Err(BlockError::IoError);
         }
@@ -1615,6 +1778,7 @@ pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
                 key,
                 dev: Arc::clone(&bench_dev),
                 frame_pa,
+                valid: true,
                 dirty: false,
                 referenced: true,
                 last_access: seq,
