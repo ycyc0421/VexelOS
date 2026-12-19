@@ -29,10 +29,13 @@ mod vfs_adapter;
 pub use fence::{
     CheckoutStat, CheckoutTelemetry, IdSpace, bump_fence_for_checkout_path, bump_fence_for_path,
     clear_host_change_log_prefix, decode_file_id, decode_wt_id, encode_file_id, encode_wt_id,
-    note_host_path_change, telemetry,
+    host_path_gen, note_host_path_change, telemetry,
 };
 pub use mem_tier::{ensure_trash_gc_started, gc_drain, trash_gc_ready};
-pub use merge::{apply_checkout, compute_diff_summary_by_id, diff_checkout, lock_apply_gate};
+pub use merge::{
+    apply_checkout, apply_checkout_checked, compute_diff_summary_by_id, diff_checkout,
+    lock_apply_gate,
+};
 #[allow(unused_imports)]
 pub use policy::{
     CheckoutError, MAX_CHECKOUT_SLOTS, MAX_FROZEN_LAYERS, MAX_REVIEWABLE_DIFFS,
@@ -69,6 +72,15 @@ use mem_tier::{
 };
 use policy::validate_checkout_name;
 
+/// Checkout 分支生命周期状态（支撑 `First-Commit-Wins` 并发探索裁决）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchStatus {
+    Active,
+    Committed,
+    ConflictLost,
+    Aborted,
+}
+
 /// 单个活跃 Checkout 实例。
 pub(super) struct Checkout {
     name: String,
@@ -79,6 +91,10 @@ pub(super) struct Checkout {
     fence_epoch: u64,
     touched_seq: u64,
     next_synth_id: u64,
+    branch_group_id: u64,
+    status: BranchStatus,
+    branch_gen: u64,
+    file_gens: BTreeMap<String, u64>,
     base: Arc<BaseCapture>,
     frozen_layers: Vec<Arc<FrozenLayer>>,
     upper: UpperLayer,
@@ -333,6 +349,10 @@ pub fn create_checkout_owned(
         fence_epoch,
         touched_seq: 1,
         next_synth_id: 1000,
+        branch_group_id: 0,
+        status: BranchStatus::Active,
+        branch_gen: fence_epoch,
+        file_gens: BTreeMap::new(),
         base: capture,
         frozen_layers: Vec::new(),
         upper: UpperLayer::new(),
@@ -652,8 +672,11 @@ pub fn fork_checkout_owned(
 
     // 先将源 Checkout 的非空 Upper 在 O(1) 内冻结为不可变层（严格执行 MAX_FROZEN_LAYERS 硬上限）
     let mut next_snap = reg.next_snap_id;
-    let (base, frozen_layers, fence_epoch, src_next_synth_id) = {
+    let (base, frozen_layers, fence_epoch, src_next_synth_id, src_group_id) = {
         let src = reg.get_by_id_mut(src_wt_id)?;
+        if src.status == BranchStatus::ConflictLost || src.status == BranchStatus::Aborted {
+            return Err(CheckoutError::Conflict);
+        }
         if !src.upper.is_empty() {
             src.snap(&mut next_snap)?;
         }
@@ -669,11 +692,13 @@ pub fn fork_checkout_owned(
             cloned_layers,
             src.fence_epoch,
             src.next_synth_id,
+            src.branch_group_id,
         )
     };
     reg.next_snap_id = next_snap;
 
     let wt_id = encode_wt_id(slot, generation);
+    let init_gen = current_change_epoch();
     let child = Checkout {
         name: String::from(new_name),
         slot,
@@ -683,6 +708,10 @@ pub fn fork_checkout_owned(
         fence_epoch,
         touched_seq: 1,
         next_synth_id: src_next_synth_id,
+        branch_group_id: src_group_id,
+        status: BranchStatus::Active,
+        branch_gen: init_gen,
+        file_gens: BTreeMap::new(),
         base,
         frozen_layers,
         upper: UpperLayer::new(),
@@ -807,5 +836,109 @@ pub fn stat_checkout(wt_id: u64) -> Result<CheckoutStat, CheckoutError> {
         cache_fence_masks: wt.cache_fence_masks,
         secret_denials: wt.secret_denials,
     })
+}
+
+/// 查询 Checkout 分支元数据 `(name, base_root, branch_group_id, branch_gen, status)`。
+pub fn checkout_branch_meta(
+    wt_id: u64,
+) -> Result<(String, String, u64, u64, BranchStatus), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    Ok((
+        wt.name.clone(),
+        wt.base.base_root.clone(),
+        wt.branch_group_id,
+        wt.branch_gen,
+        wt.status,
+    ))
+}
+
+/// 将指定活跃 Checkout 关联至并发探索兄弟组 `branch_group_id`（`First-Commit-Wins`）。
+pub fn set_branch_group(wt_id: u64, group_id: u64) -> Result<(), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    if wt.status != BranchStatus::Active {
+        return Err(CheckoutError::Conflict);
+    }
+    wt.branch_group_id = group_id;
+    Ok(())
+}
+
+/// 查询 Checkout 或其内部单个相对路径的 Concord 当前有效单调版本代数。
+pub fn effective_file_gen(wt_id: u64, rel_path: &str) -> Result<u64, CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    if rel_path.is_empty() {
+        return Ok(wt.branch_gen);
+    }
+    let norm = normalize_rel_path(rel_path)?;
+    let local_gen = wt.file_gens.get(&norm).copied().unwrap_or(0);
+    let abs = wt.safe_base_abs_path(&norm)?;
+    let host_gen = fence::host_path_gen(&abs);
+    Ok(local_gen.max(host_gen).max(wt.fence_epoch))
+}
+
+/// 在单次 `REGISTRY.lock()` 临界区内原子执行 Concord 条件写入（`current_gen == expected_gen` 时覆写，否则返回 `Conflict` 且零修改）。
+pub fn write_file_if_gen(
+    wt_id: u64,
+    rel_path: &str,
+    expected_gen: u64,
+    data: &[u8],
+    enforce_secret: bool,
+) -> Result<usize, CheckoutError> {
+    let norm = normalize_rel_path(rel_path)?;
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    if wt.status == BranchStatus::ConflictLost || wt.status == BranchStatus::Aborted {
+        STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
+        return Err(CheckoutError::Conflict);
+    }
+    let local_gen = wt.file_gens.get(&norm).copied().unwrap_or(0);
+    let abs = wt.safe_base_abs_path(&norm)?;
+    let cur_gen = local_gen.max(fence::host_path_gen(&abs)).max(wt.fence_epoch);
+    if cur_gen != expected_gen {
+        STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
+        let pid = sched::current_tid_lockfree();
+        cap::record_cap_event(
+            pid,
+            AuditEventKind::ConflictDenied,
+            -1,
+            wt_id,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "concord write_if_gen stale generation",
+        );
+        return Err(CheckoutError::Conflict);
+    }
+    // 文件不存在则创建；存在则截断并写入完整新内容
+    if wt.lookup(&norm, enforce_secret).is_err() {
+        let _ = wt.create(&norm, 0o644, enforce_secret)?;
+    } else {
+        wt.truncate(&norm, 0, enforce_secret)?;
+    }
+    if data.is_empty() {
+        Ok(0)
+    } else {
+        wt.write_at(&norm, 0, data, enforce_secret)
+    }
+}
+
+/// 统计指定 Checkout 当前真实的 `(files_created, files_modified, files_deleted, branch_gen)`，供 `ExecutionReceipt` 回执汇总。
+pub fn diff_counts_and_gen(wt_id: u64) -> Result<(u32, u32, u32, u64), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    let (summary, _) = wt.collect_source_diff_summary(MAX_REVIEWABLE_DIFFS)?;
+    let mut created = 0u32;
+    let mut modified = 0u32;
+    let mut deleted = 0u32;
+    for (tag, _) in summary {
+        match tag {
+            'A' => created = created.saturating_add(1),
+            'M' => modified = modified.saturating_add(1),
+            'D' => deleted = deleted.saturating_add(1),
+            _ => {}
+        }
+    }
+    Ok((created, modified, deleted, wt.branch_gen))
 }
 

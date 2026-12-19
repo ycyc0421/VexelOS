@@ -681,6 +681,72 @@ pub fn reparent_children_to_orphan(dying_parent_tid: Tid) {
     }
 }
 
+/// 不可忽略地向目标 Ring 3 用户任务下发强制终止信号（用于 `AgentDomain` 4 核 SMP 进程树原子收割）：
+/// - 在单次 `SCHED` 锁内校验目标仍存活、置位 `UserProcess::killed`、唤醒处于 `Sleeping`/`Blocked(ChildExit)` 的目标，
+///   并对正在远端核运行的成员置位 `IPI_RESCHED` 位图；
+/// - 释锁后发送跨核 IPI，确保目标在下次陷阱/系统调用/等待点安全离核并彻底回收地址空间与打开 FD。
+/// 返回 `true` 表示该任务首次由存活态转为被强杀态。
+pub fn kill_user_task(target_tid: Tid, exit_code: i32) -> bool {
+    if !is_active() || target_tid == IDLE_TID {
+        return false;
+    }
+    let (newly_killed, kick_mask) = {
+        let mut sched = SCHED.lock();
+        let cpu_id = percpu::current_cpu_id();
+        let Some(task) = sched.tasks.get(&target_tid) else {
+            return false;
+        };
+        if task.state == TaskState::Exited {
+            return false;
+        }
+        let Some(ref proc) = task.user_proc else {
+            return false;
+        };
+        let newly = proc.mark_killed(exit_code);
+        let state = task.state;
+        let mut kick_mask = 0u16;
+        match state {
+            TaskState::Sleeping { .. } => {
+                sched.sleepers.retain(|&(tid, _)| tid != target_tid);
+                let _ = sched.transition_to_ready_locked(cpu_id, target_tid, &mut kick_mask);
+            }
+            TaskState::Blocked(WaitReason::ChildExit(_)) => {
+                let _ = sched.transition_to_ready_locked(cpu_id, target_tid, &mut kick_mask);
+            }
+            TaskState::Ready => {
+                sched.mark_kick_target_locked(cpu_id, target_tid, &mut kick_mask);
+            }
+            TaskState::Running => {
+                for c in 0..MAX_CPUS {
+                    if sched.cpu_sched_ready[c]
+                        && sched.current_per_cpu[c] == target_tid
+                        && c != cpu_id
+                    {
+                        if let Some(pcpu) = percpu::get(c) {
+                            pcpu.need_resched.store(true, Ordering::Release);
+                            kick_mask |= 1u16 << c;
+                        }
+                    }
+                }
+            }
+            TaskState::Switching => {
+                let last_c = task.last_cpu as usize;
+                if last_c < MAX_CPUS && last_c != cpu_id && sched.cpu_sched_ready[last_c] {
+                    if let Some(pcpu) = percpu::get(last_c) {
+                        pcpu.need_resched.store(true, Ordering::Release);
+                        kick_mask |= 1u16 << last_c;
+                    }
+                }
+            }
+            TaskState::Blocked(_) | TaskState::Exited => {}
+        }
+        sched.sync_atomic_counters();
+        (newly, kick_mask)
+    };
+    send_resched_ipis(kick_mask);
+    newly_killed
+}
+
 /// 获取当前 CPU 正在运行任务的 Ring 3 进程控制块句柄（内核线程返回 `None`）。
 pub fn current_user_proc() -> Option<Arc<crate::user::UserProcess>> {
     if !is_active() {

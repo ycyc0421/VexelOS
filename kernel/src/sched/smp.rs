@@ -122,6 +122,15 @@ pub(super) extern "C" fn task_entry_trampoline() -> ! {
     reap_idle_nonblocking();
 
     if let Some(frame) = user_frame {
+        // 若子进程在入队前后即遭所属 AgentDomain 收割强杀，则绝不进入 Ring 3，立即安全退出
+        let proc_ptr = percpu::current_user_proc_ptr();
+        if proc_ptr != 0 {
+            let proc_ref = unsafe { &*(proc_ptr as *const crate::user::UserProcess) };
+            if proc_ref.is_killed() {
+                let code = proc_ref.kill_exit_code();
+                crate::user::terminate_current_user_task(code);
+            }
+        }
         // SAFETY: `frame` 已从 TCB 内联 `.take()` 到当前受保护内核栈，无任何遗弃堆闭包；
         // `return_to_usermode_iretq` 将先执行统一 `sanitize_user_frame` 校验再 `swapgs` + `iretq`。
         unsafe {

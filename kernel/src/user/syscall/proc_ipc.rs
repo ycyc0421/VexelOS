@@ -4,6 +4,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::agent::branch::{self, BranchRoute};
+use crate::agent::domain;
 use crate::arch::syscall::SyscallFrame;
 use crate::fs::vfs::{self, FileType};
 use crate::sched;
@@ -15,14 +17,18 @@ use crate::user::ipc::{IpcChannelEnd, MAX_IPC_MSG_LEN, PipeEnd, TransferredCap};
 use crate::user::{self, UserProcess, uaccess};
 
 use super::{
-    E2BIG, EACCES, EAGAIN, EBADF, ECAPMODE, EFAULT, EINVAL, EMSGSIZE, ENOMEM, ENOTDIR, EREVOKED,
-    MAX_EXEC_ARGS, MAX_EXEC_BYTES, MAX_EXEC_ELF_BYTES, MAX_EXEC_ENVS, cap_err_to_errno,
+    E2BIG, EACCES, EAGAIN, EBADF, ECAPMODE, EFAULT, EINTR, EINVAL, EMSGSIZE, ENOMEM, ENOTDIR,
+    EREVOKED, MAX_EXEC_ARGS, MAX_EXEC_BYTES, MAX_EXEC_ELF_BYTES, MAX_EXEC_ENVS, cap_err_to_errno,
     lookup_and_check_fd, vfs_err_to_errno,
 };
 
 #[inline(never)]
 pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     let parent_pid = parent.pid();
+    let parent_dom = parent.domain_id();
+    if parent_dom != 0 && !domain::is_domain_active(parent_dom) {
+        return EINTR;
+    }
     // 严格在克隆地址空间前原子预留全局 EXIT_TABLE 槽位与单进程子进程配额（中途任意失败由 Drop 守卫自动归还）
     let Some(exit_reservation) = user::reserve_exit_slot(parent_pid, true) else {
         return EAGAIN;
@@ -41,12 +47,14 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
     let child_pcid = child_as.pcid();
     let child_caps = parent.cap_table.lock().clone_for_fork();
 
-    let child_proc = Arc::new(UserProcess::new_with_lineage_and_net(
+    let child_proc = Arc::new(UserProcess::new_full(
         parent_pid,
         child_as,
         child_caps,
         parent.in_cap_mode(),
         parent.bound_wt_id(),
+        parent_dom,
+        parent.branch_ctx(),
         parent.allowed_net_endpoint(),
         parent.child_lineage_pids(),
     ));
@@ -55,6 +63,7 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
 
     let parent_role = sched::current_agent_role();
     let mut exit_res = Some(exit_reservation);
+    let child_for_hook = Arc::clone(&child_proc);
     let child_tid = match sched::spawn_user_task_with_role_and_hook(
         "user-fork",
         child_pml4,
@@ -65,6 +74,9 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
         |tid| {
             if let Some(res) = exit_res.take() {
                 res.bind_and_commit(tid, parent_pid);
+            }
+            if parent_dom != 0 && !domain::register_forked_member(parent_dom, tid) {
+                child_for_hook.mark_killed(-9);
             }
         },
     ) {
@@ -463,7 +475,7 @@ fn finish_exec_image(
     let zero_on_free = proc.address_space.lock().zero_on_free_enabled();
     let loaded = match elf::load_elf64_into(
         raw_bytes,
-        Arc::clone(&proc.mem_account),
+        proc.mem_account(),
         zero_on_free,
         argv,
         envp,
@@ -549,6 +561,36 @@ pub(super) fn sys_execve(
         Ok(v) => v,
         Err(e) => return e,
     };
+    if let Some(bctx) = proc.branch_ctx() {
+        match branch::route_posix_path(&bctx, &raw_path, true) {
+            BranchRoute::ReadOnlySysBin => {}
+            BranchRoute::BranchRel { .. } => {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapDenied,
+                    -1,
+                    bctx.branch_id,
+                    CapRights::EMPTY,
+                    CapRights::EXEC,
+                    "BRANCH_EXECVE_UNTRUSTED_DENIED",
+                );
+                return EACCES;
+            }
+            BranchRoute::EscapeDenied(reason) => {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    bctx.branch_id,
+                    CapRights::EMPTY,
+                    CapRights::EXEC,
+                    reason,
+                );
+                return EACCES;
+            }
+            BranchRoute::Invalid => return EINVAL,
+        }
+    }
 
     let resolved = match vfs::resolve_from("/", &raw_path) {
         Ok(r) => r,
@@ -596,6 +638,18 @@ pub(super) fn sys_fexecve(
 
     let raw_bytes = {
         let f = file_arc.lock();
+        if proc.has_branch_ctx() && f.fs.fs_type() == "checkout" {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::CapDenied,
+                elf_fd as i32,
+                proc.branch_ctx().map(|b| b.branch_id).unwrap_or(0),
+                CapRights::EMPTY,
+                CapRights::EXEC,
+                "BRANCH_FEXECVE_UNTRUSTED_DENIED",
+            );
+            return EACCES;
+        }
         match read_elf_from_bound_fs(&f.fs, &f.rel_path, f.ino) {
             Ok(b) => b,
             Err(e) => return e,

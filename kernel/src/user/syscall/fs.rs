@@ -2,7 +2,8 @@
 
 use alloc::sync::Arc;
 
-use crate::agent::checkout;
+use crate::agent::branch::{self, BranchRoute};
+use crate::agent::checkout::{self, CheckoutError};
 use crate::fs::vfs::{self, FileType, VfsError};
 use crate::kprint;
 use crate::net::tcp;
@@ -15,7 +16,8 @@ use super::net::{sys_tcp_read, sys_tcp_write};
 use super::{
     EACCES, EBADF, EBUSY, ECAPMODE, EEXIST, EFAULT, EINVAL, EISDIR, ENOTDIR, EROFS,
     IO_BOUNCE_SIZE, MAX_IO_CHUNK, O_ACCMODE, O_CREAT, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_TRUNC,
-    O_WRONLY, UserStat, cap_err_to_errno, lookup_and_check_fd, vfs_err_to_errno,
+    O_WRONLY, UserStat, cap_err_to_errno, checkout_err_to_errno, lookup_and_check_fd,
+    vfs_err_to_errno,
 };
 
 pub(super) fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
@@ -29,7 +31,7 @@ pub(super) fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) 
     }
 
     match target {
-        FdTarget::ConsoleStdin => 0, // 非阻塞 EOF
+        FdTarget::ConsoleStdin => crate::drivers::tty::read_stdin(proc, token_id, buf_ptr, len),
         FdTarget::ConsoleStdout | FdTarget::ConsoleStderr => EBADF,
         FdTarget::VfsFile(file_arc) => {
             // 持有可休眠 RtMutex 串行化共享 OpenFile 游标偏移，并以固定 4 KiB 栈上中转缓冲分块读取（零 SLUB 分配）
@@ -222,6 +224,119 @@ pub(super) fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16)
             Ok(s) => s,
             Err(e) => return e,
         };
+
+    // 契约一（外化屏障）：若进程绑定了不可逃逸 BranchContext，则普通标准 POSIX `SYS_OPEN`
+    // 透明路由至绑定 `/wt/<id>` Checkout 层（原生享有四类策略、Secret 硬件拦截与 Buddy MemTier 暂存），
+    // 并严密阻断任何跳出分支访问宿主机主树或其他 `/wt/<other>` 的越界企图。
+    if let Some(bctx) = proc.branch_ctx() {
+        let allow_ro_bin = !want_write && !want_creat && !want_trunc;
+        match branch::route_posix_path(&bctx, &raw_path, allow_ro_bin) {
+            BranchRoute::BranchRel {
+                branch_id,
+                rel_path,
+            } => {
+                if want_exec {
+                    cap::record_cap_event(
+                        proc.pid(),
+                        AuditEventKind::CapDenied,
+                        -1,
+                        branch_id,
+                        CapRights::EMPTY,
+                        CapRights::EXEC,
+                        "BRANCH_OPEN_EXEC_DENIED",
+                    );
+                    return EACCES;
+                }
+                if raw_path.ends_with('/') {
+                    return ENOTDIR;
+                }
+                let mut rights = CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE;
+                if want_read {
+                    rights |= CapRights::READ;
+                }
+                if want_write {
+                    rights |= CapRights::WRITE;
+                }
+                let fd = match proc.cap_table.lock().reserve_fd() {
+                    Ok(fd) => fd,
+                    Err(e) => return cap_err_to_errno(e),
+                };
+                let token_id = match cap::create_root_token(rights) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        proc.cap_table.lock().cancel_reserved_fd(fd);
+                        return cap_err_to_errno(e);
+                    }
+                };
+                let opened = match checkout::open_file_by_id(
+                    branch_id,
+                    &rel_path,
+                    want_write,
+                    want_creat,
+                    want_excl,
+                    want_trunc,
+                    mode,
+                    true,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        cap::release_token(token_id);
+                        proc.cap_table.lock().cancel_reserved_fd(fd);
+                        if e == CheckoutError::AccessDenied
+                            && checkout::classify_path(&rel_path).is_secret()
+                        {
+                            cap::record_cap_event(
+                                proc.pid(),
+                                AuditEventKind::SecretDenied,
+                                -1,
+                                branch_id,
+                                CapRights::EMPTY,
+                                if want_write {
+                                    CapRights::WRITE
+                                } else {
+                                    CapRights::READ
+                                },
+                                "BRANCH_POSIX_SECRET_BLOCKED",
+                            );
+                        }
+                        return checkout_err_to_errno(e);
+                    }
+                };
+                let target = FdTarget::VfsFile(Arc::new(TaskMutex::new(OpenFileInner {
+                    fs: opened.fs,
+                    mountpoint: alloc::string::String::from("/wt"),
+                    rel_path: opened.rel_path,
+                    ino: opened.meta.ino,
+                    file_type: opened.meta.file_type,
+                    offset: 0,
+                    open_flags: flags,
+                    proc_snapshot: None,
+                })));
+                proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
+                return fd as i64;
+            }
+            BranchRoute::ReadOnlySysBin => {
+                // 允许分支内进程只读打开 InitRD `/bin/*.elf`（不写不改）
+            }
+            BranchRoute::EscapeDenied(reason) => {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    bctx.branch_id,
+                    CapRights::EMPTY,
+                    if want_write {
+                        CapRights::WRITE
+                    } else {
+                        CapRights::READ
+                    },
+                    reason,
+                );
+                return EACCES;
+            }
+            BranchRoute::Invalid => return EINVAL,
+        }
+    }
 
     // 直接通过 VFS 逐分量路径解析原始用户路径（保留中间目录校验与末尾 `/` 检查，绝不先折叠）
     let resolved = match vfs::resolve_from("/", &raw_path) {
@@ -447,6 +562,62 @@ pub(super) fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -
             Ok(s) => s,
             Err(e) => return e,
         };
+    if let Some(bctx) = proc.branch_ctx() {
+        return match branch::route_posix_path(&bctx, &raw_path, false) {
+            BranchRoute::BranchRel {
+                branch_id,
+                rel_path,
+            } => {
+                if raw_path.ends_with('/') {
+                    return EINVAL;
+                }
+                match checkout::unlink_in_checkout(branch_id, &rel_path, true) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        if e == CheckoutError::AccessDenied
+                            && checkout::classify_path(&rel_path).is_secret()
+                        {
+                            cap::record_cap_event(
+                                proc.pid(),
+                                AuditEventKind::SecretDenied,
+                                -1,
+                                branch_id,
+                                CapRights::EMPTY,
+                                CapRights::WRITE,
+                                "BRANCH_POSIX_UNLINK_SECRET",
+                            );
+                        }
+                        checkout_err_to_errno(e)
+                    }
+                }
+            }
+            BranchRoute::EscapeDenied(reason) => {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    bctx.branch_id,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    reason,
+                );
+                EACCES
+            }
+            BranchRoute::ReadOnlySysBin => {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    bctx.branch_id,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "BRANCH_UNLINK_READONLY_SYSBIN",
+                );
+                EACCES
+            }
+            BranchRoute::Invalid => EINVAL,
+        };
+    }
     let resolved = match vfs::resolve_from("/", &raw_path) {
         Ok(r) => r,
         Err(e) => return vfs_err_to_errno(e),

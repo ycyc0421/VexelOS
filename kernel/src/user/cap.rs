@@ -878,6 +878,17 @@ pub fn record_cap_event(
         fault_rip: 0,
         detail,
     });
+    if matches!(
+        kind,
+        AuditEventKind::CapDenied
+            | AuditEventKind::CapRevokedDenied
+            | AuditEventKind::CapModeDenied
+            | AuditEventKind::SecretDenied
+            | AuditEventKind::NetDenied
+            | AuditEventKind::RoleEscalationDenied
+    ) {
+        crate::agent::domain::note_sec_deny_for_pid(pid);
+    }
 }
 
 /// 非阻塞记录 Ring 3 非法内存访问/异常故障事件（供 `#PF` 与异常路径调用，绝不自旋死锁）。

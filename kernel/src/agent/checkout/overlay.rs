@@ -9,10 +9,10 @@ use core::sync::atomic::Ordering;
 use crate::fs::vfs::{self, DirEntry, FileType, Metadata, VfsError};
 use crate::mm::addr::PAGE_SIZE_4K;
 
-use super::Checkout;
+use super::{BranchStatus, Checkout};
 use super::fence::{
-    IdSpace, STAT_FENCE_MASKS, STAT_SECRET_DENIALS, decode_file_id, encode_file_id,
-    host_path_epoch,
+    IdSpace, STAT_FENCE_MASKS, STAT_SECRET_DENIALS, current_change_epoch, decode_file_id,
+    encode_file_id, host_path_epoch,
 };
 use super::mem_tier::{FrozenLayer, LayerEntry, MemTierFile};
 use super::policy::{
@@ -431,6 +431,26 @@ impl Checkout {
         }
     }
 
+    #[inline]
+    fn ensure_mutable_branch(&self) -> Result<(), CheckoutError> {
+        if self.status == BranchStatus::ConflictLost || self.status == BranchStatus::Aborted {
+            return Err(CheckoutError::Conflict);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn note_branch_mutation(&mut self, rel: &str) {
+        self.touched_seq = self.touched_seq.saturating_add(1);
+        let next_gen = current_change_epoch();
+        self.branch_gen = next_gen;
+        if !rel.is_empty() {
+            if self.file_gens.len() < 1024 || self.file_gens.contains_key(rel) {
+                self.file_gens.insert(String::from(rel), next_gen);
+            }
+        }
+    }
+
     pub(super) fn write_at(
         &mut self,
         rel: &str,
@@ -438,6 +458,7 @@ impl Checkout {
         data: &[u8],
         enforce_secret: bool,
     ) -> Result<usize, CheckoutError> {
+        self.ensure_mutable_branch()?;
         let norm = normalize_rel_path(rel)?;
         let rel = norm.as_str();
         let class = classify_path(rel);
@@ -451,11 +472,12 @@ impl Checkout {
         }
         let f = self.ensure_upper_file_for_write(rel, enforce_secret)?;
         let n = f.write_at(offset as usize, data)?;
-        self.touched_seq = self.touched_seq.saturating_add(1);
+        self.note_branch_mutation(rel);
         Ok(n)
     }
 
     pub(super) fn create(&mut self, rel: &str, mode: u16, enforce_secret: bool) -> Result<Metadata, CheckoutError> {
+        self.ensure_mutable_branch()?;
         let norm = normalize_rel_path(rel)?;
         let rel = norm.as_str();
         let class = classify_path(rel);
@@ -473,8 +495,9 @@ impl Checkout {
         }
         let stable_ino = self.alloc_synth_ino(IdSpace::Upper);
         let mf = MemTierFile::new(mode, stable_ino, self.owner_account.clone());
+        let rel_key = norm.clone();
         self.upper.entries.insert(norm, LayerEntry::File(mf));
-        self.touched_seq = self.touched_seq.saturating_add(1);
+        self.note_branch_mutation(&rel_key);
         Ok(Metadata {
             ino: stable_ino,
             file_type: FileType::File,
@@ -486,6 +509,7 @@ impl Checkout {
     }
 
     pub(super) fn mkdir(&mut self, rel: &str, mode: u16, enforce_secret: bool) -> Result<Metadata, CheckoutError> {
+        self.ensure_mutable_branch()?;
         let norm = normalize_rel_path_allow_root(rel)?;
         let rel = norm.as_str();
         if rel.is_empty() {
@@ -510,6 +534,7 @@ impl Checkout {
             .redirects
             .retain(|k, _| k.as_str() != rel && !k.starts_with(&prefix));
         let stable_ino = self.alloc_synth_ino(IdSpace::Upper);
+        let rel_key = norm.clone();
         self.upper.entries.insert(
             norm,
             LayerEntry::Dir {
@@ -518,7 +543,7 @@ impl Checkout {
                 opaque: true,
             },
         );
-        self.touched_seq = self.touched_seq.saturating_add(1);
+        self.note_branch_mutation(&rel_key);
         Ok(Metadata {
             ino: stable_ino,
             file_type: FileType::Dir,
@@ -530,6 +555,7 @@ impl Checkout {
     }
 
     pub(super) fn truncate(&mut self, rel: &str, new_size: u64, enforce_secret: bool) -> Result<(), CheckoutError> {
+        self.ensure_mutable_branch()?;
         let norm = normalize_rel_path(rel)?;
         let rel = norm.as_str();
         let class = classify_path(rel);
@@ -543,11 +569,12 @@ impl Checkout {
         }
         let f = self.ensure_upper_file_for_write(rel, enforce_secret)?;
         f.truncate(new_size as usize)?;
-        self.touched_seq = self.touched_seq.saturating_add(1);
+        self.note_branch_mutation(rel);
         Ok(())
     }
 
     pub(super) fn unlink(&mut self, rel: &str, enforce_secret: bool) -> Result<(), CheckoutError> {
+        self.ensure_mutable_branch()?;
         let norm = normalize_rel_path(rel)?;
         let rel = norm.as_str();
         let class = classify_path(rel);
@@ -575,13 +602,15 @@ impl Checkout {
                 .retain(|k, _| !k.starts_with(&prefix));
         }
         // 写入 Whiteout 墓碑（不伤基线；若 Upper 原本持有文件则在此直接释放其 Memory Tier 帧）
+        let rel_key = norm.clone();
         self.upper.entries.insert(norm, LayerEntry::Whiteout);
-        self.touched_seq = self.touched_seq.saturating_add(1);
+        self.note_branch_mutation(&rel_key);
         Ok(())
     }
 
     /// $O(1)$ 目录逻辑重定向（重命名包含基线文件的目录无需搬运整棵子树）或文件重命名（保留 `stable_ino`）。
     pub(super) fn rename(&mut self, old_rel: &str, new_rel: &str, enforce_secret: bool) -> Result<(), CheckoutError> {
+        self.ensure_mutable_branch()?;
         let old_norm = normalize_rel_path(old_rel)?;
         let new_norm = normalize_rel_path(new_rel)?;
         let old_rel = old_norm.as_str();
@@ -698,7 +727,7 @@ impl Checkout {
             self.upper
                 .entries
                 .insert(old_norm, LayerEntry::Whiteout);
-            self.touched_seq = self.touched_seq.saturating_add(1);
+            self.note_branch_mutation("");
             return Ok(());
         }
 
@@ -728,7 +757,7 @@ impl Checkout {
             self.upper
                 .entries
                 .insert(old_norm, LayerEntry::Whiteout);
-            self.touched_seq = self.touched_seq.saturating_add(1);
+            self.note_branch_mutation("");
             Ok(())
         } else {
             Err(CheckoutError::NotFound)

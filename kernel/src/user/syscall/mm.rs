@@ -43,7 +43,7 @@ pub(super) fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64)
         Err(VmmError::PermissionDenied) => EACCES,
         Err(VmmError::OutOfMemory) => {
             drop(as_guard);
-            if proc.mem_account.quota_pages().is_some() {
+            if proc.mem_account().has_effective_quota() {
                 cap::record_cap_event(
                     proc.pid(),
                     AuditEventKind::MemQuotaDenied,
@@ -117,7 +117,82 @@ pub(super) fn sys_mmap_file(
             f.fs.read_only(),
         )
     };
-    if file_type != FileType::File || mountpoint != "/mnt/ext4" {
+    if file_type != FileType::File {
+        return ENODEV;
+    }
+    // 分支外化屏障 `/wt` 文件映射：
+    // - 严禁 `MAP_SHARED`（绕过外化屏障污染主树，fail-closed 返回 EACCES）与 `PROT_EXEC`（Item #78 W^X，返回 EACCES）；
+    // - 支持 `MAP_PRIVATE` 只读/读写私有快照映射（逐 4 KiB 零堆分块填充至匿名私有 VMA，1:1 记账与零泄漏）。
+    if mountpoint == "/wt" {
+        if is_shared || want_exec {
+            return EACCES;
+        }
+        let mut vma_prot = VmaFlags::READ;
+        if want_write {
+            vma_prot |= VmaFlags::WRITE;
+        }
+        let meta = {
+            let f = file_arc.lock();
+            match f.fs.stat_bound(&f.rel_path, f.ino) {
+                Ok(m) => m,
+                Err(e) => return vfs_err_to_errno(e),
+            }
+        };
+        if meta.size == 0 {
+            return EINVAL;
+        }
+        let max_aligned = crate::mm::addr::align_up(meta.size, crate::mm::addr::PAGE_SIZE_4K);
+        let Some(req_end) = offset.checked_add(len) else {
+            return EINVAL;
+        };
+        if req_end > max_aligned {
+            return EINVAL;
+        }
+        let va = match proc
+            .address_space
+            .lock()
+            .alloc_anon_vma(len, vma_prot, "user.mmap.wt.priv")
+        {
+            Ok(v) => v,
+            Err(VmmError::OutOfMemory) => return ENOMEM,
+            Err(VmmError::PermissionDenied) => return EACCES,
+            Err(_) => return EINVAL,
+        };
+        let page_sz = crate::mm::addr::PAGE_SIZE_4K as usize;
+        let num_pages = crate::mm::addr::align_up(len, crate::mm::addr::PAGE_SIZE_4K) as usize
+            / page_sz;
+        let mut kbuf = [0u8; 4096];
+        for p in 0..num_pages {
+            kbuf.fill(0);
+            let file_pos = offset + (p as u64) * (page_sz as u64);
+            let read_res = {
+                let f = file_arc.lock();
+                f.fs.read_bound(&f.rel_path, f.ino, file_pos, &mut kbuf)
+            };
+            let n = match read_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = proc.address_space.lock().munmap_range(va, len);
+                    return vfs_err_to_errno(e);
+                }
+            };
+            let page_va = va + (p as u64) * (page_sz as u64);
+            if let Err(e) = proc
+                .address_space
+                .lock()
+                .populate_private_page(page_va, &kbuf[..n], want_write)
+            {
+                let _ = proc.address_space.lock().munmap_range(va, len);
+                return match e {
+                    VmmError::OutOfMemory => ENOMEM,
+                    VmmError::PermissionDenied => EACCES,
+                    _ => EINVAL,
+                };
+            }
+        }
+        return va as i64;
+    }
+    if mountpoint != "/mnt/ext4" {
         return ENODEV;
     }
     if is_shared && want_write {
@@ -199,7 +274,7 @@ pub(super) fn sys_mmap_file(
         Err(VmmError::InvalidFlags | VmmError::UnalignedAddress) => EINVAL,
         Err(VmmError::OutOfMemory) => {
             drop(as_guard);
-            if proc.mem_account.quota_pages().is_some() {
+            if proc.mem_account().has_effective_quota() {
                 cap::record_cap_event(
                     proc.pid(),
                     AuditEventKind::MemQuotaDenied,

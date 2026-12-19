@@ -270,7 +270,7 @@ pub fn load_elf64_into(
         return Err(ElfError::InvalidEntryPoint);
     }
 
-    let charge_quota = mem_account.quota_pages().is_some();
+    let charge_quota = mem_account.has_effective_quota();
     let account_id = mem_account.id();
     let mut addr_space = AddressSpace::new_user_with_account(mem_account, false)
         .map_err(|_| ElfError::OutOfMemory)?;

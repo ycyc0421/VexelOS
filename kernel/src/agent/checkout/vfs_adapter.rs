@@ -249,7 +249,7 @@ impl WorktreeFs {
     }
 
     fn current_enforce_secret() -> bool {
-        sched::current_user_proc().is_some_and(|p| p.in_cap_mode())
+        sched::current_user_proc().is_some_and(|p| p.in_cap_mode() || p.has_branch_ctx())
     }
 
     /// 校验当前 Ring 3 进程是否对指定 Checkout 具备属主/血缘或显式绑定权限（内核态调用直接放行）。

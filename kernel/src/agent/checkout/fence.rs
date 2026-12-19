@@ -105,6 +105,125 @@ pub(super) static ACTIVE_CHECKOUT_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// 全局 Memory Tier 当前占用的真实 Buddy 4 KiB 物理页帧数。
 pub(super) static MEM_TIER_USED_PAGES: AtomicUsize = AtomicUsize::new(0);
 
+/// Concord 零 SLUB 分配定长 `.bss` 宿主路径单调版本代数表（256 槽，满载淘汰最老槽位并推进 `evicted_floor`）。
+const HOST_GEN_SLOTS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct HostGenSlot {
+    path_hash: u64,
+    epoch: u64,
+}
+
+struct HostGenTable {
+    slots: [HostGenSlot; HOST_GEN_SLOTS],
+    evicted_floor: u64,
+}
+
+impl HostGenTable {
+    const fn new() -> Self {
+        Self {
+            slots: [HostGenSlot {
+                path_hash: 0,
+                epoch: 0,
+            }; HOST_GEN_SLOTS],
+            evicted_floor: 1,
+        }
+    }
+
+    fn record(&mut self, hash: u64, epoch: u64) {
+        if hash == 0 {
+            return;
+        }
+        let mut empty_idx: Option<usize> = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_gen = u64::MAX;
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if s.path_hash == hash {
+                if epoch > s.epoch {
+                    s.epoch = epoch;
+                }
+                return;
+            }
+            if s.path_hash == 0 {
+                if empty_idx.is_none() {
+                    empty_idx = Some(i);
+                }
+            } else if s.epoch < oldest_gen {
+                oldest_gen = s.epoch;
+                oldest_idx = i;
+            }
+        }
+        if let Some(idx) = empty_idx {
+            self.slots[idx] = HostGenSlot {
+                path_hash: hash,
+                epoch,
+            };
+        } else {
+            if oldest_gen > self.evicted_floor && oldest_gen != u64::MAX {
+                self.evicted_floor = oldest_gen;
+            }
+            self.slots[oldest_idx] = HostGenSlot {
+                path_hash: hash,
+                epoch,
+            };
+        }
+    }
+
+    fn query(&self, hash: u64) -> u64 {
+        for s in &self.slots {
+            if s.path_hash == hash && s.epoch != 0 {
+                return s.epoch.max(self.evicted_floor);
+            }
+        }
+        self.evicted_floor
+    }
+}
+
+static HOST_GEN_TABLE: IrqSpinLock<HostGenTable> = IrqSpinLock::new(HostGenTable::new());
+
+/// 零堆分配计算已规范化 POSIX 绝对路径的 64-bit FNV-1a 摘要（自动跳过多余 `/` 与 `.`）。
+fn hash_abs_path_zero_alloc(path: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut segs: [&str; 32] = [""; 32];
+    let mut depth = 0usize;
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                depth = depth.saturating_sub(1);
+            }
+            other => {
+                if depth < segs.len() {
+                    segs[depth] = other;
+                    depth += 1;
+                }
+            }
+        }
+    }
+    let mut h = OFFSET;
+    if depth == 0 {
+        h ^= b'/' as u64;
+        h = h.wrapping_mul(PRIME);
+    } else {
+        for s in &segs[..depth] {
+            h ^= b'/' as u64;
+            h = h.wrapping_mul(PRIME);
+            for &b in s.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(PRIME);
+            }
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// 查询指定宿主绝对路径当前的 Concord 单调版本代数（零堆分配，O(1)）。
+pub fn host_path_gen(abs_path: &str) -> u64 {
+    let h = hash_abs_path_zero_alloc(abs_path);
+    HOST_GEN_TABLE.lock().query(h)
+}
+
 // 全局原子遥测计数器（供 HUD F4 零锁读取）
 pub(super) static STAT_TOTAL_CREATED: AtomicU64 = AtomicU64::new(0);
 pub(super) static STAT_TOTAL_SNAPS: AtomicU64 = AtomicU64::new(0);
@@ -151,6 +270,9 @@ pub fn note_host_path_change(abs_path: &str) -> u64 {
         return CHANGE_EPOCH.load(Ordering::SeqCst);
     }
     let epoch = CHANGE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    // 无条件零堆分配更新 Concord 宿主路径单调版本代数表（0 SLUB 分配，不影响零泄漏基线）
+    let hash = hash_abs_path_zero_alloc(abs_path);
+    HOST_GEN_TABLE.lock().record(hash, epoch);
     // 与 create_checkout_owned 的 SeqCst 递增形成严格 Dekker 序，消除首个 Checkout 0->1 栅栏采样竞态
     if ACTIVE_CHECKOUT_COUNT.load(Ordering::SeqCst) > 0
         && let Ok(norm) = vfs::normalize_path(abs_path)
@@ -168,6 +290,9 @@ pub fn bump_fence_for_path(abs_path: &str) -> Result<u64, CheckoutError> {
         return Err(CheckoutError::InvalidPath);
     }
     let epoch = CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    HOST_GEN_TABLE
+        .lock()
+        .record(hash_abs_path_zero_alloc(&norm), epoch);
     record_host_change_bounded(norm, epoch);
     Ok(epoch)
 }
@@ -190,6 +315,9 @@ pub fn bump_fence_for_checkout_path(wt_id: u64, abs_path: &str) -> Result<u64, C
         return Err(CheckoutError::AccessDenied);
     }
     let epoch = CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    HOST_GEN_TABLE
+        .lock()
+        .record(hash_abs_path_zero_alloc(&norm), epoch);
     record_host_change_bounded(norm, epoch);
     Ok(epoch)
 }

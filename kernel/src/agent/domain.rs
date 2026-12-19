@@ -1,0 +1,671 @@
+//! 契约二 & 三：`AgentDomain` 工具执行域对象、4 核 SMP 进程树原子收割与不可伪造回执汇总。
+//!
+//! 核心机制：
+//! - 每个 [`AgentDomain`] 绑定 `domain_id`、可选 `branch_id`、可选 `ToolCall` 子账本、起始 TSC、成员 PID 集合与实时回执；
+//! - 一旦进程进入某 `AgentDomain`，跨 `fork()` / `execve()` / `fexecve()` 所有子孙进程强制继承同一 `domain_id` 且不可脱离；
+//! - 当域关闭、显式中止、`First-Commit-Wins` 落败或启用 `DOMAIN_FLAG_AUTO_REAP` 且根进程退出时：
+//!   内核禁止新成员继续 `fork` 入域，原子向全部存活成员（含孤儿孙进程）下发不可忽略的强制终止信号并经 `IPI_RESCHED`
+//!   唤醒全核，等待所有成员安全离核后彻底回收地址空间、打开 FD（含管道写端）与未释放页帧，准确累加 `orphans_reaped`。
+//!
+//! 严格锁序不变式：
+//! - 绝不在持有 `DOMAIN_REGISTRY` (`IrqSpinLock`) 时获取 `SCHED`、`REGISTRY` (`TaskMutex`) 或调用 `sched::join` / `reap_exited`；
+//! - 先短锁快照成员 PID / 账本句柄并释放 `DOMAIN_REGISTRY`，随后在开中断任务上下文完成跨核强杀、离核等待、回收与回执刷新。
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::agent::checkout;
+use crate::agent::quota;
+use crate::agent::receipt::{
+    ExecutionReceipt, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_COMMITTED, RECEIPT_FLAG_CONFLICT_LOST,
+    RECEIPT_FLAG_EXITED, RECEIPT_FLAG_OOM_HIT, RECEIPT_FLAG_ORPHANS_REAPED,
+};
+use crate::arch::cpu;
+use crate::mm::address_space::SandboxMemAccount;
+use crate::mm::buddy;
+use crate::sched;
+use crate::sched::task::Tid;
+use crate::sync::IrqSpinLock;
+
+/// 全局并发活跃/未销毁 `AgentDomain` 上限（静态 `.bss` 槽位，零堆分配）。
+pub const MAX_AGENT_DOMAINS: usize = 64;
+/// 单个域内允许追踪的最大成员 PID 数（定长内联数组，零堆分配，支持在 `SCHED` 钩子中安全调用）。
+const MAX_DOMAIN_MEMBERS: usize = 64;
+/// `pid -> domain_id` 静态映射槽位数（对齐 `MAX_TASKS = 256`，零堆分配）。
+const PID_MAP_CAP: usize = 256;
+
+/// `DOMAIN_OP_CREATE` 标志位：根进程退出时自动异步标记并唤醒收割残留子孙进程。
+pub const DOMAIN_FLAG_AUTO_REAP: u64 = 1 << 0;
+/// `DOMAIN_OP_CLOSE` 标志位：显式中止域（置 `RECEIPT_FLAG_ABORTED` 并强杀含根进程在内的全部成员）。
+pub const DOMAIN_CLOSE_ABORT: u64 = 1 << 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomainError {
+    NotFound,
+    SlotsFull,
+    PermissionDenied,
+    InvalidArg,
+    AlreadyBound,
+    Closing,
+    QuotaExceeded,
+    Conflict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DomainState {
+    Active,
+    Closing,
+    Closed,
+}
+
+struct AgentDomain {
+    domain_id: u64,
+    creator_pid: Tid,
+    branch_id: u64,
+    flags_cfg: u64,
+    state: DomainState,
+    mem_account: Option<Arc<SandboxMemAccount>>,
+    start_tsc: u64,
+    end_tsc: Option<u64>,
+    root_pid: Option<Tid>,
+    members: [Tid; MAX_DOMAIN_MEMBERS],
+    member_len: usize,
+    exit_code: i64,
+    receipt_flags: u32,
+    sec_denies: u32,
+    orphans_reaped: u32,
+    /// 分支提交或销毁前冻结的真实变更统计与代数快照（确保 commit/discard 后回执依然精确）。
+    frozen_diff: Option<(u32, u32, u32, u64)>,
+}
+
+impl AgentDomain {
+    fn has_member(&self, pid: Tid) -> bool {
+        self.members[..self.member_len].contains(&pid)
+    }
+
+    fn add_member(&mut self, pid: Tid) -> bool {
+        if self.has_member(pid) {
+            return true;
+        }
+        if self.member_len >= MAX_DOMAIN_MEMBERS {
+            return false;
+        }
+        self.members[self.member_len] = pid;
+        self.member_len += 1;
+        true
+    }
+
+    fn remove_member(&mut self, pid: Tid) {
+        if let Some(pos) = self.members[..self.member_len].iter().position(|&m| m == pid) {
+            self.member_len -= 1;
+            self.members[pos] = self.members[self.member_len];
+            self.members[self.member_len] = 0;
+        }
+    }
+
+    fn snapshot_receipt_locked(&self, live_diff: Option<(u32, u32, u32, u64)>) -> ExecutionReceipt {
+        let now_tsc = self.end_tsc.unwrap_or_else(cpu::rdtsc_ordered);
+        let cycles = now_tsc.saturating_sub(self.start_tsc).max(1);
+        let (peak_pages, oom_from_acct) = match self.mem_account {
+            Some(ref acct) => (acct.peak_pages() as u64, acct.quota_hits() > 0),
+            None => (0, false),
+        };
+        let mut flags = self.receipt_flags;
+        if oom_from_acct {
+            flags |= RECEIPT_FLAG_OOM_HIT;
+        }
+        if self.orphans_reaped > 0 {
+            flags |= RECEIPT_FLAG_ORPHANS_REAPED;
+        }
+        let (files_created, files_modified, files_deleted, branch_gen) = self
+            .frozen_diff
+            .or(live_diff)
+            .unwrap_or((0, 0, 0, 0));
+
+        ExecutionReceipt {
+            domain_id: self.domain_id,
+            branch_id: self.branch_id,
+            exit_code: self.exit_code,
+            flags,
+            files_created,
+            files_modified,
+            files_deleted,
+            peak_pages,
+            cpu_cycles: cycles,
+            sec_denies: self.sec_denies,
+            orphans_reaped: self.orphans_reaped,
+            branch_gen,
+        }
+    }
+}
+
+struct DomainRegistry {
+    domains: [Option<AgentDomain>; MAX_AGENT_DOMAINS],
+    pid_to_domain: [(Tid, u64); PID_MAP_CAP],
+}
+
+impl DomainRegistry {
+    const fn new() -> Self {
+        Self {
+            domains: [const { None }; MAX_AGENT_DOMAINS],
+            pid_to_domain: [(0, 0); PID_MAP_CAP],
+        }
+    }
+
+    fn get(&self, id: u64) -> Option<&AgentDomain> {
+        self.domains
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .find(|d| d.domain_id == id)
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut AgentDomain> {
+        self.domains
+            .iter_mut()
+            .filter_map(|s| s.as_mut())
+            .find(|d| d.domain_id == id)
+    }
+
+    fn insert_domain(&mut self, dom: AgentDomain) -> Result<(), DomainError> {
+        for slot in &mut self.domains {
+            if slot.is_none() {
+                *slot = Some(dom);
+                return Ok(());
+            }
+        }
+        Err(DomainError::SlotsFull)
+    }
+
+    fn remove_domain(&mut self, id: u64) -> Option<AgentDomain> {
+        for slot in &mut self.domains {
+            if slot.as_ref().is_some_and(|d| d.domain_id == id) {
+                return slot.take();
+            }
+        }
+        None
+    }
+
+    fn pid_domain(&self, pid: Tid) -> Option<u64> {
+        if pid == 0 {
+            return None;
+        }
+        for &(p, d) in &self.pid_to_domain {
+            if p == pid && d != 0 {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    fn map_pid(&mut self, pid: Tid, domain_id: u64) {
+        if pid == 0 || domain_id == 0 {
+            return;
+        }
+        let mut free_idx: Option<usize> = None;
+        for (i, &(p, _)) in self.pid_to_domain.iter().enumerate() {
+            if p == pid {
+                self.pid_to_domain[i] = (pid, domain_id);
+                return;
+            }
+            if p == 0 && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+        }
+        if let Some(i) = free_idx {
+            self.pid_to_domain[i] = (pid, domain_id);
+        }
+    }
+
+    fn unmap_pid(&mut self, pid: Tid) -> Option<u64> {
+        if pid == 0 {
+            return None;
+        }
+        for slot in &mut self.pid_to_domain {
+            if slot.0 == pid && slot.1 != 0 {
+                let d = slot.1;
+                *slot = (0, 0);
+                return Some(d);
+            }
+        }
+        None
+    }
+}
+
+static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
+static DOMAIN_REGISTRY: IrqSpinLock<DomainRegistry> = IrqSpinLock::new(DomainRegistry::new());
+
+/// 创建一个新的 `AgentDomain`（绑定可选 `branch_id` 与可选 `ToolCall` 子内存配额账本）。
+pub fn create_domain(
+    creator_pid: Tid,
+    session_account: &Arc<SandboxMemAccount>,
+    branch_id: u64,
+    tool_quota_pages: u32,
+    flags_cfg: u64,
+) -> Result<u64, DomainError> {
+    if (flags_cfg & !DOMAIN_FLAG_AUTO_REAP) != 0 {
+        return Err(DomainError::InvalidArg);
+    }
+
+    let child_account = if tool_quota_pages > 0 {
+        let acct = quota::derive_tool_account(session_account, tool_quota_pages)
+            .map_err(|_| DomainError::PermissionDenied)?;
+        Some(acct)
+    } else {
+        None
+    };
+
+    if branch_id != 0 {
+        // 核验 Checkout 存在且活跃；若派生了 ToolCall 子账本，将 Checkout Memory Tier 同步记账至子/父双层账本
+        let (_, _, _, _, status) = checkout::checkout_branch_meta(branch_id).map_err(|e| match e {
+            checkout::CheckoutError::Conflict => DomainError::Conflict,
+            _ => DomainError::NotFound,
+        })?;
+        if status == checkout::BranchStatus::ConflictLost
+            || status == checkout::BranchStatus::Aborted
+        {
+            return Err(DomainError::Conflict);
+        }
+        if let Some(ref acct) = child_account {
+            checkout::bind_account(branch_id, Arc::clone(acct)).map_err(|e| match e {
+                checkout::CheckoutError::QuotaExceeded => DomainError::QuotaExceeded,
+                checkout::CheckoutError::AccessDenied => DomainError::PermissionDenied,
+                _ => DomainError::NotFound,
+            })?;
+        }
+    }
+
+    let mut reg = DOMAIN_REGISTRY.lock();
+    let domain_id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::AcqRel);
+    let dom = AgentDomain {
+        domain_id,
+        creator_pid,
+        branch_id,
+        flags_cfg,
+        state: DomainState::Active,
+        mem_account: child_account,
+        start_tsc: cpu::rdtsc_ordered(),
+        end_tsc: None,
+        root_pid: None,
+        members: [0; MAX_DOMAIN_MEMBERS],
+        member_len: 0,
+        exit_code: 0,
+        receipt_flags: 0,
+        sec_denies: 0,
+        orphans_reaped: 0,
+        frozen_diff: None,
+    };
+    reg.insert_domain(dom)?;
+    Ok(domain_id)
+}
+
+/// 校验并登记当前进程加入目标 `AgentDomain`，返回 `(branch_id, Option<Arc<SandboxMemAccount>>)`。
+pub fn enter_domain(
+    domain_id: u64,
+    pid: Tid,
+    caller_authorized: impl FnOnce(Tid) -> bool,
+) -> Result<(u64, Option<Arc<SandboxMemAccount>>), DomainError> {
+    let mut reg = DOMAIN_REGISTRY.lock();
+    if reg.pid_domain(pid).is_some() {
+        return Err(DomainError::AlreadyBound);
+    }
+    let Some(dom) = reg.get_mut(domain_id) else {
+        return Err(DomainError::NotFound);
+    };
+    if !caller_authorized(dom.creator_pid) {
+        return Err(DomainError::PermissionDenied);
+    }
+    if dom.state != DomainState::Active {
+        return Err(DomainError::Closing);
+    }
+    if !dom.add_member(pid) {
+        return Err(DomainError::SlotsFull);
+    }
+    if dom.root_pid.is_none() {
+        dom.root_pid = Some(pid);
+    }
+    let branch_id = dom.branch_id;
+    let acct = dom.mem_account.clone();
+    reg.map_pid(pid, domain_id);
+    Ok((branch_id, acct))
+}
+
+/// 当 `DOMAIN_OP_ENTER` 后续步骤（分支构造或账本切换）失败时原子回滚成员登记，避免残留幽灵成员。
+pub fn abort_enter_domain(domain_id: u64, pid: Tid) {
+    let mut reg = DOMAIN_REGISTRY.lock();
+    if reg.pid_domain(pid) == Some(domain_id) {
+        let _ = reg.unmap_pid(pid);
+    }
+    if let Some(dom) = reg.get_mut(domain_id) {
+        dom.remove_member(pid);
+        if dom.root_pid == Some(pid) {
+            dom.root_pid = None;
+        }
+    }
+}
+
+/// 供 `sys_fork` 调用：在派生子进程前验证域仍处于活跃态，防止域收割并发窗口内逃逸派生新子孙。
+pub fn is_domain_active(domain_id: u64) -> bool {
+    let reg = DOMAIN_REGISTRY.lock();
+    reg.get(domain_id)
+        .is_some_and(|d| d.state == DomainState::Active)
+}
+
+/// 供 `sys_fork` 原子钩子调用（零堆分配，可在 `SCHED` 锁内安全执行）：将新出生的子/孙进程登记到父进程所属 `AgentDomain`；
+/// 若在并发窗口内域已开始关闭，返回 `false`（调用方应立即标记该子进程 killed 杜绝漏杀）。
+pub fn register_forked_member(domain_id: u64, child_pid: Tid) -> bool {
+    let mut reg = DOMAIN_REGISTRY.lock();
+    let Some(dom) = reg.get_mut(domain_id) else {
+        return false;
+    };
+    let _ = dom.add_member(child_pid);
+    let active = dom.state == DomainState::Active;
+    reg.map_pid(child_pid, domain_id);
+    active
+}
+
+/// 由安全审计环或分支拦截钩子调用：在无嵌套锁的前提下递增目标进程所属域的 `sec_denies`。
+pub fn note_sec_deny_for_pid(pid: Tid) {
+    if pid == 0 {
+        return;
+    }
+    let Some(mut reg) = DOMAIN_REGISTRY.try_lock() else {
+        return;
+    };
+    let Some(domain_id) = reg.pid_domain(pid) else {
+        return;
+    };
+    if let Some(dom) = reg.get_mut(domain_id) {
+        dom.sec_denies = dom.sec_denies.saturating_add(1);
+    }
+}
+
+/// 由 `user::terminate_current_user_task` 在进程退出前调用（全程无阻塞、零堆分配、IRQ 安全）：
+/// 记录根进程退出码与 OOM 标记，并按 `DOMAIN_FLAG_AUTO_REAP` 即时向残留子孙发出不可忽略强制终止。
+pub fn on_process_exit(pid: Tid, exit_code: i32) {
+    if pid == 0 {
+        return;
+    }
+    let mut auto_kill_pids = [0u32; MAX_DOMAIN_MEMBERS];
+    let mut auto_kill_len = 0usize;
+    let hit_domain_id;
+    {
+        let mut reg = DOMAIN_REGISTRY.lock();
+        let Some(domain_id) = reg.unmap_pid(pid) else {
+            return;
+        };
+        hit_domain_id = domain_id;
+        if let Some(dom) = reg.get_mut(domain_id) {
+            dom.remove_member(pid);
+            if exit_code == -12 {
+                dom.receipt_flags |= RECEIPT_FLAG_OOM_HIT;
+            }
+            if dom.root_pid == Some(pid) {
+                dom.exit_code = exit_code as i64;
+                dom.receipt_flags |= RECEIPT_FLAG_EXITED;
+                if dom.end_tsc.is_none() {
+                    dom.end_tsc = Some(cpu::rdtsc_ordered());
+                }
+                if (dom.flags_cfg & DOMAIN_FLAG_AUTO_REAP) != 0 && dom.member_len > 0 {
+                    if dom.state == DomainState::Active {
+                        dom.state = DomainState::Closing;
+                    }
+                    auto_kill_len = dom.member_len.min(MAX_DOMAIN_MEMBERS);
+                    auto_kill_pids[..auto_kill_len].copy_from_slice(&dom.members[..auto_kill_len]);
+                }
+            }
+        }
+    }
+    if auto_kill_len > 0 {
+        let mut newly_killed = 0u32;
+        for &mpid in &auto_kill_pids[..auto_kill_len] {
+            if mpid != 0 && sched::kill_user_task(mpid, -9) {
+                newly_killed = newly_killed.saturating_add(1);
+            }
+        }
+        if newly_killed > 0 {
+            let mut reg = DOMAIN_REGISTRY.lock();
+            if let Some(dom) = reg.get_mut(hit_domain_id) {
+                dom.orphans_reaped = dom.orphans_reaped.saturating_add(newly_killed);
+                dom.receipt_flags |= RECEIPT_FLAG_ORPHANS_REAPED;
+            }
+        }
+    }
+}
+
+/// 当分支经 `apply_checkout` 成功提交时，固化绑定域的真实文件变更计数与 `RECEIPT_FLAG_COMMITTED`。
+pub fn on_branch_committed(
+    wt_id: u64,
+    files_created: u32,
+    files_modified: u32,
+    files_deleted: u32,
+    branch_gen: u64,
+) {
+    let mut reg = DOMAIN_REGISTRY.lock();
+    for slot in &mut reg.domains {
+        if let Some(dom) = slot.as_mut()
+            && dom.branch_id == wt_id
+        {
+            dom.receipt_flags |= RECEIPT_FLAG_COMMITTED;
+            dom.frozen_diff = Some((files_created, files_modified, files_deleted, branch_gen));
+        }
+    }
+}
+
+/// 当兄弟分支因 `First-Commit-Wins` 落败作废时，标记其绑定域 `CONFLICT_LOST` 并原子收割全部存活进程树。
+pub fn on_branch_conflict_lost(loser_wt_id: u64) {
+    let mut target_domains = [0u64; MAX_AGENT_DOMAINS];
+    let mut count = 0usize;
+    {
+        let mut reg = DOMAIN_REGISTRY.lock();
+        for slot in &mut reg.domains {
+            if let Some(dom) = slot.as_mut()
+                && dom.branch_id == loser_wt_id
+            {
+                dom.receipt_flags |= RECEIPT_FLAG_CONFLICT_LOST;
+                if count < MAX_AGENT_DOMAINS {
+                    target_domains[count] = dom.domain_id;
+                    count += 1;
+                }
+            }
+        }
+    }
+    for &domain_id in &target_domains[..count] {
+        let _ = reap_domain_internal(domain_id, false, 0);
+    }
+}
+
+/// 关闭或中止目标域：
+/// 原子强杀该域全部存活子孙进程（含孤儿孙进程），在 4 核 SMP 上等待离核并彻底回收地址空间、FD（含管道写端）与页帧，
+/// 累加 `orphans_reaped` 并返回最终 [`ExecutionReceipt`]。
+pub fn close_and_reap_domain(
+    domain_id: u64,
+    caller_pid: Tid,
+    abort: bool,
+) -> Result<ExecutionReceipt, DomainError> {
+    {
+        let reg = DOMAIN_REGISTRY.lock();
+        let Some(dom) = reg.get(domain_id) else {
+            return Err(DomainError::NotFound);
+        };
+        if dom.creator_pid != caller_pid {
+            return Err(DomainError::PermissionDenied);
+        }
+        // 严禁域内成员自调关闭（逃逸保护）
+        if reg.pid_domain(caller_pid) == Some(domain_id) {
+            return Err(DomainError::PermissionDenied);
+        }
+    }
+    reap_domain_internal(domain_id, abort, caller_pid)
+}
+
+fn reap_domain_internal(
+    domain_id: u64,
+    abort: bool,
+    exclude_pid: Tid,
+) -> Result<ExecutionReceipt, DomainError> {
+    let branch_id = {
+        let mut reg = DOMAIN_REGISTRY.lock();
+        let Some(dom) = reg.get_mut(domain_id) else {
+            return Err(DomainError::NotFound);
+        };
+        if dom.state == DomainState::Active {
+            dom.state = DomainState::Closing;
+        }
+        if abort {
+            dom.receipt_flags |= RECEIPT_FLAG_ABORTED;
+        }
+        dom.branch_id
+    };
+
+    // 迭代强杀并等待域内所有成员离核（最多 8 轮覆盖并发 fork 收敛）
+    let mut total_killed = 0u32;
+    for _ in 0..8 {
+        let mut victims = [0u32; MAX_DOMAIN_MEMBERS];
+        let mut vlen = 0usize;
+        {
+            let reg = DOMAIN_REGISTRY.lock();
+            let Some(dom) = reg.get(domain_id) else {
+                return Err(DomainError::NotFound);
+            };
+            for &p in &dom.members[..dom.member_len] {
+                if p != 0 && p != exclude_pid && vlen < MAX_DOMAIN_MEMBERS {
+                    victims[vlen] = p;
+                    vlen += 1;
+                }
+            }
+        }
+        if vlen == 0 {
+            break;
+        }
+        for &pid in &victims[..vlen] {
+            if sched::kill_user_task(pid, -9) {
+                total_killed = total_killed.saturating_add(1);
+            }
+        }
+        for &pid in &victims[..vlen] {
+            sched::join(pid);
+        }
+        sched::reap_exited();
+    }
+
+    // 强制排空所有延迟页帧引用与跨账本配额退费，确保返回瞬间 1:1 归零
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    SandboxMemAccount::drain_deferred_vm_refunds();
+
+    // 若分支仍活跃，在锁外计算最新 diff 统计（严格避免 DOMAIN_REGISTRY -> REGISTRY 嵌套锁）
+    let live_diff = if branch_id != 0 {
+        checkout::diff_counts_and_gen(branch_id).ok()
+    } else {
+        None
+    };
+
+    let mut reg = DOMAIN_REGISTRY.lock();
+    let Some(dom) = reg.get_mut(domain_id) else {
+        return Err(DomainError::NotFound);
+    };
+    dom.state = DomainState::Closed;
+    dom.receipt_flags |= RECEIPT_FLAG_EXITED;
+    if total_killed > 0 {
+        dom.orphans_reaped = dom.orphans_reaped.saturating_add(total_killed);
+        dom.receipt_flags |= RECEIPT_FLAG_ORPHANS_REAPED;
+    }
+    if dom.end_tsc.is_none() {
+        dom.end_tsc = Some(cpu::rdtsc_ordered());
+    }
+    if abort && dom.exit_code == 0 {
+        dom.exit_code = -9;
+    }
+    if let Some(d) = live_diff
+        && dom.frozen_diff.is_none()
+    {
+        dom.frozen_diff = Some(d);
+    }
+    Ok(dom.snapshot_receipt_locked(live_diff))
+}
+
+/// 读取指定域当前或最终的 [`ExecutionReceipt`]。
+pub fn get_receipt(domain_id: u64, caller_pid: Tid) -> Result<ExecutionReceipt, DomainError> {
+    let branch_id = {
+        let reg = DOMAIN_REGISTRY.lock();
+        let Some(dom) = reg.get(domain_id) else {
+            return Err(DomainError::NotFound);
+        };
+        if dom.creator_pid != caller_pid {
+            return Err(DomainError::PermissionDenied);
+        }
+        dom.branch_id
+    };
+    let live_diff = if branch_id != 0 {
+        checkout::diff_counts_and_gen(branch_id).ok()
+    } else {
+        None
+    };
+    let reg = DOMAIN_REGISTRY.lock();
+    let Some(dom) = reg.get(domain_id) else {
+        return Err(DomainError::NotFound);
+    };
+    Ok(dom.snapshot_receipt_locked(live_diff))
+}
+
+/// 销毁并移除已关闭的 `AgentDomain` 记录（若尚未关闭则先原子收割），确保零 SLUB/账本残留。
+pub fn destroy_domain(domain_id: u64, caller_pid: Tid) -> Result<(), DomainError> {
+    let need_reap = {
+        let reg = DOMAIN_REGISTRY.lock();
+        let Some(dom) = reg.get(domain_id) else {
+            return Err(DomainError::NotFound);
+        };
+        if dom.creator_pid != caller_pid {
+            return Err(DomainError::PermissionDenied);
+        }
+        dom.state != DomainState::Closed
+    };
+    if need_reap {
+        let _ = reap_domain_internal(domain_id, true, caller_pid)?;
+    }
+    let removed = {
+        let mut reg = DOMAIN_REGISTRY.lock();
+        let dom = reg.remove_domain(domain_id);
+        if let Some(ref d) = dom {
+            for &m in &d.members[..d.member_len] {
+                let _ = reg.unmap_pid(m);
+            }
+        }
+        dom
+    };
+    drop(removed);
+    SandboxMemAccount::drain_deferred_vm_refunds();
+    Ok(())
+}
+
+/// 当父进程退出时自动清理其创建但尚未显式销毁的全部 `AgentDomain`（防用户进程早退遗留 SLUB/孤儿）。
+pub fn cleanup_domains_created_by(creator_pid: Tid) {
+    if creator_pid == 0 {
+        return;
+    }
+    let mut ids: Vec<u64> = Vec::new();
+    {
+        let reg = DOMAIN_REGISTRY.lock();
+        for slot in &reg.domains {
+            if let Some(d) = slot.as_ref()
+                && d.creator_pid == creator_pid
+            {
+                ids.push(d.domain_id);
+            }
+        }
+    }
+    for id in ids {
+        let _ = destroy_domain(id, creator_pid);
+    }
+}
+
+/// 返回当前全局活跃未销毁的 `AgentDomain` 数量（用于自检零泄漏校验与控制台诊断）。
+pub fn active_domain_count() -> usize {
+    DOMAIN_REGISTRY
+        .lock()
+        .domains
+        .iter()
+        .filter(|s| s.is_some())
+        .count()
+}

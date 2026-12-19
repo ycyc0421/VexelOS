@@ -18,7 +18,7 @@ use crate::sched;
 use crate::sync::{IrqSpinLock, spinlock};
 use crate::user::cap::{self, CapError, CapRights, CapTokenId, FdTarget};
 use crate::user::ipc::{IpcChannelCore, PipeCore};
-use crate::user::syscall::{EEXIST, EINVAL, ENOENT, ENOSPC, EREVOKED};
+use crate::user::syscall::{EEXIST, EINTR, EINVAL, ENOENT, ENOSPC, EREVOKED};
 use crate::user::{UserProcess, uaccess};
 
 /// `SYS_EPOLL_CTL` 操作码。
@@ -87,6 +87,7 @@ enum EpollTarget {
     Tcp {
         handle: TcpHandle,
     },
+    ConsoleStdin,
 }
 
 struct EpollEntry {
@@ -113,6 +114,7 @@ impl EpollEntry {
                 Some(c) => !c.has_open_side(*side),
             },
             EpollTarget::Tcp { handle } => !tcp::is_handle_alive(*handle),
+            EpollTarget::ConsoleStdin => false,
         }
     }
 
@@ -136,6 +138,7 @@ impl EpollEntry {
                 None => return 0,
             },
             EpollTarget::Tcp { handle } => tcp::epoll_readiness(*handle),
+            EpollTarget::ConsoleStdin => crate::drivers::tty::epoll_readiness(),
         };
         raw & (self.interest | EPOLLERR | EPOLLHUP)
     }
@@ -191,10 +194,10 @@ impl EventPoll {
                     FdTarget::TcpSocket(sock) => EpollTarget::Tcp {
                         handle: sock.handle,
                     },
+                    FdTarget::ConsoleStdin => EpollTarget::ConsoleStdin,
                     // 严格拒绝嵌套监视 EventPoll（杜绝 Arc 环）及非流式目标
                     FdTarget::EventPoll(_)
                     | FdTarget::VfsFile(_)
-                    | FdTarget::ConsoleStdin
                     | FdTarget::ConsoleStdout
                     | FdTarget::ConsoleStderr => return EINVAL,
                 };
@@ -283,20 +286,27 @@ impl EventPoll {
         let mut ready_buf = [EpollEvent::default(); MAX_EPOLL_TARGETS];
 
         loop {
+            if proc.is_killed() {
+                return EINTR;
+            }
             if let Err((CapError::Revoked, _)) = cap::check_rights(ep_token_id, CapRights::READ) {
                 return EREVOKED;
             }
 
             let seq_before = EPOLL_WAKE_SEQ.load(Ordering::SeqCst);
 
-            let (count, has_tcp) = {
+            let (count, has_tcp, has_stdin) = {
                 let mut g = self.entries.lock();
                 g.retain(|e| !e.is_stale());
                 let mut n = 0usize;
                 let mut any_tcp = false;
+                let mut any_stdin = false;
                 for entry in g.iter() {
                     if matches!(entry.target, EpollTarget::Tcp { .. }) {
                         any_tcp = true;
+                    }
+                    if matches!(entry.target, EpollTarget::ConsoleStdin) {
+                        any_stdin = true;
                     }
                     let revents = entry.compute_readiness();
                     if revents != 0 && n < cap {
@@ -308,7 +318,7 @@ impl EventPoll {
                         n += 1;
                     }
                 }
-                (n, any_tcp)
+                (n, any_tcp, any_stdin)
             };
 
             if count > 0 {
@@ -324,9 +334,14 @@ impl EventPoll {
                 };
             }
 
-            // 若监视列表含 TCP 套接字，推进一次网络栈轮询以吸收已到达的网卡报文
-            if has_tcp {
-                net::poll_if_ready();
+            // 若监视列表含 TCP 套接字或前台 TTY，在锁外推进一次轮询以吸收已到达报文/键码
+            if has_tcp || has_stdin {
+                if has_tcp {
+                    net::poll_if_ready();
+                }
+                if has_stdin {
+                    crate::drivers::tty::poll_hw_if_foreground();
+                }
                 let count_after_poll = {
                     let mut g = self.entries.lock();
                     g.retain(|e| !e.is_stale());

@@ -1,0 +1,432 @@
+//! `SYS_AGENT_DOMAIN` (`212`) 系统调用实现：统一承载四大 AI-Native 内核契约原语。
+//!
+//! 子操作码：
+//! - `DOMAIN_OP_CREATE (1)`：创建 `AgentDomain`（绑定可选 `branch_id` 与两级 `ToolCall` 子内存配额）；
+//! - `DOMAIN_OP_ENTER (2)`：不可逆入域（切换至 `ToolCall` 子账本、绑定进程树不可逃逸 `BranchContext`）；
+//! - `DOMAIN_OP_CLOSE (3)`：关闭/中止域，4 核 SMP 原子收割残留子孙与孤儿进程并导出 `ExecutionReceipt`；
+//! - `DOMAIN_OP_RECEIPT (4)`：查询域当前或最终不可伪造 `ExecutionReceipt`（72 字节）；
+//! - `DOMAIN_OP_DESTROY (5)`：释放已关闭域槽位（零 SLUB 泄漏）；
+//! - `DOMAIN_OP_BRANCH_GROUP_CREATE (6)`：分配 `First-Commit-Wins` 并发探索兄弟组 ID；
+//! - `DOMAIN_OP_BRANCH_JOIN_GROUP (7)`：将活跃 Checkout 加入指定并发探索兄弟组；
+//! - `DOMAIN_OP_GET_GEN (8)`：查询 `Concord` 分支或文件的当前单调版本代数；
+//! - `DOMAIN_OP_WRITE_IF_GEN (9)`：`Concord` 预期代数护栏原子条件写入（陈旧返回 `ECONFLICT`）；
+//! - `DOMAIN_OP_APPLY_IF_GEN (10)`：`Concord` 预期代数护栏 + `First-Commit-Wins` 原子提交。
+
+use alloc::vec::Vec;
+
+use crate::agent::branch::{self, BranchContext};
+use crate::agent::checkout;
+use crate::agent::domain::{self, DOMAIN_CLOSE_ABORT, DomainError};
+use crate::agent::receipt::ExecutionReceipt;
+use crate::user::cap::{self, AuditEventKind, CapRights};
+use crate::user::{UserProcess, uaccess};
+
+use super::{
+    DOMAIN_OP_APPLY_IF_GEN, DOMAIN_OP_BRANCH_GROUP_CREATE, DOMAIN_OP_BRANCH_JOIN_GROUP,
+    DOMAIN_OP_CLOSE, DOMAIN_OP_CREATE, DOMAIN_OP_DESTROY, DOMAIN_OP_ENTER, DOMAIN_OP_GET_GEN,
+    DOMAIN_OP_RECEIPT, DOMAIN_OP_WRITE_IF_GEN, EACCES, ECAPMODE, ECONFLICT, EINVAL, ENOENT,
+    ENOMEM, EPERM, GenWriteReq, MAX_IO_CHUNK, checkout_err_to_errno,
+};
+
+#[inline]
+fn domain_err_to_errno(e: DomainError) -> i64 {
+    match e {
+        DomainError::NotFound => ENOENT,
+        DomainError::SlotsFull | DomainError::QuotaExceeded => ENOMEM,
+        DomainError::PermissionDenied | DomainError::AlreadyBound => EACCES,
+        DomainError::InvalidArg => EINVAL,
+        DomainError::Closing | DomainError::Conflict => ECONFLICT,
+    }
+}
+
+fn copy_receipt_to_user(
+    proc: &UserProcess,
+    out_ptr: u64,
+    receipt: &ExecutionReceipt,
+) -> Result<(), i64> {
+    if out_ptr == 0 {
+        return Ok(());
+    }
+    let raw = unsafe {
+        core::slice::from_raw_parts(
+            (receipt as *const ExecutionReceipt) as *const u8,
+            core::mem::size_of::<ExecutionReceipt>(),
+        )
+    };
+    uaccess::copy_to_user(&proc.address_space, out_ptr, raw)
+}
+
+#[inline(never)]
+pub(super) fn sys_agent_domain(
+    proc: &UserProcess,
+    op: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    _a4: u64,
+) -> i64 {
+    match op {
+        DOMAIN_OP_CREATE => {
+            if proc.in_cap_mode() || proc.domain_id() != 0 || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "DOMAIN_CREATE_CONFINED",
+                );
+                return ECAPMODE;
+            }
+            let branch_id = a1;
+            let Ok(tool_quota_pages) = u32::try_from(a2) else {
+                return EINVAL;
+            };
+            let flags_cfg = a3;
+            if branch_id != 0 {
+                let wt_owner = match checkout::owner_pid(branch_id) {
+                    Ok(pid) => pid,
+                    Err(e) => return checkout_err_to_errno(e),
+                };
+                if !proc.is_authorized_for_wt_owner(wt_owner) && proc.bound_wt_id() != branch_id {
+                    cap::record_cap_event(
+                        proc.pid(),
+                        AuditEventKind::CapDenied,
+                        -1,
+                        branch_id,
+                        CapRights::EMPTY,
+                        CapRights::WRITE,
+                        "domain_create unauthorized branch",
+                    );
+                    return EACCES;
+                }
+            }
+            let session_acct = proc.mem_account();
+            match domain::create_domain(
+                proc.pid(),
+                &session_acct,
+                branch_id,
+                tool_quota_pages,
+                flags_cfg,
+            ) {
+                Ok(id) => id as i64,
+                Err(e) => domain_err_to_errno(e),
+            }
+        }
+        DOMAIN_OP_ENTER => {
+            let domain_id = a1;
+            if domain_id == 0 {
+                return EINVAL;
+            }
+            if proc.domain_id() != 0 || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    domain_id,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "DOMAIN_REENTER_DENIED",
+                );
+                return EACCES;
+            }
+            let (branch_id, child_acct_opt) = match domain::enter_domain(
+                domain_id,
+                proc.pid(),
+                |creator_pid| proc.is_authorized_for_wt_owner(creator_pid),
+            ) {
+                Ok(v) => v,
+                Err(e) => return domain_err_to_errno(e),
+            };
+            let branch_ctx_opt = if branch_id != 0 {
+                match BranchContext::from_wt_id(branch_id) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        domain::abort_enter_domain(domain_id, proc.pid());
+                        return checkout_err_to_errno(e);
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(child_acct) = child_acct_opt
+                && proc.adopt_mem_account(child_acct).is_err()
+            {
+                domain::abort_enter_domain(domain_id, proc.pid());
+                return ENOMEM;
+            }
+            if let Some(ctx) = branch_ctx_opt
+                && !proc.bind_branch_ctx_once(ctx)
+            {
+                domain::abort_enter_domain(domain_id, proc.pid());
+                return EACCES;
+            }
+            if !proc.set_domain_id_once(domain_id) {
+                domain::abort_enter_domain(domain_id, proc.pid());
+                return EACCES;
+            }
+            0
+        }
+        DOMAIN_OP_CLOSE => {
+            let domain_id = a1;
+            let flags = a2;
+            let receipt_out_ptr = a3;
+            if domain_id == 0 || (flags & !DOMAIN_CLOSE_ABORT) != 0 {
+                return EINVAL;
+            }
+            if receipt_out_ptr != 0
+                && let Err(e) = uaccess::validate_user_range(
+                    receipt_out_ptr,
+                    core::mem::size_of::<ExecutionReceipt>(),
+                )
+            {
+                return e;
+            }
+            let abort = (flags & DOMAIN_CLOSE_ABORT) != 0;
+            let receipt = match domain::close_and_reap_domain(domain_id, proc.pid(), abort) {
+                Ok(r) => r,
+                Err(e) => return domain_err_to_errno(e),
+            };
+            if let Err(e) = copy_receipt_to_user(proc, receipt_out_ptr, &receipt) {
+                return e;
+            }
+            0
+        }
+        DOMAIN_OP_RECEIPT => {
+            let domain_id = a1;
+            let receipt_out_ptr = a2;
+            if domain_id == 0 || receipt_out_ptr == 0 {
+                return EINVAL;
+            }
+            if let Err(e) = uaccess::validate_user_range(
+                receipt_out_ptr,
+                core::mem::size_of::<ExecutionReceipt>(),
+            ) {
+                return e;
+            }
+            let receipt = match domain::get_receipt(domain_id, proc.pid()) {
+                Ok(r) => r,
+                Err(e) => return domain_err_to_errno(e),
+            };
+            if let Err(e) = copy_receipt_to_user(proc, receipt_out_ptr, &receipt) {
+                return e;
+            }
+            0
+        }
+        DOMAIN_OP_DESTROY => {
+            let domain_id = a1;
+            if domain_id == 0 {
+                return EINVAL;
+            }
+            match domain::destroy_domain(domain_id, proc.pid()) {
+                Ok(()) => 0,
+                Err(e) => domain_err_to_errno(e),
+            }
+        }
+        DOMAIN_OP_BRANCH_GROUP_CREATE => {
+            if proc.in_cap_mode() || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    0,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "BRANCH_GROUP_CREATE_CONFINED",
+                );
+                return ECAPMODE;
+            }
+            branch::alloc_branch_group() as i64
+        }
+        DOMAIN_OP_BRANCH_JOIN_GROUP => {
+            if proc.in_cap_mode() || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "BRANCH_JOIN_GROUP_CONFINED",
+                );
+                return ECAPMODE;
+            }
+            let wt_id = a1;
+            let group_id = a2;
+            let wt_owner = match checkout::owner_pid(wt_id) {
+                Ok(pid) => pid,
+                Err(e) => return checkout_err_to_errno(e),
+            };
+            if !proc.is_authorized_for_wt_owner(wt_owner) && proc.bound_wt_id() != wt_id {
+                return EACCES;
+            }
+            match branch::join_branch_group(wt_id, group_id) {
+                Ok(()) => 0,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        DOMAIN_OP_GET_GEN => {
+            let wt_id = a1;
+            let path_ptr = a2;
+            if wt_id != 0 {
+                if proc.in_cap_mode() || proc.has_branch_ctx() {
+                    if proc.bound_wt_id() != wt_id {
+                        cap::record_cap_event(
+                            proc.pid(),
+                            AuditEventKind::CapModeDenied,
+                            -1,
+                            wt_id,
+                            CapRights::EMPTY,
+                            CapRights::READ,
+                            "GET_GEN_CROSS_BRANCH",
+                        );
+                        return ECAPMODE;
+                    }
+                } else {
+                    let wt_owner = match checkout::owner_pid(wt_id) {
+                        Ok(pid) => pid,
+                        Err(e) => return checkout_err_to_errno(e),
+                    };
+                    if !proc.is_authorized_for_wt_owner(wt_owner) && proc.bound_wt_id() != wt_id {
+                        return EACCES;
+                    }
+                }
+            } else if proc.in_cap_mode() || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    0,
+                    CapRights::EMPTY,
+                    CapRights::READ,
+                    "GET_GEN_HOST_CONFINED",
+                );
+                return ECAPMODE;
+            }
+
+            let path = if path_ptr == 0 {
+                alloc::string::String::new()
+            } else {
+                match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN)
+                {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                }
+            };
+            if wt_id == 0 && path.is_empty() {
+                return EINVAL;
+            }
+            match branch::get_gen(wt_id, &path) {
+                Ok(gen_val) => gen_val as i64,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        DOMAIN_OP_WRITE_IF_GEN => {
+            let wt_id = a1;
+            let req_ptr = a2;
+            if req_ptr == 0 {
+                return EINVAL;
+            }
+            let mut req_bytes = [0u8; core::mem::size_of::<GenWriteReq>()];
+            if let Err(e) = uaccess::copy_from_user(&proc.address_space, req_ptr, &mut req_bytes) {
+                return e;
+            }
+            let req: GenWriteReq = unsafe { core::ptr::read(req_bytes.as_ptr() as *const GenWriteReq) };
+            let Ok(data_len) = usize::try_from(req.data_len) else {
+                return EINVAL;
+            };
+            if data_len > MAX_IO_CHUNK {
+                return EINVAL;
+            }
+            if wt_id != 0 {
+                if proc.in_cap_mode() || proc.has_branch_ctx() {
+                    if proc.bound_wt_id() != wt_id {
+                        cap::record_cap_event(
+                            proc.pid(),
+                            AuditEventKind::CapModeDenied,
+                            -1,
+                            wt_id,
+                            CapRights::EMPTY,
+                            CapRights::WRITE,
+                            "WRITE_IF_GEN_CROSS_BRANCH",
+                        );
+                        return ECAPMODE;
+                    }
+                } else {
+                    let wt_owner = match checkout::owner_pid(wt_id) {
+                        Ok(pid) => pid,
+                        Err(e) => return checkout_err_to_errno(e),
+                    };
+                    if !proc.is_authorized_for_wt_owner(wt_owner) && proc.bound_wt_id() != wt_id {
+                        return EACCES;
+                    }
+                }
+            } else if proc.in_cap_mode() || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    0,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "WRITE_IF_GEN_HOST_CONFINED",
+                );
+                return ECAPMODE;
+            }
+
+            let path = match uaccess::copy_user_str(
+                &proc.address_space,
+                req.path_ptr,
+                uaccess::MAX_USER_STR_LEN,
+            ) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut data = Vec::new();
+            if data_len > 0 {
+                if data.try_reserve_exact(data_len).is_err() {
+                    return ENOMEM;
+                }
+                data.resize(data_len, 0);
+                if let Err(e) = uaccess::copy_from_user(&proc.address_space, req.data_ptr, &mut data)
+                {
+                    return e;
+                }
+            }
+            let enforce_secret = proc.in_cap_mode() || proc.has_branch_ctx();
+            match branch::write_if_gen(wt_id, &path, req.expected_gen, &data, enforce_secret) {
+                Ok(n) => n as i64,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        DOMAIN_OP_APPLY_IF_GEN => {
+            if proc.in_cap_mode() || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "APPLY_IF_GEN_CONFINED",
+                );
+                return ECAPMODE;
+            }
+            let wt_id = a1;
+            let expected_gen = a2;
+            let wt_owner = match checkout::owner_pid(wt_id) {
+                Ok(pid) => pid,
+                Err(e) => return checkout_err_to_errno(e),
+            };
+            if !proc.is_authorized_for_wt_owner(wt_owner) && proc.bound_wt_id() != wt_id {
+                return EPERM;
+            }
+            match checkout::apply_checkout_checked(wt_id, Some(expected_gen)) {
+                Ok(n) => n as i64,
+                Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        _ => EINVAL,
+    }
+}

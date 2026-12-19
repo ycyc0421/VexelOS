@@ -13,14 +13,14 @@ use crate::user::cap::{self, AuditEventKind, CapRights, FdTarget, OpenFileInner}
 use crate::user::{MAX_AGENT_PROMPT_LEN, UserProcess, uaccess};
 
 use super::{
-    EACCES, ECAPMODE, EFAULT, EINVAL, ENOMEM, ENOTDIR, EPERM, MAX_IO_CHUNK, O_ACCMODE, O_CREAT,
-    O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SANDBOX_OP_ALLOW_NET_ENDPOINT,
+    EACCES, EBUSY, ECAPMODE, EFAULT, EINVAL, ENOMEM, ENOTDIR, EPERM, MAX_IO_CHUNK, O_ACCMODE,
+    O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SANDBOX_OP_ALLOW_NET_ENDPOINT,
     SANDBOX_OP_BIND_WT, SANDBOX_OP_ENABLE_ZERO_ON_FREE, SANDBOX_OP_GET_MEM_STAT,
     SANDBOX_OP_GET_PROMPT, SANDBOX_OP_GET_ROLE, SANDBOX_OP_MAP_TEMPLATE_2M,
-    SANDBOX_OP_SET_MEM_QUOTA, SANDBOX_OP_SET_ROLE, UserSandboxMemStat, UserWtStat, WT_OP_APPLY,
-    WT_OP_DIFF, WT_OP_DISCARD, WT_OP_FENCE_BUMP, WT_OP_FORK, WT_OP_GC_DRAIN, WT_OP_LIST,
-    WT_OP_OPEN, WT_OP_RENAME, WT_OP_SNAP, WT_OP_STAT, WT_OP_UNLINK, cap_err_to_errno,
-    checkout_err_to_errno,
+    SANDBOX_OP_SET_MEM_QUOTA, SANDBOX_OP_SET_ROLE, SANDBOX_OP_TTY_FG, UserSandboxMemStat,
+    UserWtStat, WT_OP_APPLY, WT_OP_DIFF, WT_OP_DISCARD, WT_OP_FENCE_BUMP, WT_OP_FORK,
+    WT_OP_GC_DRAIN, WT_OP_LIST, WT_OP_OPEN, WT_OP_RENAME, WT_OP_SNAP, WT_OP_STAT, WT_OP_UNLINK,
+    cap_err_to_errno, checkout_err_to_errno,
 };
 
 /// 校验并规范化 Checkout 相对路径安全边界（折叠 `.` 与 `//`，拒绝绝对路径、空串、NUL、尾斜杠与 `..` 路径穿越）。
@@ -82,7 +82,8 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
                 );
                 return EPERM;
             }
-            if let Some(cur_q) = proc.mem_account.quota_pages()
+            let mem_acct = proc.mem_account();
+            if let Some(cur_q) = mem_acct.quota_pages()
                 && limit > cur_q
             {
                 cap::record_cap_event(
@@ -100,15 +101,15 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
             let tightened = if bound_wt != 0 {
                 match checkout::tighten_quota_and_bind_account(
                     bound_wt,
-                    Arc::clone(&proc.mem_account),
+                    Arc::clone(&mem_acct),
                     limit,
                 ) {
                     Ok(q) => Ok(q),
-                    Err(CheckoutError::Stale) => proc.mem_account.tighten_quota(limit),
+                    Err(CheckoutError::Stale) => mem_acct.tighten_quota(limit),
                     Err(e) => return checkout_err_to_errno(e),
                 }
             } else {
-                proc.mem_account.tighten_quota(limit)
+                mem_acct.tighten_quota(limit)
             };
             match tightened {
                 Ok(q) => {
@@ -132,15 +133,15 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
         SANDBOX_OP_GET_MEM_STAT => {
             buddy::drain_deferred_refcount_releases();
             let (zpages, _) = buddy::zero_on_free_stats();
+            let mem_acct = proc.mem_account();
             let st = UserSandboxMemStat {
-                quota_pages: proc
-                    .mem_account
+                quota_pages: mem_acct
                     .quota_pages()
                     .unwrap_or(address_space::MEM_QUOTA_UNLIMITED),
-                used_pages: proc.mem_account.used_pages(),
-                vm_pages: proc.mem_account.vm_pages(),
-                wt_mem_pages: proc.mem_account.wt_mem_pages(),
-                quota_hits: proc.mem_account.quota_hits(),
+                used_pages: mem_acct.used_pages(),
+                vm_pages: mem_acct.vm_pages(),
+                wt_mem_pages: mem_acct.wt_mem_pages(),
+                quota_hits: mem_acct.quota_hits(),
                 zero_on_free_pages: zpages,
                 cow_2m_splits: vmm::cow_2m_split_count(),
                 role: sched::current_agent_role() as u32,
@@ -179,8 +180,9 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
         }
         SANDBOX_OP_BIND_WT => {
             buddy::drain_deferred_refcount_releases();
-            if proc.in_cap_mode() {
-                // Capsicum 公理：进入 cap_mode 后先于参数校验拦截一切与当前绑定不同的绑定/解绑（含 arg1 == 0 或 cur == 0）
+            let mem_acct = proc.mem_account();
+            if proc.in_cap_mode() || proc.has_branch_ctx() {
+                // Capsicum / 外化屏障公理：进入 cap_mode 或绑定不可逃逸 BranchContext 后禁止改绑/解绑
                 let cur = proc.bound_wt_id();
                 if cur != arg1 {
                     cap::record_cap_event(
@@ -197,7 +199,7 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
                 if arg1 == 0 {
                     return EINVAL;
                 }
-                match checkout::bind_account(arg1, Arc::clone(&proc.mem_account)) {
+                match checkout::bind_account(arg1, mem_acct) {
                     Ok(()) | Err(CheckoutError::Stale) => return 0,
                     Err(e) => return checkout_err_to_errno(e),
                 }
@@ -221,7 +223,7 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
                 );
                 return EACCES;
             }
-            if let Err(e) = checkout::bind_account(arg1, Arc::clone(&proc.mem_account)) {
+            if let Err(e) = checkout::bind_account(arg1, mem_acct) {
                 return checkout_err_to_errno(e);
             }
             proc.bind_wt_id(arg1);
@@ -265,6 +267,32 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
             }
             copy_len as i64
         }
+        SANDBOX_OP_TTY_FG => match arg1 {
+            0 => {
+                crate::drivers::tty::release_foreground_if_owner(proc.pid());
+                0
+            }
+            1 => {
+                if proc.in_cap_mode() || proc.has_branch_ctx() {
+                    cap::record_cap_event(
+                        proc.pid(),
+                        AuditEventKind::CapModeDenied,
+                        0,
+                        0,
+                        CapRights::EMPTY,
+                        CapRights::READ,
+                        "TTY_FG_ACQUIRE_CONFINED",
+                    );
+                    return ECAPMODE;
+                }
+                match crate::drivers::tty::acquire_foreground(proc.pid()) {
+                    Ok(()) => 0,
+                    Err(()) => EBUSY,
+                }
+            }
+            2 => crate::drivers::tty::foreground_pid() as i64,
+            _ => EINVAL,
+        },
         _ => EINVAL,
     }
 }
@@ -321,7 +349,7 @@ pub(super) fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u6
     match checkout::create_checkout_owned(
         &name,
         &base_path,
-        Some(Arc::clone(&proc.mem_account)),
+        Some(proc.mem_account()),
         proc.pid(),
     ) {
         Ok(wt_id) => wt_id as i64,
@@ -333,7 +361,7 @@ pub(super) fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u6
 #[inline(never)]
 pub(super) fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
     // 能力模式严格权限边界：仅允许对绑定到本沙箱的 `wt_id` 执行受限文件操作与只读 Source 差异自省，禁止跨沙箱越权与全局写回
-    if proc.in_cap_mode() {
+    if proc.in_cap_mode() || proc.has_branch_ctx() {
         let allowed_in_cap = matches!(
             op,
             WT_OP_OPEN | WT_OP_DIFF | WT_OP_STAT | WT_OP_RENAME | WT_OP_UNLINK | WT_OP_LIST
@@ -405,7 +433,7 @@ pub(super) fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg
             match checkout::fork_checkout_owned(
                 wt_id,
                 &new_name,
-                Some(Arc::clone(&proc.mem_account)),
+                Some(proc.mem_account()),
                 proc.pid(),
             ) {
                 Ok(child_id) => child_id as i64,

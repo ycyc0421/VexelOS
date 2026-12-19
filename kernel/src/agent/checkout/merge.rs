@@ -11,11 +11,14 @@ use crate::sched;
 use crate::sync::TaskMutex;
 use crate::user::cap::{self, AuditEventKind, CapRights};
 
-use super::{Checkout, REGISTRY};
-use super::fence::{STAT_CONFLICT_DENIALS, STAT_TOTAL_APPLIES, STAT_TOTAL_SNAPS};
+use super::{BranchStatus, Checkout, REGISTRY};
+use super::fence::{
+    STAT_CONFLICT_DENIALS, STAT_TOTAL_APPLIES, STAT_TOTAL_SNAPS, current_change_epoch,
+    note_host_path_change,
+};
 use super::mem_tier::{
-    CapturedSourceEntry, ChunkedBytes, FrozenLayer, UpperLayer, vfs_copy_streaming,
-    vfs_file_fingerprint_streaming,
+    CapturedSourceEntry, ChunkedBytes, FrozenLayer, SharedFrozenCharge, TrashItem, UpperLayer,
+    vfs_copy_streaming, vfs_file_fingerprint_streaming,
 };
 use super::overlay::ResolvedEntry;
 use super::policy::{
@@ -487,15 +490,64 @@ pub fn diff_checkout(wt_id: u64) -> Result<(Vec<(char, String)>, bool), Checkout
 /// 4. 阶段二（先写新路径再删旧路径 + 含 `vfs::sync_all()` 在内的任一步失败自动全量回滚 + 刷新 `wt.base`）：
 ///    经 VFS / `ext4` JBD2 WAL 落盘并回读校验 FNV-1a + CRC32C，任一步（含 `sync_all`）失败立即按 before-image 恢复主树并保持 `wt.base` 不变。
 pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
+    apply_checkout_checked(wt_id, None)
+}
+
+/// 带可选 Concord 预期代数护栏与 `First-Commit-Wins` 兄弟裁决的原子 Compare-and-Apply。
+pub fn apply_checkout_checked(
+    wt_id: u64,
+    expected_gen: Option<u64>,
+) -> Result<usize, CheckoutError> {
     let _apply_guard = APPLY_LOCK.lock();
     let mut reg = REGISTRY.lock();
     let wt = reg.get_by_id_mut(wt_id)?;
+    if wt.status == BranchStatus::ConflictLost || wt.status == BranchStatus::Aborted {
+        STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
+        let pid = sched::current_tid_lockfree();
+        cap::record_cap_event(
+            pid,
+            AuditEventKind::ConflictDenied,
+            -1,
+            wt_id,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "wt_apply conflict_lost sibling rejected",
+        );
+        return Err(CheckoutError::Conflict);
+    }
+    if let Some(exp) = expected_gen
+        && wt.branch_gen != exp
+    {
+        STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
+        let pid = sched::current_tid_lockfree();
+        cap::record_cap_event(
+            pid,
+            AuditEventKind::ConflictDenied,
+            -1,
+            wt_id,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "concord apply_if_gen stale generation",
+        );
+        return Err(CheckoutError::Conflict);
+    }
     let (summary, truncated) = wt.collect_source_diff_summary(MAX_REVIEWABLE_DIFFS)?;
     if truncated {
         return Err(CheckoutError::TooManyChanges);
     }
     if summary.is_empty() {
         return Ok(0);
+    }
+    let mut files_created = 0u32;
+    let mut files_modified = 0u32;
+    let mut files_deleted = 0u32;
+    for &(tag, _) in &summary {
+        match tag {
+            'A' => files_created = files_created.saturating_add(1),
+            'M' => files_modified = files_modified.saturating_add(1),
+            'D' => files_deleted = files_deleted.saturating_add(1),
+            _ => {}
+        }
     }
     let mut changes = wt.materialize_source_changes(summary)?;
     if changes.is_empty() {
@@ -753,14 +805,66 @@ pub fn apply_checkout(wt_id: u64) -> Result<usize, CheckoutError> {
             }
         }
     }
+    for bi in &before_images {
+        let _ = note_host_path_change(&bi.abs);
+    }
+    let new_branch_gen = current_change_epoch();
+    let group_id = wt.branch_group_id;
     wt.base = Arc::new(new_base);
+    wt.status = BranchStatus::Committed;
+    wt.branch_gen = new_branch_gen;
+    wt.file_gens.clear();
     let old_upper = core::mem::replace(&mut wt.upper, UpperLayer::new());
     let old_frozen = core::mem::take(&mut wt.frozen_layers);
     wt.shared_frozen_charge.release_and_clear();
 
+    // First-Commit-Wins：同组内其余兄弟分支立即原子标记 ConflictLost 并回收其 MemTier 层
+    let mut loser_wt_ids: Vec<u64> = Vec::new();
+    let mut loser_trash: Vec<TrashItem> = Vec::new();
+    if group_id != 0 {
+        for st in reg.slots.iter_mut() {
+            if let Some(other) = st.checkout.as_mut()
+                && other.branch_group_id == group_id
+                && other.wt_id != wt_id
+                && other.status == BranchStatus::Active
+            {
+                other.status = BranchStatus::ConflictLost;
+                other.branch_gen = new_branch_gen;
+                other.file_gens.clear();
+                let u = core::mem::replace(&mut other.upper, UpperLayer::new());
+                let f = core::mem::take(&mut other.frozen_layers);
+                let sfc = core::mem::replace(
+                    &mut other.shared_frozen_charge,
+                    SharedFrozenCharge::empty(),
+                );
+                let b = Arc::clone(&other.base);
+                loser_trash.push(TrashItem {
+                    upper: u,
+                    frozen_layers: f,
+                    base: b,
+                    shared_frozen_charge: sfc,
+                });
+                loser_wt_ids.push(other.wt_id);
+            }
+        }
+    }
+
     STAT_TOTAL_APPLIES.fetch_add(1, Ordering::AcqRel);
     drop(reg);
+    drop(_apply_guard);
     drop(old_upper);
     drop(old_frozen);
+    drop(loser_trash);
+
+    crate::agent::domain::on_branch_committed(
+        wt_id,
+        files_created,
+        files_modified,
+        files_deleted,
+        new_branch_gen,
+    );
+    for loser_id in loser_wt_ids {
+        crate::agent::domain::on_branch_conflict_lost(loser_id);
+    }
     Ok(applied)
 }

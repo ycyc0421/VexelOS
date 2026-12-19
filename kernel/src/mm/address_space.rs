@@ -214,13 +214,16 @@ static DEFERRED_VM_REFUNDS: IrqSpinLock<DeferredVmRefundQueue> =
 /// 已预留与已入队的延迟跨账本 VM 退费槽位总数（严格满足 `q.len + active_reservations == DEFERRED_VM_REFUND_RESERVED <= DEFERRED_VM_REFUND_SLOTS`）。
 static DEFERRED_VM_REFUND_RESERVED: AtomicUsize = AtomicUsize::new(0);
 
-/// 每沙箱无锁统一内存配额账本（将虚拟内存匿名页/CoW 私有页与 Checkout Memory Tier 写缓冲页纳入同一笔硬账）。
+/// 每沙箱无锁统一内存配额账本（将虚拟内存匿名页/CoW 私有页与 Checkout Memory Tier 写缓冲页纳入同一笔硬账，
+/// 并支持 `Session -> ToolCall` 两级层级账本：严格固定 `child -> parent` 原子检查、扣减与双层回滚）。
 ///
 /// 全程采用原子 CAS/FetchAdd，支持在 `#PF` 关中断路径、系统调用与 VFS Checkout 写入路径中零锁争用校验。
 pub struct SandboxMemAccount {
     account_id: u32,
+    parent: Option<Arc<SandboxMemAccount>>,
     quota_pages: AtomicU32,
     used_pages: AtomicU32,
+    peak_pages: AtomicU32,
     vm_pages: AtomicU32,
     wt_mem_pages: AtomicU32,
     quota_hits: AtomicU64,
@@ -230,12 +233,43 @@ impl SandboxMemAccount {
     pub fn new_unlimited() -> Self {
         Self {
             account_id: alloc_sandbox_account_id(),
+            parent: None,
             quota_pages: AtomicU32::new(MEM_QUOTA_UNLIMITED),
             used_pages: AtomicU32::new(0),
+            peak_pages: AtomicU32::new(0),
             vm_pages: AtomicU32::new(0),
             wt_mem_pages: AtomicU32::new(0),
             quota_hits: AtomicU64::new(0),
         }
+    }
+
+    /// 派生受父 `Session` 账本约束的短命 `ToolCall` 子账本（严格校验 `child_limit <= parent.limit` 且最多两级）。
+    pub fn derive_child(parent: &Arc<Self>, child_limit: u32) -> Result<Arc<Self>, ()> {
+        if child_limit == 0 || child_limit == MEM_QUOTA_UNLIMITED {
+            return Err(());
+        }
+        // 严格限制为 Session -> ToolCall 两级层级，避免深链嵌套
+        if parent.parent.is_some() {
+            return Err(());
+        }
+        if let Some(parent_q) = parent.quota_pages()
+            && child_limit > parent_q
+        {
+            return Err(());
+        }
+        ACTIVE_QUOTA_SANDBOXES.fetch_add(1, Ordering::AcqRel);
+        let child = Arc::new(Self {
+            account_id: alloc_sandbox_account_id(),
+            parent: Some(Arc::clone(parent)),
+            quota_pages: AtomicU32::new(child_limit),
+            used_pages: AtomicU32::new(0),
+            peak_pages: AtomicU32::new(0),
+            vm_pages: AtomicU32::new(0),
+            wt_mem_pages: AtomicU32::new(0),
+            quota_hits: AtomicU64::new(0),
+        });
+        Self::register(&child);
+        Ok(child)
     }
 
     /// 供 `fork()` 继承父沙箱硬配额（子沙箱初始私有增量为 0，继承相同的 `quota_pages` 上限且不可调大）。
@@ -246,8 +280,10 @@ impl SandboxMemAccount {
         }
         Self {
             account_id: alloc_sandbox_account_id(),
+            parent: self.parent.clone(),
             quota_pages: AtomicU32::new(q),
             used_pages: AtomicU32::new(0),
+            peak_pages: AtomicU32::new(0),
             vm_pages: AtomicU32::new(0),
             wt_mem_pages: AtomicU32::new(0),
             quota_hits: AtomicU64::new(0),
@@ -257,6 +293,44 @@ impl SandboxMemAccount {
     #[inline]
     pub fn id(&self) -> u32 {
         self.account_id
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn parent(&self) -> Option<&Arc<SandboxMemAccount>> {
+        self.parent.as_ref()
+    }
+
+    #[inline]
+    pub fn peak_pages(&self) -> u32 {
+        self.peak_pages.load(Ordering::Acquire)
+    }
+
+    /// 返回本账本或其父 `Session` 账本是否施加了有效硬内存配额。
+    #[inline]
+    pub fn has_effective_quota(&self) -> bool {
+        self.quota_pages().is_some()
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.quota_pages().is_some())
+    }
+
+    /// 检查本账本或其父 `Session` 账本是否已触及/超过硬配额上限。
+    #[inline]
+    pub fn is_at_or_over_quota(&self) -> bool {
+        if let Some(q) = self.quota_pages()
+            && self.used_pages() >= q
+        {
+            return true;
+        }
+        if let Some(ref p) = self.parent
+            && let Some(pq) = p.quota_pages()
+            && p.used_pages() >= pq
+        {
+            return true;
+        }
+        false
     }
 
     /// 将 `Arc<SandboxMemAccount>` 幂等登记至全局弱引用表，支持跨进程释放 `PG_VM_QUOTA_CHARGED` 页帧时精准归还。
@@ -443,10 +517,16 @@ impl SandboxMemAccount {
         self.quota_hits.load(Ordering::Acquire)
     }
 
-    /// 单调收紧沙箱硬内存配额（只紧不松：若尝试调大配额或解除限制则返回 `Err(())`）。
+    /// 单调收紧沙箱硬内存配额（只紧不松：若尝试调大配额、解除限制或超过父账本上限则返回 `Err(())`）。
     pub fn tighten_quota(&self, new_limit: u32) -> Result<u32, ()> {
         Self::try_drain_deferred_vm_refunds_nonblocking();
         if new_limit == 0 || new_limit == MEM_QUOTA_UNLIMITED {
+            return Err(());
+        }
+        if let Some(ref p) = self.parent
+            && let Some(pq) = p.quota_pages()
+            && new_limit > pq
+        {
             return Err(());
         }
         loop {
@@ -467,8 +547,8 @@ impl SandboxMemAccount {
         }
     }
 
-    /// 原子校验 `used_pages + extra_wt_pages <= new_limit`、预扣 `extra_wt_pages` 并将配额单调收紧至 `new_limit`；
-    /// 任意条件失败时完整回滚，绝不遗留半收紧或半扣费状态（供 `checkout::tighten_quota_and_bind_account` 在单锁内调用）。
+    /// 原子校验 `used_pages + extra_wt_pages <= new_limit`、预扣 `extra_wt_pages`（严格 `child -> parent`）并将配额单调收紧至 `new_limit`；
+    /// 任意条件失败时完整回滚双层，绝不遗留半收紧或半扣费状态（供 `checkout::tighten_quota_and_bind_account` 在单锁内调用）。
     pub fn try_tighten_quota_with_wt_charge(
         &self,
         new_limit: u32,
@@ -478,9 +558,15 @@ impl SandboxMemAccount {
         if new_limit == 0 || new_limit == MEM_QUOTA_UNLIMITED {
             return Err(TightenChargeError::InvalidOrLoosening);
         }
+        if let Some(ref p) = self.parent
+            && let Some(pq) = p.quota_pages()
+            && new_limit > pq
+        {
+            return Err(TightenChargeError::InvalidOrLoosening);
+        }
 
         let charged = if extra_wt_pages > 0 {
-            loop {
+            let next_self = loop {
                 let cur_q = self.quota_pages.load(Ordering::Acquire);
                 if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
                     return Err(TightenChargeError::InvalidOrLoosening);
@@ -499,9 +585,18 @@ impl SandboxMemAccount {
                     .compare_exchange(cur_used, next_used, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    break true;
+                    break next_used;
                 }
+            };
+            if let Some(ref p) = self.parent
+                && p.try_charge_common(extra_wt_pages).is_err()
+            {
+                self.rollback_used_self_only(extra_wt_pages);
+                self.quota_hits.fetch_add(1, Ordering::AcqRel);
+                return Err(TightenChargeError::QuotaExceeded);
             }
+            self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
+            true
         } else {
             let cur_q = self.quota_pages.load(Ordering::Acquire);
             if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
@@ -518,9 +613,10 @@ impl SandboxMemAccount {
             let cur_q = self.quota_pages.load(Ordering::Acquire);
             if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
                 if charged {
-                    let _ = self.used_pages.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                        Some(v.saturating_sub(extra_wt_pages))
-                    });
+                    if let Some(ref p) = self.parent {
+                        p.rollback_used_self_only(extra_wt_pages);
+                    }
+                    self.rollback_used_self_only(extra_wt_pages);
                 }
                 return Err(TightenChargeError::InvalidOrLoosening);
             }
@@ -534,18 +630,27 @@ impl SandboxMemAccount {
                 }
                 if charged {
                     self.wt_mem_pages.fetch_add(extra_wt_pages, Ordering::AcqRel);
+                    if let Some(ref p) = self.parent {
+                        p.wt_mem_pages.fetch_add(extra_wt_pages, Ordering::AcqRel);
+                    }
                 }
                 return Ok(new_limit);
             }
         }
     }
 
-    /// 原子记账检查：尝试向统一账本预扣 `pages` 页（虚存按需/CoW 或 Checkout Memory Tier 共用）。
-    fn try_charge_common(&self, pages: u32) -> Result<(), ()> {
+    #[inline]
+    fn rollback_used_self_only(&self, pages: u32) {
         if pages == 0 {
-            return Ok(());
+            return;
         }
-        Self::try_drain_deferred_vm_refunds_nonblocking();
+        let _ = self.used_pages.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(pages))
+        });
+    }
+
+    /// 仅在当前账本层执行原子配额检查与扣减（供 `try_charge_common` 按严格 `child -> parent` 序调用）。
+    fn try_charge_self_only(&self, pages: u32) -> Result<u32, ()> {
         let quota = self.quota_pages.load(Ordering::Acquire);
         loop {
             let cur = self.used_pages.load(Ordering::Acquire);
@@ -564,20 +669,42 @@ impl SandboxMemAccount {
                 .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return Ok(());
+                return Ok(next);
             }
         }
     }
 
-    /// 为虚拟内存按需页 / CoW 私有页记账。
+    /// 原子记账检查：按严格 `child -> parent` 顺序尝试向两级账本预扣 `pages` 页；
+    /// 任一层超限即原子回滚本层并保留零脏记账，成功后同步更新 `peak_pages`。
+    fn try_charge_common(&self, pages: u32) -> Result<(), ()> {
+        if pages == 0 {
+            return Ok(());
+        }
+        Self::try_drain_deferred_vm_refunds_nonblocking();
+        let next_self = self.try_charge_self_only(pages)?;
+        if let Some(ref parent) = self.parent
+            && parent.try_charge_common(pages).is_err()
+        {
+            self.rollback_used_self_only(pages);
+            self.quota_hits.fetch_add(1, Ordering::AcqRel);
+            return Err(());
+        }
+        self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// 为虚拟内存按需页 / CoW 私有页记账（同步记入子/父两级账本）。
     #[inline]
     pub fn try_charge_vm(&self, pages: u32) -> Result<(), ()> {
         self.try_charge_common(pages)?;
         self.vm_pages.fetch_add(pages, Ordering::AcqRel);
+        if let Some(ref parent) = self.parent {
+            parent.vm_pages.fetch_add(pages, Ordering::AcqRel);
+        }
         Ok(())
     }
 
-    /// 归还虚拟内存页记账（进程退出物理帧真正归零释放或分配回滚；严格按实际可扣减量更新 `used_pages` 防止侵蚀 `wt_mem_pages`）。
+    /// 归还虚拟内存页记账（进程退出物理帧真正归零释放或分配回滚；严格按实际可扣减量向本层与父层对称归还）。
     #[inline]
     pub fn release_vm(&self, pages: u32) {
         if pages == 0 {
@@ -592,18 +719,24 @@ impl SandboxMemAccount {
             let _ = self.used_pages.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 Some(v.saturating_sub(actual))
             });
+            if let Some(ref parent) = self.parent {
+                parent.release_vm(actual);
+            }
         }
     }
 
-    /// 为 Checkout Memory Tier 写缓冲页记账（与虚存共享同一 `quota_pages` 上限！）。
+    /// 为 Checkout Memory Tier 写缓冲页记账（与虚存共享同一 `quota_pages` 上限并同步计入父账本！）。
     #[inline]
     pub fn try_charge_wt(&self, pages: u32) -> Result<(), ()> {
         self.try_charge_common(pages)?;
         self.wt_mem_pages.fetch_add(pages, Ordering::AcqRel);
+        if let Some(ref parent) = self.parent {
+            parent.wt_mem_pages.fetch_add(pages, Ordering::AcqRel);
+        }
         Ok(())
     }
 
-    /// 归还 Checkout Memory Tier 页记账（文件删除 / Checkout 销毁 / `trash` GC 回收；严格按实际可扣减量更新 `used_pages`）。
+    /// 归还 Checkout Memory Tier 页记账（文件删除 / Checkout 销毁 / `trash` GC 回收；严格按实际可扣减量向本层与父层对称归还）。
     #[inline]
     pub fn release_wt(&self, pages: u32) {
         if pages == 0 {
@@ -620,6 +753,9 @@ impl SandboxMemAccount {
             let _ = self.used_pages.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 Some(v.saturating_sub(actual))
             });
+            if let Some(ref parent) = self.parent {
+                parent.release_wt(actual);
+            }
         }
     }
 }
@@ -782,6 +918,70 @@ impl AddressSpace {
         Arc::clone(&self.mem_account)
     }
 
+    /// 在 `ToolCall` 子域入域时将本地址空间原子切换至域专属子账本（转移已钉扎文件映射记账，启用 `zero_on_free`）。
+    pub fn adopt_mem_account(&mut self, new_account: Arc<SandboxMemAccount>) -> Result<(), VmmError> {
+        if Arc::ptr_eq(&self.mem_account, &new_account) {
+            self.enable_zero_on_free();
+            return Ok(());
+        }
+        SandboxMemAccount::register(&new_account);
+        if self.charged_vm_pages > 0 {
+            new_account
+                .try_charge_vm(self.charged_vm_pages)
+                .map_err(|_| VmmError::OutOfMemory)?;
+            self.mem_account.release_vm(self.charged_vm_pages);
+        }
+        self.mem_account = new_account;
+        self.enable_zero_on_free();
+        Ok(())
+    }
+
+    /// 向已分配的私有匿名 VMA 单页填入数据并按目标权限（只读或读写 + NX）建立 4K 映射，1:1 计入 `mem_account`。
+    pub fn populate_private_page(
+        &mut self,
+        page_va: u64,
+        data: &[u8],
+        writable: bool,
+    ) -> Result<(), VmmError> {
+        if (page_va & (PAGE_SIZE_4K - 1)) != 0 || data.len() > PAGE_SIZE_4K as usize {
+            return Err(VmmError::InvalidFlags);
+        }
+        if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+            return Err(VmmError::OutOfMemory);
+        }
+        if self.mem_account.try_charge_vm(1).is_err() {
+            return Err(VmmError::OutOfMemory);
+        }
+        let Some(frame_pa) = buddy::alloc_user_frame_for_account(
+            KERNEL_BUDDY_HEADROOM_FRAMES,
+            self.zero_on_free,
+            self.mem_account.id(),
+        ) else {
+            self.mem_account.release_vm(1);
+            return Err(VmmError::OutOfMemory);
+        };
+        if !data.is_empty() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    frame_pa.as_mut_ptr::<u8>(),
+                    data.len(),
+                );
+            }
+        }
+        let mut pflags = PageFlags::PRESENT | PageFlags::USER | PageFlags::NO_EXECUTE;
+        if writable {
+            pflags |= PageFlags::WRITABLE;
+        }
+        if let Err(e) = vmm::map_4k_in(self.pml4_phys, VirtAddr::new(page_va), frame_pa, pflags) {
+            buddy::free_frame(frame_pa);
+            self.mem_account.release_vm(1);
+            return Err(e);
+        }
+        self.resident_pages += 1;
+        Ok(())
+    }
+
     /// 启用敏感页帧 Zero-on-Free 策略（幂等早退），并仅沿 `PRESENT=1` 页表子树回溯标记已映射的独占可写 4K 私有页。
     pub fn enable_zero_on_free(&mut self) {
         if self.zero_on_free {
@@ -886,10 +1086,8 @@ impl AddressSpace {
         if self.vmas.len() >= MAX_USER_VMAS {
             return Err(VmmError::OutOfMemory);
         }
-        // 若沙箱已触及硬内存配额上限，直接拒绝新匿名映射并返回 OutOfMemory (ENOMEM)
-        if let Some(q) = self.mem_account.quota_pages()
-            && self.mem_account.used_pages() >= q
-        {
+        // 若沙箱或其父 Session 账本已触及硬内存配额上限，直接拒绝新匿名映射并返回 OutOfMemory (ENOMEM)
+        if self.mem_account.is_at_or_over_quota() {
             self.mem_account.record_quota_hit();
             return Err(VmmError::OutOfMemory);
         }
@@ -973,9 +1171,7 @@ impl AddressSpace {
         if self.vmas.len() >= MAX_USER_VMAS {
             return Err(VmmError::OutOfMemory);
         }
-        if let Some(q) = self.mem_account.quota_pages()
-            && self.mem_account.used_pages() >= q
-        {
+        if self.mem_account.is_at_or_over_quota() {
             self.mem_account.record_quota_hit();
             return Err(VmmError::OutOfMemory);
         }
@@ -1223,10 +1419,8 @@ impl AddressSpace {
         if tpl_count >= MAX_USER_TEMPLATE_VMAS {
             return Err(VmmError::OutOfMemory);
         }
-        // 在分配任何页表帧前先校验沙箱硬内存配额，防止满配额沙箱通过模板映射消耗页表帧
-        if let Some(q) = self.mem_account.quota_pages()
-            && self.mem_account.used_pages() >= q
-        {
+        // 在分配任何页表帧前先校验沙箱及父 Session 硬内存配额，防止满配额沙箱通过模板映射消耗页表帧
+        if self.mem_account.is_at_or_over_quota() {
             self.mem_account.record_quota_hit();
             return Err(VmmError::OutOfMemory);
         }
@@ -1316,8 +1510,8 @@ impl AddressSpace {
         let total_pinned =
             u32::try_from(total_pinned_usize).map_err(|_| VmmError::OutOfMemory)?;
 
-        let child_account = if self.mem_account.quota_pages().is_some() {
-            // 已受有限配额约束的沙箱 fork() 共享同一配额账本，杜绝借 fork() 倍增绕过硬上限
+        let child_account = if self.mem_account.has_effective_quota() {
+            // 已受有限配额（或层级子配额）约束的沙箱 fork() 共享同一配额账本，杜绝借 fork() 倍增绕过硬上限
             Arc::clone(&self.mem_account)
         } else {
             // 无限配额父进程（如协调器）派生独立子沙箱，创建独立账本以便后续单独施加配额
@@ -2050,9 +2244,7 @@ pub fn handle_file_page_in(
             return Ok(());
         }
         // 满配额快速拦截：在任何磁盘稀疏块分配或 PageCache 钉扎之前立即止损
-        if let Some(q) = as_guard.mem_account.quota_pages()
-            && as_guard.mem_account.used_pages() >= q
-        {
+        if as_guard.mem_account.is_at_or_over_quota() {
             as_guard.mem_account.record_quota_hit();
             return Err(FilePfError::QuotaExceeded(
                 "mem_quota_pages exceeded on file mmap #PF",

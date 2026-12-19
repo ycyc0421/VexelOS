@@ -745,7 +745,11 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                         } else {
                             pic::send_eoi(1);
                         }
-                        crate::sched::on_input_irq();
+                        if drivers::tty::has_foreground() {
+                            drivers::tty::on_ps2_irq();
+                        } else {
+                            crate::sched::on_input_irq();
+                        }
                     }
                     _ => {
                         if use_apic {
@@ -839,8 +843,17 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     }
 
     // 统一 Ring 3 IDT 返回帧校验与清洗（在受信任内核栈、swapgs 与 iretq 之前执行）：
+    // 若当前用户进程已被所属 AgentDomain 强杀，立即在安全内核栈退出离核；
     // 若用户返回 RIP 或 RSP 非规范/越界，绝不执行 swapgs/iretq，仅安全终止违规 Ring 3 任务。
     if (frame.cs & 3) == 3 {
+        let proc_ptr = percpu::current_user_proc_ptr();
+        if proc_ptr != 0 {
+            let proc_ref = unsafe { &*(proc_ptr as *const crate::user::UserProcess) };
+            if proc_ref.is_killed() {
+                let code = proc_ref.kill_exit_code();
+                crate::user::terminate_current_user_task(code);
+            }
+        }
         match crate::arch::syscall::sanitize_user_frame(frame.rip, frame.rsp, frame.rflags) {
             Ok((rip, rsp, clean_rflags)) => {
                 frame.rip = rip;

@@ -1,4 +1,4 @@
-//! Ring 3 系统调用分发器（37 个精炼操作系统原理系统调用：POSIX 基础 + Capsicum 能力 + CoW `fork()`/`execve()` + 管道/IPC/EventPoll + 密码学随机源 + 文件 `mmap` + AI-Native Checkout/沙箱控制 + `CAP_NET` 隔离网络）。
+//! Ring 3 系统调用分发器（38 个精炼操作系统原理系统调用：POSIX 基础 + Capsicum 能力 + CoW `fork()`/`execve()` + 管道/IPC/EventPoll + 密码学随机源 + 文件 `mmap` + AI-Native Checkout/沙箱/执行域契约 + `CAP_NET` 隔离网络）。
 //!
 //! 系统调用号约定（x86_64 Linux 风格寄存器 ABI：`rax=nr, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5, r9=a6`）：
 //! - `0`   `SYS_READ(fd, buf, len)`
@@ -23,11 +23,12 @@
 //! - `201` `SYS_CAP_REVOKE(fd)`
 //! - `202` `SYS_CAP_RIGHTS(fd)`
 //! - `203` `SYS_CAP_ENTER()`（不可逆进入 Capsicum 能力模式，禁止全局路径访问）
-//! - `204` `SYS_SANDBOX_CTL(op, arg1, arg2)`（三级 Agent QoS 降权、硬内存配额、2M 共享模板、Zero-on-Free、绑定 Checkout、网络白名单端点、读取任务 Prompt）
+//! - `204` `SYS_SANDBOX_CTL(op, arg1, arg2)`（三级 Agent QoS 降权、硬内存配额、2M 共享模板、Zero-on-Free、绑定 Checkout、网络白名单端点、读取任务 Prompt、前台交互 TTY 绑定）
 //! - `205` `SYS_FEXECVE(fd, argv_ptr, envp_ptr)`（能力安全 FD 执行，支持 `cap_mode`）
 //! - `206` `SYS_MMAP_FILE(fd, offset, len, prot, flags)`（受 Capsicum 与 W^X 约束的文件映射，同帧融合 PageCache）
 //! - `210` `SYS_WT_CREATE(name_ptr, base_path_ptr, flags)`（创建内核原生 AI-Native Checkout，返回 `wt_id`）
 //! - `211` `SYS_WT_CTL(wt_id, op, arg1, arg2, arg3)`（单入口复用 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`/`LIST`）
+//! - `212` `SYS_AGENT_DOMAIN(op, arg1, arg2, arg3, arg4)`（四大 AI-Native 内核契约：子域生命周期、两级层级配额、原子进程树收割、`ExecutionReceipt` 回执、`First-Commit-Wins` 兄弟组与 `Concord` 代数护栏）
 //! - `220` `SYS_NET_CONNECT(ipv4_be, port, timeout_ms)`（受 Capsicum 白名单约束的原生 TCP 外连，返回能力 FD）
 //! - `221` `SYS_NET_RESOLVE(hostname_ptr, out_ipv4_ptr, timeout_ms)`（DNS A 记录解析；`cap_mode` 下无条件 `ECAPMODE` + `NET_DENY` 防外泄）
 //! - `222` `SYS_NET_INFO(out_info_ptr)`（查询 48 字节 `UserNetInfo` 网卡/IP/统计快照）
@@ -40,6 +41,7 @@
 //! - `235` `SYS_EPOLL_WAIT(epfd, events_out_ptr, max_events, timeout_ticks)`（等待就绪事件）
 
 mod agent;
+mod domain;
 mod fs;
 mod mm;
 mod net;
@@ -58,7 +60,7 @@ use crate::sched;
 use crate::user::cap::{self, AuditEventKind, CapError, CapRights, FdTarget};
 use crate::user::{self, UserProcess};
 
-// 系统调用号常量（共 37 个：M3b/M7/M8a 23 个 + M12 10 个 + M13b 1 个 + M14 3 个）
+// 系统调用号常量（共 38 个：M3b/M7/M8a 23 个 + M12 10 个 + M13b 1 个 + M14 3 个 + Stage2A 1 个）
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
@@ -86,6 +88,7 @@ pub const SYS_FEXECVE: u64 = 205;
 pub const SYS_MMAP_FILE: u64 = 206;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
+pub const SYS_AGENT_DOMAIN: u64 = 212;
 pub const SYS_NET_CONNECT: u64 = 220;
 pub const SYS_NET_RESOLVE: u64 = 221;
 pub const SYS_NET_INFO: u64 = 222;
@@ -107,6 +110,19 @@ pub const SANDBOX_OP_ENABLE_ZERO_ON_FREE: u64 = 6;
 pub const SANDBOX_OP_BIND_WT: u64 = 7;
 pub const SANDBOX_OP_ALLOW_NET_ENDPOINT: u64 = 8;
 pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
+pub const SANDBOX_OP_TTY_FG: u64 = 10;
+
+// `SYS_AGENT_DOMAIN` 子操作码
+pub const DOMAIN_OP_CREATE: u64 = 1;
+pub const DOMAIN_OP_ENTER: u64 = 2;
+pub const DOMAIN_OP_CLOSE: u64 = 3;
+pub const DOMAIN_OP_RECEIPT: u64 = 4;
+pub const DOMAIN_OP_DESTROY: u64 = 5;
+pub const DOMAIN_OP_BRANCH_GROUP_CREATE: u64 = 6;
+pub const DOMAIN_OP_BRANCH_JOIN_GROUP: u64 = 7;
+pub const DOMAIN_OP_GET_GEN: u64 = 8;
+pub const DOMAIN_OP_WRITE_IF_GEN: u64 = 9;
+pub const DOMAIN_OP_APPLY_IF_GEN: u64 = 10;
 
 // `SYS_WT_CTL` 子操作码
 pub const WT_OP_OPEN: u64 = 1;
@@ -125,6 +141,7 @@ pub const WT_OP_LIST: u64 = 12;
 // 统一负值错误码（与 user/src/lib.rs 及 mini-pi 逐字节严格对齐）
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
+pub const EINTR: i64 = -4;
 pub const EIO: i64 = -5;
 pub const E2BIG: i64 = -7;
 pub const EBADF: i64 = -9;
@@ -254,6 +271,18 @@ pub struct UserNetInfo {
 
 const _: () = assert!(core::mem::size_of::<UserNetInfo>() == 48);
 
+/// 暴露给用户态 `SYS_AGENT_DOMAIN(DOMAIN_OP_WRITE_IF_GEN)` 的 Concord 条件写请求结构（严格 32 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GenWriteReq {
+    pub path_ptr: u64,
+    pub data_ptr: u64,
+    pub data_len: u64,
+    pub expected_gen: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<GenWriteReq>() == 32);
+
 static TOTAL_SYSCALLS: AtomicU64 = AtomicU64::new(0);
 
 /// 返回累计完成的 Ring 3 系统调用总数。
@@ -337,6 +366,11 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         frame.rax = ENOSYS as u64;
         return;
     };
+    if proc.is_killed() {
+        let code = proc.kill_exit_code();
+        drop(proc);
+        user::terminate_current_user_task(code);
+    }
 
     let nr = frame.rax;
     let a1 = frame.rdi;
@@ -410,6 +444,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_MMAP_FILE => mm::sys_mmap_file(&proc, a1, a2, a3, a4, a5),
         SYS_WT_CREATE => agent::sys_wt_create(&proc, a1, a2, a3),
         SYS_WT_CTL => agent::sys_wt_ctl(&proc, a1, a2, a3, a4, a5),
+        SYS_AGENT_DOMAIN => domain::sys_agent_domain(&proc, a1, a2, a3, a4, a5),
         SYS_NET_CONNECT => net::sys_net_connect(&proc, a1, a2, a3),
         SYS_NET_RESOLVE => net::sys_net_resolve(&proc, a1, a2, a3),
         SYS_NET_INFO => net::sys_net_info(&proc, a1),
@@ -423,6 +458,11 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         _ => ENOSYS,
     };
 
+    if proc.is_killed() {
+        let code = proc.kill_exit_code();
+        drop(proc);
+        user::terminate_current_user_task(code);
+    }
     frame.rax = ret as u64;
 }
 

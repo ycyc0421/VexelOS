@@ -16,16 +16,18 @@ pub mod uaccess;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
+use crate::agent::branch::BranchContext;
 use crate::arch::syscall::UserEntryFrame;
 use crate::fs::vfs;
 use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
+use crate::mm::vmm::VmmError;
 use crate::sched;
 use crate::sched::task::{Tid, WaitReason};
 use crate::sync::IrqSpinLock;
 use crate::user::cap::CapTable;
-use crate::user::syscall::{ECHILD, EINVAL};
+use crate::user::syscall::{ECHILD, EINTR, EINVAL};
 
 /// 静态定长退出状态槽位数（对齐 `MAX_TASKS = 256`，零堆分配记录退出状态且绝不驱逐活跃父进程的僵尸记录）。
 const EXIT_TABLE_CAP: usize = sched::MAX_TASKS;
@@ -357,6 +359,13 @@ pub struct UserProcess {
     cap_mode: AtomicBool,
     /// 进程绑定的内核 Checkout 句柄（`0` 表示未绑定；`fork()` 继承，限制 `cap_mode` 子沙箱仅可访问自有 Checkout）。
     bound_wt_id: AtomicU64,
+    /// 进程所属 `AgentDomain` 标识（`0` 表示未入域；入域后不可脱离，跨 `fork()`/`execve()` 强制继承）。
+    domain_id: AtomicU64,
+    /// 进程树级不可逃逸分支视图（跨 `fork()`/`execve()` 自动继承；启用后数据面标准 POSIX 透明路由至绑定分支）。
+    branch_ctx: IrqSpinLock<Option<BranchContext>>,
+    /// 不可忽略强制终止标记（由 `AgentDomain` 原子收割或 `First-Commit-Wins` 落败置位，在陷阱/系统调用出口安全离核）。
+    killed: AtomicBool,
+    kill_exit_code: AtomicI32,
     /// M8a Capsicum 能力模式下唯一允许外连的 `(ipv4_be, port)` 白名单端点（`fork()` 强制继承，进入 `cap_mode` 后不可篡改）。
     allowed_net_endpoint: IrqSpinLock<Option<(u32, u16)>>,
     /// 每进程隔离的私有任务 Prompt（不被 `fork()` 继承，退出或 `Drop` 时确定性清零）。
@@ -364,7 +373,7 @@ pub struct UserProcess {
     /// `fork()` 继承血缘祖先 PID 链（按创建顺序，用于校验 Checkout 属主血缘，防无关进程凭数字 `wt_id` 越权劫持）。
     lineage_pids: Vec<Tid>,
     /// 与 `AddressSpace` 共享的无锁统一沙箱内存配额账本（虚存按需/CoW 页 + Checkout Memory Tier 写缓冲页合一记账）。
-    pub mem_account: Arc<SandboxMemAccount>,
+    mem_account: IrqSpinLock<Arc<SandboxMemAccount>>,
     pub address_space: IrqSpinLock<AddressSpace>,
     pub cap_table: IrqSpinLock<CapTable>,
     children: IrqSpinLock<ChildSlots>,
@@ -403,20 +412,113 @@ impl UserProcess {
         allowed_net_endpoint: Option<(u32, u16)>,
         lineage_pids: Vec<Tid>,
     ) -> Self {
+        Self::new_full(
+            parent_pid,
+            address_space,
+            cap_table,
+            cap_mode,
+            bound_wt_id,
+            0,
+            None,
+            allowed_net_endpoint,
+            lineage_pids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_full(
+        parent_pid: Tid,
+        address_space: AddressSpace,
+        cap_table: CapTable,
+        cap_mode: bool,
+        bound_wt_id: u64,
+        domain_id: u64,
+        branch_ctx: Option<BranchContext>,
+        allowed_net_endpoint: Option<(u32, u16)>,
+        lineage_pids: Vec<Tid>,
+    ) -> Self {
         let mem_account = address_space.mem_account();
         Self {
             pid: AtomicU32::new(0),
             parent_pid: AtomicU32::new(parent_pid),
             cap_mode: AtomicBool::new(cap_mode),
             bound_wt_id: AtomicU64::new(bound_wt_id),
+            domain_id: AtomicU64::new(domain_id),
+            branch_ctx: IrqSpinLock::new(branch_ctx),
+            killed: AtomicBool::new(false),
+            kill_exit_code: AtomicI32::new(-9),
             allowed_net_endpoint: IrqSpinLock::new(allowed_net_endpoint),
             prompt: IrqSpinLock::new(ProcessPrompt::empty()),
             lineage_pids,
-            mem_account,
+            mem_account: IrqSpinLock::new(mem_account),
             address_space: IrqSpinLock::new(address_space),
             cap_table: IrqSpinLock::new(cap_table),
             children: IrqSpinLock::new(ChildSlots::new()),
         }
+    }
+
+    /// 读取当前进程绑定的统一沙箱内存配额账本句柄。
+    #[inline]
+    pub fn mem_account(&self) -> Arc<SandboxMemAccount> {
+        Arc::clone(&self.mem_account.lock())
+    }
+
+    /// 在 `ToolCall` 子域入域时同步切换 `AddressSpace` 与 `UserProcess` 的内存配额账本（严守 `address_space -> mem_account` 锁序）。
+    pub fn adopt_mem_account(&self, new_account: Arc<SandboxMemAccount>) -> Result<(), VmmError> {
+        let mut as_guard = self.address_space.lock();
+        as_guard.adopt_mem_account(Arc::clone(&new_account))?;
+        *self.mem_account.lock() = new_account;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn domain_id(&self) -> u64 {
+        self.domain_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_domain_id_once(&self, id: u64) -> bool {
+        self.domain_id
+            .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[inline]
+    pub fn branch_ctx(&self) -> Option<BranchContext> {
+        self.branch_ctx.lock().clone()
+    }
+
+    #[inline]
+    pub fn has_branch_ctx(&self) -> bool {
+        self.branch_ctx.lock().is_some()
+    }
+
+    /// 不可逆绑定进程树级分支视图（一旦绑定禁止解绑或切换，同步更新 `bound_wt_id`）。
+    pub fn bind_branch_ctx_once(&self, ctx: BranchContext) -> bool {
+        let mut g = self.branch_ctx.lock();
+        if g.is_some() {
+            return false;
+        }
+        self.bound_wt_id.store(ctx.branch_id, Ordering::Release);
+        *g = Some(ctx);
+        true
+    }
+
+    /// 标记本进程已被内核强制终止（返回 `true` 表示首次从存活转为被杀，保证 `orphans_reaped` 不重复计数）。
+    #[inline]
+    pub fn mark_killed(&self, exit_code: i32) -> bool {
+        self.kill_exit_code.store(exit_code, Ordering::Release);
+        !self.killed.swap(true, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn is_killed(&self) -> bool {
+        self.killed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn kill_exit_code(&self) -> i32 {
+        self.kill_exit_code.load(Ordering::Acquire)
     }
 
     /// 读取当前进程唯一允许的 Capsicum 出境网络端点白名单。
@@ -557,6 +659,13 @@ pub fn terminate_current_user_task(exit_code: i32) -> ! {
     if let Some(proc) = sched::current_user_proc() {
         proc.scrub_prompt();
     }
+    crate::drivers::tty::release_foreground_if_owner(pid);
+    crate::agent::domain::on_process_exit(pid, exit_code);
+    if crate::arch::are_interrupts_enabled()
+        && crate::sync::spinlock::irq_disable_depth() == 0
+    {
+        crate::agent::domain::cleanup_domains_created_by(pid);
+    }
     sched::finish_user_exit_under_sched_lock(pid, |live_parent| {
         let mut tbl = EXIT_TABLE.lock();
         tbl.reap_children_of(pid);
@@ -661,6 +770,11 @@ pub fn waitpid_peek_for_parent(
 
     // 校验直系父子归属（正 PID 必须属于本父进程，通配 -1 必须存在至少一个直系子进程或已就绪僵尸）
     loop {
+        if let Some(p) = parent_proc
+            && p.is_killed()
+        {
+            return Err(EINTR);
+        }
         if let Some(res) = EXIT_TABLE.lock().peek(parent_pid, exact_child) {
             return Ok(res);
         }

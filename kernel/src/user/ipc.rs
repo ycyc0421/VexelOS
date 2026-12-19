@@ -20,7 +20,7 @@ use crate::sched;
 use crate::sync::{IrqSpinLock, spinlock};
 use crate::user::cap::{self, CapError, CapRights, CapTokenId, FdTarget};
 use crate::user::epoll;
-use crate::user::syscall::{EAGAIN, EFAULT, EMSGSIZE, EPIPE, EREVOKED, ETIMEDOUT};
+use crate::user::syscall::{EAGAIN, EFAULT, EINTR, EMSGSIZE, EPIPE, EREVOKED, ETIMEDOUT};
 use crate::user::{UserProcess, uaccess};
 
 /// 匿名管道环形缓冲容量（8 KiB，堆分配避免占用 16 KiB 受保护内核栈）。
@@ -284,6 +284,9 @@ pub fn pipe_read(
     let mut kbuf = [0u8; PIPE_BOUNCE_SIZE];
 
     loop {
+        if proc.is_killed() {
+            return EINTR;
+        }
         if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::READ) {
             return EREVOKED;
         }
@@ -357,6 +360,9 @@ pub fn pipe_write(
 
         let mut chunk_off = 0usize;
         while chunk_off < chunk {
+            if proc.is_killed() {
+                return if total > 0 { total as i64 } else { EINTR };
+            }
             if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::WRITE) {
                 return if total > 0 { total as i64 } else { EREVOKED };
             }
@@ -608,6 +614,9 @@ impl IpcChannelEnd {
         let mut fallback_yields = 0u64;
 
         loop {
+            if proc.is_killed() {
+                return EINTR;
+            }
             if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::READ) {
                 return EREVOKED;
             }
