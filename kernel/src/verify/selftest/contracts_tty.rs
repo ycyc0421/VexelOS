@@ -78,6 +78,109 @@ fn test_hierarchical_quota_unit() {
     drop(tool);
     drop(session);
     SandboxMemAccount::drain_deferred_vm_refunds();
+
+    // [P0-1] 回归测试：AddressSpace::adopt_mem_account 物理帧 PageMeta.account_id 重标与 charged_vm_pages 1:1 守恒
+    // 场景 A：父 Session 未设限（独立 child_init 账本）-> 分配 2 页 + munmap 1 页 -> 切换至 ToolCall 子账本 -> 释放全归零
+    {
+        let sess_unlim = Arc::new(SandboxMemAccount::new_unlimited());
+        SandboxMemAccount::register(&sess_unlim);
+        let tool_a = quota::derive_tool_account(&sess_unlim, 4).expect("derive tool_a");
+        let child_init = Arc::new(SandboxMemAccount::new_unlimited());
+        SandboxMemAccount::register(&child_init);
+
+        let mut as_a = AddressSpace::new_user_with_account(Arc::clone(&child_init), false)
+            .expect("as_a");
+        let va1 = as_a
+            .alloc_anon_vma(4096, VmaFlags::READ | VmaFlags::WRITE, "p01.a1")
+            .expect("va1");
+        let va2 = as_a
+            .alloc_anon_vma(4096, VmaFlags::READ | VmaFlags::WRITE, "p01.a2")
+            .expect("va2");
+        as_a.populate_private_page(va1, b"page1", true).expect("pop1");
+        as_a.populate_private_page(va2, b"page2", true).expect("pop2");
+        assert_eq!(child_init.used_pages(), 2);
+        as_a.munmap_range(va2, 4096).expect("munmap va2");
+        assert_eq!(child_init.used_pages(), 1);
+
+        // 切换账本：仅 1 页存活独占帧应被重标并转移到 tool_a & sess_unlim，child_init 立即归零
+        as_a.adopt_mem_account(Arc::clone(&tool_a)).expect("adopt tool_a");
+        assert_eq!(child_init.used_pages(), 0, "old standalone account must be 0 after adopt");
+        assert_eq!(tool_a.used_pages(), 1, "tool_a must charge exact 1 live page");
+        assert_eq!(sess_unlim.used_pages(), 1, "parent session must charge exact 1 live page");
+
+        drop(child_init);
+        drop(as_a);
+        buddy::drain_deferred_refcount_releases();
+        SandboxMemAccount::drain_deferred_vm_refunds();
+        assert_eq!(tool_a.used_pages(), 0, "tool_a must return to 0 on AddressSpace drop");
+        assert_eq!(tool_a.vm_pages(), 0);
+        assert_eq!(sess_unlim.used_pages(), 0, "parent session must return to 0 without leak");
+        assert_eq!(sess_unlim.vm_pages(), 0);
+        drop(tool_a);
+        drop(sess_unlim);
+    }
+
+    // 场景 B：父 Session 已设硬限（且仅余 0 页余量！）-> 子共享父账本持有 1 页 -> 平移至 ToolCall 子账本 -> 释放全归零
+    {
+        let sess_lim = Arc::new(SandboxMemAccount::new_unlimited());
+        SandboxMemAccount::register(&sess_lim);
+        assert_eq!(sess_lim.tighten_quota(2), Ok(2));
+        let tool_b = quota::derive_tool_account(&sess_lim, 2).expect("derive tool_b");
+
+        let mut as_b = AddressSpace::new_user_with_account(Arc::clone(&sess_lim), false)
+            .expect("as_b");
+        let va = as_b
+            .alloc_anon_vma(2 * 4096, VmaFlags::READ | VmaFlags::WRITE, "p01.b")
+            .expect("va_b");
+        as_b.populate_private_page(va, b"p1", true).expect("pop_b1");
+        as_b.populate_private_page(va + 4096, b"p2", true).expect("pop_b2");
+        assert_eq!(sess_lim.used_pages(), 2, "parent at full limit 2/2");
+
+        // 父账本已满 2/2，但平移至其子账本 tool_b 净增为 0，必须成功且重标两页
+        as_b.adopt_mem_account(Arc::clone(&tool_b)).expect("adopt tool_b at full parent");
+        assert_eq!(tool_b.used_pages(), 2);
+        assert_eq!(sess_lim.used_pages(), 2);
+
+        drop(as_b);
+        buddy::drain_deferred_refcount_releases();
+        SandboxMemAccount::drain_deferred_vm_refunds();
+        assert_eq!(tool_b.used_pages(), 0, "tool_b must return to 0 after drop");
+        assert_eq!(tool_b.vm_pages(), 0);
+        assert_eq!(sess_lim.used_pages(), 0, "sess_lim must return to 0 after drop");
+        assert_eq!(sess_lim.vm_pages(), 0);
+        drop(tool_b);
+        drop(sess_lim);
+    }
+
+    // [P0-3] 回归测试：MAX_DOMAIN_MEMBERS (64) 溢出必须拒斥，绝不静默放行第 65 个成员逃逸收割
+    {
+        let sess = Arc::new(SandboxMemAccount::new_unlimited());
+        let me = sched::current_tid();
+        let dom_id = domain::create_domain(me, &sess, 0, 0, 0).expect("create cap test domain");
+        for i in 0..64u32 {
+            let fake_tid = 10_000 + i;
+            assert!(
+                domain::register_forked_member(dom_id, fake_tid),
+                "member {} within 64 limit must succeed",
+                i
+            );
+        }
+        assert_eq!(
+            domain::check_fork_allowed(dom_id),
+            Err(domain::DomainError::SlotsFull),
+            "check_fork_allowed must return SlotsFull at 64 members"
+        );
+        assert!(
+            !domain::register_forked_member(dom_id, 20_000),
+            "65th member must be rejected by register_forked_member"
+        );
+        for i in 0..64u32 {
+            domain::on_process_exit(10_000 + i, 0);
+        }
+        domain::destroy_domain(dom_id, me).expect("destroy cap test domain");
+        drop(sess);
+    }
+    SandboxMemAccount::drain_deferred_vm_refunds();
 }
 
 #[inline(never)]
@@ -137,7 +240,8 @@ fn test_kernel_tty_and_epoll() {
 
     let mut ev_raw = [0u8; core::mem::size_of::<EpollEvent>()];
     uaccess::copy_from_user(&proc.address_space, ep_buf_va, &mut ev_raw).expect("read epoll ev");
-    let ev: EpollEvent = unsafe { core::ptr::read(ev_raw.as_ptr() as *const EpollEvent) };
+    let ev: EpollEvent =
+        unsafe { core::ptr::read_unaligned(ev_raw.as_ptr() as *const EpollEvent) };
     assert_eq!(ev.events & EPOLLIN, EPOLLIN);
     assert_eq!(ev.data, 0x5454_5901);
 
@@ -161,7 +265,47 @@ fn test_kernel_tty_and_epoll() {
     tty::inject_bytes_for_test(b"\x04");
     assert_eq!(tty::read_stdin(&proc, stdin_tok, user_buf_va, 64), 0);
 
-    // 5. 释放前台归属与令牌，确保零泄漏
+    // 5. [P1-2] 前台隔离回归：前台由 test_pid 持有时，非前台进程不得通过 read_stdin/epoll 偷读缓冲或吞掉 Ctrl-C
+    {
+        let mut other_as = AddressSpace::new_user().expect("other tty AddressSpace");
+        let other_buf_va = other_as
+            .alloc_anon_vma(4096, VmaFlags::READ | VmaFlags::WRITE, "tty.other.buf")
+            .expect("other tty buf");
+        let other_caps = CapTable::new_with_stdio().expect("other CapTable");
+        let other_proc = UserProcess::new(test_pid, other_as, other_caps);
+        let other_pid = test_pid.wrapping_add(9000).max(1000);
+        other_proc.bind_pid(other_pid);
+        let other_tok = other_proc.cap_table.lock().get(0).expect("other fd 0").token_id;
+
+        tty::inject_bytes_for_test(b"fg_only\n");
+        assert_eq!(
+            tty::epoll_readiness_for_pid(other_pid),
+            0,
+            "non-foreground process must see 0 epoll readiness"
+        );
+        assert_eq!(
+            tty::read_stdin(&other_proc, other_tok, other_buf_va, 64),
+            0,
+            "non-foreground process must immediately get 0 without stealing fg input"
+        );
+        // 验证前台所有者仍完整读到 "fg_only\n"
+        assert_eq!(tty::epoll_readiness_for_pid(test_pid), EPOLLIN);
+        let fg_n = tty::read_stdin(&proc, stdin_tok, user_buf_va, 64);
+        assert_eq!(fg_n, 8, "foreground input must remain intact");
+        let mut fg_back = [0u8; 8];
+        uaccess::copy_from_user(&proc.address_space, user_buf_va, &mut fg_back)
+            .expect("read fg_only");
+        assert_eq!(&fg_back, b"fg_only\n");
+
+        // 注入 Ctrl-C：非前台读不能吞掉 intr_pending，前台读应收到 -EINTR
+        tty::inject_bytes_for_test(b"\x03");
+        assert_eq!(tty::epoll_readiness_for_pid(other_pid), 0);
+        assert_eq!(tty::read_stdin(&other_proc, other_tok, other_buf_va, 64), 0);
+        assert_eq!(tty::read_stdin(&proc, stdin_tok, user_buf_va, 64), EINTR);
+        drop(other_proc);
+    }
+
+    // 6. 释放前台归属与令牌，确保零泄漏
     cap::release_token(ep_tok);
     drop(ep);
     tty::release_foreground_if_owner(test_pid);

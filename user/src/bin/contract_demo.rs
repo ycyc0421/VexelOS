@@ -22,15 +22,17 @@
 #![no_main]
 
 use vexel_user::{
-    EACCES, ECONFLICT, ExecutionReceipt, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR,
-    O_TRUNC, PROT_READ, PROT_WRITE, RECEIPT_FLAG_COMMITTED, RECEIPT_FLAG_CONFLICT_LOST,
-    RECEIPT_FLAG_OOM_HIT, RECEIPT_FLAG_ORPHANS_REAPED, WT_DISCARD_SYNC_FREE, print, print_i64,
-    print_u64, sys_branch_group_create, sys_branch_join_group, sys_close,
-    sys_concord_apply_if_gen, sys_concord_get_gen, sys_concord_write_if_gen, sys_domain_close,
-    sys_domain_create, sys_domain_destroy, sys_domain_enter, sys_domain_receipt, sys_exit,
-    sys_fork, sys_mmap_anon, sys_mmap_file, sys_munmap, sys_open, sys_pipe, sys_read,
-    sys_sandbox_set_mem_quota, sys_unlink, sys_waitpid, sys_write, sys_wt_apply, sys_wt_create,
-    sys_wt_discard, sys_wt_gc_drain, sys_wt_open, sys_yield,
+    EACCES, ECAPMODE, ECONFLICT, EPERM, ExecutionReceipt, MAP_PRIVATE, MAP_SHARED, O_CREAT,
+    O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, RECEIPT_FLAG_COMMITTED,
+    RECEIPT_FLAG_CONFLICT_LOST, RECEIPT_FLAG_OOM_HIT, RECEIPT_FLAG_ORPHANS_REAPED,
+    UserSandboxMemStat, WT_DISCARD_SYNC_FREE, print, print_i64, print_u64,
+    sys_branch_group_create, sys_branch_join_group, sys_close, sys_concord_apply_if_gen,
+    sys_concord_get_gen, sys_concord_write_if_gen, sys_domain_close, sys_domain_create,
+    sys_domain_destroy, sys_domain_enter, sys_domain_receipt, sys_exit, sys_fork, sys_mmap_anon,
+    sys_mmap_file, sys_munmap, sys_open, sys_pipe, sys_read, sys_sandbox_get_mem_stat,
+    sys_sandbox_set_mem_quota, sys_sandbox_tty_fg, sys_unlink, sys_waitpid, sys_write,
+    sys_wt_apply, sys_wt_create, sys_wt_discard, sys_wt_gc_drain, sys_wt_list, sys_wt_open,
+    sys_wt_rename, sys_wt_unlink, sys_yield,
 };
 
 const BASE_ROOT: &[u8] = b"/mnt/ext4/var\0";
@@ -181,7 +183,7 @@ extern "C" fn rust_main() -> ! {
         }
         let _ = sys_close(hfd as u64);
 
-        // 验证 Secret 硬件拦截 + 路径越界逃逸拦截（累计 sec_denies >= 4）
+        // 验证 Secret 硬件拦截 + 路径越界逃逸拦截（累计 sec_denies >= 10）
         if sys_open(b".env\0", O_RDONLY, 0) != EACCES {
             sys_exit(15);
         }
@@ -193,6 +195,23 @@ extern "C" fn rust_main() -> ! {
         }
         if sys_open(b"/wt/ct_branch_b/app.rs\0", O_RDONLY, 0) != EACCES {
             sys_exit(18);
+        }
+        // [P0-2] 回归：分支进程调 SYS_WT_CREATE 必须被 ECAPMODE 拒绝；调 SYS_WT_CTL 探 Secret 必须被 EACCES 拦截并记审计
+        if sys_wt_create(b"ct_escape_probe\0", BASE_ROOT) != ECAPMODE {
+            sys_exit(24);
+        }
+        if sys_wt_open(wt_a as u64, b".env\0", O_RDONLY, 0) != EACCES {
+            sys_exit(25);
+        }
+        if sys_wt_unlink(wt_a as u64, b".env\0") != EACCES {
+            sys_exit(26);
+        }
+        if sys_wt_rename(wt_a as u64, b".env\0", b".env.bak\0") != EACCES {
+            sys_exit(27);
+        }
+        let mut lbuf = [0u8; 64];
+        if sys_wt_list(wt_a as u64, b".ssh\0", &mut lbuf) != EACCES {
+            sys_exit(28);
         }
 
         // 验证分支文件 mmap：MAP_SHARED 明确 fail-closed (EACCES)，MAP_PRIVATE 读取分支新内容成功
@@ -311,7 +330,7 @@ extern "C" fn rust_main() -> ! {
         || (rcpt_a.flags & RECEIPT_FLAG_COMMITTED) == 0
         || rcpt_a.files_created != 1
         || rcpt_a.files_modified != 1
-        || rcpt_a.sec_denies < 4
+        || rcpt_a.sec_denies < 10
         || rcpt_a.peak_pages == 0
         || rcpt_a.cpu_cycles == 0
         || rcpt_a.branch_gen == 0
@@ -331,7 +350,111 @@ extern "C" fn rust_main() -> ! {
     let _ = sys_domain_destroy(dom_b as u64);
     let _ = sys_wt_discard(wt_a as u64, WT_DISCARD_SYNC_FREE, 0);
     let _ = sys_wt_discard(wt_b as u64, WT_DISCARD_SYNC_FREE, 0);
+
+    // [P1-4] 回归：先 WT_OP_DISCARD 销毁分支，再拉取 DOMAIN_OP_RECEIPT 仍完整保留非零 files_modified 与 branch_gen
+    let wt_d = sys_wt_create(b"ct_discard_rcpt\0", BASE_ROOT);
+    if wt_d <= 0 {
+        fail("wt_create discard_rcpt", wt_d);
+    }
+    let dom_d = sys_domain_create(wt_d as u64, 16, 0);
+    if dom_d <= 0 {
+        fail("domain_create discard_rcpt", dom_d);
+    }
+    let pid_d = sys_fork();
+    if pid_d < 0 {
+        fail("fork discard_rcpt", pid_d);
+    }
+    if pid_d == 0 {
+        if sys_domain_enter(dom_d as u64) != 0 {
+            sys_exit(60);
+        }
+        let fd = sys_open(b"app.rs\0", O_RDWR | O_TRUNC, 0);
+        if fd < 0 {
+            sys_exit(61);
+        }
+        let _ = sys_write(fd as u64, APP_BRANCH_B);
+        let _ = sys_close(fd as u64);
+        sys_exit(0);
+    }
+    let mut st_d = -1i32;
+    if sys_waitpid(pid_d, &mut st_d) != pid_d || st_d != 0 {
+        fail("waitpid discard_rcpt", st_d as i64);
+    }
+    if sys_wt_discard(wt_d as u64, WT_DISCARD_SYNC_FREE, 0) != 0 {
+        fail("wt_discard before receipt", -1);
+    }
+    let mut rcpt_d = ExecutionReceipt::default();
+    if sys_domain_receipt(dom_d as u64, &mut rcpt_d) != 0 {
+        fail("domain_receipt after discard", -1);
+    }
+    if rcpt_d.files_modified != 1 || rcpt_d.branch_gen == 0 {
+        fail("discard frozen_diff lost", rcpt_d.files_modified as i64);
+    }
+    let _ = sys_domain_close(dom_d as u64, 0, None);
+    let _ = sys_domain_destroy(dom_d as u64);
     print("[contract_demo.elf] CHECK1 ok: Externalization Barrier POSIX + Secret/Escape EACCES + First-Commit-Wins + Receipt verified\n");
+
+    // [P0-1] 回归 A：父 Session 未设限下，多轮 fork 触栈 + mmap/munmap -> DOMAIN_OP_ENTER -> 退出，父 Session 零配额漂移
+    let mut base_unlim = UserSandboxMemStat::default();
+    if sys_sandbox_get_mem_stat(&mut base_unlim) != 0 {
+        fail("get_mem_stat base_unlim", -1);
+    }
+    let mut round = 0u32;
+    while round < 3 {
+        let dom_r = sys_domain_create(0, 8, 0);
+        if dom_r <= 0 {
+            fail("p01 unlim domain_create", dom_r);
+        }
+        let pid_r = sys_fork();
+        if pid_r < 0 {
+            fail("p01 unlim fork", pid_r);
+        }
+        if pid_r == 0 {
+            // 入域前先触碰栈并执行一次 mmap + munmap，触发 pre-enter 计费页与退费页
+            let tmp_va = sys_mmap_anon(0, 4096, PROT_READ | PROT_WRITE);
+            if tmp_va > 0 {
+                unsafe {
+                    *(tmp_va as *mut u8) = 0x77;
+                }
+                let _ = sys_munmap(tmp_va as u64, 4096);
+            }
+            if sys_domain_enter(dom_r as u64) != 0 {
+                sys_exit(62);
+            }
+            // [P1-2] 回归：非分支 ToolCall 子域 (domain_id != 0) 禁止抢占前台 TTY
+            if sys_sandbox_tty_fg(1) != EPERM {
+                sys_exit(63);
+            }
+            let va = sys_mmap_anon(0, 4096, PROT_READ | PROT_WRITE);
+            if va <= 0 {
+                sys_exit(64);
+            }
+            unsafe {
+                *(va as *mut u8) = 0x55;
+            }
+            let _ = sys_munmap(va as u64, 4096);
+            sys_exit(0);
+        }
+        let mut st_r = -1i32;
+        if sys_waitpid(pid_r, &mut st_r) != pid_r || st_r != 0 {
+            fail("p01 unlim waitpid", st_r as i64);
+        }
+        let _ = sys_domain_close(dom_r as u64, 0, None);
+        let _ = sys_domain_destroy(dom_r as u64);
+        round += 1;
+    }
+    let mut after_unlim = UserSandboxMemStat::default();
+    if sys_sandbox_get_mem_stat(&mut after_unlim) != 0 {
+        fail("get_mem_stat after_unlim", -1);
+    }
+    if after_unlim.used_pages != base_unlim.used_pages
+        || after_unlim.vm_pages != base_unlim.vm_pages
+    {
+        fail(
+            "p01 unlim session quota drift",
+            (after_unlim.used_pages as i64) - (base_unlim.used_pages as i64),
+        );
+    }
 
     // =========================================================================
     // 契约二 A：Session -> ToolCall 两级层级硬配额（子爆内存熔断、父 Session 100% 存活）
@@ -396,6 +519,54 @@ extern "C" fn rust_main() -> ! {
     }
     if sys_munmap(parent_va as u64, 4096) != 0 {
         fail("parent Session munmap", -1);
+    }
+
+    // [P0-1] 回归 B：父 Session 设有限硬配额 (64p) 后，多轮 fork 触栈入域/退出，父 Session used_pages/vm_pages 严格无漂移
+    let mut base_lim = UserSandboxMemStat::default();
+    if sys_sandbox_get_mem_stat(&mut base_lim) != 0 {
+        fail("get_mem_stat base_lim", -1);
+    }
+    let mut r2 = 0u32;
+    while r2 < 3 {
+        let dom_l = sys_domain_create(0, 8, 0);
+        if dom_l <= 0 {
+            fail("p01 lim domain_create", dom_l);
+        }
+        let pid_l = sys_fork();
+        if pid_l < 0 {
+            fail("p01 lim fork", pid_l);
+        }
+        if pid_l == 0 {
+            if sys_domain_enter(dom_l as u64) != 0 {
+                sys_exit(65);
+            }
+            let va = sys_mmap_anon(0, 4096, PROT_READ | PROT_WRITE);
+            if va <= 0 {
+                sys_exit(66);
+            }
+            unsafe {
+                *(va as *mut u8) = 0x33;
+            }
+            let _ = sys_munmap(va as u64, 4096);
+            sys_exit(0);
+        }
+        let mut st_l = -1i32;
+        if sys_waitpid(pid_l, &mut st_l) != pid_l || st_l != 0 {
+            fail("p01 lim waitpid", st_l as i64);
+        }
+        let _ = sys_domain_close(dom_l as u64, 0, None);
+        let _ = sys_domain_destroy(dom_l as u64);
+        r2 += 1;
+    }
+    let mut after_lim = UserSandboxMemStat::default();
+    if sys_sandbox_get_mem_stat(&mut after_lim) != 0 {
+        fail("get_mem_stat after_lim", -1);
+    }
+    if after_lim.used_pages != base_lim.used_pages || after_lim.vm_pages != base_lim.vm_pages {
+        fail(
+            "p01 lim session quota drift",
+            (after_lim.used_pages as i64) - (base_lim.used_pages as i64),
+        );
     }
     print("[contract_demo.elf] CHECK2A ok: Hierarchical Session(64p)->ToolCall(4p) OOM containment + Parent alive verified\n");
 
@@ -463,6 +634,72 @@ extern "C" fn rust_main() -> ! {
     }
     let _ = sys_close(pipe_fds[0]);
     let _ = sys_domain_destroy(dom_reap as u64);
+
+    // [P0-3] 回归：父进程持有活跃子域与存活孙进程时在 IF=0 异常 (#PF SIGSEGV) 中死亡，
+    // 内核必须安全开中断并自动清理其创建的域与全部子孙，杜绝域/孤儿/管道永久泄漏
+    let mut crash_pipe = [0u64; 2];
+    if sys_pipe(&mut crash_pipe) != 0 {
+        fail("p03 crash pipe", -1);
+    }
+    let mut ready_pipe = [0u64; 2];
+    if sys_pipe(&mut ready_pipe) != 0 {
+        fail("p03 ready pipe", -1);
+    }
+    let crash_parent = sys_fork();
+    if crash_parent < 0 {
+        fail("p03 fork crash_parent", crash_parent);
+    }
+    if crash_parent == 0 {
+        let _ = sys_close(crash_pipe[0]);
+        let sub_dom = sys_domain_create(0, 8, 0);
+        if sub_dom <= 0 {
+            sys_exit(70);
+        }
+        let sub_child = sys_fork();
+        if sub_child < 0 {
+            sys_exit(71);
+        }
+        if sub_child == 0 {
+            let _ = sys_close(ready_pipe[0]);
+            if sys_domain_enter(sub_dom as u64) != 0 {
+                sys_exit(72);
+            }
+            let _ = sys_write(crash_pipe[1], b"G");
+            let _ = sys_write(ready_pipe[1], b"1");
+            let _ = sys_close(ready_pipe[1]);
+            // 保持持有 crash_pipe[1] 并死循环，等待异常死亡的父进程由内核自动收割
+            loop {
+                let _ = sys_yield();
+            }
+        }
+        let _ = sys_close(crash_pipe[1]);
+        let _ = sys_close(ready_pipe[1]);
+        let mut ack = [0u8; 1];
+        let _ = sys_read(ready_pipe[0], &mut ack);
+        let _ = sys_close(ready_pipe[0]);
+        // 孙进程已确定入域并持有管道写端：故意触发 Ring 3 #PF (IF=0 异常退出 -11)
+        unsafe {
+            let _ = core::ptr::read_volatile(0xffff_8000_0000_0000u64 as *const u64);
+        }
+        sys_exit(73);
+    }
+    let _ = sys_close(crash_pipe[1]);
+    let _ = sys_close(ready_pipe[0]);
+    let _ = sys_close(ready_pipe[1]);
+    let mut gbuf = [0u8; 4];
+    let gn = sys_read(crash_pipe[0], &mut gbuf);
+    if gn != 1 || gbuf[0] != b'G' {
+        fail("p03 crash grandchild sync", gn);
+    }
+    let mut st_cp = 0i32;
+    if sys_waitpid(crash_parent, &mut st_cp) != crash_parent || st_cp != -11 {
+        fail("p03 crash_parent expected -11", st_cp as i64);
+    }
+    // 若内核已正确清理 crash_parent 的域并强杀孙进程，此处应立刻读到干净 EOF (0) 绝不挂死
+    if sys_read(crash_pipe[0], &mut gbuf) != 0 {
+        fail("p03 crash pipe expected clean EOF", -1);
+    }
+    let _ = sys_close(crash_pipe[0]);
     print("[contract_demo.elf] CHECK2B ok: Atomic process-tree reap (orphans_reaped=");
     print_u64(rcpt_reap.orphans_reaped as u64);
     print(") + pipe clean EOF verified\n");
@@ -516,6 +753,37 @@ extern "C" fn rust_main() -> ! {
     }
     if sys_concord_apply_if_gen(wt_c as u64, bgen0 as u64) != ECONFLICT {
         fail("concord apply_if_gen stale expected ECONFLICT", -1);
+    }
+
+    // [P1-3] 回归：分支内 rename("ren_src.rs", "ren_dst.rs") 后持旧 gen 调 write_if_gen("ren_dst.rs") 必须返回 ECONFLICT
+    let sfd = sys_wt_open(wt_c as u64, b"ren_src.rs\0", O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if sfd < 0 {
+        fail("p13 open ren_src", sfd);
+    }
+    let _ = sys_write(sfd as u64, b"NEW_DATA");
+    let _ = sys_close(sfd as u64);
+    let dfd = sys_wt_open(wt_c as u64, b"ren_dst.rs\0", O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if dfd < 0 {
+        fail("p13 open ren_dst", dfd);
+    }
+    let _ = sys_write(dfd as u64, b"OLD_DATA");
+    let _ = sys_close(dfd as u64);
+    let rgen0 = sys_concord_get_gen(wt_c as u64, b"ren_dst.rs\0");
+    if rgen0 <= 0 {
+        fail("p13 get_gen rgen0", rgen0);
+    }
+    if sys_wt_rename(wt_c as u64, b"ren_src.rs\0", b"ren_dst.rs\0") != 0 {
+        fail("p13 wt_rename", -1);
+    }
+    if sys_concord_write_if_gen(wt_c as u64, b"ren_dst.rs\0", b"STALE", rgen0 as u64) != ECONFLICT {
+        fail("p13 stale write after rename expected ECONFLICT", -1);
+    }
+    let rgen1 = sys_concord_get_gen(wt_c as u64, b"ren_dst.rs\0");
+    if rgen1 <= rgen0 {
+        fail("p13 gen did not advance on rename", rgen1);
+    }
+    if sys_concord_write_if_gen(wt_c as u64, b"ren_dst.rs\0", b"FRESH", rgen1 as u64) != 5 {
+        fail("p13 fresh write after rename failed", -1);
     }
 
     let _ = sys_wt_discard(wt_c as u64, WT_DISCARD_SYNC_FREE, 0);
