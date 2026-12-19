@@ -930,18 +930,35 @@ pub(super) fn sys_epoll_ctl(
         return EBADF;
     };
 
-    let (cur_token_id, target_opt) = {
+    let (cur_token_id, target_opt, is_tcp_target) = {
         let tbl = proc.cap_table.lock();
         let Some(entry) = tbl.get(target_fd) else {
             return EBADF;
         };
+        let is_tcp = matches!(entry.target, FdTarget::TcpSocket(_));
         let target_opt = if op == epoll::EPOLL_CTL_ADD {
             Some(entry.target.clone())
         } else {
             None
         };
-        (entry.token_id, target_opt)
+        (entry.token_id, target_opt, is_tcp)
     };
+    if is_tcp_target
+        && (op == epoll::EPOLL_CTL_ADD || op == epoll::EPOLL_CTL_MOD)
+        && (proc.domain_id() != 0 || proc.has_branch_ctx())
+    {
+        drop(target_opt);
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::NetDenied,
+            target_fd as i32,
+            cur_token_id,
+            CapRights::EMPTY,
+            CapRights::READ,
+            "DOMAIN_EPOLL_TCP_DENIED",
+        );
+        return ECAPMODE;
+    }
     if op == epoll::EPOLL_CTL_ADD {
         if let Err(CapError::Revoked) = cap::query_rights(cur_token_id) {
             return EREVOKED;
@@ -949,6 +966,12 @@ pub(super) fn sys_epoll_ctl(
     }
 
     ep.ctl(op, target_fd, cur_token_id, target_opt, events_mask, user_data)
+}
+
+/// 仅限 `qemu-test`：直接验证 `sys_epoll_ctl` 对子域 `TcpSocket` 监听的拦截。
+#[cfg(feature = "qemu-test")]
+pub fn test_epoll_ctl_in_domain(proc: &UserProcess, epfd: u64, op: u64, target_fd: u64, events_mask: u64, user_data: u64) -> i64 {
+    sys_epoll_ctl(proc, epfd, op, target_fd, events_mask, user_data)
 }
 
 /// M12 `SYS_EPOLL_WAIT(epfd, events_out_ptr, max_events, timeout_ms) -> n_events | -errno`。

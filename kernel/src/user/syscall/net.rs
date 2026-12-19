@@ -14,6 +14,18 @@ use super::{
 
 #[inline(never)]
 pub(super) fn sys_tcp_read(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usize) -> i64 {
+    if proc.domain_id() != 0 || proc.has_branch_ctx() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::NetDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::READ,
+            "DOMAIN_TCP_READ_DENIED",
+        );
+        return ECAPMODE;
+    }
     const NET_BOUNCE_SIZE: usize = 1024;
     let chunk = len.min(NET_BOUNCE_SIZE);
     if let Err(e) = uaccess::validate_user_range(buf_ptr, chunk) {
@@ -38,6 +50,18 @@ pub(super) fn sys_tcp_read(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64,
 
 #[inline(never)]
 pub(super) fn sys_tcp_write(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usize) -> i64 {
+    if proc.domain_id() != 0 || proc.has_branch_ctx() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::NetDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "DOMAIN_TCP_WRITE_DENIED",
+        );
+        return ECAPMODE;
+    }
     const NET_BOUNCE_SIZE: usize = 1024;
     let mut kbuf = [0u8; NET_BOUNCE_SIZE];
     let mut total = 0usize;
@@ -66,6 +90,20 @@ pub(super) fn sys_tcp_write(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64
         }
     }
     total as i64
+}
+
+/// 仅限 `qemu-test`：直接验证 `sys_tcp_read` / `sys_tcp_write` 在子域/分支视图下的零网络硬件拦截。
+#[cfg(feature = "qemu-test")]
+pub fn test_tcp_read_write_in_domain(
+    proc: &UserProcess,
+    sock: &TcpSocketFd,
+    buf_ptr: u64,
+    len: usize,
+) -> (i64, i64) {
+    (
+        sys_tcp_read(proc, sock, buf_ptr, len),
+        sys_tcp_write(proc, sock, buf_ptr, len),
+    )
 }
 
 /// M8a `SYS_NET_CONNECT(ipv4_be, port, timeout_ms) -> fd | -errno`：

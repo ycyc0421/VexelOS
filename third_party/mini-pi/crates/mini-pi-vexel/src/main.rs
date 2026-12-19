@@ -28,9 +28,9 @@ mod sys;
 
 use crate::alloc_impl::VexelAllocator;
 use crate::sys::{
-    AGENT_ROLE_WORKER, EACCES, EAGAIN, ECAPMODE, ECONNRESET, EINTR, ENOENT, EPERM, O_CREAT,
-    O_RDONLY, O_RDWR, O_TRUNC, UserNetInfo, get_arg, print, print_i64, print_ipv4, print_u64,
-    sys_cap_enter, sys_close, sys_exit, sys_getrandom, sys_net_connect, sys_net_info,
+    AGENT_ROLE_WORKER, EACCES, EAGAIN, ECAPMODE, ECONNRESET, EINTR, ENOENT, EPERM, ETIMEDOUT,
+    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, UserNetInfo, get_arg, print, print_i64, print_ipv4,
+    print_u64, sys_cap_enter, sys_close, sys_exit, sys_getrandom, sys_net_connect, sys_net_info,
     sys_net_resolve, sys_open, sys_read, sys_sandbox_allow_net_endpoint, sys_sandbox_bind_wt,
     sys_sandbox_get_prompt, sys_sandbox_set_mem_quota, sys_sandbox_set_role, sys_sleep, sys_write,
     sys_wt_create, sys_wt_diff, sys_wt_list, sys_wt_open, sys_yield,
@@ -56,8 +56,11 @@ const MAX_FILE_READ_BYTES: usize = 32 * 1024;
 const MAX_HTTP_RESP_BYTES: usize = 64 * 1024;
 const NET_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const NET_PROBE_TIMEOUT_MS: u64 = 3_000;
-/// 60-second inference read budget (`6000 × 1 tick` @ 100 Hz PIT) for public cloud LLMs.
-const NET_READ_MAX_RETRIES: usize = 6000;
+/// Kernel `sys_tcp_read` blocks up to 15s before returning `ETIMEDOUT (-110)`.
+/// Retry up to `4 × 15s = 60s` real wall-clock budget for slow cloud LLM inference.
+const NET_READ_MAX_TIMEOUT_ROUNDS: usize = 4;
+/// Fallback retry budget if non-blocking `EAGAIN (-11)` is ever returned (`6000 × 10ms = 60s`).
+const NET_READ_MAX_EAGAIN_RETRIES: usize = 6000;
 
 const DEFAULT_TASK_PROMPT: &str = "\
 Inspect the workspace with list_files, test kernel security boundaries (.env and external network), \
@@ -271,7 +274,8 @@ impl TlsTransport for VexelTcpTransport {
     }
 
     fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
-        let mut retries = 0usize;
+        let mut timeout_rounds = 0usize;
+        let mut eagain_retries = 0usize;
         loop {
             let n = sys_read(self.sock, buf);
             if n > 0 {
@@ -279,11 +283,13 @@ impl TlsTransport for VexelTcpTransport {
             } else if n == 0 {
                 return Ok(0);
             } else if n == EINTR {
-                return Err(TlsError::Transport(String::from("read interrupted")));
+                return Err(TlsError::Transport(String::from("read interrupted (Ctrl-C)")));
             } else if n == ECONNRESET {
                 return Err(TlsError::Transport(String::from("connection reset by peer")));
-            } else if n == EAGAIN && retries < NET_READ_MAX_RETRIES {
-                retries += 1;
+            } else if n == ETIMEDOUT && timeout_rounds + 1 < NET_READ_MAX_TIMEOUT_ROUNDS {
+                timeout_rounds += 1;
+            } else if n == EAGAIN && eagain_retries < NET_READ_MAX_EAGAIN_RETRIES {
+                eagain_retries += 1;
                 let _ = sys_sleep(1);
             } else {
                 return Err(TlsError::Transport(format!("socket read failed: errno={n}")));
@@ -535,10 +541,11 @@ impl AgentEnv for VexelAgentEnv {
             }
         }
 
-        // Read HTTP/1.1 response until EOF (`Connection: close`)
+        // Read HTTP/1.1 response until EOF (`Connection: close`), 60s wall-clock budget + Ctrl-C EINTR
         let mut resp = Vec::new();
         let mut chunk = [0u8; 2048];
-        let mut read_retries = 0usize;
+        let mut timeout_rounds = 0usize;
+        let mut eagain_retries = 0usize;
         loop {
             let remaining = MAX_HTTP_RESP_BYTES.saturating_sub(resp.len());
             if remaining == 0 {
@@ -548,14 +555,17 @@ impl AgentEnv for VexelAgentEnv {
             let n = sys_read(sock, &mut chunk[..want]);
             if n > 0 {
                 resp.extend_from_slice(&chunk[..n as usize]);
-                read_retries = 0;
+                timeout_rounds = 0;
+                eagain_retries = 0;
             } else if n == 0 {
                 break;
             } else if n == EINTR {
                 let _ = sys_close(sock);
-                return Err(String::from("socket read interrupted"));
-            } else if n == EAGAIN && read_retries < NET_READ_MAX_RETRIES {
-                read_retries += 1;
+                return Err(String::from("socket read interrupted (Ctrl-C)"));
+            } else if n == ETIMEDOUT && timeout_rounds + 1 < NET_READ_MAX_TIMEOUT_ROUNDS {
+                timeout_rounds += 1;
+            } else if n == EAGAIN && eagain_retries < NET_READ_MAX_EAGAIN_RETRIES {
+                eagain_retries += 1;
                 let _ = sys_sleep(1);
             } else if n == ECONNRESET && !resp.is_empty() {
                 break;

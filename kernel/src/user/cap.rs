@@ -595,6 +595,29 @@ impl CapTable {
         Self { entries }
     }
 
+    /// 剥离并关闭当前进程 FD 表中所有 `FdTarget::TcpSocket` 槽位（供 `DOMAIN_OP_ENTER` 强制零网络执行），
+    /// 返回被摘除的条目向量，由调用方在释放 `cap_table` 锁后安全析构以严格遵守锁序。
+    pub fn strip_tcp_sockets(&mut self) -> Vec<CapFdEntry> {
+        let mut removed = Vec::new();
+        for slot in &mut self.entries {
+            let is_tcp = matches!(
+                slot,
+                CapSlot::Occupied(CapFdEntry {
+                    target: FdTarget::TcpSocket(_),
+                    ..
+                })
+            );
+            if is_tcp {
+                let old = core::mem::replace(slot, CapSlot::Empty);
+                if let CapSlot::Occupied(entry) = old {
+                    release_token(entry.token_id);
+                    removed.push(entry);
+                }
+            }
+        }
+        removed
+    }
+
     /// 预留最低可用 FD 槽位（用于 `SYS_OPEN` / `SYS_CAP_DERIVE` 在任何文件系统或树变更前消除 `EMFILE` 副作用）。
     pub fn reserve_fd(&mut self) -> Result<usize, CapError> {
         for (fd, slot) in self.entries.iter_mut().enumerate() {

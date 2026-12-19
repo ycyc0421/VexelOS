@@ -38,6 +38,7 @@ pub enum NetError {
     TimedOut,
     ConnRefused,
     NoSlots,
+    Interrupted,
 }
 
 /// 当前接口 IPv4 网络配置（所有 IP 字段采用大端语义数值 `u32::from_be_bytes([a, b, c, d])`）。

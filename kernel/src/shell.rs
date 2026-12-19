@@ -1779,7 +1779,7 @@ fn cmd_sh() {
     let argv = alloc::vec![String::from("/bin/sh.elf")];
     match user::run_elf_with_args_and_prompt_and_wait("/bin/sh.elf", &argv, "") {
         Ok((pid, code)) => {
-            crate::drivers::tty::release_foreground_if_owner(pid);
+            crate::drivers::tty::force_release_foreground();
             let color = if code == 0 { "\x1b[32m" } else { "\x1b[33m" };
             kprintln!(
                 "{}[SH]\x1b[0m /bin/sh.elf (pid={}) exited with status {} (returned to vexel>)",
@@ -1787,6 +1787,7 @@ fn cmd_sh() {
             );
         }
         Err(reason) => {
+            crate::drivers::tty::force_release_foreground();
             kprintln!("\x1b[31m[SH] Failed to launch /bin/sh.elf:\x1b[0m {}", reason);
         }
     }
@@ -1800,6 +1801,7 @@ fn cmd_exec(path: Option<&str>) {
     kprintln!("\x1b[1;36m[EXEC]\x1b[0m Launching Ring 3 ELF64 '{}'...", target);
     match user::run_elf_and_wait(target) {
         Ok((pid, code)) => {
+            crate::drivers::tty::force_release_foreground();
             let color = if code == 0 { "\x1b[32m" } else { "\x1b[33m" };
             kprintln!(
                 "{}[EXEC]\x1b[0m '{}' (pid={}) exited with status {}",
@@ -1810,6 +1812,7 @@ fn cmd_exec(path: Option<&str>) {
             );
         }
         Err(reason) => {
+            crate::drivers::tty::force_release_foreground();
             kprintln!("\x1b[31m[EXEC] Failed '{}':\x1b[0m {}", target, reason);
         }
     }
@@ -2169,13 +2172,25 @@ static ACTIVE_PI_SESSION: crate::sync::TaskMutex<Option<PiSession>> =
 
 fn get_active_pi_session() -> Option<(u64, u32, String)> {
     let mut guard = ACTIVE_PI_SESSION.lock();
-    let sess = guard.as_ref()?;
-    if checkout::verify_id_and_owner(sess.wt_id, sess.owner_pid).is_ok() {
-        Some((sess.wt_id, sess.owner_pid, sess.name.clone()))
-    } else {
+    if let Some(sess) = guard.as_ref() {
+        if checkout::verify_id_and_owner(sess.wt_id, sess.owner_pid).is_ok() {
+            return Some((sess.wt_id, sess.owner_pid, sess.name.clone()));
+        }
         *guard = None;
-        None
     }
+    // [P1-2] 回退按名称接管从 /bin/sh.elf 启动或旧属主已退出的遗留 Checkout，彻底杜绝 EEXIST (-17) 永久锁死
+    for name in [PI_CHECKOUT_NAME, "pi-chat"] {
+        if let Some(wt_id) = checkout::find_id_by_name(name) {
+            let owner = checkout::owner_pid(wt_id).unwrap_or(0);
+            *guard = Some(PiSession {
+                wt_id,
+                owner_pid: owner,
+                name: String::from(name),
+            });
+            return Some((wt_id, owner, String::from(name)));
+        }
+    }
+    None
 }
 
 fn cmd_pi(cmdline: &str) {
@@ -2397,12 +2412,17 @@ fn cmd_pi(cmdline: &str) {
     let aud_before = user::cap::audit_stats();
     match user::run_elf_with_args_and_prompt_and_wait("/bin/mini_pi.elf", &argv, prompt_str) {
         Ok((pid, code)) => {
-            crate::drivers::tty::release_foreground_if_owner(pid);
-            if let Some(wt_id) = checkout::find_id_by_name_and_owner(PI_CHECKOUT_NAME, pid) {
+            crate::drivers::tty::force_release_foreground();
+            let found = checkout::find_id_by_name_and_owner(PI_CHECKOUT_NAME, pid)
+                .map(|id| (id, PI_CHECKOUT_NAME))
+                .or_else(|| {
+                    checkout::find_id_by_name_and_owner("pi-chat", pid).map(|id| (id, "pi-chat"))
+                });
+            if let Some((wt_id, name)) = found {
                 *ACTIVE_PI_SESSION.lock() = Some(PiSession {
                     wt_id,
                     owner_pid: pid,
-                    name: String::from(PI_CHECKOUT_NAME),
+                    name: String::from(name),
                 });
             }
             let aud_after = user::cap::audit_stats();
@@ -2423,6 +2443,7 @@ fn cmd_pi(cmdline: &str) {
             kprintln!("  Use 'pi diff' to review, 'pi apply' to commit via ext4 JBD2 WAL, or 'pi discard' to roll back.");
         }
         Err(e) => {
+            crate::drivers::tty::force_release_foreground();
             kprintln!("\x1b[31m[PI] Failed to launch /bin/mini_pi.elf:\x1b[0m {}", e);
         }
     }

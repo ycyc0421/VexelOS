@@ -18,9 +18,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::arch::{self, pit};
 use crate::sched;
 use crate::sync::{IrqSpinLock, spinlock};
-use crate::user::cap::{self, CapError, CapRights, CapTokenId, FdTarget};
+use crate::user::cap::{self, AuditEventKind, CapError, CapRights, CapTokenId, FdTarget};
 use crate::user::epoll;
-use crate::user::syscall::{EAGAIN, EFAULT, EINTR, EMSGSIZE, EPIPE, EREVOKED, ETIMEDOUT};
+use crate::user::syscall::{EAGAIN, ECAPMODE, EFAULT, EINTR, EMSGSIZE, EPIPE, EREVOKED, ETIMEDOUT};
 use crate::user::{UserProcess, uaccess};
 
 /// 匿名管道环形缓冲容量（8 KiB，堆分配避免占用 16 KiB 受保护内核栈）。
@@ -418,6 +418,12 @@ impl TransferredCap {
         }
     }
 
+    /// 检查随消息传递的能力目标是否为 `TcpSocket`（供子域零网络强制拦截使用）。
+    #[inline]
+    pub fn is_tcp_socket(&self) -> bool {
+        matches!(self.target, Some(FdTarget::TcpSocket(_)))
+    }
+
     /// 消费并移交所有权给接收进程 `CapTable`（清零内部 `token_id` 避免 `Drop` 重复释放）。
     pub fn into_parts(mut self) -> (CapTokenId, FdTarget) {
         let token_id = self.token_id;
@@ -648,6 +654,25 @@ impl IpcChannelEnd {
                 PopOutcome::TooLarge => return EMSGSIZE,
                 PopOutcome::Eof => return 0,
                 PopOutcome::Msg(mut msg) => {
+                    // [P0-1] 子域/分支视图禁止经 IPC 安装 TcpSocket 能力（锁外安全析构 msg 零泄漏，记 NetDenied 并返回 ECAPMODE）
+                    if (proc.domain_id() != 0 || proc.has_branch_ctx())
+                        && msg.cap.as_ref().is_some_and(TransferredCap::is_tcp_socket)
+                    {
+                        drop(msg);
+                        cap::record_cap_event(
+                            proc.pid(),
+                            AuditEventKind::NetDenied,
+                            -1,
+                            token_id,
+                            CapRights::EMPTY,
+                            CapRights::READ,
+                            "DOMAIN_IPC_TCP_RECV_DENIED",
+                        );
+                        self.core.event_seq.fetch_add(1, Ordering::SeqCst);
+                        self.core.wake_side(peer);
+                        epoll::notify_event();
+                        return ECAPMODE;
+                    }
                     let payload_len = msg.payload.len();
                     // 若消息携带转移能力且调用方提供接收槽，则先预留 FD 槽位再拷贝用户态，失败全部无损回滚
                     if msg.cap.is_some() && recv_fd_out_ptr != 0 {

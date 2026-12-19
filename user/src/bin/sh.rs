@@ -247,7 +247,31 @@ fn resolve_bin_path(cmd: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
         return None;
     }
     if cmd[0] == b'/' {
-        return make_nul_path(cmd, out);
+        let mut len = 0usize;
+        let mut prev_slash = false;
+        for &b in cmd {
+            if b == 0 {
+                return None;
+            }
+            if b == b'/' {
+                if prev_slash {
+                    continue;
+                }
+                prev_slash = true;
+            } else {
+                prev_slash = false;
+            }
+            if len + 1 >= out.len() {
+                return None;
+            }
+            out[len] = b;
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        out[len] = 0;
+        return Some(len + 1);
     }
     let prefix = b"/bin/";
     let suffix: &[u8] = if cmd.len() >= 4 && &cmd[cmd.len() - 4..] == b".elf" {
@@ -267,11 +291,12 @@ fn resolve_bin_path(cmd: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
 }
 
 fn is_interactive_child(cmd: &[u8]) -> bool {
-    cmd == b"pi"
-        || cmd == b"mini_pi"
-        || cmd == b"/bin/mini_pi.elf"
-        || cmd == b"sh"
-        || cmd == b"/bin/sh.elf"
+    let mut norm = [0u8; MAX_PATH];
+    let Some(n) = resolve_bin_path(cmd, &mut norm) else {
+        return false;
+    };
+    let path = &norm[..n - 1];
+    path == b"/bin/mini_pi.elf" || path == b"/bin/sh.elf"
 }
 
 fn is_stream_builtin(cmd: &[u8]) -> bool {

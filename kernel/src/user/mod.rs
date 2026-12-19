@@ -659,6 +659,11 @@ pub fn terminate_current_user_task(exit_code: i32) -> ! {
     let pid = sched::current_tid_lockfree();
     if let Some(proc) = sched::current_user_proc() {
         proc.scrub_prompt();
+        // [P2-3] 若本进程已将前台 TTY 交接给直系子进程且本进程异常退出，先回收将孤儿化子进程的前台归属
+        let fg = crate::drivers::tty::foreground_pid();
+        if fg != 0 && proc.has_child(fg) {
+            crate::drivers::tty::release_foreground_if_owner(fg);
+        }
     }
     crate::drivers::tty::release_foreground_if_owner(pid);
     crate::agent::domain::on_process_exit(pid, exit_code);

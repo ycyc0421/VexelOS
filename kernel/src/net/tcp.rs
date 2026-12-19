@@ -859,8 +859,13 @@ pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<u
     let mut deadline = NetDeadline::new(timeout_ms.clamp(100, 30_000));
 
     loop {
-        if crate::sched::current_user_proc().is_some_and(|p| p.is_killed()) {
-            return Err(NetError::ConnReset);
+        if let Some(p) = crate::sched::current_user_proc() {
+            if p.is_killed() {
+                return Err(NetError::ConnReset);
+            }
+            if crate::drivers::tty::poll_and_consume_intr_if_foreground(p.pid()) {
+                return Err(NetError::Interrupted);
+            }
         }
         let rx_seq = net::irq_event_seq();
         net::poll();

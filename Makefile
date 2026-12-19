@@ -3,7 +3,7 @@
 DOCKER_IMAGE ?= vexelos-builder:latest
 CARGO_CACHE_VOL ?= vexelos-cargo-cache
 UID_GID := $(shell id -u):$(shell id -g)
-DOCKER_KVM := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "--device /dev/kvm")
+DOCKER_KVM := $(shell if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then g=$$(stat -c '%g' /dev/kvm 2>/dev/null); if [ -n "$$g" ]; then echo "--device /dev/kvm --group-add $$g"; else echo "--device /dev/kvm"; fi; fi)
 
 DOCKER_RUN = docker run --rm \
 	-u $(UID_GID) \
@@ -103,7 +103,7 @@ ifneq ($(QEMU_HOST),)
 else
 	@echo "==> Host qemu-system-x86_64 not found; falling back to Docker QEMU (headless serial)"
 	docker run --rm -it --network host -u $(UID_GID) $(DOCKER_KVM) -v "$(CURDIR):/workspace" -w /workspace $(DOCKER_IMAGE) \
-		qemu-system-x86_64 -M q35 -smp $(SMP) -m 256M -vga std -cdrom $(DEFAULT_ISO) -boot d -display none -serial stdio $(QEMU_NET_ARGS) $(KVM_FLAG)
+		bash -c 'KVM=""; [ -r /dev/kvm ] && [ -w /dev/kvm ] && KVM="-enable-kvm"; exec qemu-system-x86_64 -M q35 -smp $(SMP) -m 256M -vga std -cdrom $(DEFAULT_ISO) -boot d -display none -serial stdio $(QEMU_NET_ARGS) $$KVM'
 endif
 
 run-uefi: $(DEFAULT_ISO)
@@ -114,9 +114,7 @@ ifneq ($(and $(QEMU_HOST),$(OVMF_HOST)),)
 else
 	@echo "==> Host QEMU or OVMF not found; falling back to Docker QEMU (headless serial)"
 	docker run --rm -it --network host -u $(UID_GID) $(DOCKER_KVM) -v "$(CURDIR):/workspace" -w /workspace $(DOCKER_IMAGE) \
-		qemu-system-x86_64 -M q35 -smp $(SMP) -m 256M -vga std \
-		-drive if=pflash,unit=0,format=raw,file=$(OVMF_DOCKER),readonly=on \
-		-cdrom $(DEFAULT_ISO) -display none -serial stdio $(QEMU_NET_ARGS) $(KVM_FLAG)
+		bash -c 'KVM=""; [ -r /dev/kvm ] && [ -w /dev/kvm ] && KVM="-enable-kvm"; exec qemu-system-x86_64 -M q35 -smp $(SMP) -m 256M -vga std -drive if=pflash,unit=0,format=raw,file=$(OVMF_DOCKER),readonly=on -cdrom $(DEFAULT_ISO) -display none -serial stdio $(QEMU_NET_ARGS) $$KVM'
 endif
 
 test-smoke: iso-smoke

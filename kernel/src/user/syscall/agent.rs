@@ -230,8 +230,8 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
             0
         }
         SANDBOX_OP_ALLOW_NET_ENDPOINT => {
-            if proc.in_cap_mode() {
-                // Capsicum 红线：进入 cap_mode 后无条件拒绝一切白名单配置调用（含同端点、异端点与 (0,0)）
+            if proc.in_cap_mode() || proc.domain_id() != 0 || proc.has_branch_ctx() {
+                // Capsicum / 子域零网络红线：进入 cap_mode、AgentDomain 或 BranchContext 后无条件拒绝白名单配置
                 cap::record_cap_event(
                     proc.pid(),
                     AuditEventKind::CapModeDenied,

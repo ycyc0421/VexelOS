@@ -332,12 +332,14 @@ where
 
         let mut kick_mask = 0u16;
 
-        // 1. 孤儿化全部尚存直系子进程（仍在 SCHED 锁内，不可被子进程抢占）
+        // 1. 孤儿化全部尚存直系子进程（仍在 SCHED 锁内，不可被子进程抢占；零锁剥离其可能持有的前台 TTY 归属）
         for t in sched.tasks.values() {
             if let Some(ref proc) = t.user_proc
                 && proc.parent_pid() == cur_tid
             {
+                let child_pid = proc.pid();
                 proc.mark_orphaned();
+                crate::drivers::tty::clear_foreground_owner_atomic(child_pid);
             }
         }
 

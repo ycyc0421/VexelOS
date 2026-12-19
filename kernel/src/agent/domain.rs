@@ -377,14 +377,12 @@ pub fn register_forked_member(domain_id: u64, child_pid: Tid) -> bool {
     true
 }
 
-/// 由安全审计环或分支拦截钩子调用：在无嵌套锁的前提下递增目标进程所属域的 `sec_denies`。
+/// 由安全审计环或分支拦截钩子调用：在 `AUDIT_RING` 锁外递增目标进程所属域的 `sec_denies`（4 核 SMP 零漏计）。
 pub fn note_sec_deny_for_pid(pid: Tid) {
     if pid == 0 {
         return;
     }
-    let Some(mut reg) = DOMAIN_REGISTRY.try_lock() else {
-        return;
-    };
+    let mut reg = DOMAIN_REGISTRY.lock();
     let Some(domain_id) = reg.pid_domain(pid) else {
         return;
     };

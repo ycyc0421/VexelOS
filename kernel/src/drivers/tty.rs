@@ -261,6 +261,39 @@ pub fn release_foreground_if_owner(pid: Tid) {
     }
 }
 
+/// 零锁原子清除 `TTY_FG_PID`（仅供 `SCHED` 锁内将子进程孤儿化时调用，严禁在持 `SCHED` 锁时获取 `TTY_STATE` 或唤醒任务）。
+#[inline]
+pub fn clear_foreground_owner_atomic(pid: Tid) {
+    if pid == 0 {
+        return;
+    }
+    let _ = TTY_FG_PID.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// 无条件归还前台 TTY 至内核控制台并清空行缓冲（供 `vexel>` 同步运行子进程返回后兜底回收）。
+pub fn force_release_foreground() {
+    let prev = TTY_FG_PID.swap(0, Ordering::AcqRel);
+    if prev != 0 {
+        TTY_STATE.lock().reset();
+        bump_and_wake();
+    }
+}
+
+/// 若 `pid` 为当前前台 TTY 拥有者，轮询硬件输入并检查/消费待处理 `Ctrl-C` 中断（供阻塞网络读即时响应 `-EINTR`）。
+pub fn poll_and_consume_intr_if_foreground(pid: Tid) -> bool {
+    if !is_foreground(pid) {
+        return false;
+    }
+    poll_hw_if_foreground();
+    let mut st = TTY_STATE.lock();
+    if st.intr_pending {
+        st.intr_pending = false;
+        true
+    } else {
+        false
+    }
+}
+
 fn wake_read_waiters() {
     for slot in &TTY_WAITERS {
         sched::wake_io_waiter(slot);

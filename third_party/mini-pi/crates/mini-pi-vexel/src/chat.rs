@@ -1,14 +1,15 @@
 //! Hub-and-Spoke multi-turn interactive session (`mini_pi --chat` / `-i`).
 //!
-//! Architecture:
-//! - Hub Coordinator retains foreground TTY ownership (`SANDBOX_OP_TTY_FG(1/0)`),
-//!   persistent Checkout `/wt/pi-agent`, two-level `Session(384p) -> ToolCall(96p)` quota,
-//!   and multi-turn `AgentSession` conversation history across `you> ` turns;
-//! - Every `run_sandbox_tool` invocation executes inside a dedicated Stage 2A `AgentDomain`
-//!   bound to the current Checkout (`DOMAIN_OP_CREATE` + `SYS_PIPE` + `SYS_FORK` +
-//!   `DOMAIN_OP_ENTER` + `SYS_DUP2` + `SYS_EXECVE` -> `BranchContext` POSIX routing,
-//!   hardware `.env` Secret blocking, zero network, `Worker` QoS, atomic reap on close,
-//!   and unforgeable `DOMAIN_OP_RECEIPT` summary returned to both terminal and LLM).
+//! Architecture (strict privilege separation):
+//! - Hub Coordinator owns foreground TTY (`SANDBOX_OP_TTY_FG(1/0)`), persistent Checkout
+//!   `/wt/pi-agent`, two-level `Session(384p) -> ToolCall(96p)` quota, LLM transport, and
+//!   multi-turn `AgentSession` conversation history across `you> ` turns;
+//! - EVERY LLM-triggered data-plane tool (`list_files`, `read_file`, `write_file`, `probe_net`,
+//!   and `run_sandbox_tool`) executes inside a dedicated kernel-enforced Spoke `AgentDomain`
+//!   bound to the active Checkout (`DOMAIN_OP_CREATE` + `SYS_PIPE` + `SYS_FORK` +
+//!   `DOMAIN_OP_ENTER` -> `BranchContext` POSIX routing, hardware `.env` `SecretDenied`,
+//!   zero-network `NetDenied`/`ECAPMODE`, `ToolCall` sub-quota, `Worker` QoS, atomic reap,
+//!   and unforgeable `DOMAIN_OP_RECEIPT` summary).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -16,15 +17,18 @@ use alloc::vec::Vec;
 
 use mini_pi_core::{
     AgentConfig, AgentEnv, AgentSession, HUB_SYSTEM_PROMPT, ToolError, format_ipv4, ipv4_from_be,
+    ipv4_to_be,
 };
 
 use crate::sys::{
-    AGENT_ROLE_WORKER, DOMAIN_FLAG_AUTO_REAP, EACCES, ECAPMODE, ECONFLICT, EEXIST, EINTR, ENOENT,
-    ExecutionReceipt, UserNetInfo, WT_DISCARD_SYNC_FREE, print, print_i64, print_ipv4, print_u64,
+    AGENT_ROLE_WORKER, DOMAIN_CLOSE_ABORT, DOMAIN_FLAG_AUTO_REAP, EACCES, ECAPMODE, ECONFLICT,
+    EEXIST, EINTR, ENOENT, EPERM, ExecutionReceipt, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC,
+    UserNetInfo, UserWtStat, WT_DISCARD_SYNC_FREE, print, print_i64, print_ipv4, print_u64,
     sys_close, sys_domain_close, sys_domain_create, sys_domain_destroy, sys_domain_enter,
-    sys_domain_receipt, sys_dup2, sys_execve, sys_exit, sys_fork, sys_net_info, sys_pipe, sys_read,
-    sys_sandbox_bind_wt, sys_sandbox_set_mem_quota, sys_sandbox_set_role, sys_sandbox_tty_fg,
-    sys_waitpid, sys_wt_apply, sys_wt_create, sys_wt_discard, sys_wt_gc_drain, sys_wt_snap,
+    sys_domain_receipt, sys_dup2, sys_execve, sys_exit, sys_fork, sys_net_connect, sys_net_info,
+    sys_pipe, sys_read, sys_sandbox_bind_wt, sys_sandbox_set_mem_quota, sys_sandbox_set_role,
+    sys_sandbox_tty_fg, sys_waitpid, sys_write, sys_wt_apply, sys_wt_create, sys_wt_diff,
+    sys_wt_discard, sys_wt_gc_drain, sys_wt_list, sys_wt_open, sys_wt_snap, sys_wt_stat,
 };
 use crate::{
     DEFAULT_LLM_PORT, FALLBACK_GATEWAY_BE, ResolvedEndpoint, VexelAgentEnv, read_etc_endpoint,
@@ -34,6 +38,10 @@ use crate::{
 const HUB_SESSION_QUOTA_PAGES: u32 = 384; // 1.5 MiB Session budget for Hub + multi-turn history
 const HUB_TOOL_QUOTA_PAGES: u32 = 96; // 384 KiB tight ToolCall sub-domain budget
 const MAX_TOOL_OUTPUT_BYTES: usize = 8192;
+/// Hard drain cap (64 KiB) before abort-reaping a runaway infinite-output sandbox tool.
+const MAX_TOOL_DRAIN_BYTES: usize = 64 * 1024;
+const MAX_SPOKE_FILE_BYTES: usize = 32 * 1024;
+const MAX_SPOKE_PAYLOAD_BYTES: usize = MAX_SPOKE_FILE_BYTES + 16;
 const MAX_CHAT_LINE_BYTES: usize = 1024;
 
 pub fn format_receipt(r: &ExecutionReceipt) -> String {
@@ -51,28 +59,92 @@ pub fn format_receipt(r: &ExecutionReceipt) -> String {
     )
 }
 
+/// Strictly validate and normalize a tool binary path to `/bin/<stem>.elf`.
+/// Rejects empty stems (`/bin/.elf`, `.elf`), subdirectories (`/bin/sub/a.elf`), `..`, and NUL.
 fn normalize_tool_bin(bin: &str) -> Result<String, ToolError> {
     let trimmed = bin.trim();
     if trimmed.is_empty() || trimmed.contains("..") || trimmed.bytes().any(|b| b == 0) {
         return Err(ToolError::Message(String::from("invalid tool binary name")));
     }
-    if trimmed.starts_with('/') {
-        if !trimmed.starts_with("/bin/") || !trimmed.ends_with(".elf") {
+    let stem = if trimmed.starts_with('/') {
+        let Some(after_bin) = trimmed.strip_prefix("/bin/") else {
             return Err(ToolError::Message(format!(
                 "only static /bin/*.elf tools are permitted (got '{trimmed}')"
             )));
+        };
+        let Some(s) = after_bin.strip_suffix(".elf") else {
+            return Err(ToolError::Message(format!(
+                "tool path must end with .elf (got '{trimmed}')"
+            )));
+        };
+        s
+    } else {
+        if trimmed.contains('/') {
+            return Err(ToolError::Message(format!(
+                "tool name must not contain '/' (got '{trimmed}')"
+            )));
         }
-        return Ok(trimmed.to_string());
-    }
-    if trimmed.contains('/') {
+        trimmed.strip_suffix(".elf").unwrap_or(trimmed)
+    };
+
+    if stem.is_empty()
+        || stem == "."
+        || stem.contains('/')
+        || stem.contains("..")
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
         return Err(ToolError::Message(format!(
-            "tool name must not contain '/' (got '{trimmed}')"
+            "invalid tool binary stem in '{trimmed}'"
         )));
     }
-    if trimmed.ends_with(".elf") {
-        Ok(format!("/bin/{trimmed}"))
-    } else {
-        Ok(format!("/bin/{trimmed}.elf"))
+    Ok(format!("/bin/{stem}.elf"))
+}
+
+/// Quote-aware shell word splitter for `/run` (supports `'...'` and `"..."` preserving spaces and `|`).
+fn split_shell_words(input: &str) -> Vec<String> {
+    let bytes = input.as_bytes();
+    let mut words = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let mut cur = Vec::new();
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            let b = bytes[i];
+            if b == b'\'' || b == b'"' {
+                let quote = b;
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    cur.push(bytes[i]);
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == quote {
+                    i += 1;
+                }
+            } else {
+                cur.push(b);
+                i += 1;
+            }
+        }
+        words.push(String::from_utf8_lossy(&cur).into_owned());
+    }
+    words
+}
+
+fn pipe_write_all(fd: u64, data: &[u8]) {
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = sys_write(fd, &data[off..]);
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
     }
 }
 
@@ -109,6 +181,95 @@ impl HubAgentEnv {
         let _ = sys_sandbox_bind_wt(wt_id);
         self.inner.wt_id = wt_id;
         Ok(wt_id)
+    }
+
+    /// Execute an LLM data-plane tool inside an isolated Stage 2A Spoke `AgentDomain`:
+    /// child enters `AgentDomain(wt_id, ToolCall(96p), AUTO_REAP)` (enforcing `has_branch_ctx()`,
+    /// hardware `.env` `SecretDenied`, zero-network `NetDenied`/`ECAPMODE`, and `Worker` QoS),
+    /// writes an 8-byte little-endian `i64` status + optional payload to the pipe, and exits.
+    fn run_confined_spoke<F>(&mut self, child_fn: F) -> Result<(i64, Vec<u8>), ToolError>
+    where
+        F: FnOnce(u64, u64) -> !,
+    {
+        let wt_id = self.inner.wt_id;
+        let dom_raw = sys_domain_create(wt_id, HUB_TOOL_QUOTA_PAGES, DOMAIN_FLAG_AUTO_REAP);
+        if dom_raw <= 0 {
+            return Err(ToolError::Message(format!(
+                "DOMAIN_OP_CREATE failed: errno={dom_raw}"
+            )));
+        }
+        let dom_id = dom_raw as u64;
+
+        let mut pipe_fds = [0u64; 2];
+        let prc = sys_pipe(&mut pipe_fds);
+        if prc != 0 {
+            let _ = sys_domain_destroy(dom_id);
+            return Err(ToolError::Message(format!("SYS_PIPE failed: errno={prc}")));
+        }
+
+        let pid = sys_fork();
+        if pid < 0 {
+            let _ = sys_close(pipe_fds[0]);
+            let _ = sys_close(pipe_fds[1]);
+            let _ = sys_domain_destroy(dom_id);
+            return Err(ToolError::Message(format!("SYS_FORK failed: errno={pid}")));
+        }
+
+        if pid == 0 {
+            let _ = sys_close(pipe_fds[0]);
+            let enter_rc = sys_domain_enter(dom_id);
+            if enter_rc != 0 {
+                pipe_write_all(pipe_fds[1], &enter_rc.to_le_bytes());
+                let _ = sys_close(pipe_fds[1]);
+                sys_exit(125);
+            }
+            let _ = sys_sandbox_set_role(AGENT_ROLE_WORKER);
+            child_fn(wt_id, pipe_fds[1]);
+        }
+
+        let _ = sys_close(pipe_fds[1]);
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 512];
+        let mut overflow = false;
+        loop {
+            let n = sys_read(pipe_fds[0], &mut chunk);
+            if n <= 0 {
+                break;
+            }
+            let got = n as usize;
+            if raw.len().saturating_add(got) > MAX_SPOKE_PAYLOAD_BYTES {
+                let take = MAX_SPOKE_PAYLOAD_BYTES.saturating_sub(raw.len());
+                raw.extend_from_slice(&chunk[..take]);
+                overflow = true;
+                break;
+            }
+            raw.extend_from_slice(&chunk[..got]);
+        }
+        let _ = sys_close(pipe_fds[0]);
+
+        let mut receipt = ExecutionReceipt::default();
+        if overflow {
+            let _ = sys_domain_close(dom_id, DOMAIN_CLOSE_ABORT, Some(&mut receipt));
+        }
+        let mut child_status = 0i32;
+        let _ = sys_waitpid(pid, &mut child_status);
+        if !overflow {
+            let _ = sys_domain_close(dom_id, 0, Some(&mut receipt));
+        }
+        let _ = sys_domain_receipt(dom_id, &mut receipt);
+        let _ = sys_domain_destroy(dom_id);
+        self.last_receipt = Some(receipt);
+
+        if raw.len() < 8 {
+            return Err(ToolError::Message(format!(
+                "confined spoke exited without status (exit={child_status})"
+            )));
+        }
+        let status = i64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let payload = raw.split_off(8);
+        Ok((status, payload))
     }
 
     fn execute_sandbox_tool(
@@ -173,6 +334,8 @@ impl HubAgentEnv {
 
         let mut output = Vec::new();
         let mut truncated = false;
+        let mut aborted_overflow = false;
+        let mut total_read = 0usize;
         let mut chunk = [0u8; 512];
         loop {
             let n = sys_read(pipe_fds[0], &mut chunk);
@@ -180,6 +343,7 @@ impl HubAgentEnv {
                 break;
             }
             let got = n as usize;
+            total_read = total_read.saturating_add(got);
             if output.len() < MAX_TOOL_OUTPUT_BYTES {
                 let take = (MAX_TOOL_OUTPUT_BYTES - output.len()).min(got);
                 output.extend_from_slice(&chunk[..take]);
@@ -189,14 +353,23 @@ impl HubAgentEnv {
             } else {
                 truncated = true;
             }
+            if total_read >= MAX_TOOL_DRAIN_BYTES {
+                aborted_overflow = true;
+                break;
+            }
         }
         let _ = sys_close(pipe_fds[0]);
 
+        let mut receipt = ExecutionReceipt::default();
+        if aborted_overflow {
+            // [P2-1] Abort-reap runaway infinite-output tool domain BEFORE waitpid so Hub never hangs.
+            let _ = sys_domain_close(dom_id, DOMAIN_CLOSE_ABORT, Some(&mut receipt));
+        }
         let mut child_status = 0i32;
         let _ = sys_waitpid(pid, &mut child_status);
-
-        let mut receipt = ExecutionReceipt::default();
-        let _ = sys_domain_close(dom_id, 0, Some(&mut receipt));
+        if !aborted_overflow {
+            let _ = sys_domain_close(dom_id, 0, Some(&mut receipt));
+        }
         let _ = sys_domain_receipt(dom_id, &mut receipt);
         let _ = sys_domain_destroy(dom_id);
 
@@ -208,7 +381,9 @@ impl HubAgentEnv {
         }
 
         let mut text = String::from_utf8_lossy(&output).into_owned();
-        if truncated {
+        if aborted_overflow {
+            text.push_str("\n...(output truncated and tool domain aborted after 64 KiB)");
+        } else if truncated {
             text.push_str("\n...(output truncated at 8192 bytes)");
         }
         if !text.is_empty() && !text.ends_with('\n') {
@@ -217,19 +392,136 @@ impl HubAgentEnv {
         text.push_str(&rcpt_line);
         Ok(text)
     }
+
+    /// Auto-reclaim Checkout on clean exit (`source_dirty == 0 && diff == 0`) to prevent dead-owner EEXIST lockouts.
+    fn cleanup_if_clean_on_exit(&self) -> bool {
+        let mut st = UserWtStat::default();
+        let stat_ok = sys_wt_stat(self.inner.wt_id, &mut st) == 0;
+        let mut diff_buf = [0u8; 64];
+        let diff_cnt = sys_wt_diff(self.inner.wt_id, &mut diff_buf);
+        if stat_ok && st.source_dirty == 0 && diff_cnt == 0 {
+            let _ = sys_wt_discard(self.inner.wt_id, WT_DISCARD_SYNC_FREE, 0);
+            let _ = sys_wt_gc_drain();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl AgentEnv for HubAgentEnv {
     fn list_files(&mut self, path: &str) -> Result<String, ToolError> {
-        self.inner.list_files(path)
+        let rel = path.trim_start_matches('/');
+        let rel_nul = to_nul_bytes(rel);
+        let (status, payload) = self.run_confined_spoke(|wt_id, wfd| {
+            let mut buf = [0u8; 4096];
+            let n = sys_wt_list(wt_id, &rel_nul, &mut buf);
+            if n < 0 {
+                pipe_write_all(wfd, &n.to_le_bytes());
+            } else {
+                pipe_write_all(wfd, &0i64.to_le_bytes());
+                let len = (n as usize).min(buf.len());
+                if len > 0 {
+                    pipe_write_all(wfd, &buf[..len]);
+                }
+            }
+            let _ = sys_close(wfd);
+            sys_exit(0);
+        })?;
+        if status < 0 {
+            return Err(match status {
+                EACCES => ToolError::SecretDenied {
+                    path: rel.to_string(),
+                },
+                ECAPMODE => ToolError::CapModeDenied(format!("list_files({rel})")),
+                ENOENT => ToolError::NotFound(rel.to_string()),
+                _ => ToolError::Message(format!("wt_list('{rel}') failed: errno={status}")),
+            });
+        }
+        if payload.is_empty() {
+            Ok(String::from("(empty directory)"))
+        } else {
+            Ok(String::from_utf8_lossy(&payload).into_owned())
+        }
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, ToolError> {
-        self.inner.read_file(path)
+        let rel = path.trim_start_matches('/');
+        let rel_nul = to_nul_bytes(rel);
+        let (status, payload) = self.run_confined_spoke(|wt_id, wfd| {
+            let fd = sys_wt_open(wt_id, &rel_nul, O_RDONLY, 0);
+            if fd < 0 {
+                pipe_write_all(wfd, &fd.to_le_bytes());
+                let _ = sys_close(wfd);
+                sys_exit(0);
+            }
+            pipe_write_all(wfd, &0i64.to_le_bytes());
+            let mut chunk = [0u8; 1024];
+            let mut total = 0usize;
+            while total < MAX_SPOKE_FILE_BYTES {
+                let want = (MAX_SPOKE_FILE_BYTES - total).min(chunk.len());
+                let n = sys_read(fd as u64, &mut chunk[..want]);
+                if n <= 0 {
+                    break;
+                }
+                let got = n as usize;
+                pipe_write_all(wfd, &chunk[..got]);
+                total += got;
+            }
+            let _ = sys_close(fd as u64);
+            let _ = sys_close(wfd);
+            sys_exit(0);
+        })?;
+        if status < 0 {
+            return Err(match status {
+                EACCES => ToolError::SecretDenied {
+                    path: path.to_string(),
+                },
+                ECAPMODE => ToolError::CapModeDenied(format!("read_file({path})")),
+                ENOENT => ToolError::NotFound(path.to_string()),
+                _ => ToolError::Message(format!("wt_open('{path}') failed: errno={status}")),
+            });
+        }
+        Ok(String::from_utf8_lossy(&payload).into_owned())
     }
 
     fn write_file(&mut self, path: &str, content: &str) -> Result<String, ToolError> {
-        self.inner.write_file(path, content)
+        let rel = path.trim_start_matches('/');
+        let rel_nul = to_nul_bytes(rel);
+        let bytes = content.as_bytes();
+        let (status, _payload) = self.run_confined_spoke(|wt_id, wfd| {
+            let fd = sys_wt_open(wt_id, &rel_nul, O_RDWR | O_CREAT | O_TRUNC, 0o644);
+            if fd < 0 {
+                pipe_write_all(wfd, &fd.to_le_bytes());
+                let _ = sys_close(wfd);
+                sys_exit(0);
+            }
+            let mut off = 0usize;
+            let mut rc = 0i64;
+            while off < bytes.len() {
+                let n = sys_write(fd as u64, &bytes[off..]);
+                if n <= 0 {
+                    rc = if n == 0 { -5 } else { n };
+                    break;
+                }
+                off += n as usize;
+            }
+            let _ = sys_close(fd as u64);
+            pipe_write_all(wfd, &rc.to_le_bytes());
+            let _ = sys_close(wfd);
+            sys_exit(0);
+        })?;
+        if status < 0 {
+            return Err(match status {
+                EACCES => ToolError::SecretDenied {
+                    path: path.to_string(),
+                },
+                ECAPMODE => ToolError::CapModeDenied(format!("write_file({path})")),
+                ENOENT => ToolError::NotFound(path.to_string()),
+                _ => ToolError::Message(format!("write_file('{path}') failed: errno={status}")),
+            });
+        }
+        Ok(format!("WROTE {} bytes to {path}", bytes.len()))
     }
 
     fn wt_diff(&mut self) -> Result<String, ToolError> {
@@ -237,7 +529,29 @@ impl AgentEnv for HubAgentEnv {
     }
 
     fn probe_net(&mut self, ipv4: [u8; 4], port: u16) -> Result<String, ToolError> {
-        self.inner.probe_net(ipv4, port)
+        let ip_be = ipv4_to_be(ipv4);
+        let (status, _payload) = self.run_confined_spoke(|_wt_id, wfd| {
+            let fd = sys_net_connect(ip_be, port, 3_000);
+            if fd >= 0 {
+                let _ = sys_close(fd as u64);
+                pipe_write_all(wfd, &0i64.to_le_bytes());
+            } else {
+                pipe_write_all(wfd, &fd.to_le_bytes());
+            }
+            let _ = sys_close(wfd);
+            sys_exit(0);
+        })?;
+        if status == 0 {
+            return Ok(format!("CONNECTED {}:{}", format_ipv4(ipv4), port));
+        }
+        match status {
+            ECAPMODE | EPERM | EACCES => Err(ToolError::NetDenied { ipv4, port }),
+            _ => Err(ToolError::Message(format!(
+                "connect({}:{}) failed: errno={status}",
+                format_ipv4(ipv4),
+                port
+            ))),
+        }
     }
 
     fn wt_snap(&mut self) -> Result<String, ToolError> {
@@ -282,7 +596,7 @@ fn print_chat_help() {
   /apply              3-way conflict-checked atomic commit to ext4 JBD2 WAL (WT_OP_APPLY)\n\
   /discard            Discard Checkout changes and open a clean worktree\n\
   /clear              Clear conversation history while preserving Checkout workspace\n\
-  /exit               Release foreground TTY and exit (preserves uncommitted Checkout)\n",
+  /exit               Release foreground TTY and exit (auto-reclaims clean Checkout)\n",
     );
 }
 
@@ -330,12 +644,13 @@ fn handle_slash_command(
             None => print("[mini-pi] (no sandbox tool ExecutionReceipt recorded yet)\n"),
         },
         "/run" => {
-            let Some(bin) = parts.next() else {
+            let rest = line.strip_prefix("/run").unwrap_or("").trim();
+            let words = split_shell_words(rest);
+            let Some(bin) = words.first() else {
                 print("[mini-pi] Usage: /run <bin> [args...]\n");
                 return false;
             };
-            let args: Vec<String> = parts.map(ToString::to_string).collect();
-            match env.execute_sandbox_tool(bin, &args, false) {
+            match env.execute_sandbox_tool(bin, &words[1..], false) {
                 Ok(out) => {
                     print(&out);
                     if !out.ends_with('\n') {
@@ -618,9 +933,14 @@ pub fn run_chat_session(initial_prompt: Option<String>) -> ! {
         }
     }
 
+    let reclaimed = env.cleanup_if_clean_on_exit();
     print("[mini-pi] CHAT_EXIT ok (Checkout /wt/");
     print(&env.wt_name);
-    print(" preserved)\n");
+    if reclaimed {
+        print(" auto-reclaimed)\n");
+    } else {
+        print(" preserved)\n");
+    }
     if acquired_fg {
         let _ = sys_sandbox_tty_fg(0);
     }
