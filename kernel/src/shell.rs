@@ -391,8 +391,9 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
                 Some("smp") => cmd_demo_smp(),
                 Some("swarm") => cmd_demo_swarm(),
                 Some("mmap") => cmd_demo_mmap(),
+                Some("contracts") => cmd_demo_contracts(),
                 _ => {
-                    kprintln!("\x1b[33mUsage:\x1b[0m demo mmap | demo swarm | demo agent | demo workload | demo smp | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
+                    kprintln!("\x1b[33mUsage:\x1b[0m demo contracts | demo mmap | demo swarm | demo agent | demo workload | demo smp | demo net | demo pip [off|on|compare] | demo lock | demo cow | demo cap | demo fault");
                 }
             }
         }
@@ -460,7 +461,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
         kprintln!("  \x1b[33mext4-journal-demo\x1b[0m / \x1b[33mbench-crash\x1b[0m  JBD2 recovery demo & power-loss/torn-sector fault injection sweep");
         kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
-        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m / \x1b[33mdemo swarm\x1b[0m / \x1b[33mdemo mmap\x1b[0m  Ring 3 demos");
+        kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m / \x1b[33mdemo swarm\x1b[0m / \x1b[33mdemo mmap\x1b[0m / \x1b[33mdemo contracts\x1b[0m  Ring 3 demos");
         kprintln!("  \x1b[33mnet info\x1b[0m / \x1b[33mnet dhcp\x1b[0m / \x1b[33mping <ip>\x1b[0m / \x1b[33mnet http <ip> <port> <path>\x1b[0m  M8a e1000 TCP/IP");
         kprintln!("  \x1b[33mpi [prompt]\x1b[0m / \x1b[33mpi diff\x1b[0m / \x1b[33mpi apply\x1b[0m / \x1b[33mpi discard\x1b[0m  M8c Mini-Pi Ring 3 Coding Agent & Checkout review");
         kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
@@ -1921,6 +1922,25 @@ fn cmd_demo_mmap() {
                 let _ = fs::vfs::unlink("/mnt/ext4/mmap_test.bin");
                 kprintln!("\x1b[31m[DEMO MMAP] Failed:\x1b[0m {}", e);
             }
+        }
+    });
+}
+
+fn cmd_demo_contracts() {
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m=== Stage 2A AI-Native Kernel Contracts Demo (/bin/contract_demo.elf) ===\x1b[0m");
+        match user::run_elf_and_wait("/bin/contract_demo.elf") {
+            Ok((pid, code)) => {
+                let color = if code == 0 { "\x1b[32m" } else { "\x1b[33m" };
+                kprintln!(
+                    "{}[DEMO CONTRACTS]\x1b[0m pid={} exit={} | active_domains={}",
+                    color,
+                    pid,
+                    code,
+                    crate::agent::domain::active_domain_count()
+                );
+            }
+            Err(e) => kprintln!("\x1b[31m[DEMO CONTRACTS] Failed:\x1b[0m {}", e),
         }
     });
 }

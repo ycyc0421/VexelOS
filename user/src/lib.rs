@@ -5,7 +5,7 @@
 use core::arch::asm;
 use core::panic::PanicInfo;
 
-// 系统调用号（与 kernel/src/user/syscall.rs 严格对齐）
+// 系统调用号（与 kernel/src/user/syscall/mod.rs 严格对齐，共 38 个）
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
@@ -33,6 +33,7 @@ pub const SYS_FEXECVE: u64 = 205;
 pub const SYS_MMAP_FILE: u64 = 206;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
+pub const SYS_AGENT_DOMAIN: u64 = 212;
 pub const SYS_NET_CONNECT: u64 = 220;
 pub const SYS_NET_RESOLVE: u64 = 221;
 pub const SYS_NET_INFO: u64 = 222;
@@ -54,6 +55,30 @@ pub const SANDBOX_OP_ENABLE_ZERO_ON_FREE: u64 = 6;
 pub const SANDBOX_OP_BIND_WT: u64 = 7;
 pub const SANDBOX_OP_ALLOW_NET_ENDPOINT: u64 = 8;
 pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
+pub const SANDBOX_OP_TTY_FG: u64 = 10;
+
+// `SYS_AGENT_DOMAIN` 子操作码
+pub const DOMAIN_OP_CREATE: u64 = 1;
+pub const DOMAIN_OP_ENTER: u64 = 2;
+pub const DOMAIN_OP_CLOSE: u64 = 3;
+pub const DOMAIN_OP_RECEIPT: u64 = 4;
+pub const DOMAIN_OP_DESTROY: u64 = 5;
+pub const DOMAIN_OP_BRANCH_GROUP_CREATE: u64 = 6;
+pub const DOMAIN_OP_BRANCH_JOIN_GROUP: u64 = 7;
+pub const DOMAIN_OP_GET_GEN: u64 = 8;
+pub const DOMAIN_OP_WRITE_IF_GEN: u64 = 9;
+pub const DOMAIN_OP_APPLY_IF_GEN: u64 = 10;
+
+pub const DOMAIN_FLAG_AUTO_REAP: u64 = 1 << 0;
+pub const DOMAIN_CLOSE_ABORT: u64 = 1 << 0;
+
+// `ExecutionReceipt.flags` 标志位
+pub const RECEIPT_FLAG_OOM_HIT: u32 = 1 << 0;
+pub const RECEIPT_FLAG_ABORTED: u32 = 1 << 1;
+pub const RECEIPT_FLAG_CONFLICT_LOST: u32 = 1 << 2;
+pub const RECEIPT_FLAG_COMMITTED: u32 = 1 << 3;
+pub const RECEIPT_FLAG_ORPHANS_REAPED: u32 = 1 << 4;
+pub const RECEIPT_FLAG_EXITED: u32 = 1 << 5;
 
 // 三级 AI Agent QoS 角色
 pub const AGENT_ROLE_COORDINATOR: u64 = 0;
@@ -81,6 +106,7 @@ pub const WT_DISCARD_SYNC_FREE: u64 = 1 << 1;
 // 错误码常量
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
+pub const EINTR: i64 = -4;
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
@@ -208,6 +234,38 @@ pub struct EpollEvent {
 }
 
 const _: () = assert!(core::mem::size_of::<EpollEvent>() == 16);
+
+/// 与内核 `ExecutionReceipt` 严格对齐的 72 字节不可伪造工具子域执行回执。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ExecutionReceipt {
+    pub domain_id: u64,
+    pub branch_id: u64,
+    pub exit_code: i64,
+    pub flags: u32,
+    pub files_created: u32,
+    pub files_modified: u32,
+    pub files_deleted: u32,
+    pub peak_pages: u64,
+    pub cpu_cycles: u64,
+    pub sec_denies: u32,
+    pub orphans_reaped: u32,
+    pub branch_gen: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ExecutionReceipt>() == 72);
+
+/// 与内核 `GenWriteReq` 严格对齐的 32 字节 Concord 条件写请求结构。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GenWriteReq {
+    pub path_ptr: u64,
+    pub data_ptr: u64,
+    pub data_len: u64,
+    pub expected_gen: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<GenWriteReq>() == 32);
 
 #[inline(always)]
 pub unsafe fn syscall0(nr: u64) -> i64 {
@@ -810,6 +868,133 @@ pub fn sys_munmap(addr: u64, len: u64) -> i64 {
 #[inline]
 pub fn sys_msync(addr: u64, len: u64, flags: u64) -> i64 {
     unsafe { syscall3(SYS_MSYNC, addr, len, flags) }
+}
+
+/// 前台交互 TTY 归属控制（`mode=1` 获取前台、`mode=0` 释放前台、`mode=2` 查询当前前台 PID）。
+#[inline]
+pub fn sys_sandbox_tty_fg(mode: u64) -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_TTY_FG, mode, 0) }
+}
+
+#[inline]
+pub fn sys_domain_create(branch_id: u64, tool_quota_pages: u32, flags: u64) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_CREATE,
+            branch_id,
+            tool_quota_pages as u64,
+            flags,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_enter(domain_id: u64) -> i64 {
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_ENTER, domain_id, 0, 0, 0) }
+}
+
+#[inline]
+pub fn sys_domain_close(domain_id: u64, flags: u64, receipt: Option<&mut ExecutionReceipt>) -> i64 {
+    let ptr = match receipt {
+        Some(r) => (r as *mut ExecutionReceipt) as u64,
+        None => 0u64,
+    };
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_CLOSE, domain_id, flags, ptr, 0) }
+}
+
+#[inline]
+pub fn sys_domain_receipt(domain_id: u64, receipt: &mut ExecutionReceipt) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_RECEIPT,
+            domain_id,
+            (receipt as *mut ExecutionReceipt) as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_destroy(domain_id: u64) -> i64 {
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_DESTROY, domain_id, 0, 0, 0) }
+}
+
+#[inline]
+pub fn sys_branch_group_create() -> i64 {
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_BRANCH_GROUP_CREATE, 0, 0, 0, 0) }
+}
+
+#[inline]
+pub fn sys_branch_join_group(wt_id: u64, group_id: u64) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_BRANCH_JOIN_GROUP,
+            wt_id,
+            group_id,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_concord_get_gen(wt_id: u64, path_nul: &[u8]) -> i64 {
+    if !path_nul.is_empty() && !is_nul_terminated(path_nul) {
+        return EINVAL;
+    }
+    let ptr = if path_nul.is_empty() {
+        0u64
+    } else {
+        path_nul.as_ptr() as u64
+    };
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_GET_GEN, wt_id, ptr, 0, 0) }
+}
+
+#[inline]
+pub fn sys_concord_write_if_gen(
+    wt_id: u64,
+    path_nul: &[u8],
+    data: &[u8],
+    expected_gen: u64,
+) -> i64 {
+    if !is_nul_terminated(path_nul) {
+        return EINVAL;
+    }
+    let req = GenWriteReq {
+        path_ptr: path_nul.as_ptr() as u64,
+        data_ptr: data.as_ptr() as u64,
+        data_len: data.len() as u64,
+        expected_gen,
+    };
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_WRITE_IF_GEN,
+            wt_id,
+            (&req as *const GenWriteReq) as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_concord_apply_if_gen(wt_id: u64, expected_gen: u64) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_APPLY_IF_GEN,
+            wt_id,
+            expected_gen,
+            0,
+            0,
+        )
+    }
 }
 
 /// 从以 NUL 结尾的 System V AMD64 `argv` / `envp` C 字符串指针读取字节切片（有界扫描上限 256B）。
