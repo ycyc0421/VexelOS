@@ -17,10 +17,15 @@ use crate::kprintln;
 use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
 use crate::mm::vma::VmaFlags;
 use crate::mm::{buddy, slub};
+use crate::net::tcp::TcpHandle;
 use crate::sched;
-use crate::user::cap::{self, CapRights, CapTable, FdTarget};
+use crate::user::cap::{self, CapRights, CapTable, FdTarget, TcpSocketFd};
 use crate::user::epoll::{self, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, EventPoll};
-use crate::user::syscall::EINTR;
+use crate::user::ipc::{IpcChannelEnd, TransferredCap};
+use crate::user::syscall::{
+    self, ECAPMODE, EINTR, test_epoll_ctl_in_domain, test_sandbox_allow_net,
+    test_tcp_read_write_in_domain,
+};
 use crate::user::{self, UserProcess, uaccess};
 
 #[inline(never)]
@@ -315,6 +320,126 @@ fn test_kernel_tty_and_epoll() {
     let _ = epoll::EPOLLIN;
 }
 
+/// [P0-1] 回归测试：子域（`domain_id != 0`）全路径零网络强制封堵验证：
+/// 1. 继承的 `TcpSocket` 调 `sys_tcp_read`/`sys_tcp_write`/`sys_epoll_ctl(ADD)` 全部返回 `ECAPMODE`；
+/// 2. `SANDBOX_OP_ALLOW_NET_ENDPOINT` 返回 `ECAPMODE`；
+/// 3. 经 `Cap-IPC` 向子域传递 `TcpSocket` 被 `recv_msg` 返回 `ECAPMODE` 且锁外干净释牌零泄漏；
+/// 4. `CapTable::strip_tcp_sockets()` 剥离继承套接字零泄漏；
+/// 5. 全部 5 次拦截均精确计入 `ExecutionReceipt.sec_denies >= 5`（`DOMAIN_REGISTRY.lock()` 零漏计）。
+#[inline(never)]
+fn test_domain_zero_net_tcp_containment() {
+    let sess = Arc::new(SandboxMemAccount::new_unlimited());
+    SandboxMemAccount::register(&sess);
+    let me = sched::current_tid();
+    let dom_id = domain::create_domain(me, &sess, 0, 0, 0).expect("p01-net create domain");
+
+    let mut addr_space = AddressSpace::new_user().expect("p01-net AddressSpace");
+    let buf_va = addr_space
+        .alloc_anon_vma(4096, VmaFlags::READ | VmaFlags::WRITE, "p01.net.buf")
+        .expect("p01-net buf");
+    let fd_out_va = addr_space
+        .alloc_anon_vma(4096, VmaFlags::READ | VmaFlags::WRITE, "p01.net.fdout")
+        .expect("p01-net fdout");
+    let cap_table = CapTable::new_with_stdio().expect("p01-net CapTable");
+    let proc = UserProcess::new(me, addr_space, cap_table);
+    let fake_pid = me.wrapping_add(12_000).max(2000);
+    proc.bind_pid(fake_pid);
+
+    let _ = domain::enter_domain(dom_id, fake_pid, |_| true).expect("p01-net enter_domain");
+    assert!(proc.set_domain_id_once(dom_id));
+
+    // 安装合成 TcpSocket FD 与 EventPoll FD（模拟 fork 继承的已打开套接字）
+    let tcp_sock = Arc::new(TcpSocketFd::new(TcpHandle {
+        slot: 255,
+        generation: 0,
+    }));
+    let tcp_tok = cap::create_root_token(CapRights::READ | CapRights::WRITE | CapRights::STAT)
+        .expect("p01-net tcp tok");
+    let tcp_fd = {
+        let mut tbl = proc.cap_table.lock();
+        let fd = tbl.reserve_fd().expect("reserve tcp_fd");
+        tbl.commit_reserved_fd(fd, tcp_tok, FdTarget::TcpSocket(Arc::clone(&tcp_sock)));
+        fd
+    };
+    let ep_tok = cap::create_root_token(CapRights::READ | CapRights::WRITE | CapRights::STAT)
+        .expect("p01-net ep tok");
+    let ep_fd = {
+        let mut tbl = proc.cap_table.lock();
+        let fd = tbl.reserve_fd().expect("reserve ep_fd");
+        tbl.commit_reserved_fd(fd, ep_tok, FdTarget::EventPoll(Arc::new(EventPoll::new())));
+        fd
+    };
+
+    // 1. sys_tcp_read / sys_tcp_write 均被 ECAPMODE 拦截
+    let (rd_rc, wr_rc) = test_tcp_read_write_in_domain(&proc, &tcp_sock, buf_va, 16);
+    assert_eq!(rd_rc, ECAPMODE, "domain sys_tcp_read must fail with ECAPMODE");
+    assert_eq!(wr_rc, ECAPMODE, "domain sys_tcp_write must fail with ECAPMODE");
+
+    // 2. sys_epoll_ctl(ADD, tcp_fd) 被 ECAPMODE 拦截
+    let ep_rc = test_epoll_ctl_in_domain(
+        &proc,
+        ep_fd as u64,
+        EPOLL_CTL_ADD,
+        tcp_fd as u64,
+        EPOLLIN as u64,
+        0x1234,
+    );
+    assert_eq!(ep_rc, ECAPMODE, "domain epoll_ctl on TcpSocket must fail with ECAPMODE");
+
+    // 3. SANDBOX_OP_ALLOW_NET_ENDPOINT 被 ECAPMODE 拦截
+    let allow_rc = test_sandbox_allow_net(&proc, 0x0A00_0202, 18080);
+    assert_eq!(
+        allow_rc, ECAPMODE,
+        "domain SANDBOX_OP_ALLOW_NET_ENDPOINT must fail with ECAPMODE"
+    );
+
+    // 4. Cap-IPC 传入 TcpSocket 被 recv_msg 返回 ECAPMODE 且锁外干净释放
+    let (tx_end, rx_end) = IpcChannelEnd::new_pair();
+    let ipc_cap_tok = cap::create_root_token(CapRights::READ | CapRights::WRITE)
+        .expect("p01-net ipc cap tok");
+    let ipc_ch_tok = cap::create_root_token(CapRights::READ | CapRights::WRITE)
+        .expect("p01-net ipc ch tok");
+    assert_eq!(
+        tx_end.send_msg(
+            alloc::vec![b'P', b'0', b'1'],
+            Some(TransferredCap::new(
+                ipc_cap_tok,
+                FdTarget::TcpSocket(Arc::clone(&tcp_sock)),
+            )),
+        ),
+        Ok(3)
+    );
+    let ipc_rc = rx_end.recv_msg(&proc, ipc_ch_tok, buf_va, 32, fd_out_va, 100);
+    assert_eq!(
+        ipc_rc, ECAPMODE,
+        "domain IPC recv of TcpSocket must fail with ECAPMODE"
+    );
+    cap::release_token(ipc_ch_tok);
+    drop(tx_end);
+    drop(rx_end);
+
+    // 5. strip_tcp_sockets() 剥离全部 TcpSocket 句柄（模拟 DOMAIN_OP_ENTER 自动剥离）
+    let stripped = proc.cap_table.lock().strip_tcp_sockets();
+    assert_eq!(stripped.len(), 1, "strip_tcp_sockets must remove the 1 TcpSocket FD");
+    assert!(proc.cap_table.lock().get(tcp_fd).is_none());
+    drop(stripped);
+
+    // 6. 核验 ExecutionReceipt.sec_denies 完整记录全部 5 次网络拦截
+    let rcpt = domain::get_receipt(dom_id, me).expect("p01-net receipt");
+    assert!(
+        rcpt.sec_denies >= 5,
+        "expected sec_denies >= 5 for P0-1 net blocks, got {}",
+        rcpt.sec_denies
+    );
+
+    domain::on_process_exit(fake_pid, 0);
+    domain::destroy_domain(dom_id, me).expect("p01-net destroy domain");
+    drop(proc);
+    drop(tcp_sock);
+    drop(sess);
+    let _ = syscall::ECAPMODE;
+}
+
 /// 阶段 2A 综合自检入口：验证四大 AI-Native 内核契约 + 内核交互式 TTY 行规则，零资源泄漏。
 pub fn test_stage2a_contracts_and_tty() {
     sched::reap_exited();
@@ -329,6 +454,7 @@ pub fn test_stage2a_contracts_and_tty() {
 
     test_hierarchical_quota_unit();
     test_kernel_tty_and_epoll();
+    test_domain_zero_net_tcp_containment();
 
     let (pid, exit_code) =
         user::run_elf_and_wait("/bin/contract_demo.elf").expect("run /bin/contract_demo.elf");

@@ -568,6 +568,7 @@ pub fn run_all_m8a_selftests() {
             secret_denies_delta,
             net_denies_delta,
         );
+        super::shell_repl::test_stage2b_p02_online_chat_containment();
     }
 }
 

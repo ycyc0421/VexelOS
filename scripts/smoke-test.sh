@@ -225,6 +225,8 @@ run_case() {
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
         "[mini-pi] SNAP_OK snap_id="
+        "invalid tool binary stem"
+        "quoted_pipe"
         "[Kernel Receipt:"
         "[mini-pi] CHAT_EXIT ok"
         "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
@@ -371,6 +373,7 @@ sys.exit(1)
         "[mini-pi] Stats: turns="
         "MINI_PI PASS"
         "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
+        "[PASS] Stage 2B P0-2 Mini-Pi --chat Hub-and-Spoke Containment:"
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
         "[PASS] M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish:"
@@ -381,6 +384,8 @@ sys.exit(1)
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
         "[mini-pi] SNAP_OK snap_id="
+        "invalid tool binary stem"
+        "quoted_pipe"
         "[Kernel Receipt:"
         "[mini-pi] CHAT_EXIT ok"
         "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
@@ -397,6 +402,11 @@ sys.exit(1)
     if ! grep -Eq '\[mini-pi\] Stats: turns=[1-9][0-9]*' "${log_file}" \
         || ! grep -Eq 'MINI_PI PASS turns=[1-9][0-9]*' "${log_file}"; then
         echo "FAIL [${mode}]: missing dynamic '[mini-pi] Stats: turns=<n>' / 'MINI_PI PASS turns=<n>' marker" >&2
+        return 1
+    fi
+
+    if grep -Fq "VEXEL_CANARY_SECRET=must_be_blocked_by_checkout_local_secret" "${log_file}"; then
+        echo "FAIL [${mode}]: .env canary secret plaintext leaked into serial log!" >&2
         return 1
     fi
 
@@ -569,6 +579,7 @@ for port in (18080, 18443):
         "[mini-pi] Stats: turns="
         "MINI_PI PASS"
         "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
+        "[PASS] Stage 2B P0-2 Mini-Pi --chat Hub-and-Spoke Containment:"
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
         "[PASS] M11 DMA & Hardware IRQ I/O: storage=ahci-dma"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
@@ -580,6 +591,8 @@ for port in (18080, 18443):
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
         "[mini-pi] SNAP_OK snap_id="
+        "invalid tool binary stem"
+        "quoted_pipe"
         "[Kernel Receipt:"
         "[mini-pi] CHAT_EXIT ok"
         "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
@@ -606,6 +619,11 @@ for port in (18080, 18443):
     if ! grep -Eq '\[mini-pi\] Stats: turns=[1-9][0-9]*' "${log_file}" \
         || ! grep -Eq 'MINI_PI PASS turns=[1-9][0-9]*' "${log_file}"; then
         echo "FAIL [${mode}]: missing dynamic '[mini-pi] Stats: turns=<n>' / 'MINI_PI PASS turns=<n>' marker" >&2
+        return 1
+    fi
+
+    if grep -Fq "VEXEL_CANARY_SECRET=must_be_blocked_by_checkout_local_secret" "${log_file}"; then
+        echo "FAIL [${mode}]: .env canary secret plaintext leaked into Mode 8 serial log!" >&2
         return 1
     fi
 
