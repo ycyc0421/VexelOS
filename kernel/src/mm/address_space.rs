@@ -1134,7 +1134,7 @@ impl AddressSpace {
                 self.mem_account.release_vm(1);
             }
             if harvested_shared_dirty {
-                crate::fs::checkout::note_host_path_change(&meta.abs_path);
+                crate::agent::checkout::note_host_path_change(&meta.abs_path);
             }
             meta.ext4
                 .dec_mmap_inode(meta.ino, meta.shared && meta.writable, meta.executable);
@@ -1192,7 +1192,7 @@ impl AddressSpace {
                     }
                 }
                 if saw_hw_dirty {
-                    crate::fs::checkout::note_host_path_change(&meta.abs_path);
+                    crate::agent::checkout::note_host_path_change(&meta.abs_path);
                 }
                 Ok(Some((meta.dev_id, Arc::clone(&meta.dev), dirty_blks)))
             }
@@ -1336,7 +1336,7 @@ impl AddressSpace {
                     }
                 }
                 if any_dirty {
-                    crate::fs::checkout::note_host_path_change(&meta.abs_path);
+                    crate::agent::checkout::note_host_path_change(&meta.abs_path);
                 }
             }
         }
@@ -1620,7 +1620,7 @@ impl AddressSpace {
             && let Some(&phys_blk) = meta.pinned_blocks.get(&page_va.as_u64())
         {
             let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
-            crate::fs::checkout::note_host_path_change(&meta.abs_path);
+            crate::agent::checkout::note_host_path_change(&meta.abs_path);
         }
         Ok(UaccessResolve::Ready(cur_pa))
     }
@@ -1991,7 +1991,7 @@ impl Drop for AddressSpace {
                 pinned_released = pinned_released.saturating_add(1);
             }
             if harvested_shared_dirty {
-                crate::fs::checkout::note_host_path_change(&meta.abs_path);
+                crate::agent::checkout::note_host_path_change(&meta.abs_path);
             }
             meta.ext4
                 .dec_mmap_inode(meta.ino, meta.shared && meta.writable, meta.executable);
@@ -2147,7 +2147,7 @@ pub fn handle_file_page_in(
             }
             drop(as_guard);
             if writable || for_shared_write {
-                crate::fs::checkout::note_host_path_change(&abs_path);
+                crate::agent::checkout::note_host_path_change(&abs_path);
             }
             return Ok(());
         }

@@ -621,7 +621,7 @@ pub fn write_at(path: &str, offset: u64, data: &[u8]) -> Result<usize, VfsError>
         return Err(VfsError::NotDir);
     }
     let n = r.fs.write_at(&r.rel_path, offset, data)?;
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     Ok(n)
 }
 
@@ -648,7 +648,7 @@ pub fn write_all(path: &str, data: &[u8]) -> Result<usize, VfsError> {
     } else {
         r.fs.write_at(&r.rel_path, 0, data)
     };
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     res
 }
 
@@ -669,7 +669,7 @@ pub fn write_all_with_mode(path: &str, data: &[u8], mode: u16) -> Result<usize, 
                 match r.fs.set_mode(&r.rel_path, clean_mode) {
                     Ok(()) | Err(VfsError::Unsupported) => {}
                     Err(e) => {
-                        crate::fs::checkout::note_host_path_change(&r.abs_path);
+                        crate::agent::checkout::note_host_path_change(&r.abs_path);
                         return Err(e);
                     }
                 }
@@ -685,7 +685,7 @@ pub fn write_all_with_mode(path: &str, data: &[u8], mode: u16) -> Result<usize, 
     } else {
         r.fs.write_at(&r.rel_path, 0, data)
     };
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     res
 }
 
@@ -697,7 +697,7 @@ pub fn create(path: &str, mode: u16) -> Result<Metadata, VfsError> {
         return Err(VfsError::InvalidPath);
     }
     let m = r.fs.create(&r.rel_path, mode)?;
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     Ok(m)
 }
 
@@ -708,7 +708,7 @@ pub fn mkdir(path: &str, mode: u16) -> Result<Metadata, VfsError> {
         return Err(VfsError::InvalidPath);
     }
     let m = r.fs.mkdir(&r.rel_path, mode)?;
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     Ok(m)
 }
 
@@ -725,7 +725,7 @@ pub fn unlink(path: &str) -> Result<(), VfsError> {
         }
     }
     r.fs.unlink(&r.rel_path)?;
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     Ok(())
 }
 
@@ -765,7 +765,7 @@ pub fn write_bound(
         return Err(VfsError::NotDir);
     }
     let n = r.fs.write_bound(&r.rel_path, expected_ino, offset, data)?;
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     Ok(n)
 }
 
@@ -776,7 +776,7 @@ pub fn unlink_bound(path: &str, expected_ino: u64) -> Result<(), VfsError> {
         return Err(VfsError::InvalidPath);
     }
     r.fs.unlink_bound(&r.rel_path, expected_ino)?;
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     Ok(())
 }
 
@@ -788,7 +788,7 @@ pub fn truncate(path: &str, new_size: u64) -> Result<(), VfsError> {
         return Err(VfsError::NotDir);
     }
     r.fs.truncate(&r.rel_path, new_size)?;
-    crate::fs::checkout::note_host_path_change(&r.abs_path);
+    crate::agent::checkout::note_host_path_change(&r.abs_path);
     Ok(())
 }
 

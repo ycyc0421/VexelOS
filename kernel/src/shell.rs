@@ -16,7 +16,7 @@ use crate::drivers::block;
 use crate::drivers::e1000;
 use crate::drivers::ps2::{self, KeyEvent};
 use crate::fs;
-use crate::fs::checkout::{self, CheckoutError};
+use crate::agent::checkout::{self, CheckoutError};
 use crate::fs::page_cache::{self, CachePolicy};
 use crate::fs::vfs;
 use crate::hud::{HudController, HudKeyOutcome, HudPanel};

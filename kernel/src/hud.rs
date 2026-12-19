@@ -16,7 +16,7 @@ use crate::drivers::ps2::{self, KeyEvent};
 use crate::fb::Color;
 use crate::font::FONT_WIDTH;
 use crate::fs::btrfs::BtrfsSubvolInfo;
-use crate::fs::checkout::{self, CheckoutTelemetry};
+use crate::agent::checkout::{self, CheckoutTelemetry};
 use crate::fs::page_cache::{self, CachePolicy, PageCacheStats};
 use crate::fs::vfs::{self, MountInfo};
 use crate::fs;

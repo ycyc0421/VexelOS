@@ -14,7 +14,8 @@ use crate::sched;
 #[inline(never)]
 pub fn test_m9a_audit_regressions() {
     use alloc::sync::Arc;
-    use crate::fs::{checkout, vfs};
+    use crate::agent::checkout;
+    use crate::fs::vfs;
     use crate::mm::addr::{AGENT_B2_VA, KERNEL_VMALLOC_BASE};
     use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
     use crate::user::cap::{self, CapError, CapRights};
@@ -376,7 +377,8 @@ pub fn test_m9a_audit_regressions() {
 #[inline(never)]
 pub fn test_m9b_audit_regressions() {
     use crate::drivers::block;
-    use crate::fs::{self, checkout, page_cache, vfs};
+    use crate::agent::checkout;
+    use crate::fs::{self, page_cache, vfs};
     use crate::mm::address_space::AddressSpace;
     use crate::user::UserProcess;
     use crate::user::cap::CapTable;

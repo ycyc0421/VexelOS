@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::{self, cpu, pit};
-use crate::fs::checkout::{self, PathClass};
+use crate::agent::checkout::{self, PathClass};
 use crate::fs::page_cache;
 use crate::fs::vfs;
 use crate::mm::addr::{AGENT_B2_VA, PAGE_SIZE_4K, PhysAddr, VirtAddr};

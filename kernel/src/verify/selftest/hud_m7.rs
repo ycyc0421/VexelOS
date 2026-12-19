@@ -443,7 +443,7 @@ pub fn test_m7a_review_regressions() {
     use alloc::format;
     use alloc::sync::Arc;
     use crate::drivers::block::{BlockDevice, BlockError, SECTORS_PER_4K};
-    use crate::fs::checkout::{self, CheckoutError};
+    use crate::agent::checkout::{self, CheckoutError};
     use crate::fs::page_cache::{self, DEFAULT_CACHE_CAPACITY};
     use crate::fs::vfs::{self, VfsError};
     use crate::mm::addr::{PAGE_SIZE_4K, USER_MIN_ADDR, VirtAddr};

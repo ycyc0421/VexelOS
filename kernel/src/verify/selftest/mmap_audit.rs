@@ -538,7 +538,7 @@ pub(super) fn run_m14_audit_regressions(ext4: &Arc<Ext4Fs>) {
         // 2.5e [P1-01 / P1-02]: 宿主 MAP_SHARED|PROT_WRITE 内存写触发活跃 /wt Checkout Change-Time Fence 遮蔽，
         //      且活跃 mmap 期间 WT_OP_APPLY 在 Phase 1 原子返回 EBUSY (-16) 绝不污染同批其他文件
         {
-            use crate::fs::checkout;
+            use crate::agent::checkout;
 
             let wt_base = "/mnt/ext4/.m14_probe_wt";
             let cache_host = "/mnt/ext4/.m14_probe_wt/dep.o";

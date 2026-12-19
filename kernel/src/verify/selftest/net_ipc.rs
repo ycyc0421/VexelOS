@@ -172,7 +172,7 @@ fn m8a_test_cross_checkout_and_diff_ptr(wt_id: u64, wt_id_b: u64) {
 pub fn run_all_m8a_selftests() {
     use crate::arch::{self, pit};
     use crate::drivers::e1000;
-    use crate::fs::checkout;
+    use crate::agent::checkout;
     use crate::fs::vfs::{self, FileType};
     use crate::net::{self, Ipv4Fmt};
     use crate::user;

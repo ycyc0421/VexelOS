@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::syscall::SyscallFrame;
 use crate::drivers::e1000;
-use crate::fs::checkout::{self, CheckoutError};
+use crate::agent::checkout::{self, CheckoutError};
 use crate::fs::vfs::{self, FileType, Filesystem, VfsError};
 use crate::mm::address_space;
 use crate::mm::buddy;
