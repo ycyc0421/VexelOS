@@ -102,8 +102,8 @@ ifneq ($(QEMU_HOST),)
 	$(QEMU_HOST) -M q35 -smp $(SMP) -m 256M -vga std -cdrom $(DEFAULT_ISO) -boot d -serial stdio $(QEMU_NET_ARGS) $(KVM_FLAG)
 else
 	@echo "==> Host qemu-system-x86_64 not found; falling back to Docker QEMU (headless serial)"
-	docker run --rm -it -u $(UID_GID) -v "$(CURDIR):/workspace" -w /workspace $(DOCKER_IMAGE) \
-		qemu-system-x86_64 -M q35 -smp $(SMP) -m 256M -vga std -cdrom $(DEFAULT_ISO) -boot d -display none -serial stdio $(QEMU_NET_ARGS)
+	docker run --rm -it --network host -u $(UID_GID) $(DOCKER_KVM) -v "$(CURDIR):/workspace" -w /workspace $(DOCKER_IMAGE) \
+		qemu-system-x86_64 -M q35 -smp $(SMP) -m 256M -vga std -cdrom $(DEFAULT_ISO) -boot d -display none -serial stdio $(QEMU_NET_ARGS) $(KVM_FLAG)
 endif
 
 run-uefi: $(DEFAULT_ISO)
@@ -113,10 +113,10 @@ ifneq ($(and $(QEMU_HOST),$(OVMF_HOST)),)
 		-cdrom $(DEFAULT_ISO) -serial stdio $(QEMU_NET_ARGS) $(KVM_FLAG)
 else
 	@echo "==> Host QEMU or OVMF not found; falling back to Docker QEMU (headless serial)"
-	docker run --rm -it -u $(UID_GID) -v "$(CURDIR):/workspace" -w /workspace $(DOCKER_IMAGE) \
+	docker run --rm -it --network host -u $(UID_GID) $(DOCKER_KVM) -v "$(CURDIR):/workspace" -w /workspace $(DOCKER_IMAGE) \
 		qemu-system-x86_64 -M q35 -smp $(SMP) -m 256M -vga std \
 		-drive if=pflash,unit=0,format=raw,file=$(OVMF_DOCKER),readonly=on \
-		-cdrom $(DEFAULT_ISO) -display none -serial stdio $(QEMU_NET_ARGS)
+		-cdrom $(DEFAULT_ISO) -display none -serial stdio $(QEMU_NET_ARGS) $(KVM_FLAG)
 endif
 
 test-smoke: iso-smoke

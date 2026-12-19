@@ -223,6 +223,11 @@ run_case() {
         "[SELFTEST][M14] PASS"
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
+        "vexel_pipe_ok"
+        "[mini-pi] SNAP_OK snap_id="
+        "[Kernel Receipt:"
+        "[mini-pi] CHAT_EXIT ok"
+        "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -374,6 +379,11 @@ sys.exit(1)
         "[SELFTEST][M14] PASS"
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
+        "vexel_pipe_ok"
+        "[mini-pi] SNAP_OK snap_id="
+        "[Kernel Receipt:"
+        "[mini-pi] CHAT_EXIT ok"
+        "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -568,6 +578,11 @@ for port in (18080, 18443):
         "[SELFTEST][M14] PASS"
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
+        "vexel_pipe_ok"
+        "[mini-pi] SNAP_OK snap_id="
+        "[Kernel Receipt:"
+        "[mini-pi] CHAT_EXIT ok"
+        "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
