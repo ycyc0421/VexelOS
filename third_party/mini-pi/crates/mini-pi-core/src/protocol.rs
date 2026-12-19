@@ -179,6 +179,10 @@ pub struct ChatCompletionRequest {
 
 impl ChatCompletionRequest {
     pub fn to_json(&self) -> JsonValue {
+        self.to_json_with_hub_tools(false)
+    }
+
+    pub fn to_json_with_hub_tools(&self, include_hub_tools: bool) -> JsonValue {
         let mut fields = vec![
             (String::from("model"), JsonValue::Str(self.model.clone())),
             (String::from("stream"), JsonValue::Bool(false)),
@@ -196,7 +200,12 @@ impl ChatCompletionRequest {
         }
 
         if self.include_tools {
-            fields.push((String::from("tools"), builtin_tools_schema()));
+            let schema = if include_hub_tools {
+                hub_tools_schema()
+            } else {
+                builtin_tools_schema()
+            };
+            fields.push((String::from("tools"), schema));
             fields.push((String::from("tool_choice"), JsonValue::from_str("auto")));
         }
 
@@ -205,6 +214,11 @@ impl ChatCompletionRequest {
 
     pub fn to_json_string(&self) -> String {
         self.to_json().to_json_string()
+    }
+
+    pub fn to_json_string_with_hub_tools(&self, include_hub_tools: bool) -> String {
+        self.to_json_with_hub_tools(include_hub_tools)
+            .to_json_string()
     }
 }
 
@@ -262,6 +276,53 @@ pub fn builtin_tools_schema() -> JsonValue {
             &["ipv4", "port"],
         ),
     ])
+}
+
+/// Build the extended Hub-and-Spoke `tools` JSON schema (7 native VexelOS tools):
+/// the 5 classic Checkout/CAP_NET tools plus `wt_snap` and `run_sandbox_tool`.
+pub fn hub_tools_schema() -> JsonValue {
+    let mut tools = match builtin_tools_schema() {
+        JsonValue::Array(v) => v,
+        _ => Vec::new(),
+    };
+    tools.push(tool_def(
+        "wt_snap",
+        "Create an O(1) immutable snapshot layer of the current VexelOS Checkout (WT_OP_SNAP) for safe rollback checkpoints.",
+        vec![],
+        &[],
+    ));
+    tools.push(tool_def(
+        "run_sandbox_tool",
+        "Execute a static /bin/*.elf binary inside an isolated Stage 2A AgentDomain bound to the current Checkout (tight ToolCall sub-quota, BranchContext POSIX routing, hardware .env Secret blocking, zero network, Worker QoS) and return stdout plus the unforgeable kernel ExecutionReceipt.",
+        vec![
+            (
+                "bin",
+                prop_schema(
+                    "string",
+                    "Binary name or path under /bin/ (e.g. \"hello\", \"sh\", \"/bin/contract_demo.elf\")",
+                ),
+            ),
+            (
+                "args",
+                JsonValue::Object(vec![
+                    (String::from("type"), JsonValue::from_str("array")),
+                    (
+                        String::from("description"),
+                        JsonValue::from_str("Optional array of string arguments passed as argv[1..]"),
+                    ),
+                    (
+                        String::from("items"),
+                        JsonValue::Object(vec![(
+                            String::from("type"),
+                            JsonValue::from_str("string"),
+                        )]),
+                    ),
+                ]),
+            ),
+        ],
+        &["bin"],
+    ));
+    JsonValue::Array(tools)
 }
 
 fn prop_schema(ty: &str, desc: &str) -> JsonValue {

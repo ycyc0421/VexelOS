@@ -69,8 +69,21 @@ pub(super) fn sys_tcp_write(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64
 }
 
 /// M8a `SYS_NET_CONNECT(ipv4_be, port, timeout_ms) -> fd | -errno`：
-/// 在 Capsicum `cap_mode` 下严格校验唯一授权端点，未授权立即记入 `NET_DENY` 并返回 `ECAPMODE`（绝不发包）。
+/// 在 Capsicum `cap_mode` 下严格校验唯一授权端点；在工具子域或分支外化屏障内（`domain_id != 0 || has_branch_ctx()`）
+/// 强制零网络权限，未授权立即记入 `NET_DENY`（同步累加域回执 `sec_denies`）并返回 `ECAPMODE`（绝不发包）。
 pub(super) fn sys_net_connect(proc: &UserProcess, ipv4_be: u64, port: u64, timeout_ms: u64) -> i64 {
+    if proc.domain_id() != 0 || proc.has_branch_ctx() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::NetDenied,
+            -1,
+            ipv4_be,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "DOMAIN_NET_CONNECT_DENIED",
+        );
+        return ECAPMODE;
+    }
     if proc.in_cap_mode() {
         let authorized = match proc.allowed_net_endpoint() {
             Some((ip, p)) => ipv4_be == (ip as u64) && port == (p as u64),
@@ -128,9 +141,9 @@ pub(super) fn sys_net_connect(proc: &UserProcess, ipv4_be: u64, port: u64, timeo
 }
 
 /// M8a `SYS_NET_RESOLVE(hostname_ptr, out_ipv4_ptr, timeout_ms) -> 0 | -errno`：
-/// 在 Capsicum `cap_mode` 下无条件拦截 DNS 解析防外泄通道，记入 `NET_DENY` 并返回 `ECAPMODE`。
+/// 在 Capsicum `cap_mode`、工具子域或分支外化屏障下无条件拦截 DNS 解析防外泄通道，记入 `NET_DENY` 并返回 `ECAPMODE`。
 pub(super) fn sys_net_resolve(proc: &UserProcess, hostname_ptr: u64, out_ipv4_ptr: u64, timeout_ms: u64) -> i64 {
-    if proc.in_cap_mode() {
+    if proc.in_cap_mode() || proc.domain_id() != 0 || proc.has_branch_ctx() {
         cap::record_cap_event(
             proc.pid(),
             AuditEventKind::NetDenied,

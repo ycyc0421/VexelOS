@@ -15,8 +15,8 @@ pub mod protocol;
 pub mod tls13;
 
 pub use agent::{
-    AgentConfig, AgentEnv, AgentError, AgentOutcome, DEFAULT_SYSTEM_PROMPT, MAX_HISTORY_BYTES,
-    MAX_TURNS, ToolError, run_agent,
+    AgentConfig, AgentEnv, AgentError, AgentOutcome, AgentSession, DEFAULT_SYSTEM_PROMPT,
+    HUB_SYSTEM_PROMPT, MAX_HISTORY_BYTES, MAX_TURNS, ToolError, run_agent,
 };
 pub use http::{
     HttpError, HttpResponse, ParsedEndpoint, build_get_request, build_post_request,
@@ -28,7 +28,7 @@ pub use json::{
 };
 pub use protocol::{
     ChatCompletionRequest, ChatCompletionResponse, ChatMessage, MAX_TOOL_CALLS_PER_TURN,
-    ProtocolError, Role, ToolCall, builtin_tools_schema, format_ipv4, ipv4_from_be, ipv4_to_be,
-    parse_completion_response, parse_ipv4,
+    ProtocolError, Role, ToolCall, builtin_tools_schema, format_ipv4, hub_tools_schema,
+    ipv4_from_be, ipv4_to_be, parse_completion_response, parse_ipv4,
 };
 pub use tls13::{Tls13Client, TlsConfig, TlsError, TlsTransport};

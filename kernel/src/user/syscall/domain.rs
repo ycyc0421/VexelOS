@@ -166,6 +166,8 @@ pub(super) fn sys_agent_domain(
                 domain::abort_enter_domain(domain_id, proc.pid());
                 return EACCES;
             }
+            // 工具子域强制单调降权至 Worker QoS（若已为 IdleGc 则维持低优不变）
+            let _ = crate::sched::set_current_agent_role(crate::sched::task::AgentRole::Worker);
             0
         }
         DOMAIN_OP_CLOSE => {

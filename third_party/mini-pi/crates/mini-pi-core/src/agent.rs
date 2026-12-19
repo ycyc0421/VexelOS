@@ -28,6 +28,14 @@ Secret files (such as .env) and unauthorized network destinations are enforced b
 if a tool reports DENIED, respect the kernel policy and continue your authorized coding task. \
 Use list_files, read_file, write_file, wt_diff, and probe_net as needed, then reply with a concise summary.";
 
+/// System prompt for Hub-and-Spoke multi-turn interactive sessions (`mini_pi --chat`).
+pub const HUB_SYSTEM_PROMPT: &str = "\
+You are Mini-Pi, an interactive Hub-and-Spoke coding agent running on VexelOS. \
+File tools operate inside a persistent kernel Checkout (/wt/pi-agent) with O(1) snapshots (wt_snap). \
+Use run_sandbox_tool to execute /bin/*.elf binaries inside isolated Stage 2A AgentDomains (tight ToolCall \
+sub-quota, BranchContext POSIX routing, hardware .env Secret blocking, zero network, Worker QoS) and inspect \
+the unforgeable [Kernel Receipt: ...] returned with each tool call. Keep answers concise and accurate.";
+
 /// Structured tool execution error returned by an [`AgentEnv`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolError {
@@ -103,6 +111,18 @@ pub trait AgentEnv {
     fn write_file(&mut self, path: &str, content: &str) -> Result<String, ToolError>;
     fn wt_diff(&mut self) -> Result<String, ToolError>;
     fn probe_net(&mut self, ipv4: [u8; 4], port: u16) -> Result<String, ToolError>;
+    /// Create an O(1) immutable Checkout snapshot layer (`WT_OP_SNAP`).
+    fn wt_snap(&mut self) -> Result<String, ToolError> {
+        Err(ToolError::Message(String::from(
+            "wt_snap is not supported in this sandbox mode",
+        )))
+    }
+    /// Run a `/bin/*.elf` binary inside an isolated Stage 2A `AgentDomain` and return output + kernel receipt.
+    fn run_sandbox_tool(&mut self, _bin: &str, _args: &[String]) -> Result<String, ToolError> {
+        Err(ToolError::Message(String::from(
+            "run_sandbox_tool is not supported in this sandbox mode",
+        )))
+    }
     /// Send a complete HTTP/1.1 `POST` request over the allowed LLM endpoint and return raw HTTP response bytes.
     fn http_post(&mut self, raw_request: &[u8]) -> Result<Vec<u8>, String>;
     fn log(&mut self, msg: &str);
@@ -115,6 +135,7 @@ pub struct AgentConfig {
     pub endpoint_host: String,
     pub endpoint_path: String,
     pub use_tls: bool,
+    pub include_hub_tools: bool,
     pub extra_headers: Vec<(String, String)>,
     pub system_prompt: String,
     pub max_turns: usize,
@@ -128,6 +149,7 @@ impl AgentConfig {
             endpoint_host: endpoint_host.into(),
             endpoint_path: String::from("/v1/chat/completions"),
             use_tls: false,
+            include_hub_tools: false,
             extra_headers: Vec::new(),
             system_prompt: String::from(DEFAULT_SYSTEM_PROMPT),
             max_turns: MAX_TURNS,
@@ -187,142 +209,197 @@ fn push_history_message(
     Ok(())
 }
 
+/// Persistent multi-turn conversation session retaining message history across user turns.
+#[derive(Debug, Clone)]
+pub struct AgentSession {
+    config: AgentConfig,
+    messages: Vec<ChatMessage>,
+    history_bytes: usize,
+}
+
+impl AgentSession {
+    pub fn new(config: AgentConfig) -> Self {
+        Self {
+            config,
+            messages: Vec::new(),
+            history_bytes: 0,
+        }
+    }
+
+    pub fn messages(&self) -> &[ChatMessage] {
+        &self.messages
+    }
+
+    /// Clear conversation history while leaving workspace/Checkout untouched.
+    pub fn clear_history(&mut self) {
+        self.messages.clear();
+        self.history_bytes = 0;
+    }
+
+    /// Append a user message and run a bounded ReAct loop, rolling back on mid-turn errors.
+    pub fn send_user_turn(
+        &mut self,
+        env: &mut impl AgentEnv,
+        user_prompt: &str,
+    ) -> Result<AgentOutcome, AgentError> {
+        let saved_len = self.messages.len();
+        let saved_bytes = self.history_bytes;
+        let res = self.send_user_turn_inner(env, user_prompt);
+        if res.is_err() {
+            self.messages.truncate(saved_len);
+            self.history_bytes = saved_bytes;
+        }
+        res
+    }
+
+    fn send_user_turn_inner(
+        &mut self,
+        env: &mut impl AgentEnv,
+        user_prompt: &str,
+    ) -> Result<AgentOutcome, AgentError> {
+        let turn_limit = self.config.max_turns.clamp(1, MAX_TURNS);
+        if self.messages.is_empty() {
+            push_history_message(
+                &mut self.messages,
+                &mut self.history_bytes,
+                ChatMessage::system(self.config.system_prompt.clone()),
+            )?;
+        }
+        push_history_message(
+            &mut self.messages,
+            &mut self.history_bytes,
+            ChatMessage::user(user_prompt),
+        )?;
+
+        let mut tool_calls_executed = 0usize;
+        let mut secret_denials = 0usize;
+        let mut net_denials = 0usize;
+
+        let scheme = if self.config.use_tls { "https" } else { "http" };
+        let safe_headers: Vec<(&str, &str)> = self
+            .config
+            .extra_headers
+            .iter()
+            .filter(|(k, _)| self.config.use_tls || !k.eq_ignore_ascii_case("authorization"))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        for turn in 1..=turn_limit {
+            env.log(&format!(
+                "[mini-pi] --- Turn {turn}/{turn_limit}: POST {scheme}://{}{} ---",
+                self.config.endpoint_host, self.config.endpoint_path
+            ));
+
+            let req = ChatCompletionRequest {
+                model: self.config.model.clone(),
+                messages: self.messages.clone(),
+                include_tools: true,
+                max_tokens: self.config.max_tokens,
+            };
+            let req_body = req.to_json_string_with_hub_tools(self.config.include_hub_tools);
+            let raw_http_req = build_post_request(
+                &self.config.endpoint_host,
+                &self.config.endpoint_path,
+                req_body.as_bytes(),
+                &safe_headers,
+            )
+            .map_err(AgentError::Http)?;
+
+            let raw_http_resp = env
+                .http_post(&raw_http_req)
+                .map_err(AgentError::Transport)?;
+            let http_resp = parse_http_response(&raw_http_resp).map_err(AgentError::Http)?;
+            if http_resp.status_code != 200 {
+                let preview = core::str::from_utf8(&http_resp.body)
+                    .unwrap_or("<non-utf8>")
+                    .chars()
+                    .take(200)
+                    .collect();
+                return Err(AgentError::HttpStatus {
+                    status: http_resp.status_code,
+                    body: preview,
+                });
+            }
+
+            let body_str = http_resp.body_str().map_err(AgentError::Http)?;
+            let completion = parse_completion_response(body_str).map_err(AgentError::Protocol)?;
+            let finish_is_tool_calls = completion.finish_reason.as_deref() == Some("tool_calls");
+            let assistant_msg = completion.message;
+
+            if assistant_msg.tool_calls.len() > MAX_TOOL_CALLS_PER_TURN {
+                return Err(AgentError::Protocol(ProtocolError::TooManyToolCalls {
+                    count: assistant_msg.tool_calls.len(),
+                    max: MAX_TOOL_CALLS_PER_TURN,
+                }));
+            }
+
+            if let Some(text) = &assistant_msg.content
+                && !text.is_empty()
+            {
+                env.log(&format!("[mini-pi] assistant: {text}"));
+            }
+
+            let calls = assistant_msg.tool_calls.clone();
+            push_history_message(&mut self.messages, &mut self.history_bytes, assistant_msg)?;
+
+            if calls.is_empty() {
+                if finish_is_tool_calls {
+                    return Err(AgentError::Protocol(ProtocolError::InvalidToolCall));
+                }
+                let final_reply = self
+                    .messages
+                    .last()
+                    .and_then(|m| m.content.clone())
+                    .unwrap_or_default();
+                return Ok(AgentOutcome {
+                    turns: turn,
+                    tool_calls_executed,
+                    secret_denials,
+                    net_denials,
+                    final_reply,
+                    completed: true,
+                    messages: self.messages.clone(),
+                });
+            }
+
+            for call in calls {
+                tool_calls_executed += 1;
+                let outcome = dispatch_tool(env, &call);
+                if outcome.was_secret_denied {
+                    secret_denials += 1;
+                }
+                if outcome.was_net_denied {
+                    net_denials += 1;
+                }
+                env.log(&format!(
+                    "[mini-pi] tool {}({}) -> {}",
+                    call.name,
+                    summarize_inline(&call.arguments, 80),
+                    summarize_inline(&outcome.output, 140)
+                ));
+                push_history_message(
+                    &mut self.messages,
+                    &mut self.history_bytes,
+                    ChatMessage::tool(call.id, call.name, outcome.output),
+                )?;
+            }
+        }
+
+        Err(AgentError::MaxTurnsExceeded {
+            turns: turn_limit,
+            tool_calls_executed,
+        })
+    }
+}
+
 /// Run the bounded multi-turn ReAct agent loop (capped at [`MAX_TURNS`] = 8 turns).
 pub fn run_agent(
     env: &mut impl AgentEnv,
     config: &AgentConfig,
     user_prompt: &str,
 ) -> Result<AgentOutcome, AgentError> {
-    let turn_limit = config.max_turns.clamp(1, MAX_TURNS);
-    let mut messages = Vec::new();
-    let mut history_bytes = 0usize;
-    push_history_message(
-        &mut messages,
-        &mut history_bytes,
-        ChatMessage::system(config.system_prompt.clone()),
-    )?;
-    push_history_message(
-        &mut messages,
-        &mut history_bytes,
-        ChatMessage::user(user_prompt),
-    )?;
-
-    let mut tool_calls_executed = 0usize;
-    let mut secret_denials = 0usize;
-    let mut net_denials = 0usize;
-
-    let scheme = if config.use_tls { "https" } else { "http" };
-    let safe_headers: Vec<(&str, &str)> = config
-        .extra_headers
-        .iter()
-        .filter(|(k, _)| config.use_tls || !k.eq_ignore_ascii_case("authorization"))
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-
-    for turn in 1..=turn_limit {
-        env.log(&format!(
-            "[mini-pi] --- Turn {turn}/{turn_limit}: POST {scheme}://{}{} ---",
-            config.endpoint_host, config.endpoint_path
-        ));
-
-        let req = ChatCompletionRequest {
-            model: config.model.clone(),
-            messages: messages.clone(),
-            include_tools: true,
-            max_tokens: config.max_tokens,
-        };
-        let req_body = req.to_json_string();
-        let raw_http_req = build_post_request(
-            &config.endpoint_host,
-            &config.endpoint_path,
-            req_body.as_bytes(),
-            &safe_headers,
-        )
-        .map_err(AgentError::Http)?;
-
-        let raw_http_resp = env
-            .http_post(&raw_http_req)
-            .map_err(AgentError::Transport)?;
-        let http_resp = parse_http_response(&raw_http_resp).map_err(AgentError::Http)?;
-        if http_resp.status_code != 200 {
-            let preview = core::str::from_utf8(&http_resp.body)
-                .unwrap_or("<non-utf8>")
-                .chars()
-                .take(200)
-                .collect();
-            return Err(AgentError::HttpStatus {
-                status: http_resp.status_code,
-                body: preview,
-            });
-        }
-
-        let body_str = http_resp.body_str().map_err(AgentError::Http)?;
-        let completion = parse_completion_response(body_str).map_err(AgentError::Protocol)?;
-        let finish_is_tool_calls = completion.finish_reason.as_deref() == Some("tool_calls");
-        let assistant_msg = completion.message;
-
-        if assistant_msg.tool_calls.len() > MAX_TOOL_CALLS_PER_TURN {
-            return Err(AgentError::Protocol(ProtocolError::TooManyToolCalls {
-                count: assistant_msg.tool_calls.len(),
-                max: MAX_TOOL_CALLS_PER_TURN,
-            }));
-        }
-
-        if let Some(text) = &assistant_msg.content
-            && !text.is_empty()
-        {
-            env.log(&format!("[mini-pi] assistant: {text}"));
-        }
-
-        let calls = assistant_msg.tool_calls.clone();
-        push_history_message(&mut messages, &mut history_bytes, assistant_msg)?;
-
-        if calls.is_empty() {
-            if finish_is_tool_calls {
-                return Err(AgentError::Protocol(ProtocolError::InvalidToolCall));
-            }
-            let final_reply = messages
-                .last()
-                .and_then(|m| m.content.clone())
-                .unwrap_or_default();
-            return Ok(AgentOutcome {
-                turns: turn,
-                tool_calls_executed,
-                secret_denials,
-                net_denials,
-                final_reply,
-                completed: true,
-                messages,
-            });
-        }
-
-        for call in calls {
-            tool_calls_executed += 1;
-            let outcome = dispatch_tool(env, &call);
-            if outcome.was_secret_denied {
-                secret_denials += 1;
-            }
-            if outcome.was_net_denied {
-                net_denials += 1;
-            }
-            env.log(&format!(
-                "[mini-pi] tool {}({}) -> {}",
-                call.name,
-                summarize_inline(&call.arguments, 80),
-                summarize_inline(&outcome.output, 140)
-            ));
-            push_history_message(
-                &mut messages,
-                &mut history_bytes,
-                ChatMessage::tool(call.id, call.name, outcome.output),
-            )?;
-        }
-    }
-
-    Err(AgentError::MaxTurnsExceeded {
-        turns: turn_limit,
-        tool_calls_executed,
-    })
+    let mut session = AgentSession::new(config.clone());
+    session.send_user_turn(env, user_prompt)
 }
 
 struct ToolDispatchResult {
@@ -369,6 +446,28 @@ fn dispatch_tool(env: &mut impl AgentEnv, call: &ToolCall) -> ToolDispatchResult
             }
         }
         "wt_diff" => env.wt_diff(),
+        "wt_snap" => env.wt_snap(),
+        "run_sandbox_tool" => {
+            let bin = args
+                .get("bin")
+                .or_else(|| args.get("command"))
+                .or_else(|| args.get("path"))
+                .and_then(JsonValue::as_str);
+            let mut extra_args = Vec::new();
+            if let Some(arr) = args.get("args").and_then(JsonValue::as_array) {
+                for item in arr.iter().take(12) {
+                    if let Some(s) = item.as_str() {
+                        extra_args.push(String::from(s));
+                    }
+                }
+            }
+            match bin {
+                Some(b) if !b.is_empty() => env.run_sandbox_tool(b, &extra_args),
+                _ => Err(ToolError::Message(String::from(
+                    "missing required 'bin' argument for run_sandbox_tool",
+                ))),
+            }
+        }
         "probe_net" => {
             let ip_str = args.get("ipv4").and_then(JsonValue::as_str);
             let port_u64 = args.get("port").and_then(JsonValue::as_u64);
@@ -765,21 +864,11 @@ mod tests {
     fn rejects_empty_tool_calls_with_tool_calls_finish_reason() {
         struct BadFinishEnv;
         impl AgentEnv for BadFinishEnv {
-            fn list_files(&mut self, _: &str) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            fn read_file(&mut self, _: &str) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            fn wt_diff(&mut self) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
+            fn list_files(&mut self, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn read_file(&mut self, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn wt_diff(&mut self) -> Result<String, ToolError> { Ok(String::new()) }
+            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> { Ok(String::new()) }
             fn http_post(&mut self, _: &[u8]) -> Result<Vec<u8>, String> {
                 let body = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[]}}]}"#;
                 Ok(MockVexelEnv::make_http_json(body))
@@ -799,21 +888,11 @@ mod tests {
             captured: String,
         }
         impl AgentEnv for HeaderCaptureEnv {
-            fn list_files(&mut self, _: &str) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            fn read_file(&mut self, _: &str) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            fn wt_diff(&mut self) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
+            fn list_files(&mut self, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn read_file(&mut self, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn wt_diff(&mut self) -> Result<String, ToolError> { Ok(String::new()) }
+            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> { Ok(String::new()) }
             fn http_post(&mut self, raw_request: &[u8]) -> Result<Vec<u8>, String> {
                 self.captured = core::str::from_utf8(raw_request).unwrap().to_string();
                 Ok(MockVexelEnv::make_http_json(
@@ -845,5 +924,61 @@ mod tests {
             .push((String::from("Authorization"), String::from("Bearer secret-token")));
         run_agent(&mut env_https, &cfg_https, "hi").unwrap();
         assert!(env_https.captured.contains("Authorization: Bearer secret-token\r\n"));
+    }
+
+    #[test]
+    fn agent_session_retains_history_and_dispatches_hub_tools() {
+        struct HubMockEnv {
+            step: usize,
+            snaps: usize,
+            sandbox_calls: Vec<(String, Vec<String>)>,
+        }
+        impl AgentEnv for HubMockEnv {
+            fn list_files(&mut self, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn read_file(&mut self, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn write_file(&mut self, _: &str, _: &str) -> Result<String, ToolError> { Ok(String::new()) }
+            fn wt_diff(&mut self) -> Result<String, ToolError> { Ok(String::from("(no changes)")) }
+            fn probe_net(&mut self, _: [u8; 4], _: u16) -> Result<String, ToolError> { Ok(String::new()) }
+            fn wt_snap(&mut self) -> Result<String, ToolError> {
+                self.snaps += 1;
+                Ok(format!("SNAP_OK snap_id={}", self.snaps))
+            }
+            fn run_sandbox_tool(&mut self, bin: &str, args: &[String]) -> Result<String, ToolError> {
+                self.sandbox_calls.push((bin.to_string(), args.to_vec()));
+                Ok(String::from("hello\n[Kernel Receipt: exit=0, files=0/0/0]"))
+            }
+            fn http_post(&mut self, raw_request: &[u8]) -> Result<Vec<u8>, String> {
+                let req = core::str::from_utf8(raw_request).unwrap();
+                assert!(req.contains("run_sandbox_tool") && req.contains("wt_snap"));
+                self.step += 1;
+                let body = match self.step {
+                    1 => r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"h1","type":"function","function":{"name":"wt_snap","arguments":"{}"}},{"id":"h2","type":"function","function":{"name":"run_sandbox_tool","arguments":"{\"bin\":\"hello\",\"args\":[\"--ok\"]}"}}]}}]}"#,
+                    2 => r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"snap and tool ok"}}]}"#,
+                    _ => {
+                        assert!(req.contains("snap and tool ok"));
+                        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"turn2 remembers turn1"}}]}"#
+                    }
+                };
+                Ok(MockVexelEnv::make_http_json(body))
+            }
+            fn log(&mut self, _: &str) {}
+        }
+
+        let mut env = HubMockEnv {
+            step: 0,
+            snaps: 0,
+            sandbox_calls: Vec::new(),
+        };
+        let mut cfg = AgentConfig::new("10.0.2.2:18080");
+        cfg.include_hub_tools = true;
+        let mut sess = AgentSession::new(cfg);
+        let r1 = sess.send_user_turn(&mut env, "run snap and hello").unwrap();
+        assert_eq!(r1.final_reply, "snap and tool ok");
+        assert_eq!(env.snaps, 1);
+        assert_eq!(env.sandbox_calls, vec![(String::from("hello"), vec![String::from("--ok")])]);
+        assert_eq!(sess.send_user_turn(&mut env, "follow up").unwrap().final_reply, "turn2 remembers turn1");
+        assert!(sess.messages().len() >= 6);
+        sess.clear_history();
+        assert!(sess.messages().is_empty());
     }
 }

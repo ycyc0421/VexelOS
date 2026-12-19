@@ -13,10 +13,13 @@ pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_MMAP_ANON: u64 = 9;
+pub const SYS_PIPE: u64 = 22;
 pub const SYS_YIELD: u64 = 24;
+pub const SYS_DUP2: u64 = 33;
 pub const SYS_SLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_FORK: u64 = 57;
+pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
 pub const SYS_UNLINK: u64 = 87;
@@ -25,8 +28,10 @@ pub const SYS_CAP_REVOKE: u64 = 201;
 pub const SYS_CAP_RIGHTS: u64 = 202;
 pub const SYS_CAP_ENTER: u64 = 203;
 pub const SYS_SANDBOX_CTL: u64 = 204;
+pub const SYS_FEXECVE: u64 = 205;
 pub const SYS_WT_CREATE: u64 = 210;
 pub const SYS_WT_CTL: u64 = 211;
+pub const SYS_AGENT_DOMAIN: u64 = 212;
 pub const SYS_NET_CONNECT: u64 = 220;
 pub const SYS_NET_RESOLVE: u64 = 221;
 pub const SYS_NET_INFO: u64 = 222;
@@ -44,6 +49,26 @@ pub const SANDBOX_OP_ENABLE_ZERO_ON_FREE: u64 = 6;
 pub const SANDBOX_OP_BIND_WT: u64 = 7;
 pub const SANDBOX_OP_ALLOW_NET_ENDPOINT: u64 = 8;
 pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
+pub const SANDBOX_OP_TTY_FG: u64 = 10;
+
+// ============================================================================
+// SYS_AGENT_DOMAIN (212) sub-opcodes, flags, and ExecutionReceipt flags
+// ============================================================================
+pub const DOMAIN_OP_CREATE: u64 = 1;
+pub const DOMAIN_OP_ENTER: u64 = 2;
+pub const DOMAIN_OP_CLOSE: u64 = 3;
+pub const DOMAIN_OP_RECEIPT: u64 = 4;
+pub const DOMAIN_OP_DESTROY: u64 = 5;
+
+pub const DOMAIN_FLAG_AUTO_REAP: u64 = 1 << 0;
+pub const DOMAIN_CLOSE_ABORT: u64 = 1 << 0;
+
+pub const RECEIPT_FLAG_OOM_HIT: u32 = 1 << 0;
+pub const RECEIPT_FLAG_ABORTED: u32 = 1 << 1;
+pub const RECEIPT_FLAG_CONFLICT_LOST: u32 = 1 << 2;
+pub const RECEIPT_FLAG_COMMITTED: u32 = 1 << 3;
+pub const RECEIPT_FLAG_ORPHANS_REAPED: u32 = 1 << 4;
+pub const RECEIPT_FLAG_EXITED: u32 = 1 << 5;
 
 // Three-tier AI Agent QoS roles
 pub const AGENT_ROLE_COORDINATOR: u64 = 0;
@@ -75,14 +100,17 @@ pub const WT_DISCARD_SYNC_FREE: u64 = 1 << 1;
 // ============================================================================
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
+pub const EINTR: i64 = -4;
 pub const EIO: i64 = -5;
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
+pub const EBUSY: i64 = -16;
 pub const EEXIST: i64 = -17;
 pub const EINVAL: i64 = -22;
+pub const EPIPE: i64 = -32;
 pub const ECAPMODE: i64 = -94;
 pub const ENETUNREACH: i64 = -101;
 pub const ECONNRESET: i64 = -104;
@@ -177,10 +205,29 @@ pub struct UserNetInfo {
     pub rx_packets: u64,
 }
 
+/// 72-byte unforgeable kernel tool-domain execution receipt aligned with VexelOS Stage 2A.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ExecutionReceipt {
+    pub domain_id: u64,
+    pub branch_id: u64,
+    pub exit_code: i64,
+    pub flags: u32,
+    pub files_created: u32,
+    pub files_modified: u32,
+    pub files_deleted: u32,
+    pub peak_pages: u64,
+    pub cpu_cycles: u64,
+    pub sec_denies: u32,
+    pub orphans_reaped: u32,
+    pub branch_gen: u64,
+}
+
 const _: () = assert!(core::mem::size_of::<UserStat>() == 24);
 const _: () = assert!(core::mem::size_of::<UserSandboxMemStat>() == 48);
 const _: () = assert!(core::mem::size_of::<UserWtStat>() == 64);
 const _: () = assert!(core::mem::size_of::<UserNetInfo>() == 48);
+const _: () = assert!(core::mem::size_of::<ExecutionReceipt>() == 72);
 
 // ============================================================================
 // Raw x86_64 SYSCALL primitives
@@ -610,6 +657,99 @@ pub fn sys_net_info(out: &mut UserNetInfo) -> i64 {
 #[inline]
 pub fn sys_getrandom(buf: &mut [u8], flags: u64) -> i64 {
     unsafe { syscall3(SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, flags) }
+}
+
+#[inline]
+pub fn sys_pipe(fds_out: &mut [u64; 2]) -> i64 {
+    unsafe { syscall1(SYS_PIPE, fds_out.as_mut_ptr() as u64) }
+}
+
+#[inline]
+pub fn sys_dup2(old_fd: u64, new_fd: u64) -> i64 {
+    unsafe { syscall2(SYS_DUP2, old_fd, new_fd) }
+}
+
+#[inline]
+pub fn sys_execve(path_nul: &[u8], argv: *const *const u8, envp: *const *const u8) -> i64 {
+    unsafe { syscall3(SYS_EXECVE, path_nul.as_ptr() as u64, argv as u64, envp as u64) }
+}
+
+#[inline]
+pub fn sys_sandbox_tty_fg(mode: u64) -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_TTY_FG, mode, 0) }
+}
+
+#[inline]
+pub fn sys_domain_create(branch_id: u64, tool_quota_pages: u32, flags: u64) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_CREATE,
+            branch_id,
+            tool_quota_pages as u64,
+            flags,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_enter(domain_id: u64) -> i64 {
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_ENTER, domain_id, 0, 0, 0) }
+}
+
+#[inline]
+pub fn sys_domain_close(domain_id: u64, flags: u64, receipt: Option<&mut ExecutionReceipt>) -> i64 {
+    let ptr = match receipt {
+        Some(r) => (r as *mut ExecutionReceipt) as u64,
+        None => 0u64,
+    };
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_CLOSE, domain_id, flags, ptr, 0) }
+}
+
+#[inline]
+pub fn sys_domain_receipt(domain_id: u64, receipt: &mut ExecutionReceipt) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_RECEIPT,
+            domain_id,
+            (receipt as *mut ExecutionReceipt) as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_destroy(domain_id: u64) -> i64 {
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_DESTROY, domain_id, 0, 0, 0) }
+}
+
+pub unsafe fn cstr_bytes<'a>(ptr: *const u8) -> &'a [u8] {
+    if ptr.is_null() {
+        return b"";
+    }
+    let mut len = 0usize;
+    while len < 512 {
+        let b = unsafe { *ptr.add(len) };
+        if b == 0 {
+            break;
+        }
+        len += 1;
+    }
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
+
+pub unsafe fn get_arg<'a>(argc: usize, argv: *const *const u8, idx: usize) -> Option<&'a [u8]> {
+    if argv.is_null() || idx >= argc {
+        return None;
+    }
+    let p = unsafe { *argv.add(idx) };
+    if p.is_null() {
+        return None;
+    }
+    Some(unsafe { cstr_bytes(p) })
 }
 
 // ============================================================================

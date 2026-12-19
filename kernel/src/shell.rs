@@ -398,6 +398,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
             }
         }
         "exec" => cmd_exec(parts.next()),
+        "sh" => cmd_sh(),
         "audit" => cmd_audit(),
         "bench-sched" => console::with_batch(demo::cmd_bench_sched),
         "ls" => cmd_ls(parts.next()),
@@ -461,9 +462,10 @@ fn cmd_help() {
         kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
         kprintln!("  \x1b[33mext4-journal-demo\x1b[0m / \x1b[33mbench-crash\x1b[0m  JBD2 recovery demo & power-loss/torn-sector fault injection sweep");
         kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
+        kprintln!("  \x1b[33msh\x1b[0m                        Launch Ring 3 interactive userland shell (/bin/sh.elf with pipes & builtins)");
         kprintln!("  \x1b[33mdemo cow\x1b[0m / \x1b[33mdemo cap\x1b[0m / \x1b[33mdemo fault\x1b[0m / \x1b[33mdemo net\x1b[0m / \x1b[33mdemo swarm\x1b[0m / \x1b[33mdemo mmap\x1b[0m / \x1b[33mdemo contracts\x1b[0m  Ring 3 demos");
         kprintln!("  \x1b[33mnet info\x1b[0m / \x1b[33mnet dhcp\x1b[0m / \x1b[33mping <ip>\x1b[0m / \x1b[33mnet http <ip> <port> <path>\x1b[0m  M8a e1000 TCP/IP");
-        kprintln!("  \x1b[33mpi [prompt]\x1b[0m / \x1b[33mpi diff\x1b[0m / \x1b[33mpi apply\x1b[0m / \x1b[33mpi discard\x1b[0m  M8c Mini-Pi Ring 3 Coding Agent & Checkout review");
+        kprintln!("  \x1b[33mpi [--chat|-i] [prompt]\x1b[0m / \x1b[33mpi diff\x1b[0m / \x1b[33mpi apply\x1b[0m / \x1b[33mpi discard\x1b[0m  Mini-Pi Coding Agent (single-shot / multi-turn Hub-and-Spoke)");
         kprintln!("  \x1b[33maudit\x1b[0m                     Show Capsicum Capability & Ring 3 fault security audit log");
         kprintln!("  \x1b[33mclear\x1b[0m                     Clear console output viewport");
     });
@@ -1773,6 +1775,23 @@ fn cmd_bench_crash() {
 // M3b Ring 3 ELF64、CoW fork、Capsicum 能力描述符与安全审计交互命令
 // ============================================================================
 
+fn cmd_sh() {
+    let argv = alloc::vec![String::from("/bin/sh.elf")];
+    match user::run_elf_with_args_and_prompt_and_wait("/bin/sh.elf", &argv, "") {
+        Ok((pid, code)) => {
+            crate::drivers::tty::release_foreground_if_owner(pid);
+            let color = if code == 0 { "\x1b[32m" } else { "\x1b[33m" };
+            kprintln!(
+                "{}[SH]\x1b[0m /bin/sh.elf (pid={}) exited with status {} (returned to vexel>)",
+                color, pid, code
+            );
+        }
+        Err(reason) => {
+            kprintln!("\x1b[31m[SH] Failed to launch /bin/sh.elf:\x1b[0m {}", reason);
+        }
+    }
+}
+
 fn cmd_exec(path: Option<&str>) {
     let Some(target) = path else {
         kprintln!("\x1b[33mUsage:\x1b[0m exec <path>  (e.g. exec /bin/hello.elf)");
@@ -2312,7 +2331,7 @@ fn cmd_pi(cmdline: &str) {
         _ => {}
     }
 
-    let (force_rerun, prompt_str) = if rest == "--force" {
+    let (force_rerun, rest_after_force) = if rest == "--force" {
         (true, "")
     } else if let Some(after) = rest.strip_prefix("--force ") {
         (true, after.trim())
@@ -2320,10 +2339,20 @@ fn cmd_pi(cmdline: &str) {
         (false, rest)
     };
 
-    // Launch `/bin/mini_pi.elf` with optional caller-supplied prompt
-    if !e1000::is_present() || !e1000::link_up() || !net::config().configured {
+    let (chat_mode, prompt_str) = if rest_after_force == "--chat" || rest_after_force == "-i" {
+        (true, "")
+    } else if let Some(after) = rest_after_force.strip_prefix("--chat ") {
+        (true, after.trim())
+    } else if let Some(after) = rest_after_force.strip_prefix("-i ") {
+        (true, after.trim())
+    } else {
+        (false, rest_after_force)
+    };
+
+    // Single-shot mode requires active NIC + DHCP; --chat mode also supports offline slash commands & local sandbox tools.
+    if !chat_mode && (!e1000::is_present() || !e1000::link_up() || !net::config().configured) {
         kprintln!(
-            "\x1b[33m[PI]\x1b[0m Intel e1000 NIC / DHCP link required; run QEMU with -netdev user,id=n0 -device e1000,netdev=n0 or enable VMware e1000 NAT"
+            "\x1b[33m[PI]\x1b[0m Intel e1000 NIC / DHCP link required; run QEMU with -netdev user,id=n0 -device e1000,netdev=n0 or enable VMware e1000 NAT (or use 'pi --chat' offline)"
         );
         return;
     }
@@ -2355,10 +2384,20 @@ fn cmd_pi(cmdline: &str) {
         );
     }
 
-    kprintln!("\x1b[1;36m=== M8c Mini-Pi Ring 3 Coding Agent (/bin/mini_pi.elf) ===\x1b[0m");
+    let argv: Vec<String> = if chat_mode {
+        alloc::vec![String::from("/bin/mini_pi.elf"), String::from("--chat")]
+    } else {
+        Vec::new()
+    };
+
+    kprintln!(
+        "\x1b[1;36m=== Mini-Pi Ring 3 Coding Agent (/bin/mini_pi.elf{}) ===\x1b[0m",
+        if chat_mode { " --chat" } else { "" }
+    );
     let aud_before = user::cap::audit_stats();
-    match user::run_elf_with_prompt_and_wait("/bin/mini_pi.elf", prompt_str) {
+    match user::run_elf_with_args_and_prompt_and_wait("/bin/mini_pi.elf", &argv, prompt_str) {
         Ok((pid, code)) => {
+            crate::drivers::tty::release_foreground_if_owner(pid);
             if let Some(wt_id) = checkout::find_id_by_name_and_owner(PI_CHECKOUT_NAME, pid) {
                 *ACTIVE_PI_SESSION.lock() = Some(PiSession {
                     wt_id,
