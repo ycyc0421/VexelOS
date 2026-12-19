@@ -447,6 +447,29 @@ impl Ext4Fs {
         let end_lblk = u32::try_from((end - 1) / BLOCK_SIZE_4K as u64)
             .map_err(|_| VfsError::Unsupported)?;
 
+        let old_size = ino.size;
+        let old_tail = (old_size % BLOCK_SIZE_4K as u64) as usize;
+        let mut prev_tail_zero_pblk: Option<u64> = None;
+        let mut same_blk_tail_zero: Option<usize> = None;
+        if offset > old_size && old_size > 0 && old_tail != 0 {
+            let old_last_lblk = u32::try_from(old_size / BLOCK_SIZE_4K as u64)
+                .map_err(|_| VfsError::Unsupported)?;
+            if old_last_lblk < start_lblk {
+                if let Some(m) = g.map_logical_block(&ino, old_last_lblk)?
+                    && !m.unwritten
+                {
+                    if g.is_protected_metadata_block(m.phys_blk) {
+                        return Err(VfsError::Corrupt(
+                            "ext4 file extent targets protected metadata block",
+                        ));
+                    }
+                    prev_tail_zero_pblk = Some(m.phys_blk);
+                }
+            } else if old_last_lblk == start_lblk {
+                same_blk_tail_zero = Some(old_tail);
+            }
+        }
+
         // Phase 1: 预检所需新块与未写入转换并校验受保护元数据区；任何分配/树分裂错误直接交由 `Ext4TxGuard::drop -> abort_tx()` 原子回滚
         enum BlockPlan {
             ExistingInit(u64),
@@ -489,6 +512,34 @@ impl Ext4Fs {
             return Err(VfsError::NoSpace);
         }
 
+        // 若目标已有数据块在事务开启前已承载未刷盘的 MAP_SHARED 修改，先行落盘，防止事务中止重载 before-image 时静默丢失既有修改
+        let shared_write_active = self.is_inode_shared_write_mmap_active(ino.ino);
+        let mut pre_flush: Vec<u64> = Vec::new();
+        if let Some(pblk) = prev_tail_zero_pblk
+            && (page_cache::is_block_dirty(g.dev_id, pblk)
+                || (shared_write_active
+                    && page_cache::block_mmap_pin_count(g.dev_id, pblk) > 0))
+        {
+            let _ = page_cache::mark_block_dirty(g.dev_id, pblk);
+            pre_flush.push(pblk);
+        }
+        for &(_, ref plan) in &plans {
+            if let BlockPlan::ExistingInit(pblk) = *plan
+                && (page_cache::is_block_dirty(g.dev_id, pblk)
+                    || (shared_write_active
+                        && page_cache::block_mmap_pin_count(g.dev_id, pblk) > 0))
+            {
+                let _ = page_cache::mark_block_dirty(g.dev_id, pblk);
+                if !pre_flush.contains(&pblk) {
+                    pre_flush.push(pblk);
+                }
+            }
+        }
+        if !pre_flush.is_empty() {
+            page_cache::writeback_blocks_and_flush(g.dev_id, g.dev.as_ref(), &pre_flush)
+                .map_err(VfsError::from)?;
+        }
+
         let mut tx = g.start_tx();
         for (_, plan) in &mut plans {
             if let BlockPlan::NewlyAllocated(p) = plan {
@@ -501,13 +552,24 @@ impl Ext4Fs {
         let mut cur_off = offset;
         let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
 
-        for (lblk, plan) in &plans {
+        if let Some(prev_pblk) = prev_tail_zero_pblk {
+            tx.read_block(prev_pblk, &mut blk_buf)?;
+            blk_buf[old_tail..].fill(0);
+            tx.write_data_block(prev_pblk, &blk_buf)?;
+        }
+
+        for (idx, (lblk, plan)) in plans.iter().enumerate() {
             let in_blk = (cur_off % BLOCK_SIZE_4K as u64) as usize;
             let chunk = (data.len() - done).min(BLOCK_SIZE_4K - in_blk);
             match *plan {
                 BlockPlan::ExistingInit(pblk) => {
                     if in_blk != 0 || chunk != BLOCK_SIZE_4K {
                         tx.read_block(pblk, &mut blk_buf)?;
+                    }
+                    if idx == 0
+                        && let Some(tail_off) = same_blk_tail_zero
+                    {
+                        blk_buf[tail_off..].fill(0);
                     }
                     blk_buf[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
                     tx.write_data_block(pblk, &blk_buf)?;
@@ -864,6 +926,30 @@ impl Filesystem for Ext4Fs {
             return Err(VfsError::Unsupported);
         }
 
+        if new_size != 0 && new_size != ino.size {
+            let tail_candidate = if new_size < ino.size && (new_size % BLOCK_SIZE_4K as u64) != 0 {
+                Some((new_size / BLOCK_SIZE_4K as u64) as u32)
+            } else if new_size > ino.size && ino.size > 0 && (ino.size % BLOCK_SIZE_4K as u64) != 0
+            {
+                u32::try_from(ino.size / BLOCK_SIZE_4K as u64).ok()
+            } else {
+                None
+            };
+            if let Some(lblk) = tail_candidate
+                && let Some(m) = g.map_logical_block(&ino, lblk)?
+                && !m.unwritten
+                && !g.is_protected_metadata_block(m.phys_blk)
+                && page_cache::is_block_dirty(g.dev_id, m.phys_blk)
+            {
+                page_cache::writeback_blocks_and_flush(
+                    g.dev_id,
+                    g.dev.as_ref(),
+                    &[m.phys_blk],
+                )
+                .map_err(VfsError::from)?;
+            }
+        }
+
         let mut tx = g.start_tx();
         if new_size == 0 {
             tx.extent_free_all(&mut ino)?;
@@ -894,6 +980,25 @@ impl Filesystem for Ext4Fs {
                     let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
                     tx.read_block(m.phys_blk, &mut blk_buf)?;
                     blk_buf[tail_off..].fill(0);
+                    tx.write_data_block(m.phys_blk, &blk_buf)?;
+                }
+            }
+        } else if new_size > ino.size {
+            let old_tail = (ino.size % BLOCK_SIZE_4K as u64) as usize;
+            if ino.size > 0 && old_tail != 0 {
+                let old_last_blk = u32::try_from(ino.size / BLOCK_SIZE_4K as u64)
+                    .map_err(|_| VfsError::Unsupported)?;
+                if let Some(m) = tx.map_logical_block(&ino, old_last_blk)?
+                    && !m.unwritten
+                {
+                    if tx.is_protected_metadata_block(m.phys_blk) {
+                        return Err(VfsError::Corrupt(
+                            "ext4 truncate expand tail targets protected metadata block",
+                        ));
+                    }
+                    let mut blk_buf = vec![0u8; BLOCK_SIZE_4K];
+                    tx.read_block(m.phys_blk, &mut blk_buf)?;
+                    blk_buf[old_tail..].fill(0);
                     tx.write_data_block(m.phys_blk, &blk_buf)?;
                 }
             }

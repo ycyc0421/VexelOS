@@ -463,7 +463,7 @@ static PAGE_CACHE_IO: TaskMutex<()> = TaskMutex::new(());
 static PAGE_CACHE: IrqSpinLock<PageCache> = IrqSpinLock::new(PageCache::new());
 
 /// 关中断 `#PF` CoW 替换 `MAP_PRIVATE` 页时若 `PAGE_CACHE` 自旋锁争用，将解钉请求暂存至此有界队列，
-/// 杜绝 `#PF` 路径死锁，并在后续任意页缓存操作中即时排空（绝不与 `PAGE_CACHE` 嵌套持锁）。
+/// 杜绝 `#PF` 路径死锁，并在后续任意页缓存操作中按严格单向锁序 `PAGE_CACHE -> DEFERRED_MMAP_UNPINS` 即时原子排空。
 const DEFERRED_MMAP_UNPIN_CAP: usize = 512;
 
 #[derive(Clone, Copy)]
@@ -512,29 +512,22 @@ pub fn cancel_deferred_mmap_unpin_reservation() {
     debug_assert!(prev > 0);
 }
 
-/// 将延迟队列中待处理的 `mmap_pinned` 解钉项安全排空至 `PAGE_CACHE`（两把锁严格顺序分批获取，绝不嵌套）。
+/// 将延迟队列中待处理的 `mmap_pinned` 解钉项原子排空至 `PAGE_CACHE`
+/// （严格遵守无环单向锁序 `PAGE_CACHE -> DEFERRED_MMAP_UNPINS`，消除 SMP 并发排空可见性撕裂）。
 fn drain_deferred_mmap_unpins() {
+    if DEFERRED_MMAP_RESERVED.load(Ordering::Acquire) == 0 {
+        return;
+    }
     loop {
-        let mut batch = [DeferredMmapUnpin {
-            dev_id: 0,
-            block_no: 0,
-            mark_dirty: false,
-        }; 32];
-        let count = {
-            let mut q = DEFERRED_MMAP_UNPINS.lock();
-            if q.len == 0 {
-                return;
-            }
-            let take = q.len.min(batch.len());
-            for item in batch.iter_mut().take(take) {
-                q.len -= 1;
-                *item = q.buf[q.len];
-            }
-            DEFERRED_MMAP_RESERVED.fetch_sub(take, Ordering::Release);
-            take
-        };
         let mut pc = PAGE_CACHE.lock();
-        for item in batch.iter().take(count) {
+        let mut q = DEFERRED_MMAP_UNPINS.lock();
+        if q.len == 0 {
+            return;
+        }
+        let take = q.len.min(32);
+        for _ in 0..take {
+            q.len -= 1;
+            let item = q.buf[q.len];
             let key = PageKey {
                 dev_id: item.dev_id,
                 block_no: item.block_no,
@@ -545,6 +538,10 @@ fn drain_deferred_mmap_unpins() {
                 }
                 pc.entries[slot].mmap_pinned = pc.entries[slot].mmap_pinned.saturating_sub(1);
             }
+        }
+        DEFERRED_MMAP_RESERVED.fetch_sub(take, Ordering::Release);
+        if q.len == 0 {
+            return;
         }
     }
 }
@@ -787,7 +784,7 @@ where
     if skip_disk_read {
         frame_as_mut_slice(frame_pa).fill(0);
     } else if let Err(e) = load_block_into_frame_unlocked(dev.as_ref(), block_no, frame_pa) {
-        buddy::free_frame(frame_pa);
+        let _ = buddy::dec_page_refcount_and_free(frame_pa);
         return Err(e);
     }
 
@@ -795,14 +792,14 @@ where
     let mut pc = PAGE_CACHE.lock();
     if pc.entries.len() + 1 >= PAGE_INDEX_CAP || pc.entries.len() >= pc.entries.capacity() {
         drop(pc);
-        buddy::free_frame(frame_pa);
+        let _ = buddy::dec_page_refcount_and_free(frame_pa);
         return Err(BlockError::IoError);
     }
     let seq = pc.next_seq();
     let slot = pc.entries.len();
     if !pc.index.insert(key, slot) {
         drop(pc);
-        buddy::free_frame(frame_pa);
+        let _ = buddy::dec_page_refcount_and_free(frame_pa);
         return Err(BlockError::IoError);
     }
     pc.entries.push(CacheEntry {
@@ -1107,24 +1104,58 @@ fn abort_wal_blocks_under_io(dev_id: u32, blocks: &[u64]) {
     }
     drain_deferred_mmap_unpins();
     let mut frames_to_free: Vec<PhysAddr> = Vec::with_capacity(blocks.len());
+    let mut to_reload: Vec<(PageKey, Arc<dyn BlockDevice>, PhysAddr)> =
+        Vec::with_capacity(blocks.len());
     {
         let mut pc = PAGE_CACHE.lock();
         for &block_no in blocks {
             let key = PageKey { dev_id, block_no };
             if let Some(slot) = pc.index.get(&key) {
-                pc.entries[slot].dirty = false;
                 pc.entries[slot].wal_pinned = false;
                 if pc.entries[slot].io_pinned == 0 && pc.entries[slot].mmap_pinned == 0 {
+                    pc.entries[slot].dirty = false;
                     let frame_pa = pc.entries[slot].frame_pa;
                     pc.index.remove(&key);
                     pc.remove_slot_swap(slot);
                     frames_to_free.push(frame_pa);
+                } else if !to_reload.iter().any(|(k, _, _)| *k == key) {
+                    pc.entries[slot].io_pinned += 1;
+                    let dev = Arc::clone(&pc.entries[slot].dev);
+                    let frame_pa = pc.entries[slot].frame_pa;
+                    to_reload.push((key, dev, frame_pa));
                 }
             }
         }
     }
     for pa in frames_to_free {
         let _ = buddy::dec_page_refcount_and_free(pa);
+    }
+    for (key, dev, frame_pa) in to_reload {
+        let reload_ok =
+            load_block_into_frame_unlocked(dev.as_ref(), key.block_no, frame_pa).is_ok();
+        let late_free = {
+            let mut pc = PAGE_CACHE.lock();
+            if let Some(slot) = pc.index.get(&key) {
+                pc.entries[slot].io_pinned = pc.entries[slot].io_pinned.saturating_sub(1);
+                if reload_ok {
+                    pc.entries[slot].dirty = false;
+                    None
+                } else if pc.entries[slot].io_pinned == 0 && pc.entries[slot].mmap_pinned == 0 {
+                    pc.entries[slot].dirty = false;
+                    let pa = pc.entries[slot].frame_pa;
+                    pc.index.remove(&key);
+                    pc.remove_slot_swap(slot);
+                    Some(pa)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(pa) = late_free {
+            let _ = buddy::dec_page_refcount_and_free(pa);
+        }
     }
 }
 
@@ -1574,7 +1605,7 @@ pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
             };
 
             if let Err(e) = load_block_into_frame_unlocked(bench_dev.as_ref(), block_no, frame_pa) {
-                buddy::free_frame(frame_pa);
+                let _ = buddy::dec_page_refcount_and_free(frame_pa);
                 return Err(e);
             }
 
@@ -1621,7 +1652,7 @@ pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
 
         let out = (pc.hits, pc.misses, pc.evictions);
         for entry in pc.entries.drain(..) {
-            buddy::free_frame(entry.frame_pa);
+            let _ = buddy::dec_page_refcount_and_free(entry.frame_pa);
         }
         pc.index.clear();
 

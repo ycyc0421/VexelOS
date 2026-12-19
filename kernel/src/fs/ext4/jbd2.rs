@@ -15,8 +15,8 @@ use super::Ext4Fs;
 use super::layout::{
     EXT4_INCOMPAT_RECOVER, EXT4_JOURNAL_INO, EXT4_SUPER_OFFSET, Ext4Inner, Ext4TxGuard,
     JBD2_COMMIT_BLOCK, JBD2_DESCRIPTOR_BLOCK, JBD2_FEATURE_COMPAT_CHECKSUM,
-    JBD2_FEATURE_INCOMPAT_64BIT, JBD2_FEATURE_INCOMPAT_ALLOW, JBD2_FLAG_ESCAPE,
-    JBD2_FLAG_KNOWN_MASK, JBD2_FLAG_LAST_TAG,
+    JBD2_FEATURE_INCOMPAT_64BIT, JBD2_FEATURE_INCOMPAT_ALLOW, JBD2_FLAG_DELETED,
+    JBD2_FLAG_ESCAPE, JBD2_FLAG_KNOWN_MASK, JBD2_FLAG_LAST_TAG,
     JBD2_FLAG_SAME_UUID, JBD2_MAGIC, JBD2_MAX_JOURNAL_BLOCKS, JBD2_REVOKE_BLOCK,
     JBD2_SUPERBLOCK_V1, JBD2_SUPERBLOCK_V2, Jbd2Info, JournalDemoReport, be16, be32, be64, le32,
     put_be16, put_be32, put_le16, put_le32, seq_le,
@@ -587,8 +587,10 @@ impl Ext4Inner {
                                 ignored_uncommitted += 1;
                                 break 'txn_loop;
                             }
-                            let escaped = (flags & JBD2_FLAG_ESCAPE) != 0;
-                            txn_writes.push((cur_jblk, target_blk, escaped));
+                            if (flags & JBD2_FLAG_DELETED) == 0 {
+                                let escaped = (flags & JBD2_FLAG_ESCAPE) != 0;
+                                txn_writes.push((cur_jblk, target_blk, escaped));
+                            }
                             cur_jblk = self.jbd2_next_jblk(cur_jblk);
                             scanned += 1;
 

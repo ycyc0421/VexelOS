@@ -645,6 +645,35 @@ pub fn apply_checkout_checked(
                 (Some((live_len, (l_fnv, l_crc))), meta.mode)
             }
             Err(VfsError::NotFound) => (None, 0o644),
+            Err(VfsError::NotDir) => {
+                let replaced_by_dir_anc = changes.iter().any(|other| {
+                    matches!(
+                        other.kind,
+                        SourceChangeKind::Delete {
+                            replaced_by_dir: true,
+                        }
+                    ) && !other.rel_path.is_empty()
+                        && ch.rel_path.len() > other.rel_path.len()
+                        && ch.rel_path.starts_with(other.rel_path.as_str())
+                        && ch.rel_path.as_bytes()[other.rel_path.len()] == b'/'
+                });
+                if replaced_by_dir_anc {
+                    (None, 0o644)
+                } else {
+                    STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
+                    let pid = sched::current_tid_lockfree();
+                    cap::record_cap_event(
+                        pid,
+                        AuditEventKind::ConflictDenied,
+                        -1,
+                        wt_id,
+                        CapRights::EMPTY,
+                        CapRights::WRITE,
+                        "wt_apply 3-way notdir conflict",
+                    );
+                    return Err(CheckoutError::Conflict);
+                }
+            }
             Err(e) => return Err(CheckoutError::from(e)),
         };
 

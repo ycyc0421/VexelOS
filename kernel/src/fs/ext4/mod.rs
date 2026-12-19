@@ -788,6 +788,15 @@ impl ActiveMmapInodeTable {
         false
     }
 
+    fn is_shared_write_active(&self, ino: u32) -> bool {
+        for i in 0..self.len {
+            if self.entries[i].ino == ino && self.entries[i].shared_write_refs > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_exec_active(&self, ino: u32) -> bool {
         for i in 0..self.len {
             if self.entries[i].ino == ino && self.entries[i].exec_refs > 0 {
@@ -876,6 +885,12 @@ impl Ext4Fs {
     #[inline]
     pub fn is_inode_mmap_active(&self, ino: u32) -> bool {
         self.mmap_active_inodes.lock().is_active(ino)
+    }
+
+    /// 查询指定 Inode 当前是否存在活跃的可写 `MAP_SHARED` `mmap` 映射（`shared_write_refs > 0`）。
+    #[inline]
+    pub fn is_inode_shared_write_mmap_active(&self, ino: u32) -> bool {
+        self.mmap_active_inodes.lock().is_shared_write_active(ino)
     }
 
     /// 查询指定 Inode 当前是否存在活跃的 `PROT_EXEC` `mmap` 映射（`exec_refs > 0`）。
