@@ -332,7 +332,8 @@ pub(super) fn sys_agent_domain(
             if let Err(e) = uaccess::copy_from_user(&proc.address_space, req_ptr, &mut req_bytes) {
                 return e;
             }
-            let req: GenWriteReq = unsafe { core::ptr::read(req_bytes.as_ptr() as *const GenWriteReq) };
+            let req: GenWriteReq =
+                unsafe { core::ptr::read_unaligned(req_bytes.as_ptr() as *const GenWriteReq) };
             let Ok(data_len) = usize::try_from(req.data_len) else {
                 return EINVAL;
             };
@@ -397,7 +398,23 @@ pub(super) fn sys_agent_domain(
             let enforce_secret = proc.in_cap_mode() || proc.has_branch_ctx();
             match branch::write_if_gen(wt_id, &path, req.expected_gen, &data, enforce_secret) {
                 Ok(n) => n as i64,
-                Err(e) => checkout_err_to_errno(e),
+                Err(e) => {
+                    if e == checkout::CheckoutError::AccessDenied
+                        && enforce_secret
+                        && checkout::classify_path(&path).is_secret()
+                    {
+                        cap::record_cap_event(
+                            proc.pid(),
+                            AuditEventKind::SecretDenied,
+                            -1,
+                            wt_id,
+                            CapRights::EMPTY,
+                            CapRights::WRITE,
+                            "CONCORD_WRITE_IF_GEN_SECRET_BLOCKED",
+                        );
+                    }
+                    checkout_err_to_errno(e)
+                }
             }
         }
         DOMAIN_OP_APPLY_IF_GEN => {

@@ -69,6 +69,12 @@ pub fn sleep_ticks(ticks: u64) {
             SCHED.unlock_raw();
             return;
         }
+        if let Some(t) = sched.tasks.get(&cur_tid)
+            && t.user_proc.as_ref().is_some_and(|p| p.is_killed())
+        {
+            SCHED.unlock_raw();
+            return;
+        }
         // 在持有 SCHED 锁（关中断）内采样 pit::ticks()，消除锁前抢占导致过期仍多睡 1 tick 的竞态
         let wake_tick = pit::ticks().saturating_add(ticks);
         sched.prepare_fair_block_locked(cur_tid);
@@ -189,6 +195,12 @@ where
         let cpu_id = percpu::current_cpu_id();
         let cur_tid = sched.current_tid_on(cpu_id);
         if cur_tid == sched.idle_tid_on(cpu_id) {
+            SCHED.unlock_raw();
+            return;
+        }
+        if let Some(t) = sched.tasks.get(&cur_tid)
+            && t.user_proc.as_ref().is_some_and(|p| p.is_killed())
+        {
             SCHED.unlock_raw();
             return;
         }

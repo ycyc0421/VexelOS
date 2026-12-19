@@ -20,8 +20,8 @@ mod page_table;
 pub use fault::{
     clone_higher_half_into, clone_user_pages_cow, clone_user_pages_cow_with_shared,
     destroy_user_address_space, mark_user_private_pages_zero_on_free, remap_cow_4k_in,
-    split_2m_page, split_user_2m_in, try_map_4k_from_pf, try_map_4k_in_from_pf,
-    try_remap_cow_4k_in_from_pf, try_split_user_2m_in_from_pf,
+    split_2m_page, split_user_2m_in, transfer_exclusive_account_pages, try_map_4k_from_pf,
+    try_map_4k_in_from_pf, try_remap_cow_4k_in_from_pf, try_split_user_2m_in_from_pf,
 };
 #[allow(unused_imports)]
 pub use page_table::{

@@ -1207,6 +1207,68 @@ pub fn try_alloc_user_frame_for_account(
     }
 }
 
+/// 校验指定 4 KiB 帧是否归属 `account_id` 的独占已计费用户帧（`refcount == 1 && PG_VM_QUOTA_CHARGED && prev == account_id`）。
+#[inline]
+pub fn is_exclusive_account_frame(phys: PhysAddr, account_id: u32) -> bool {
+    if !phys.is_aligned(PAGE_SIZE_4K) || account_id == 0 || account_id == PFN_NONE {
+        return false;
+    }
+    let guard = BUDDY.lock();
+    if !guard.initialized {
+        return false;
+    }
+    let pfn = phys.pfn();
+    if pfn >= guard.total_pfn_slots {
+        return false;
+    }
+    let m = guard.meta(pfn);
+    (m.flags & PG_USABLE) != 0
+        && m.state == PageState::Allocated
+        && m.order == 0
+        && m.refcount == 1
+        && (m.flags & PG_VM_QUOTA_CHARGED) != 0
+        && m.prev == account_id
+}
+
+/// 将独占已计费用户帧（`refcount == 1 && PG_VM_QUOTA_CHARGED && prev == old_account_id`）的配额归属
+/// 原子重标为 `new_account_id`（供 `AddressSpace::adopt_mem_account` 迁移两级层级账本使用）。
+#[inline]
+pub fn relabel_exclusive_account_frame(
+    phys: PhysAddr,
+    old_account_id: u32,
+    new_account_id: u32,
+) -> bool {
+    if !phys.is_aligned(PAGE_SIZE_4K)
+        || old_account_id == 0
+        || old_account_id == PFN_NONE
+        || new_account_id == 0
+        || new_account_id == PFN_NONE
+    {
+        return false;
+    }
+    let mut guard = BUDDY.lock();
+    if !guard.initialized {
+        return false;
+    }
+    let pfn = phys.pfn();
+    if pfn >= guard.total_pfn_slots {
+        return false;
+    }
+    let m = guard.meta_mut(pfn);
+    if (m.flags & PG_USABLE) != 0
+        && m.state == PageState::Allocated
+        && m.order == 0
+        && m.refcount == 1
+        && (m.flags & PG_VM_QUOTA_CHARGED) != 0
+        && m.prev == old_account_id
+    {
+        m.prev = new_account_id;
+        true
+    } else {
+        false
+    }
+}
+
 /// 为用户态页分配单个清零 4 KiB 物理帧，严格保留至少 `headroom_frames` 个 Buddy 内核余量帧。
 pub fn alloc_user_frame_zeroed(headroom_frames: usize) -> Option<PhysAddr> {
     let phys = {

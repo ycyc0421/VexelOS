@@ -273,7 +273,11 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
                 0
             }
             1 => {
-                if proc.in_cap_mode() || proc.has_branch_ctx() {
+                if proc.in_cap_mode()
+                    || proc.has_branch_ctx()
+                    || proc.domain_id() != 0
+                    || proc.parent_pid() == 0
+                {
                     cap::record_cap_event(
                         proc.pid(),
                         AuditEventKind::CapModeDenied,
@@ -283,7 +287,11 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
                         CapRights::READ,
                         "TTY_FG_ACQUIRE_CONFINED",
                     );
-                    return ECAPMODE;
+                    return if proc.in_cap_mode() || proc.has_branch_ctx() {
+                        ECAPMODE
+                    } else {
+                        EPERM
+                    };
                 }
                 match crate::drivers::tty::acquire_foreground(proc.pid()) {
                     Ok(()) => 0,
@@ -322,9 +330,9 @@ pub fn test_wt_ctl(
     sys_wt_ctl(proc, wt_id, op, arg1, arg2, arg3)
 }
 
-/// M7 创建内核原生 AI-Native Checkout（能力模式下拒绝，返回 `wt_id`）。
+/// M7 创建内核原生 AI-Native Checkout（能力模式与分支外化屏障下拒绝，返回 `wt_id`）。
 pub(super) fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u64, _flags: u64) -> i64 {
-    if proc.in_cap_mode() {
+    if proc.in_cap_mode() || proc.has_branch_ctx() {
         cap::record_cap_event(
             proc.pid(),
             AuditEventKind::CapModeDenied,
@@ -582,9 +590,27 @@ pub(super) fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            match checkout::rename_in_checkout(wt_id, &old_rel, &new_rel, proc.in_cap_mode()) {
+            let enforce_secret = proc.in_cap_mode() || proc.has_branch_ctx();
+            match checkout::rename_in_checkout(wt_id, &old_rel, &new_rel, enforce_secret) {
                 Ok(()) => 0,
-                Err(e) => checkout_err_to_errno(e),
+                Err(e) => {
+                    if e == CheckoutError::AccessDenied
+                        && enforce_secret
+                        && (checkout::classify_path(&old_rel).is_secret()
+                            || checkout::classify_path(&new_rel).is_secret())
+                    {
+                        cap::record_cap_event(
+                            proc.pid(),
+                            AuditEventKind::SecretDenied,
+                            -1,
+                            wt_id,
+                            CapRights::EMPTY,
+                            CapRights::WRITE,
+                            "WT_RENAME_SECRET_BLOCKED",
+                        );
+                    }
+                    checkout_err_to_errno(e)
+                }
             }
         }
         WT_OP_UNLINK => {
@@ -597,9 +623,26 @@ pub(super) fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            match checkout::unlink_in_checkout(wt_id, &rel, proc.in_cap_mode()) {
+            let enforce_secret = proc.in_cap_mode() || proc.has_branch_ctx();
+            match checkout::unlink_in_checkout(wt_id, &rel, enforce_secret) {
                 Ok(()) => 0,
-                Err(e) => checkout_err_to_errno(e),
+                Err(e) => {
+                    if e == CheckoutError::AccessDenied
+                        && enforce_secret
+                        && checkout::classify_path(&rel).is_secret()
+                    {
+                        cap::record_cap_event(
+                            proc.pid(),
+                            AuditEventKind::SecretDenied,
+                            -1,
+                            wt_id,
+                            CapRights::EMPTY,
+                            CapRights::WRITE,
+                            "WT_UNLINK_SECRET_BLOCKED",
+                        );
+                    }
+                    checkout_err_to_errno(e)
+                }
             }
         }
         WT_OP_GC_DRAIN => {
@@ -618,14 +661,28 @@ pub(super) fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg
                     return e;
                 }
             }
+            let enforce_secret = proc.in_cap_mode() || proc.has_branch_ctx();
             let text = match checkout::list_formatted_in_checkout(
                 wt_id,
                 &raw_dir,
-                proc.in_cap_mode(),
+                enforce_secret,
                 out_cap,
             ) {
                 Ok(buf) => buf,
-                Err(e) => return checkout_err_to_errno(e),
+                Err(e) => {
+                    if e == CheckoutError::AccessDenied && enforce_secret {
+                        cap::record_cap_event(
+                            proc.pid(),
+                            AuditEventKind::SecretDenied,
+                            -1,
+                            wt_id,
+                            CapRights::EMPTY,
+                            CapRights::READ,
+                            "WT_LIST_SECRET_BLOCKED",
+                        );
+                    }
+                    return checkout_err_to_errno(e);
+                }
             };
             if !text.is_empty() {
                 if let Err(e) = uaccess::copy_to_user(&proc.address_space, arg2, &text) {
@@ -680,6 +737,7 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
         }
     };
 
+    let enforce_secret = proc.in_cap_mode() || proc.has_branch_ctx();
     let opened = match checkout::open_file_by_id(
         wt_id,
         &rel,
@@ -688,14 +746,14 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
         want_excl,
         want_trunc,
         mode,
-        proc.in_cap_mode(),
+        enforce_secret,
     ) {
         Ok(f) => f,
         Err(e) => {
             cap::release_token(token_id);
             proc.cap_table.lock().cancel_reserved_fd(fd);
             if e == CheckoutError::AccessDenied
-                && proc.in_cap_mode()
+                && enforce_secret
                 && checkout::classify_path(&rel).is_secret()
             {
                 cap::record_cap_event(

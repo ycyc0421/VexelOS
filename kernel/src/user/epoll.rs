@@ -118,7 +118,7 @@ impl EpollEntry {
         }
     }
 
-    fn compute_readiness(&self) -> u32 {
+    fn compute_readiness(&self, caller_pid: crate::sched::task::Tid) -> u32 {
         if self.is_stale() {
             return 0;
         }
@@ -138,7 +138,7 @@ impl EpollEntry {
                 None => return 0,
             },
             EpollTarget::Tcp { handle } => tcp::epoll_readiness(*handle),
-            EpollTarget::ConsoleStdin => crate::drivers::tty::epoll_readiness(),
+            EpollTarget::ConsoleStdin => crate::drivers::tty::epoll_readiness_for_pid(caller_pid),
         };
         raw & (self.interest | EPOLLERR | EPOLLHUP)
     }
@@ -308,7 +308,7 @@ impl EventPoll {
                     if matches!(entry.target, EpollTarget::ConsoleStdin) {
                         any_stdin = true;
                     }
-                    let revents = entry.compute_readiness();
+                    let revents = entry.compute_readiness(proc.pid());
                     if revents != 0 && n < cap {
                         ready_buf[n] = EpollEvent {
                             events: revents,
@@ -339,7 +339,7 @@ impl EventPoll {
                 if has_tcp {
                     net::poll_if_ready();
                 }
-                if has_stdin {
+                if has_stdin && crate::drivers::tty::is_foreground(proc.pid()) {
                     crate::drivers::tty::poll_hw_if_foreground();
                 }
                 let count_after_poll = {
@@ -347,7 +347,7 @@ impl EventPoll {
                     g.retain(|e| !e.is_stale());
                     let mut n = 0usize;
                     for entry in g.iter() {
-                        let revents = entry.compute_readiness();
+                        let revents = entry.compute_readiness(proc.pid());
                         if revents != 0 && n < cap {
                             ready_buf[n] = EpollEvent {
                                 events: revents,

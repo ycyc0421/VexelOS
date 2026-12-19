@@ -465,6 +465,7 @@ impl UserProcess {
 
     /// 在 `ToolCall` 子域入域时同步切换 `AddressSpace` 与 `UserProcess` 的内存配额账本（严守 `address_space -> mem_account` 锁序）。
     pub fn adopt_mem_account(&self, new_account: Arc<SandboxMemAccount>) -> Result<(), VmmError> {
+        SandboxMemAccount::drain_deferred_vm_refunds();
         let mut as_guard = self.address_space.lock();
         as_guard.adopt_mem_account(Arc::clone(&new_account))?;
         *self.mem_account.lock() = new_account;
@@ -661,9 +662,12 @@ pub fn terminate_current_user_task(exit_code: i32) -> ! {
     }
     crate::drivers::tty::release_foreground_if_owner(pid);
     crate::agent::domain::on_process_exit(pid, exit_code);
-    if crate::arch::are_interrupts_enabled()
-        && crate::sync::spinlock::irq_disable_depth() == 0
+    if crate::sync::spinlock::irq_disable_depth() == 0
+        && crate::agent::domain::has_domains_created_by(pid)
     {
+        if !crate::arch::are_interrupts_enabled() {
+            crate::arch::sti();
+        }
         crate::agent::domain::cleanup_domains_created_by(pid);
     }
     sched::finish_user_exit_under_sched_lock(pid, |live_parent| {
@@ -794,9 +798,10 @@ pub fn waitpid_peek_for_parent(
             return Err(ECHILD);
         }
 
-        // 在 SCHED 锁保护下原子复核僵尸表并阻塞于 `ChildExit(parent_pid)`，任意直系子进程退出即刻唤醒
+        // 在 SCHED 锁保护下原子复核僵尸表与 `is_killed()`，阻塞于 `ChildExit(parent_pid)` 杜绝漏唤醒竞态
         sched::block_current_if(WaitReason::ChildExit(parent_pid), |_| {
-            EXIT_TABLE.lock().peek(parent_pid, exact_child).is_none()
+            !parent_proc.is_some_and(|p| p.is_killed())
+                && EXIT_TABLE.lock().peek(parent_pid, exact_child).is_none()
         });
         sched::reap_exited();
     }

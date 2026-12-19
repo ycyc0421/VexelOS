@@ -12,7 +12,7 @@
 //! - 完整接通 `SYS_READ(0)` Dekker `SeqCst` 休眠唤醒与 `EventPoll` (`EPOLLIN`) 就绪通知；
 //! - 仅在 `#[cfg(feature = "qemu-test")]` 下提供确定性字节注入自检接口，支持零人工交互端到端回归测试。
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch;
 use crate::drivers::ps2::{self, KeyEvent};
@@ -195,6 +195,27 @@ static TTY_FG_PID: AtomicU32 = AtomicU32::new(0);
 static TTY_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
 static TTY_WAITERS: [AtomicU32; TTY_WAITER_SLOTS] =
     [const { AtomicU32::new(sched::IO_WAITER_NONE) }; TTY_WAITER_SLOTS];
+/// 串行化 `peek_out -> copy_to_user -> consume_out` 的读事务互斥标志（带 RAII 守卫防早退泄漏）。
+static TTY_READ_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct TtyReadBusyGuard;
+
+impl Drop for TtyReadBusyGuard {
+    fn drop(&mut self) {
+        TTY_READ_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn try_lock_tty_read() -> Option<TtyReadBusyGuard> {
+    if TTY_READ_BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        Some(TtyReadBusyGuard)
+    } else {
+        None
+    }
+}
 
 #[inline]
 pub fn foreground_pid() -> Tid {
@@ -312,8 +333,13 @@ pub fn poll_hw_if_foreground() {
     }
 }
 
-/// 供 `EventPoll` 查询 `ConsoleStdin` (`fd=0`) 实时就绪掩码（纯短锁判定，绝不嵌套外设回显或唤醒锁）。
-pub fn epoll_readiness() -> u32 {
+/// 供 `EventPoll` 查询指定进程视角下的 `ConsoleStdin` (`fd=0`) 实时就绪掩码：
+/// 当其他进程正持有前台 TTY（`fg != 0 && fg != caller_pid`）时严格返回 `0`，阻断非前台进程窥探/窃取前台事件。
+pub fn epoll_readiness_for_pid(caller_pid: Tid) -> u32 {
+    let fg = foreground_pid();
+    if fg != 0 && fg != caller_pid {
+        return 0;
+    }
     let st = TTY_STATE.lock();
     if st.out_len > 0 || st.eof_pending || st.intr_pending {
         epoll::EPOLLIN
@@ -323,8 +349,9 @@ pub fn epoll_readiness() -> u32 {
 }
 
 /// 供 `SYS_READ(0, ...)` 调用的规范模式 TTY 读取实现：
+/// - 若前台 TTY 正被其他进程占有（`fg != 0 && fg != proc.pid()`）：立即返回 `0`（绝不触碰前台缓冲/Ctrl-C/EOF）；
 /// - 若进程已绑定为前台 TTY：可休眠等待完整输入行（支持 Backspace/DEL、Enter、Ctrl-D EOF、Ctrl-C `-EINTR`）；
-/// - 若进程未绑定前台 TTY 且就绪缓冲已有预注入数据：立即非阻塞消费；
+/// - 使用 `TTY_READ_BUSY` RAII 守卫串行化 `peek_out -> copy_to_user -> consume_out`，杜绝并发读者双倍消费；
 /// - 若进程未绑定前台 TTY 且无待读数据：保持既有非交互语义，立即返回 `0`（EOF），绝不阻塞批处理任务。
 #[inline(never)]
 pub fn read_stdin(
@@ -351,12 +378,34 @@ pub fn read_stdin(
             return EREVOKED;
         }
 
-        let is_fg = is_foreground(proc.pid());
+        let fg = foreground_pid();
+        if fg != 0 && fg != proc.pid() {
+            return 0;
+        }
+        let is_fg = fg == proc.pid() && fg != 0;
+
+        // [P2-4] 严格在 `poll_hw_if_foreground()` 之前采样 `TTY_EVENT_SEQ`，消除 20ms 延迟唤醒窗口
+        let seq_before = TTY_EVENT_SEQ.load(Ordering::SeqCst);
         if is_fg {
             poll_hw_if_foreground();
         }
 
-        let seq_before = TTY_EVENT_SEQ.load(Ordering::SeqCst);
+        let Some(read_guard) = try_lock_tty_read() else {
+            if sched::is_active() {
+                sched::yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+            continue;
+        };
+
+        // 持 `read_guard` 复核前台归属，防止竞态窗口内前台易主
+        let fg_now = foreground_pid();
+        if fg_now != 0 && fg_now != proc.pid() {
+            drop(read_guard);
+            return 0;
+        }
+
         let (peeked, hit_intr, hit_eof) = {
             let mut st = TTY_STATE.lock();
             if st.intr_pending {
@@ -373,15 +422,19 @@ pub fn read_stdin(
         };
 
         if hit_intr {
+            drop(read_guard);
             return EINTR;
         }
         if peeked > 0 {
             if let Err(e) = uaccess::copy_to_user(&proc.address_space, buf_ptr, &kbuf[..peeked]) {
+                drop(read_guard);
                 return e;
             }
             TTY_STATE.lock().consume_out(peeked);
+            drop(read_guard);
             return peeked as i64;
         }
+        drop(read_guard);
         if hit_eof || !is_fg {
             return 0;
         }

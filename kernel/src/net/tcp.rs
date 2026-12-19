@@ -695,6 +695,12 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
     }
 
     loop {
+        if crate::sched::current_user_proc().is_some_and(|p| p.is_killed()) {
+            if let Some(c) = TCP_TABLE.lock().get_mut(handle) {
+                c.reset_slot();
+            }
+            return Err(NetError::ConnReset);
+        }
         let rx_seq = net::irq_event_seq();
         net::poll();
         {
@@ -800,6 +806,9 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
 
         // 若已发完、TX 缓冲已满或对端接收窗口已满，等待对端 ACK / 窗口更新
         loop {
+            if crate::sched::current_user_proc().is_some_and(|p| p.is_killed()) {
+                return Err(NetError::ConnReset);
+            }
             let rx_seq = net::irq_event_seq();
             net::poll();
             let done = {
@@ -850,6 +859,9 @@ pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<u
     let mut deadline = NetDeadline::new(timeout_ms.clamp(100, 30_000));
 
     loop {
+        if crate::sched::current_user_proc().is_some_and(|p| p.is_killed()) {
+            return Err(NetError::ConnReset);
+        }
         let rx_seq = net::irq_event_seq();
         net::poll();
         let res = {

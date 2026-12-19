@@ -94,6 +94,7 @@ pub(super) struct Checkout {
     branch_group_id: u64,
     status: BranchStatus,
     branch_gen: u64,
+    file_gen_floor: u64,
     file_gens: BTreeMap<String, u64>,
     base: Arc<BaseCapture>,
     frozen_layers: Vec<Arc<FrozenLayer>>,
@@ -352,6 +353,7 @@ pub fn create_checkout_owned(
         branch_group_id: 0,
         status: BranchStatus::Active,
         branch_gen: fence_epoch,
+        file_gen_floor: fence_epoch,
         file_gens: BTreeMap::new(),
         base: capture,
         frozen_layers: Vec::new(),
@@ -711,6 +713,7 @@ pub fn fork_checkout_owned(
         branch_group_id: src_group_id,
         status: BranchStatus::Active,
         branch_gen: init_gen,
+        file_gen_floor: init_gen,
         file_gens: BTreeMap::new(),
         base,
         frozen_layers,
@@ -739,7 +742,7 @@ pub fn discard_checkout(
     expected_touched: Option<u64>,
     sync_free: bool,
 ) -> Result<(), CheckoutError> {
-    let trash_item = {
+    let (trash_item, discard_diff) = {
         let mut reg = REGISTRY.lock();
         reg.ensure_init();
         let (slot, generation) = decode_wt_id(wt_id);
@@ -751,7 +754,7 @@ pub fn discard_checkout(
         if st.generation != generation {
             return Err(CheckoutError::Stale);
         }
-        let Some(wt) = st.checkout.as_ref() else {
+        let Some(wt) = st.checkout.as_mut() else {
             return Err(CheckoutError::Stale);
         };
         if let Some(exp) = expected_touched
@@ -771,6 +774,25 @@ pub fn discard_checkout(
             return Err(CheckoutError::Conflict);
         }
 
+        // [P1-4] 在销毁槽位前汇总真实变更统计与 branch_gen，释锁后冻结到绑定 AgentDomain
+        let diff_snap = wt
+            .collect_source_diff_summary(MAX_REVIEWABLE_DIFFS)
+            .ok()
+            .map(|(summary, _)| {
+                let mut created = 0u32;
+                let mut modified = 0u32;
+                let mut deleted = 0u32;
+                for (tag, _) in summary {
+                    match tag {
+                        'A' => created = created.saturating_add(1),
+                        'M' => modified = modified.saturating_add(1),
+                        'D' => deleted = deleted.saturating_add(1),
+                        _ => {}
+                    }
+                }
+                (created, modified, deleted, wt.branch_gen)
+            });
+
         let removed = st.checkout.take().unwrap();
         st.generation = next_generation(st.generation);
         reg.by_name.remove(&removed.name);
@@ -779,13 +801,26 @@ pub fn discard_checkout(
         }
         ACTIVE_CHECKOUT_COUNT.fetch_sub(1, Ordering::SeqCst);
 
-        TrashItem {
-            upper: removed.upper,
-            frozen_layers: removed.frozen_layers,
-            base: removed.base,
-            shared_frozen_charge: removed.shared_frozen_charge,
-        }
+        (
+            TrashItem {
+                upper: removed.upper,
+                frozen_layers: removed.frozen_layers,
+                base: removed.base,
+                shared_frozen_charge: removed.shared_frozen_charge,
+            },
+            diff_snap,
+        )
     };
+
+    if let Some((created, modified, deleted, branch_gen)) = discard_diff {
+        crate::agent::domain::on_branch_discarded(
+            wt_id,
+            created,
+            modified,
+            deleted,
+            branch_gen,
+        );
+    }
 
     if sync_free {
         let pages = trash_item.reclaimable_pages();
@@ -854,8 +889,18 @@ pub fn checkout_branch_meta(
 }
 
 /// 将指定活跃 Checkout 关联至并发探索兄弟组 `branch_group_id`（`First-Commit-Wins`）。
+/// 若同组已存在 `BranchStatus::Committed` 胜出分支，则确定性返回 `CheckoutError::Conflict`。
 pub fn set_branch_group(wt_id: u64, group_id: u64) -> Result<(), CheckoutError> {
     let mut reg = REGISTRY.lock();
+    let has_winner = reg.slots.iter().any(|st| {
+        st.checkout
+            .as_ref()
+            .is_some_and(|c| c.branch_group_id == group_id && c.status == BranchStatus::Committed)
+    });
+    if has_winner {
+        STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
+        return Err(CheckoutError::Conflict);
+    }
     let wt = reg.get_by_id_mut(wt_id)?;
     if wt.status != BranchStatus::Active {
         return Err(CheckoutError::Conflict);
@@ -875,10 +920,14 @@ pub fn effective_file_gen(wt_id: u64, rel_path: &str) -> Result<u64, CheckoutErr
     let local_gen = wt.file_gens.get(&norm).copied().unwrap_or(0);
     let abs = wt.safe_base_abs_path(&norm)?;
     let host_gen = fence::host_path_gen(&abs);
-    Ok(local_gen.max(host_gen).max(wt.fence_epoch))
+    Ok(local_gen
+        .max(host_gen)
+        .max(wt.file_gen_floor)
+        .max(wt.fence_epoch))
 }
 
-/// 在单次 `REGISTRY.lock()` 临界区内原子执行 Concord 条件写入（`current_gen == expected_gen` 时覆写，否则返回 `Conflict` 且零修改）。
+/// 在单次 `REGISTRY.lock()` 临界区内原子执行 Concord 条件写入（`current_gen == expected_gen` 时覆写，否则返回 `Conflict` 且零修改）；
+/// 采用先构造并填满新 `MemTierFile` 后原子替换策略，确保配额超限时绝不预先截断清空原文件。
 pub fn write_file_if_gen(
     wt_id: u64,
     rel_path: &str,
@@ -895,7 +944,10 @@ pub fn write_file_if_gen(
     }
     let local_gen = wt.file_gens.get(&norm).copied().unwrap_or(0);
     let abs = wt.safe_base_abs_path(&norm)?;
-    let cur_gen = local_gen.max(fence::host_path_gen(&abs)).max(wt.fence_epoch);
+    let cur_gen = local_gen
+        .max(fence::host_path_gen(&abs))
+        .max(wt.file_gen_floor)
+        .max(wt.fence_epoch);
     if cur_gen != expected_gen {
         STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
         let pid = sched::current_tid_lockfree();
@@ -910,17 +962,7 @@ pub fn write_file_if_gen(
         );
         return Err(CheckoutError::Conflict);
     }
-    // 文件不存在则创建；存在则截断并写入完整新内容
-    if wt.lookup(&norm, enforce_secret).is_err() {
-        let _ = wt.create(&norm, 0o644, enforce_secret)?;
-    } else {
-        wt.truncate(&norm, 0, enforce_secret)?;
-    }
-    if data.is_empty() {
-        Ok(0)
-    } else {
-        wt.write_at(&norm, 0, data, enforce_secret)
-    }
+    wt.replace_file_atomic(&norm, data, enforce_secret)
 }
 
 /// 统计指定 Checkout 当前真实的 `(files_created, files_modified, files_deleted, branch_gen)`，供 `ExecutionReceipt` 回执汇总。

@@ -26,8 +26,12 @@ use super::{
 pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
     let parent_pid = parent.pid();
     let parent_dom = parent.domain_id();
-    if parent_dom != 0 && !domain::is_domain_active(parent_dom) {
-        return EINTR;
+    if parent_dom != 0 {
+        match domain::check_fork_allowed(parent_dom) {
+            Ok(()) => {}
+            Err(domain::DomainError::SlotsFull) => return EAGAIN,
+            Err(_) => return EINTR,
+        }
     }
     // 严格在克隆地址空间前原子预留全局 EXIT_TABLE 槽位与单进程子进程配额（中途任意失败由 Drop 守卫自动归还）
     let Some(exit_reservation) = user::reserve_exit_slot(parent_pid, true) else {

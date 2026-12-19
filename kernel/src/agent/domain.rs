@@ -344,24 +344,37 @@ pub fn abort_enter_domain(domain_id: u64, pid: Tid) {
     }
 }
 
-/// 供 `sys_fork` 调用：在派生子进程前验证域仍处于活跃态，防止域收割并发窗口内逃逸派生新子孙。
-pub fn is_domain_active(domain_id: u64) -> bool {
+/// 供 `sys_fork` 调用：在派生子进程前验证域处于活跃态且未触及 `MAX_DOMAIN_MEMBERS (64)` 硬上限。
+pub fn check_fork_allowed(domain_id: u64) -> Result<(), DomainError> {
     let reg = DOMAIN_REGISTRY.lock();
-    reg.get(domain_id)
-        .is_some_and(|d| d.state == DomainState::Active)
+    let Some(dom) = reg.get(domain_id) else {
+        return Err(DomainError::Closing);
+    };
+    if dom.state != DomainState::Active {
+        return Err(DomainError::Closing);
+    }
+    if dom.member_len >= MAX_DOMAIN_MEMBERS {
+        return Err(DomainError::SlotsFull);
+    }
+    Ok(())
 }
 
 /// 供 `sys_fork` 原子钩子调用（零堆分配，可在 `SCHED` 锁内安全执行）：将新出生的子/孙进程登记到父进程所属 `AgentDomain`；
-/// 若在并发窗口内域已开始关闭，返回 `false`（调用方应立即标记该子进程 killed 杜绝漏杀）。
+/// 若在并发窗口内域已开始关闭或已满 `MAX_DOMAIN_MEMBERS (64)`，绝不静默放行，直接返回 `false`
+/// （调用方立即标记该子进程 killed 杜绝第 65+ 孙进程逃逸收割）。
 pub fn register_forked_member(domain_id: u64, child_pid: Tid) -> bool {
     let mut reg = DOMAIN_REGISTRY.lock();
     let Some(dom) = reg.get_mut(domain_id) else {
         return false;
     };
-    let _ = dom.add_member(child_pid);
-    let active = dom.state == DomainState::Active;
+    if dom.state != DomainState::Active {
+        return false;
+    }
+    if !dom.add_member(child_pid) {
+        return false;
+    }
     reg.map_pid(child_pid, domain_id);
-    active
+    true
 }
 
 /// 由安全审计环或分支拦截钩子调用：在无嵌套锁的前提下递增目标进程所属域的 `sec_denies`。
@@ -447,6 +460,26 @@ pub fn on_branch_committed(
             && dom.branch_id == wt_id
         {
             dom.receipt_flags |= RECEIPT_FLAG_COMMITTED;
+            dom.frozen_diff = Some((files_created, files_modified, files_deleted, branch_gen));
+        }
+    }
+}
+
+/// 当分支经 `WT_OP_DISCARD` 销毁槽位前，向尚未冻结回执的绑定域保存真实文件变更计数与 `branch_gen`，
+/// 确保先丢弃分支后拉取 `ExecutionReceipt` 仍保留完整变更自省统计。
+pub fn on_branch_discarded(
+    wt_id: u64,
+    files_created: u32,
+    files_modified: u32,
+    files_deleted: u32,
+    branch_gen: u64,
+) {
+    let mut reg = DOMAIN_REGISTRY.lock();
+    for slot in &mut reg.domains {
+        if let Some(dom) = slot.as_mut()
+            && dom.branch_id == wt_id
+            && dom.frozen_diff.is_none()
+        {
             dom.frozen_diff = Some((files_created, files_modified, files_deleted, branch_gen));
         }
     }
@@ -637,6 +670,17 @@ pub fn destroy_domain(domain_id: u64, caller_pid: Tid) -> Result<(), DomainError
     drop(removed);
     SandboxMemAccount::drain_deferred_vm_refunds();
     Ok(())
+}
+
+/// 零堆分配检查是否存在由 `creator_pid` 创建且尚未销毁的 `AgentDomain`。
+pub fn has_domains_created_by(creator_pid: Tid) -> bool {
+    if creator_pid == 0 {
+        return false;
+    }
+    let reg = DOMAIN_REGISTRY.lock();
+    reg.domains
+        .iter()
+        .any(|slot| slot.as_ref().is_some_and(|d| d.creator_pid == creator_pid))
 }
 
 /// 当父进程退出时自动清理其创建但尚未显式销毁的全部 `AgentDomain`（防用户进程早退遗留 SLUB/孤儿）。

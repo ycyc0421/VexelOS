@@ -125,6 +125,19 @@ pub(super) fn sys_mmap_file(
     // - 支持 `MAP_PRIVATE` 只读/读写私有快照映射（逐 4 KiB 零堆分块填充至匿名私有 VMA，1:1 记账与零泄漏）。
     if mountpoint == "/wt" {
         if is_shared || want_exec {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::CapDenied,
+                fd as i32,
+                proc.bound_wt_id(),
+                CapRights::EMPTY,
+                if want_exec {
+                    CapRights::EXEC
+                } else {
+                    CapRights::WRITE
+                },
+                "BRANCH_MMAP_SHARED_OR_EXEC_DENIED",
+            );
             return EACCES;
         }
         let mut vma_prot = VmaFlags::READ;

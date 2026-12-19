@@ -317,6 +317,10 @@ pub fn resolve(hostname: &str, timeout_ms: u64) -> Result<u32, NetError> {
 
         let mut step_deadline = NetDeadline::new((total_timeout / 2).max(200));
         while !step_deadline.expired() && !deadline.expired() {
+            if crate::sched::current_user_proc().is_some_and(|p| p.is_killed()) {
+                udp::clear_port(local_port);
+                return Err(NetError::TimedOut);
+            }
             let wait_ms = step_deadline
                 .remaining_ms()
                 .min(deadline.remaining_ms())

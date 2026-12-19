@@ -404,6 +404,107 @@ pub fn destroy_user_address_space(pml4_phys: PhysAddr, pcid: u16, account_id: u3
     destroy_user_half_locked(pml4_phys, pcid, true, account_id)
 }
 
+/// 在 `VMM_LOCK` 保护下精确扫描用户半区 `pml4[0..256]` 中全部归属 `old_account_id` 的独占已计费 4 KiB 叶帧：
+/// 先以精确页数调用 `charge_fn(exclusive_pages)` 原子扣费，扣费成功后再将上述独占叶帧的 Buddy
+/// `PageMeta.account_id` 原地重标为 `new_account_id`（扣费失败时零修改返回 `Err(())`）。
+pub fn transfer_exclusive_account_pages<F>(
+    pml4_phys: PhysAddr,
+    old_account_id: u32,
+    new_account_id: u32,
+    charge_fn: F,
+) -> Result<u32, ()>
+where
+    F: FnOnce(u32) -> Result<(), ()>,
+{
+    let _guard = VMM_LOCK.lock();
+    let mut exclusive_pages = 0u32;
+    unsafe {
+        let pml4 = table_ref(pml4_phys);
+        for p4 in 0..256usize {
+            let pml4e = pml4.entries[p4];
+            if (pml4e & PageFlags::PRESENT.bits()) == 0 {
+                continue;
+            }
+            let pdpt = table_ref(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
+            for p3 in 0..512usize {
+                let pdpte = pdpt.entries[p3];
+                if (pdpte & PageFlags::PRESENT.bits()) == 0
+                    || (pdpte & PageFlags::HUGE_PAGE.bits()) != 0
+                {
+                    continue;
+                }
+                let pd = table_ref(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
+                for p2 in 0..512usize {
+                    let pde = pd.entries[p2];
+                    if (pde & PageFlags::PRESENT.bits()) == 0
+                        || (pde & PageFlags::HUGE_PAGE.bits()) != 0
+                    {
+                        continue;
+                    }
+                    let pt = table_ref(PhysAddr::new(pde & PHYS_ADDR_MASK_4K));
+                    for p1 in 0..512usize {
+                        let pte = pt.entries[p1];
+                        if (pte & PageFlags::PRESENT.bits()) == 0 {
+                            continue;
+                        }
+                        let leaf_pa = PhysAddr::new(pte & PHYS_ADDR_MASK_4K);
+                        if buddy::is_exclusive_account_frame(leaf_pa, old_account_id) {
+                            exclusive_pages = exclusive_pages.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    charge_fn(exclusive_pages)?;
+
+    if exclusive_pages > 0 {
+        unsafe {
+            let pml4 = table_ref(pml4_phys);
+            for p4 in 0..256usize {
+                let pml4e = pml4.entries[p4];
+                if (pml4e & PageFlags::PRESENT.bits()) == 0 {
+                    continue;
+                }
+                let pdpt = table_ref(PhysAddr::new(pml4e & PHYS_ADDR_MASK_4K));
+                for p3 in 0..512usize {
+                    let pdpte = pdpt.entries[p3];
+                    if (pdpte & PageFlags::PRESENT.bits()) == 0
+                        || (pdpte & PageFlags::HUGE_PAGE.bits()) != 0
+                    {
+                        continue;
+                    }
+                    let pd = table_ref(PhysAddr::new(pdpte & PHYS_ADDR_MASK_4K));
+                    for p2 in 0..512usize {
+                        let pde = pd.entries[p2];
+                        if (pde & PageFlags::PRESENT.bits()) == 0
+                            || (pde & PageFlags::HUGE_PAGE.bits()) != 0
+                        {
+                            continue;
+                        }
+                        let pt = table_ref(PhysAddr::new(pde & PHYS_ADDR_MASK_4K));
+                        for p1 in 0..512usize {
+                            let pte = pt.entries[p1];
+                            if (pte & PageFlags::PRESENT.bits()) == 0 {
+                                continue;
+                            }
+                            let leaf_pa = PhysAddr::new(pte & PHYS_ADDR_MASK_4K);
+                            let _ = buddy::relabel_exclusive_account_frame(
+                                leaf_pa,
+                                old_account_id,
+                                new_account_id,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(exclusive_pages)
+}
+
 
 /// 仅沿指定用户地址空间中已存在（`PRESENT=1`）的页表子树遍历 `[start, end)`，
 /// 对全部独占（`refcount == 1`）4 KiB 叶帧标记 `PG_ZERO_ON_FREE`（跳过空 PML4E/PDPTE/PDE 与 2M 共享模板，杜绝未映射空间线性扫描）。

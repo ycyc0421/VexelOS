@@ -439,16 +439,88 @@ impl Checkout {
         Ok(())
     }
 
+    fn record_file_gen_bounded(&mut self, rel: &str, next_gen: u64) {
+        if rel.is_empty() {
+            self.file_gen_floor = self.file_gen_floor.max(next_gen);
+            return;
+        }
+        if self.file_gens.len() >= 1024 && !self.file_gens.contains_key(rel) {
+            let mut oldest: Vec<(u64, String)> = self
+                .file_gens
+                .iter()
+                .map(|(k, &v)| (v, k.clone()))
+                .collect();
+            oldest.sort_by_key(|(v, _)| *v);
+            let mut max_evicted = next_gen;
+            for (g, k) in oldest.into_iter().take(256) {
+                if g > max_evicted {
+                    max_evicted = g;
+                }
+                self.file_gens.remove(&k);
+            }
+            self.file_gen_floor = self.file_gen_floor.max(max_evicted);
+        }
+        self.file_gens.insert(String::from(rel), next_gen);
+    }
+
     #[inline]
     fn note_branch_mutation(&mut self, rel: &str) {
         self.touched_seq = self.touched_seq.saturating_add(1);
         let next_gen = current_change_epoch();
         self.branch_gen = next_gen;
-        if !rel.is_empty() {
-            if self.file_gens.len() < 1024 || self.file_gens.contains_key(rel) {
-                self.file_gens.insert(String::from(rel), next_gen);
-            }
+        self.record_file_gen_bounded(rel, next_gen);
+    }
+
+    #[inline]
+    fn note_branch_rename_files(&mut self, old_rel: &str, new_rel: &str) {
+        self.touched_seq = self.touched_seq.saturating_add(1);
+        let next_gen = current_change_epoch();
+        self.branch_gen = next_gen;
+        self.record_file_gen_bounded(old_rel, next_gen);
+        self.record_file_gen_bounded(new_rel, next_gen);
+    }
+
+    /// 原子覆写分支内常规文件：先构造并写满新 `MemTierFile`（配额满直接失败且原文件完好无损），
+    /// 写入全部成功后再原子替换 `upper.entries` 并推进单调版本代数。
+    pub(super) fn replace_file_atomic(
+        &mut self,
+        norm: &str,
+        data: &[u8],
+        enforce_secret: bool,
+    ) -> Result<usize, CheckoutError> {
+        self.ensure_mutable_branch()?;
+        let class = classify_path(norm);
+        if class.is_hidden() {
+            return Err(CheckoutError::NotFound);
         }
+        if class.is_secret() && enforce_secret {
+            self.secret_denials = self.secret_denials.saturating_add(1);
+            STAT_SECRET_DENIALS.fetch_add(1, Ordering::AcqRel);
+            return Err(CheckoutError::AccessDenied);
+        }
+        let (mode, stable_ino) = match self.lookup(norm, enforce_secret) {
+            Ok(meta) => {
+                if meta.file_type == FileType::Dir {
+                    return Err(CheckoutError::InvalidPath);
+                }
+                (meta.mode, meta.ino)
+            }
+            Err(_) => {
+                self.ensure_parent_dir_exists(norm, enforce_secret)?;
+                (0o644, self.alloc_synth_ino(IdSpace::Upper))
+            }
+        };
+        let mut mf = MemTierFile::new(mode, stable_ino, self.owner_account.clone());
+        let written = if data.is_empty() {
+            0
+        } else {
+            mf.write_at(0, data)?
+        };
+        self.upper
+            .entries
+            .insert(String::from(norm), LayerEntry::File(mf));
+        self.note_branch_mutation(norm);
+        Ok(written)
     }
 
     pub(super) fn write_at(
@@ -753,11 +825,11 @@ impl Checkout {
             .redirects
             .retain(|k, _| k.as_str() != new_rel && !k.starts_with(&new_prefix));
         if let Some(entry) = self.upper.entries.remove(old_rel) {
+            self.note_branch_rename_files(old_rel, new_rel);
             self.upper.entries.insert(new_norm, entry);
             self.upper
                 .entries
                 .insert(old_norm, LayerEntry::Whiteout);
-            self.note_branch_mutation("");
             Ok(())
         } else {
             Err(CheckoutError::NotFound)

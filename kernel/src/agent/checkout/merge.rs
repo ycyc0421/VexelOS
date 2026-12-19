@@ -535,9 +535,6 @@ pub fn apply_checkout_checked(
     if truncated {
         return Err(CheckoutError::TooManyChanges);
     }
-    if summary.is_empty() {
-        return Ok(0);
-    }
     let mut files_created = 0u32;
     let mut files_modified = 0u32;
     let mut files_deleted = 0u32;
@@ -549,8 +546,56 @@ pub fn apply_checkout_checked(
             _ => {}
         }
     }
-    let mut changes = wt.materialize_source_changes(summary)?;
+    let mut changes = if summary.is_empty() {
+        Vec::new()
+    } else {
+        wt.materialize_source_changes(summary)?
+    };
     if changes.is_empty() {
+        // [P2-2] 若属并发探索兄弟组且首次由 Active -> Committed 进行 0 差异提交，仍完成 First-Commit-Wins 胜出裁决
+        if wt.branch_group_id != 0 && wt.status == BranchStatus::Active {
+            let group_id = wt.branch_group_id;
+            let new_branch_gen = current_change_epoch();
+            wt.status = BranchStatus::Committed;
+            wt.branch_gen = new_branch_gen;
+            wt.file_gen_floor = new_branch_gen;
+            wt.file_gens.clear();
+            let mut loser_wt_ids: Vec<u64> = Vec::new();
+            let mut loser_trash: Vec<TrashItem> = Vec::new();
+            for st in reg.slots.iter_mut() {
+                if let Some(other) = st.checkout.as_mut()
+                    && other.branch_group_id == group_id
+                    && other.wt_id != wt_id
+                    && other.status == BranchStatus::Active
+                {
+                    other.status = BranchStatus::ConflictLost;
+                    other.branch_gen = new_branch_gen;
+                    other.file_gen_floor = new_branch_gen;
+                    other.file_gens.clear();
+                    let u = core::mem::replace(&mut other.upper, UpperLayer::new());
+                    let f = core::mem::take(&mut other.frozen_layers);
+                    let sfc = core::mem::replace(
+                        &mut other.shared_frozen_charge,
+                        SharedFrozenCharge::empty(),
+                    );
+                    let b = Arc::clone(&other.base);
+                    loser_trash.push(TrashItem {
+                        upper: u,
+                        frozen_layers: f,
+                        base: b,
+                        shared_frozen_charge: sfc,
+                    });
+                    loser_wt_ids.push(other.wt_id);
+                }
+            }
+            drop(reg);
+            drop(_apply_guard);
+            drop(loser_trash);
+            crate::agent::domain::on_branch_committed(wt_id, 0, 0, 0, new_branch_gen);
+            for loser_id in loser_wt_ids {
+                crate::agent::domain::on_branch_conflict_lost(loser_id);
+            }
+        }
         return Ok(0);
     }
 
@@ -813,6 +858,7 @@ pub fn apply_checkout_checked(
     wt.base = Arc::new(new_base);
     wt.status = BranchStatus::Committed;
     wt.branch_gen = new_branch_gen;
+    wt.file_gen_floor = new_branch_gen;
     wt.file_gens.clear();
     let old_upper = core::mem::replace(&mut wt.upper, UpperLayer::new());
     let old_frozen = core::mem::take(&mut wt.frozen_layers);
@@ -830,6 +876,7 @@ pub fn apply_checkout_checked(
             {
                 other.status = BranchStatus::ConflictLost;
                 other.branch_gen = new_branch_gen;
+                other.file_gen_floor = new_branch_gen;
                 other.file_gens.clear();
                 let u = core::mem::replace(&mut other.upper, UpperLayer::new());
                 let f = core::mem::take(&mut other.frozen_layers);

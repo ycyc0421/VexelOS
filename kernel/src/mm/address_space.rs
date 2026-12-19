@@ -704,6 +704,19 @@ impl SandboxMemAccount {
         Ok(())
     }
 
+    /// 仅在当前 `ToolCall` 子账本层记入已由父 `Session` 账本承担的存量 VM 页（用于 `Session -> ToolCall` 无损平移）。
+    #[inline]
+    pub fn try_charge_vm_self_only(&self, pages: u32) -> Result<(), ()> {
+        if pages == 0 {
+            return Ok(());
+        }
+        Self::try_drain_deferred_vm_refunds_nonblocking();
+        let next_self = self.try_charge_self_only(pages)?;
+        self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
+        self.vm_pages.fetch_add(pages, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// 归还虚拟内存页记账（进程退出物理帧真正归零释放或分配回滚；严格按实际可扣减量向本层与父层对称归还）。
     #[inline]
     pub fn release_vm(&self, pages: u32) {
@@ -918,20 +931,56 @@ impl AddressSpace {
         Arc::clone(&self.mem_account)
     }
 
-    /// 在 `ToolCall` 子域入域时将本地址空间原子切换至域专属子账本（转移已钉扎文件映射记账，启用 `zero_on_free`）。
+    /// 在 `ToolCall` 子域入域时将本地址空间原子切换至域专属子账本：
+    /// 持 `VMM_LOCK` 精确扫描用户半区 `pml4[0..256]` 中归属旧账本的独占 4K 私有帧（叠加已钉扎文件映射页），
+    /// 先向新账本原子扣费（若旧账本即新账本的父 `Session`，仅对子账本平移记账免除瞬时双倍余量），
+    /// 扣费成功后再将上述独占帧的 Buddy `PageMeta.account_id` 原地重标为 `new_account.id()` 并对称退还旧账本，
+    /// 精确同步 `charged_vm_pages` 并启用 `zero_on_free`。
     pub fn adopt_mem_account(&mut self, new_account: Arc<SandboxMemAccount>) -> Result<(), VmmError> {
         if Arc::ptr_eq(&self.mem_account, &new_account) {
             self.enable_zero_on_free();
             return Ok(());
         }
         SandboxMemAccount::register(&new_account);
-        if self.charged_vm_pages > 0 {
-            new_account
-                .try_charge_vm(self.charged_vm_pages)
-                .map_err(|_| VmmError::OutOfMemory)?;
-            self.mem_account.release_vm(self.charged_vm_pages);
+        let pinned_file_pages_usize: usize = self
+            .file_mappings
+            .values()
+            .map(|m| m.pinned_blocks.len())
+            .sum();
+        let pinned_file_pages =
+            u32::try_from(pinned_file_pages_usize).map_err(|_| VmmError::OutOfMemory)?;
+        let old_id = self.mem_account.id();
+        let new_id = new_account.id();
+        let old_is_parent = new_account
+            .parent()
+            .is_some_and(|p| Arc::ptr_eq(p, &self.mem_account));
+
+        let exclusive_pages = vmm::transfer_exclusive_account_pages(
+            self.pml4_phys,
+            old_id,
+            new_id,
+            |excl| {
+                let total = excl
+                    .checked_add(pinned_file_pages)
+                    .ok_or(())?;
+                if total == 0 {
+                    return Ok(());
+                }
+                if old_is_parent {
+                    new_account.try_charge_vm_self_only(total)
+                } else {
+                    new_account.try_charge_vm(total)
+                }
+            },
+        )
+        .map_err(|_| VmmError::OutOfMemory)?;
+
+        let total_transferred = exclusive_pages.saturating_add(pinned_file_pages);
+        if !old_is_parent && total_transferred > 0 {
+            self.mem_account.release_vm(total_transferred);
         }
         self.mem_account = new_account;
+        self.charged_vm_pages = total_transferred;
         self.enable_zero_on_free();
         Ok(())
     }
@@ -979,6 +1028,7 @@ impl AddressSpace {
             return Err(e);
         }
         self.resident_pages += 1;
+        self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
         Ok(())
     }
 
@@ -1308,6 +1358,7 @@ impl AddressSpace {
                             shared_dirty,
                         );
                         self.mem_account.release_vm(1);
+                        self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
                     }
                     let (rem_rc, freed_acct) = buddy::dec_page_refcount_and_free_tagged(old_pa);
                     if rem_rc == 0
@@ -1315,6 +1366,7 @@ impl AddressSpace {
                     {
                         if acct_id == self.mem_account.id() {
                             self.mem_account.release_vm(1);
+                            self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
                         } else {
                             SandboxMemAccount::release_vm_by_id(acct_id, 1);
                         }
@@ -1328,6 +1380,7 @@ impl AddressSpace {
             for (_, phys_blk) in meta.pinned_blocks {
                 crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, false);
                 self.mem_account.release_vm(1);
+                self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
             }
             if harvested_shared_dirty {
                 crate::agent::checkout::note_host_path_change(&meta.abs_path);
@@ -1796,6 +1849,7 @@ impl AddressSpace {
             {
                 if acct_id == self.mem_account.id() {
                     self.mem_account.release_vm(1);
+                    self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
                 } else {
                     SandboxMemAccount::release_vm_by_id(acct_id, 1);
                 }
@@ -2083,6 +2137,7 @@ impl AddressSpace {
                     if acct == self.mem_account.id() {
                         SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                         self.mem_account.release_vm(1);
+                        self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
                     } else if SandboxMemAccount::try_release_vm_by_id(acct, 1) {
                         SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                     } else {
