@@ -1480,6 +1480,41 @@ pub fn commit_deferred_mmap_unpin_from_pf(dev_id: u32, block_no: u64) {
     }
 }
 
+/// 专供 `qemu-test` 回归自检使用：模拟 `#PF` CoW 遭遇 `PAGE_CACHE.try_lock()` 争用失败后的慢路径，
+/// 原子预留 `DEFERRED_MMAP_RESERVED` 并直接推入 `DEFERRED_MMAP_UNPINS` 队列（全程不触碰 `PAGE_CACHE`）。
+#[cfg(feature = "qemu-test")]
+pub fn debug_enqueue_deferred_mmap_unpin_for_test(
+    dev_id: u32,
+    block_no: u64,
+    mark_dirty: bool,
+) -> bool {
+    if !try_reserve_deferred_mmap_unpin() {
+        return false;
+    }
+    let mut q = DEFERRED_MMAP_UNPINS.lock();
+    if q.len < DEFERRED_MMAP_UNPIN_CAP {
+        let idx = q.len;
+        q.buf[idx] = DeferredMmapUnpin {
+            dev_id,
+            block_no,
+            mark_dirty,
+        };
+        q.len += 1;
+        true
+    } else {
+        DEFERRED_MMAP_RESERVED.fetch_sub(1, Ordering::Release);
+        false
+    }
+}
+
+/// 专供 `qemu-test` 回归自检读取 `(DEFERRED_MMAP_RESERVED, DEFERRED_MMAP_UNPINS.len)` 快照。
+#[cfg(feature = "qemu-test")]
+pub fn debug_deferred_mmap_unpin_counts_for_test() -> (usize, usize) {
+    let q_len = DEFERRED_MMAP_UNPINS.lock().len;
+    let reserved = DEFERRED_MMAP_RESERVED.load(Ordering::Acquire);
+    (reserved, q_len)
+}
+
 /// 将页缓存中的有效槽位 `(dev_id, block_no)` 显式标记为脏页（供 `SYS_MSYNC` 与 `uaccess` 写入 `MAP_SHARED` 调用）；
 /// 对 `!entry.valid` 的失效槽位拒绝标脏并返回 `false`。
 pub fn mark_block_dirty(dev_id: u32, block_no: u64) -> bool {

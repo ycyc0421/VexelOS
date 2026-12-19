@@ -1155,20 +1155,31 @@ fn slice_a_test_p2_1() {
         Arc::new(RamDisk::new_zeroed("slice-a-p21-ram", 2 * BLOCK_SIZE_4K));
     let p21_id = register_device(p21_dev.clone(), "ramdisk-test", "raw");
 
+    // (a) 模拟 #PF CoW 争用慢路径真实入队 DEFERRED_MMAP_UNPINS (mark_dirty=false) -> discard_block 排空扣减并清脏摘除
     let pinned_pa = page_cache::pin_block_frame(p21_id, &p21_dev, 0)
-        .expect("Slice A P2-1 pin_block_frame");
+        .expect("Slice A P2-1 pin_block_frame blk 0");
     assert!(page_cache::mark_block_dirty(p21_id, 0));
     assert!(page_cache::is_block_dirty(p21_id, 0));
     assert_eq!(page_cache::block_mmap_pin_count(p21_id, 0), 1);
+    assert_eq!(page_cache::debug_deferred_mmap_unpin_counts_for_test(), (0, 0));
 
     assert!(
-        page_cache::try_reserve_deferred_mmap_unpin(),
-        "Slice A P2-1 reserve deferred unpin"
+        page_cache::debug_enqueue_deferred_mmap_unpin_for_test(p21_id, 0, false),
+        "Slice A R2-P2-2 enqueue deferred unpin blk 0"
     );
-    page_cache::commit_deferred_mmap_unpin_from_pf(p21_id, 0);
+    assert_eq!(
+        page_cache::debug_deferred_mmap_unpin_counts_for_test(),
+        (1, 1),
+        "Slice A R2-P2-2 DEFERRED_MMAP_UNPINS must hold 1 queued entry before drain"
+    );
     assert_eq!(buddy::dec_page_refcount_and_free(pinned_pa), 1);
 
     page_cache::discard_block(p21_id, 0);
+    assert_eq!(
+        page_cache::debug_deferred_mmap_unpin_counts_for_test(),
+        (0, 0),
+        "Slice A R2-P2-2 discard_block must drain DEFERRED_MMAP_UNPINS and reset reserved==0"
+    );
     assert!(
         !page_cache::is_block_dirty(p21_id, 0),
         "Slice A P2-1 discard_block must clear dirty state after deferred unpin"
@@ -1179,15 +1190,40 @@ fn slice_a_test_p2_1() {
     );
     assert_eq!(page_cache::mmap_pinned_pages(), 0);
 
+    // (b) 模拟真实入队 DEFERRED_MMAP_UNPINS (mark_dirty=true) -> mmap_pinned_pages() 触发排空循环并传播脏位
+    let pinned_pa1 = page_cache::pin_block_frame(p21_id, &p21_dev, 1)
+        .expect("Slice A R2-P2-2 pin_block_frame blk 1");
+    assert!(!page_cache::is_block_dirty(p21_id, 1));
+    assert!(
+        page_cache::debug_enqueue_deferred_mmap_unpin_for_test(p21_id, 1, true),
+        "Slice A R2-P2-2 enqueue deferred dirty unpin blk 1"
+    );
+    assert_eq!(page_cache::debug_deferred_mmap_unpin_counts_for_test(), (1, 1));
+    assert_eq!(buddy::dec_page_refcount_and_free(pinned_pa1), 1);
+
+    assert_eq!(
+        page_cache::mmap_pinned_pages(),
+        0,
+        "Slice A R2-P2-2 mmap_pinned_pages must drain DEFERRED_MMAP_UNPINS to 0"
+    );
+    assert_eq!(page_cache::debug_deferred_mmap_unpin_counts_for_test(), (0, 0));
+    assert!(
+        page_cache::is_block_dirty(p21_id, 1),
+        "Slice A R2-P2-2 drain_deferred_mmap_unpins must propagate mark_dirty on valid slot"
+    );
+    page_cache::discard_block(p21_id, 1);
+    assert!(!page_cache::is_block_dirty(p21_id, 1));
+    assert!(page_cache::query_block_frame_pa(p21_id, 1).is_none());
+
     page_cache::discard_device(p21_id);
     unregister_device(p21_id);
 }
 
 #[inline(never)]
 fn slice_a_test_p1_2(lower_dev: &Arc<dyn block::BlockDevice>) {
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use crate::drivers::block::{
-        BLOCK_SIZE_4K, BlockDevice, BlockError, OverlayBlockDevice, register_device,
+        BLOCK_SIZE_4K, BlockDevice, BlockError, OverlayBlockDevice, SECTOR_SIZE, register_device,
         unregister_device,
     };
     use crate::fs::vfs::Filesystem;
@@ -1197,6 +1233,7 @@ fn slice_a_test_p1_2(lower_dev: &Arc<dyn block::BlockDevice>) {
         armed: AtomicBool,
         flushes_seen: AtomicU32,
         fail_after_flushes: AtomicU32,
+        fail_read_lba: AtomicU64,
     }
     impl BlockDevice for P12WriteFailDev {
         fn name(&self) -> &str {
@@ -1209,6 +1246,14 @@ fn slice_a_test_p1_2(lower_dev: &Arc<dyn block::BlockDevice>) {
             false
         }
         fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+            let bad_lba = self.fail_read_lba.load(Ordering::Acquire);
+            let secs = (buf.len() / SECTOR_SIZE) as u64;
+            if bad_lba != u64::MAX
+                && lba < bad_lba.saturating_add(8)
+                && lba.saturating_add(secs) > bad_lba
+            {
+                return Err(BlockError::IoError);
+            }
             self.inner.read_sectors(lba, buf)
         }
         fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
@@ -1237,6 +1282,7 @@ fn slice_a_test_p1_2(lower_dev: &Arc<dyn block::BlockDevice>) {
         armed: AtomicBool::new(false),
         flushes_seen: AtomicU32::new(0),
         fail_after_flushes: AtomicU32::new(0),
+        fail_read_lba: AtomicU64::new(u64::MAX),
     });
     let fdev_trait: Arc<dyn BlockDevice> = fdev.clone();
     let ov_id = register_device(fdev_trait.clone(), "fault-overlay", "ext4");
@@ -1362,6 +1408,187 @@ fn slice_a_test_p1_2(lower_dev: &Arc<dyn block::BlockDevice>) {
             .lock()
             .munmap_range(va_rw, 4096)
             .expect("Slice A P1-2 munmap RW");
+        assert_eq!(sb_fs.active_mmap_inodes_count(), 0);
+
+        // Part C (R2-P1-1): WAL write_at 失败触发 abort_wal_blocks 且回滚期间 read_sectors 亦返回 IoError：
+        // 1) 绝不原地抹零直播 mmap 物理帧，绝不残留 dirty=true，且拒绝后续对失效槽位标脏或当作有效缓存命中；
+        // 2) munmap + 恢复块设备正常 + vfs::sync_all() 绝不将未提交/全零字节刷回覆写磁盘，read_at 重载精确读回已提交块；
+        // 3) 若 mmap 保持映射，恢复设备后 read_at 经堆 staging 原地重载进同一 frame_pa，恢复直播 mmap 一致性。
+        sb_fs
+            .write_at("p12_probe.bin", 0, &seed)
+            .expect("Slice A R2-P1-1 re-seed clean before-image");
+        sb_fs.sync().expect("Slice A R2-P1-1 sync re-seeded block");
+        assert!(!page_cache::is_block_dirty(ov_id, pblk0));
+
+        let va_c1 = as_lock
+            .lock()
+            .alloc_file_vma(
+                "/mnt/ext4/p12_probe.bin",
+                Arc::clone(&sb_fs),
+                ov_id,
+                Arc::clone(&fdev_trait),
+                ino_u32,
+                0,
+                4096,
+                fsz,
+                VmaFlags::READ,
+                false,
+            )
+            .expect("Slice A R2-P1-1 alloc FilePrivate RO C1");
+        address_space::handle_file_page_in(&as_lock, va_c1, false)
+            .expect("Slice A R2-P1-1 page-in FilePrivate RO C1");
+        assert_eq!(page_cache::block_mmap_pin_count(ov_id, pblk0), 1);
+
+        fdev.flushes_seen.store(0, Ordering::Release);
+        fdev.fail_after_flushes.store(0, Ordering::Release);
+        fdev.fail_read_lba.store(pblk0 * 8, Ordering::Release);
+        fdev.armed.store(true, Ordering::Release);
+
+        let ghost3 = alloc::vec![0xCCu8; BLOCK_SIZE_4K];
+        assert!(
+            sb_fs.write_at("p12_probe.bin", 0, &ghost3).is_err(),
+            "Slice A R2-P1-1 write_at with rollback read_sectors IoError must fail"
+        );
+
+        assert!(
+            !page_cache::is_block_dirty(ov_id, pblk0),
+            "Slice A R2-P1-1 rollback read failure MUST clear dirty bit"
+        );
+        assert_eq!(page_cache::wal_pinned_count(ov_id), 0);
+        uaccess::copy_from_user(&as_lock, va_c1, &mut mmap_read)
+            .expect("Slice A R2-P1-1 uaccess inspect live frame after failed reload");
+        assert_ne!(
+            &mmap_read, &[0u8; 24],
+            "Slice A R2-P1-1 failed rollback read_sectors must not zero live mmap frame in-place"
+        );
+        assert!(
+            !page_cache::mark_block_dirty(ov_id, pblk0),
+            "Slice A R2-P1-1 invalid cache slot must reject mark_block_dirty"
+        );
+        assert!(
+            !page_cache::mark_dirty_if_dirty_or_shared_pinned(ov_id, pblk0, true),
+            "Slice A R2-P1-1 invalid cache slot must reject pre_flush dirty marking"
+        );
+        assert!(
+            sb_fs.read_at("p12_probe.bin", 0, &mut fs_read).is_err(),
+            "Slice A R2-P1-1 invalid cache slot must not be served as valid cache hit"
+        );
+
+        as_lock
+            .lock()
+            .munmap_range(va_c1, 4096)
+            .expect("Slice A R2-P1-1 munmap C1");
+        assert_eq!(page_cache::block_mmap_pin_count(ov_id, pblk0), 0);
+        assert!(
+            page_cache::query_block_frame_pa(ov_id, pblk0).is_none(),
+            "Slice A R2-P1-1 unpinning last mmap ref on invalid slot must evict slot"
+        );
+
+        fdev.armed.store(false, Ordering::Release);
+        fdev.fail_read_lba.store(u64::MAX, Ordering::Release);
+        vfs::sync_all().expect("Slice A R2-P1-1 sync_all after munmap & device recovery");
+
+        fs_read.fill(0);
+        assert_eq!(sb_fs.read_at("p12_probe.bin", 0, &mut fs_read), Ok(24));
+        assert_eq!(
+            &fs_read, b"CLEAN-BEFORE-IMAGE-P12!!",
+            "Slice A R2-P1-1 committed disk block was corrupted after rollback read failure!"
+        );
+
+        // Part C2: 保持 mmap 钉扎跨过回滚读败 -> sync_all 不误写 -> 恢复后 read_at 原地重载同一 frame_pa
+        let va_c2 = as_lock
+            .lock()
+            .alloc_file_vma(
+                "/mnt/ext4/p12_probe.bin",
+                Arc::clone(&sb_fs),
+                ov_id,
+                Arc::clone(&fdev_trait),
+                ino_u32,
+                0,
+                4096,
+                fsz,
+                VmaFlags::READ,
+                false,
+            )
+            .expect("Slice A R2-P1-1 alloc FilePrivate RO C2");
+        address_space::handle_file_page_in(&as_lock, va_c2, false)
+            .expect("Slice A R2-P1-1 page-in FilePrivate RO C2");
+        let c2_pa = page_cache::query_block_frame_pa(ov_id, pblk0)
+            .expect("Slice A R2-P1-1 C2 pinned frame_pa");
+
+        fdev.flushes_seen.store(0, Ordering::Release);
+        fdev.fail_after_flushes.store(0, Ordering::Release);
+        fdev.fail_read_lba.store(pblk0 * 8, Ordering::Release);
+        fdev.armed.store(true, Ordering::Release);
+        assert!(sb_fs.write_at("p12_probe.bin", 0, &ghost3).is_err());
+
+        fdev.armed.store(false, Ordering::Release);
+        fdev.fail_read_lba.store(u64::MAX, Ordering::Release);
+        vfs::sync_all().expect("Slice A R2-P1-1 sync_all while invalid slot still pinned");
+
+        fs_read.fill(0);
+        assert_eq!(sb_fs.read_at("p12_probe.bin", 0, &mut fs_read), Ok(24));
+        assert_eq!(&fs_read, b"CLEAN-BEFORE-IMAGE-P12!!");
+        assert_eq!(
+            page_cache::query_block_frame_pa(ov_id, pblk0),
+            Some(c2_pa),
+            "Slice A R2-P1-1 in-place reload must preserve frame_pa identity with live mmap PTE"
+        );
+        mmap_read.fill(0);
+        uaccess::copy_from_user(&as_lock, va_c2, &mut mmap_read)
+            .expect("Slice A R2-P1-1 uaccess read C2 after in-place recovery");
+        assert_eq!(&mmap_read, b"CLEAN-BEFORE-IMAGE-P12!!");
+        as_lock
+            .lock()
+            .munmap_range(va_c2, 4096)
+            .expect("Slice A R2-P1-1 munmap C2");
+
+        // Part D (R2-P2-1): 单锁原子 mark_dirty_if_dirty_or_shared_pinned 消除并发 SYS_MUNMAP TOCTOU
+        assert!(!page_cache::is_block_dirty(ov_id, pblk0));
+        assert_eq!(page_cache::block_mmap_pin_count(ov_id, pblk0), 0);
+        assert!(
+            !page_cache::mark_dirty_if_dirty_or_shared_pinned(ov_id, pblk0, true),
+            "Slice A R2-P2-1 clean unpinned slot must not trigger pre_flush"
+        );
+        let va_d = as_lock
+            .lock()
+            .alloc_file_vma(
+                "/mnt/ext4/p12_probe.bin",
+                Arc::clone(&sb_fs),
+                ov_id,
+                Arc::clone(&fdev_trait),
+                ino_u32,
+                0,
+                4096,
+                fsz,
+                VmaFlags::READ | VmaFlags::WRITE,
+                true,
+            )
+            .expect("Slice A R2-P2-1 alloc FileShared RW");
+        address_space::handle_file_page_in(&as_lock, va_d, true)
+            .expect("Slice A R2-P2-1 page-in FileShared RW");
+        assert_eq!(page_cache::block_mmap_pin_count(ov_id, pblk0), 1);
+        assert!(!page_cache::is_block_dirty(ov_id, pblk0));
+        assert!(
+            !page_cache::mark_dirty_if_dirty_or_shared_pinned(ov_id, pblk0, false),
+            "Slice A R2-P2-1 clean pinned slot without shared_write_active must return false"
+        );
+        assert!(
+            page_cache::mark_dirty_if_dirty_or_shared_pinned(ov_id, pblk0, true),
+            "Slice A R2-P2-1 shared_write_active + mmap_pinned>0 must atomically mark dirty"
+        );
+        assert!(page_cache::is_block_dirty(ov_id, pblk0));
+        as_lock
+            .lock()
+            .munmap_range(va_d, 4096)
+            .expect("Slice A R2-P2-1 munmap FileShared RW");
+        assert_eq!(page_cache::block_mmap_pin_count(ov_id, pblk0), 0);
+        assert!(
+            page_cache::mark_dirty_if_dirty_or_shared_pinned(ov_id, pblk0, false),
+            "Slice A R2-P2-1 post-munmap harvested dirty slot must return true even after pin drops to 0"
+        );
+        sb_fs.sync().expect("Slice A R2-P2-1 sync after atomic dirty test");
+        assert!(!page_cache::is_block_dirty(ov_id, pblk0));
         assert_eq!(sb_fs.active_mmap_inodes_count(), 0);
     }
 
@@ -1795,6 +2022,6 @@ pub(super) fn run_slice_a_stage2_regressions(ext4: &Arc<Ext4Fs>) {
     assert_eq!(ext4.active_mmap_inodes_count(), 0);
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m Slice A Stage 2 Storage & Merge Regressions: P1-1..P1-3 + P2-1..P2-3 verified (zero_leak=ok)"
+        "\x1b[32m[PASS]\x1b[0m Slice A Stage 2 Storage & Merge Regressions: P1-1..P1-3 + P2-1..P2-3 + R2-P1-1/R2-P2-1/R2-P2-2 verified (zero_leak=ok)"
     );
 }
