@@ -14,7 +14,6 @@
 //!   检测到自锁或 AB-BA 死锁环时以 [`RtMutexError::Deadlock`] 干净拒绝；对无环等待链按有界深度传播
 //!   传递性优先级继承（PIP），并在动态切换 `pip_enabled` 时即时重算全部活跃捐赠与就绪队列。
 
-pub mod demo;
 pub mod eevdf;
 pub mod mlfq;
 pub mod rr;

@@ -18,9 +18,7 @@
 
 extern crate alloc;
 
-mod agent_bench;
 mod arch;
-mod bench;
 mod boot;
 mod console;
 mod drivers;
@@ -31,12 +29,12 @@ mod hud;
 mod mm;
 mod net;
 mod sched;
-mod selftest;
 mod serial;
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
 mod shell;
 mod sync;
 mod user;
+mod verify;
 
 use core::panic::PanicInfo;
 
@@ -137,7 +135,7 @@ pub extern "C" fn _start() -> ! {
     );
 
     // 5. 执行 M1 全栈自检与性能基线校验
-    selftest::run_all_boot_selftests(cfg!(feature = "qemu-test"));
+    verify::selftest::run_all_boot_selftests(cfg!(feature = "qemu-test"));
     console::refresh_status_bar();
 
     // 5.5 探测存储子系统（ATA PIO 优先，Limine 模块 RAMDisk 回退）并挂载统一 VFS（/, /proc, /mnt/ext4, /mnt/btrfs）
@@ -205,15 +203,15 @@ pub extern "C" fn _start() -> ! {
             fs_summary,
         };
         sched::start_multitasking("smoke-init", move || {
-            selftest::run_all_m2_selftests(true);
-            selftest::run_all_m3a_selftests(true);
-            selftest::run_all_m3b_selftests(true);
-            selftest::run_all_m4_selftests(meta.kernel_virt_base);
-            selftest::run_all_m8a_selftests();
-            selftest::test_m11_ahci_dma_and_e1000_irq();
-            selftest::test_m12_exec_ipc_epoll();
-            selftest::test_m13b_getrandom_and_m12_p2();
-            selftest::test_m14_file_mmap_and_crash_inject();
+            verify::selftest::run_all_m2_selftests(true);
+            verify::selftest::run_all_m3a_selftests(true);
+            verify::selftest::run_all_m3b_selftests(true);
+            verify::selftest::run_all_m4_selftests(meta.kernel_virt_base);
+            verify::selftest::run_all_m8a_selftests();
+            verify::selftest::test_m11_ahci_dma_and_e1000_irq();
+            verify::selftest::test_m12_exec_ipc_epoll();
+            verify::selftest::test_m13b_getrandom_and_m12_p2();
+            verify::selftest::test_m14_file_mmap_and_crash_inject();
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });
@@ -228,7 +226,7 @@ pub extern "C" fn _start() -> ! {
         let kvirt = info.kernel_virt_base;
 
         sched::start_multitasking("shell", move || {
-            selftest::run_all_m2_selftests(false);
+            verify::selftest::run_all_m2_selftests(false);
             kprintln!(
                 "\x1b[36m[INFO]\x1b[0m Telemetry HUD (F1-F4 / 'hud <1..4|off>'), 'demo workload' & 'bench-all' ready"
             );

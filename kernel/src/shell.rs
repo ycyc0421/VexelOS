@@ -11,7 +11,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::arch::{cpu, gdt, idt, pit};
-use crate::bench;
 use crate::console;
 use crate::drivers::block;
 use crate::drivers::e1000;
@@ -24,10 +23,11 @@ use crate::hud::{HudController, HudKeyOutcome, HudPanel};
 use crate::mm::addr::{PAGE_SIZE_4K, VirtAddr, hhdm_offset};
 use crate::mm::{address_space, buddy, slub, vma, vmm};
 use crate::net::{self, Ipv4Fmt};
-use crate::sched::{self, demo, trace};
+use crate::sched::{self, trace};
 use crate::sched::trace::SchedPolicy;
 use crate::user;
-use crate::{kprint, kprintln, selftest, serial};
+use crate::verify::{bench_agent, bench_micro as bench, sched_demo as demo, selftest};
+use crate::{kprint, kprintln, serial};
 
 /// 命令行输入最大长度。
 const MAX_LINE_LEN: usize = 256;
@@ -373,7 +373,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "demo" => {
             match parts.next() {
                 Some("agent") => {
-                    if let Err(e) = crate::agent_bench::run_demo_agent() {
+                    if let Err(e) = bench_agent::run_demo_agent() {
                         kprintln!("\x1b[31m[DEMO AGENT] Failed:\x1b[0m {}", e);
                     }
                 }
@@ -420,7 +420,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "ping" => cmd_ping(parts.next()),
         "pi" => cmd_pi(cmdline),
         "bench-agent" => {
-            if let Err(e) = crate::agent_bench::run_bench_agent() {
+            if let Err(e) = bench_agent::run_bench_agent() {
                 kprintln!("\x1b[31m[BENCH-AGENT] Failed:\x1b[0m {}", e);
             }
         }

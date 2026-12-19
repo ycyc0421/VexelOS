@@ -29,7 +29,7 @@ use crate::mm::slub::{self, SlubSnapshot};
 use crate::mm::vma::{self, VmaArea};
 use crate::mm::vmm::{self, PageFlags, PageSize, PageWalkResult};
 use crate::sched;
-use crate::sched::demo::{self, PipTrialResult};
+use crate::verify::sched_demo::{self as demo, PipTrialResult};
 use crate::sched::task::{TaskSnapshot, TaskState, Tid};
 use crate::sched::trace::{self, SchedEvent, SchedPolicy, SchedReason};
 use crate::sched::{CpuSchedSnapshot, SchedStatus};
