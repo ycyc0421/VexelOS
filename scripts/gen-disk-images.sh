@@ -21,7 +21,7 @@ cat >"${INITRD_ROOT}/README.txt" <<'EOF'
 VexelOS v0.7.0 - Auditable Mixed-Workload Whitebox Teaching Kernel (x86_64 Rust no_std)
 =======================================================================================
 Mount Layout:
-  /           -> POSIX USTAR InitRD (RO, includes 11 static W^X Ring 3 ELFs in /bin/, incl. /bin/mmap_demo.elf, /bin/swarm_demo.elf & /bin/mini_pi.elf)
+  /           -> POSIX USTAR InitRD (RO, includes 12 static W^X Ring 3 ELFs in /bin/, incl. /bin/contract_demo.elf, /bin/mmap_demo.elf, /bin/swarm_demo.elf & /bin/mini_pi.elf)
   /proc       -> Dynamic Linux-style kernel telemetry (/proc/meminfo, buddyinfo,
                  slabinfo, schedstat, mounts, cacheinfo)
   /mnt/ext4   -> Linux ext4 controlled RW subset (Extent tree, JBD2 WAL, /.pi_workspace)
@@ -40,7 +40,7 @@ EOF
 USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
 MINI_PI_BIN_PATH="${MINI_PI_BIN:-build/mini-pi-target/x86_64-unknown-none/release/mini_pi}"
 PACKED_ELFS=0
-for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline agent_demo net_demo swarm_demo mmap_demo; do
+for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline agent_demo net_demo swarm_demo mmap_demo contract_demo; do
     if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
         cp "${USER_BIN_SRC}/${bin}" "${INITRD_ROOT}/bin/${bin}.elf"
         chmod 0755 "${INITRD_ROOT}/bin/${bin}.elf"
@@ -64,6 +64,7 @@ VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
   /bin/net_demo.elf         - M8a Intel e1000 DHCP + TCP HTTP/1.1 + Capsicum CAP_NET isolation closure
   /bin/swarm_demo.elf       - M12 Multi-Process Execve/Fexecve + Pipe/Dup2 + Cap-IPC + EventPoll (epoll) closure
   /bin/mmap_demo.elf        - M14 Unified File-Backed mmap (VMM<->PageCache fusion, MAP_SHARED/PRIVATE, msync, munmap)
+  /bin/contract_demo.elf    - Stage 2A Four AI-Native Kernel Contracts (Externalization Barrier, First-Commit-Wins, Hierarchical Quota, Process-Tree Reap, ExecutionReceipt, Concord Gen)
   /bin/mini_pi.elf          - M8c/M13c Standalone Mini-Pi Ring 3 Coding Agent (Checkout + Capsicum CAP_NET + SYS_GETRANDOM + HTTP/TLS 1.3 HTTPS LLM)
 EOF
 

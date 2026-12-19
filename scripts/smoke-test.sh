@@ -221,6 +221,8 @@ run_case() {
         "MMAP_DEMO PASS"
         "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
         "[SELFTEST][M14] PASS"
+        "CONTRACT_DEMO PASS"
+        "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -370,6 +372,8 @@ sys.exit(1)
         "MMAP_DEMO PASS"
         "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
         "[SELFTEST][M14] PASS"
+        "CONTRACT_DEMO PASS"
+        "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -562,6 +566,8 @@ for port in (18080, 18443):
         "MMAP_DEMO PASS"
         "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
         "[SELFTEST][M14] PASS"
+        "CONTRACT_DEMO PASS"
+        "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 

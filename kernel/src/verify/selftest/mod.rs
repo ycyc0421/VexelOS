@@ -9,6 +9,8 @@
 mod audit_m9;
 mod boot_mm;
 #[cfg(feature = "qemu-test")]
+mod contracts_tty;
+#[cfg(feature = "qemu-test")]
 mod fs_crash;
 #[cfg(feature = "qemu-test")]
 mod hud_m7;
@@ -23,6 +25,8 @@ mod user_ring3;
 pub use boot_mm::{
     run_all_boot_selftests, test_demand_paging, test_hugepage_split, try_run_bench_mem,
 };
+#[cfg(feature = "qemu-test")]
+pub use contracts_tty::test_stage2a_contracts_and_tty;
 #[cfg(feature = "qemu-test")]
 pub use fs_crash::{
     run_all_m3a_selftests, test_m11_ahci_dma_and_e1000_irq, test_m14_file_mmap_and_crash_inject,
