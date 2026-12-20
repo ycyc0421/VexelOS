@@ -24,6 +24,8 @@ mod net_ipc;
 mod shell_repl;
 #[cfg(feature = "qemu-test")]
 mod slice_b_audit;
+#[cfg(feature = "qemu-test")]
+mod slice_d_audit;
 mod smp_sched;
 #[cfg(feature = "qemu-test")]
 mod user_ring3;

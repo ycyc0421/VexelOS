@@ -941,6 +941,7 @@ pub fn test_stage2a_contracts_and_tty() {
     );
 
     super::slice_b_audit::run_slice_b_audit_regressions();
+    super::slice_d_audit::run_slice_d_audit_regressions();
 
     let _ = vfs::sync_all();
     sched::reap_exited();

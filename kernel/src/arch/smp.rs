@@ -109,6 +109,13 @@ pub fn tlb_shootdown_total() -> u64 {
     TLB_SHOOTDOWN_TOTAL.load(Ordering::Acquire)
 }
 
+/// 仅限 `qemu-test`：读取当前全局跨核 TLB Shootdown 序列号 `SHOOTDOWN_SEQ`。
+#[cfg(feature = "qemu-test")]
+#[inline]
+pub fn debug_shootdown_seq() -> u64 {
+    SHOOTDOWN_SEQ.load(Ordering::SeqCst)
+}
+
 /// 返回指定 AP (`cpu_id in 1..MAX_CPUS`) 已分配受保护核栈的 `(kstack_top, guard_va)`。
 #[inline]
 pub fn ap_stack_info(cpu_id: usize) -> Option<(u64, u64)> {

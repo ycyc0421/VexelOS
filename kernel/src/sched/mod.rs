@@ -44,6 +44,8 @@ pub(crate) use lifecycle::{
 };
 pub(crate) use pip::{rt_mutex_lock, rt_mutex_unlock, set_pip_enabled};
 pub use smp::{init_ap, on_apic_timer_tick, on_timer_tick, preempt_from_irq, set_policy, start_multitasking};
+#[cfg(feature = "qemu-test")]
+pub use smp::{debug_ap_idle_binding, debug_verify_offline_ap_prebuild_zero_lock_alloc};
 pub(crate) use wait::{block_current_if, wake_for_semaphore};
 pub use wait::{
     on_input_irq, sleep_for_input_if, sleep_on_waiter_if, sleep_ticks, wake_io_waiter, yield_now,

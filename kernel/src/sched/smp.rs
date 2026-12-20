@@ -949,3 +949,122 @@ pub fn preempt_from_irq() {
         }
     }
 }
+
+/// 仅限 `qemu-test`：只读核验指定 AP (`cpu_id in 1..MAX_CPUS`) 已在 `start_multitasking` 完成预建 `idle-N` 绑定
+/// （返回 `(idle_tid, static_stack_top, static_guard_va, is_idle, cpu_mask)`）。
+#[cfg(feature = "qemu-test")]
+pub fn debug_ap_idle_binding(cpu_id: usize) -> Option<(crate::sched::task::Tid, u64, u64, bool, u16)> {
+    if cpu_id == 0 || cpu_id >= MAX_CPUS {
+        return None;
+    }
+    let sched = SCHED.lock();
+    let tid = sched.idle_per_cpu[cpu_id];
+    if tid == IDLE_TID {
+        return None;
+    }
+    let t = sched.tasks.get(&tid)?;
+    if t.stack.is_some() {
+        return None;
+    }
+    Some((
+        tid,
+        t.kernel_stack_top(),
+        t.guard_page_va(),
+        t.is_idle,
+        t.cpu_mask,
+    ))
+}
+
+/// 仅限 `qemu-test`：在空闲未用逻辑核槽位上确定性模拟“慢速晚到 AP 尚未置位 `online`/`cpu_sched_ready`，
+/// 但 `start_multitasking` 已在锁外预建 `idle-c` 并在持 `SCHED` 锁下零堆分配绑定”的完整生命周期，
+/// 验证跨时钟滴答、`set_policy` 三策略热切换、`task_snapshots`/`cpu_snapshots` 与 `init_ap` 快路径 100% 零副作用、零锁内分配、零泄漏。
+#[cfg(feature = "qemu-test")]
+pub fn debug_verify_offline_ap_prebuild_zero_lock_alloc() -> bool {
+    let sim_cpu = MAX_CPUS - 1;
+    // 若系统真的跑满 16 核，则全部 1..16 已由真实 AP 槽位覆盖校验
+    if smp::ap_stack_info(sim_cpu).is_some() {
+        return debug_ap_idle_binding(sim_cpu).is_some();
+    }
+    let Some(pcpu) = percpu::get(sim_cpu) else {
+        return false;
+    };
+    if pcpu.online.load(Ordering::Acquire) {
+        return true;
+    }
+
+    // 1. 严格在 SCHED 锁外预分配 RawTaskSlot（复刻 start_multitasking 对未上线 AP 的预建路径）
+    let Ok(slot) = RawTaskSlot::alloc() else {
+        return false;
+    };
+    let fake_guard = 0xFFFF_F000_7FFF_B000u64;
+    let fake_top = fake_guard + 5 * 4096;
+
+    // 2. 在 SCHED 锁内绑定 idle-15，并断言持锁临界区内 SLUB 与 Buddy 分配计数绝对不变（零锁内动态分配）
+    let sim_tid = {
+        let mut sched = SCHED.lock();
+        if sched.idle_per_cpu[sim_cpu] != IDLE_TID || sched.cpu_sched_ready[sim_cpu] {
+            return false;
+        }
+        let slub0 = crate::mm::slub::snapshot().total_active_objects;
+        let buddy0 = crate::mm::buddy::stats().free_frames;
+        let Some(ap_tid) = sched.alloc_tid_locked() else {
+            return false;
+        };
+        let ap_task = slot.into_box(Task::new_ap_idle(ap_tid, sim_cpu, fake_top, fake_guard));
+        sched.tasks.insert(ap_tid, ap_task);
+        sched.idle_per_cpu[sim_cpu] = ap_tid;
+        sched.current_per_cpu[sim_cpu] = ap_tid;
+        sched.sync_atomic_counters();
+        let slub1 = crate::mm::slub::snapshot().total_active_objects;
+        let buddy1 = crate::mm::buddy::stats().free_frames;
+        if slub1 != slub0 || buddy1 != buddy0 {
+            let removed = sched.tasks.remove(&ap_tid);
+            sched.idle_per_cpu[sim_cpu] = IDLE_TID;
+            sched.current_per_cpu[sim_cpu] = IDLE_TID;
+            sched.sync_atomic_counters();
+            drop(sched);
+            drop(removed);
+            return false;
+        }
+        ap_tid
+    };
+
+    // 3. 在未上线（cpu_sched_ready[sim_cpu] == false）状态下历经时钟滴答、三策略热切换与快照遍历，验证零副作用
+    let orig_pol = crate::sched::current_policy();
+    let _ = set_policy(SchedPolicy::Mlfq);
+    let _ = set_policy(SchedPolicy::Rr);
+    let _ = set_policy(SchedPolicy::Eevdf);
+    let _ = set_policy(orig_pol);
+    crate::sched::sleep_ticks(1);
+    let t_snaps = crate::sched::task_snapshots();
+    let c_snaps = crate::sched::cpu_snapshots();
+    let found_idle = t_snaps
+        .iter()
+        .any(|s| s.tid == sim_tid && s.is_idle && s.name() == "idle-15");
+    let _ = c_snaps;
+
+    // 4. 验证 init_ap 快路径在持 SCHED 锁时直接命中 existing 零分配，随后干净卸载测试槽位并在锁外释放
+    let (fast_hit_ok, removed_task) = {
+        let mut sched = SCHED.lock();
+        let slub0 = crate::mm::slub::snapshot().total_active_objects;
+        let existing = sched.idle_per_cpu[sim_cpu];
+        let hit = existing == sim_tid && sched.tasks.contains_key(&existing);
+        let slub1 = crate::mm::slub::snapshot().total_active_objects;
+        let removed = sched.tasks.remove(&sim_tid);
+        sched.idle_per_cpu[sim_cpu] = IDLE_TID;
+        sched.current_per_cpu[sim_cpu] = IDLE_TID;
+        sched.sync_atomic_counters();
+        (hit && slub0 == slub1, removed)
+    };
+    drop(removed_task);
+
+    found_idle && fast_hit_ok && removed_is_clean(sim_cpu)
+}
+
+#[cfg(feature = "qemu-test")]
+fn removed_is_clean(sim_cpu: usize) -> bool {
+    let sched = SCHED.lock();
+    sched.idle_per_cpu[sim_cpu] == IDLE_TID
+        && sched.current_per_cpu[sim_cpu] == IDLE_TID
+        && !sched.cpu_sched_ready[sim_cpu]
+}

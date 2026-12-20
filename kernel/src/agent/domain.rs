@@ -833,3 +833,9 @@ pub fn debug_domain_mem_account(domain_id: u64) -> Option<Arc<SandboxMemAccount>
         .get(domain_id)
         .and_then(|d| d.mem_account.clone())
 }
+
+/// 仅限 `qemu-test`：查询目标自治域当前待彻底析构的 `reaping_pids` 追踪计数。
+#[cfg(feature = "qemu-test")]
+pub fn debug_domain_reaping_len(domain_id: u64) -> Option<usize> {
+    DOMAIN_REGISTRY.lock().get(domain_id).map(|d| d.reaping_len)
+}
