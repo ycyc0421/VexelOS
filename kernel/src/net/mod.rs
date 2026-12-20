@@ -26,8 +26,7 @@ use crate::arch::{self, cpu, pit};
 use crate::drivers::e1000;
 use crate::sched;
 use crate::serial_println;
-use crate::sync::IrqSpinLock;
-use crate::sync::spinlock;
+use crate::sync::{IrqSpinLock, RtMutex, spinlock};
 
 /// 网络栈统一错误码。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,22 +167,40 @@ pub fn wait_brief() {
     wait_for_rx_or_timeout(seq, 1);
 }
 
-/// 标记当前 CPU 是否正处于 `net::poll()` 内部（防止 RX 回包 / RTO 重传递归重入 `net::poll()`）。
-static IN_NET_POLL: AtomicBool = AtomicBool::new(false);
+/// 串行化可睡眠任务上下文 `net::poll()` 的纯叶级实时互斥锁（自带 PIP 优先级继承，内部仅获取叶级 `IrqSpinLock`，严格无环）。
+static NET_POLL_LOCK: RtMutex<()> = RtMutex::new(());
+/// 当前持有 `net::poll()` 轮询执行栈的任务 TID（无持有者时为 `sched::IO_WAITER_NONE = u32::MAX`，安全兼容早期启动与 `IDLE_TID = 0`）。
+static NET_POLL_OWNER_TID: AtomicU32 = AtomicU32::new(sched::IO_WAITER_NONE);
+/// 非睡眠上下文（如 `IF=0` 或 `idle` 核）并发偶遇轮询占线时的有界补扫标志。
+static NET_POLL_RERUN: AtomicBool = AtomicBool::new(false);
 
-/// 返回当前是否正处于 `net::poll()` 执行栈内部。
+/// 返回当前任务自身是否正处于 `net::poll()` 执行栈内部（仅同任务递归重入返回 `true`，绝不跨核/跨任务误判）。
 #[inline]
 pub fn is_in_net_poll() -> bool {
-    IN_NET_POLL.load(Ordering::Acquire)
+    let cur = sched::current_tid_lockfree();
+    cur != sched::IO_WAITER_NONE && NET_POLL_OWNER_TID.load(Ordering::Acquire) == cur
 }
 
-struct NetPollGuard;
+struct NetPollOwnerGuard;
 
-impl Drop for NetPollGuard {
+impl Drop for NetPollOwnerGuard {
     #[inline]
     fn drop(&mut self) {
-        IN_NET_POLL.store(false, Ordering::Release);
+        NET_POLL_OWNER_TID.store(sched::IO_WAITER_NONE, Ordering::Release);
     }
+}
+
+#[inline]
+fn can_sleep_for_net_poll(me: u32) -> bool {
+    if !sched::is_active()
+        || !arch::are_interrupts_enabled()
+        || spinlock::irq_disable_depth() > 0
+    {
+        return false;
+    }
+    let pcpu = crate::arch::percpu::current();
+    let is_idle = me == sched::IDLE_TID || me == pcpu.idle_tid.load(Ordering::Acquire);
+    !is_idle && !pcpu.in_irq.load(Ordering::Acquire)
 }
 
 /// PIT 停滞安全网络超时计时器：结合 100 Hz `pit::ticks()` 与有界 RDTSC/迭代停滞预算，
@@ -269,34 +286,83 @@ impl NetDeadline {
     }
 }
 
-/// 驱动网卡收包队列并运行 TCP RTO 重传定时器（带不可重入守卫杜绝递归栈溢出）。
+/// 驱动网卡收包队列并运行 TCP RTO 重传定时器（带每任务重入识别、FIFO 单轮询者串行化与有界补扫）。
 pub fn poll() {
     if !e1000::is_present() {
         return;
     }
-    if IN_NET_POLL
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let me = sched::current_tid_lockfree();
+    // 1. 同任务执行栈递归重入：必须在获取 RtMutex 前无锁早退，防止自锁与递归栈溢出
+    if me != sched::IO_WAITER_NONE && NET_POLL_OWNER_TID.load(Ordering::Acquire) == me {
         return;
     }
-    let _guard = NetPollGuard;
 
-    e1000::poll_rx(|raw| {
-        let Some(frame) = eth::parse(raw) else {
-            return;
-        };
-        let my_mac = e1000::mac_addr();
-        if frame.dst_mac != my_mac && frame.dst_mac != eth::BROADCAST_MAC {
-            return;
+    // 2. 可睡眠任务上下文通过纯叶级 RtMutex 串行化（自带 PIP 提权，避免 EventPoll(timeout=0) 并发空手漏吸在途帧）；
+    //    注意声明顺序：`_poll_mutex_guard` 先声明后释放，确保唤醒下一等待者前 `_owner_guard` 已清空 `NET_POLL_OWNER_TID`。
+    let _poll_mutex_guard = if can_sleep_for_net_poll(me) {
+        NET_POLL_LOCK.lock().ok()
+    } else {
+        None
+    };
+
+    let max_tries = if _poll_mutex_guard.is_some() {
+        4096usize
+    } else {
+        1usize
+    };
+    let mut acquired = false;
+    for attempt in 0..max_tries {
+        if NET_POLL_OWNER_TID
+            .compare_exchange(
+                sched::IO_WAITER_NONE,
+                me,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            acquired = true;
+            break;
         }
-        match frame.ethertype {
-            eth::ETHERTYPE_ARP => arp::handle_rx(frame.payload),
-            eth::ETHERTYPE_IPV4 => ipv4::handle_rx(frame.src_mac, frame.payload),
-            _ => {}
+        NET_POLL_RERUN.store(true, Ordering::SeqCst);
+        if attempt + 1 < max_tries {
+            if (attempt & 0x3F) == 0x3F {
+                sched::yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
         }
-    });
-    tcp::poll_timers();
+    }
+    if !acquired {
+        return;
+    }
+    let _owner_guard = NetPollOwnerGuard;
+
+    for _pass in 0..2usize {
+        NET_POLL_RERUN.store(false, Ordering::SeqCst);
+        let rx_cnt = e1000::poll_rx(|raw| {
+            let Some(frame) = eth::parse(raw) else {
+                return;
+            };
+            let my_mac = e1000::mac_addr();
+            if frame.dst_mac != my_mac && frame.dst_mac != eth::BROADCAST_MAC {
+                return;
+            }
+            match frame.ethertype {
+                eth::ETHERTYPE_ARP => arp::handle_rx(frame.payload),
+                eth::ETHERTYPE_IPV4 => ipv4::handle_rx(frame.src_mac, frame.payload),
+                _ => {}
+            }
+        });
+        tcp::poll_timers();
+        if rx_cnt > 0 {
+            notify_rx_irq();
+            wake_rx_waiters();
+        }
+        if !NET_POLL_RERUN.load(Ordering::SeqCst) {
+            break;
+        }
+    }
 }
 
 /// 若网卡就绪则非阻塞轮询一轮（供 Shell 主循环后台响应 ARP/ICMP 使用）。

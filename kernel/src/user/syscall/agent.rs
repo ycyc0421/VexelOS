@@ -309,7 +309,31 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
                     };
                 }
                 match crate::drivers::tty::acquire_foreground(proc.pid()) {
-                    Ok(()) => 0,
+                    Ok(()) => {
+                        // [E-2] 4 核 SMP Dekker SeqCst 后置复检：闭合与父进程并发退出孤儿化或并发入沙箱的 TOCTOU 窗口
+                        let in_cap = proc.in_cap_mode();
+                        let in_branch = proc.has_branch_ctx();
+                        let in_dom = proc.domain_id() != 0;
+                        let orphaned = proc.parent_pid() == 0;
+                        if in_cap || in_branch || in_dom || orphaned {
+                            crate::drivers::tty::release_foreground_if_owner(proc.pid());
+                            cap::record_cap_event(
+                                proc.pid(),
+                                AuditEventKind::CapModeDenied,
+                                0,
+                                0,
+                                CapRights::EMPTY,
+                                CapRights::READ,
+                                "TTY_FG_ACQUIRE_CONFINED",
+                            );
+                            return if in_cap || in_branch {
+                                ECAPMODE
+                            } else {
+                                EPERM
+                            };
+                        }
+                        0
+                    }
                     Err(()) => EBUSY,
                 }
             }

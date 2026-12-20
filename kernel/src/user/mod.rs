@@ -504,14 +504,14 @@ impl UserProcess {
 
     #[inline]
     pub fn domain_id(&self) -> u64 {
-        self.domain_id.load(Ordering::Acquire)
+        self.domain_id.load(Ordering::SeqCst)
     }
 
     #[inline]
     pub fn set_domain_id_once(&self, id: u64) -> bool {
         let ok = self
             .domain_id
-            .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
         if ok {
             self.domain_drop_guard.domain_id.store(id, Ordering::Release);
@@ -623,16 +623,16 @@ impl UserProcess {
         self.bound_wt_id.store(wt_id, Ordering::Release);
     }
 
-    /// 不可逆单向进入 Capsicum 能力模式（禁止所有基于全局路径的环境权限访问）。
+    /// 不可逆单向进入 Capsicum 能力模式（禁止所有基于全局路径的环境权限访问；`SeqCst` 同步前台 TTY 剥离）。
     #[inline]
     pub fn enter_cap_mode(&self) {
-        self.cap_mode.store(true, Ordering::Release);
+        self.cap_mode.store(true, Ordering::SeqCst);
     }
 
     /// 查询当前进程是否已处于 Capsicum 能力模式。
     #[inline]
     pub fn in_cap_mode(&self) -> bool {
-        self.cap_mode.load(Ordering::Acquire)
+        self.cap_mode.load(Ordering::SeqCst)
     }
 
     #[inline]
@@ -648,12 +648,12 @@ impl UserProcess {
 
     #[inline]
     pub fn parent_pid(&self) -> Tid {
-        self.parent_pid.load(Ordering::Acquire)
+        self.parent_pid.load(Ordering::SeqCst)
     }
 
     #[inline]
     pub fn mark_orphaned(&self) {
-        self.parent_pid.store(0, Ordering::Release);
+        self.parent_pid.store(0, Ordering::SeqCst);
     }
 
     /// 在 `sys_fork` 克隆地址空间前预留一个子进程槽位（严格受 `MAX_CHILDREN_PER_PROC` 约束）。

@@ -219,41 +219,41 @@ fn try_lock_tty_read() -> Option<TtyReadBusyGuard> {
 
 #[inline]
 pub fn foreground_pid() -> Tid {
-    TTY_FG_PID.load(Ordering::Acquire)
+    TTY_FG_PID.load(Ordering::SeqCst)
 }
 
 #[inline]
 pub fn has_foreground() -> bool {
-    TTY_FG_PID.load(Ordering::Acquire) != 0
+    TTY_FG_PID.load(Ordering::SeqCst) != 0
 }
 
 #[inline]
 pub fn is_foreground(pid: Tid) -> bool {
-    pid != 0 && TTY_FG_PID.load(Ordering::Acquire) == pid
+    pid != 0 && TTY_FG_PID.load(Ordering::SeqCst) == pid
 }
 
-/// 由 Ring 3 进程显式获取前台交互 TTY 归属（若已被其他进程占用则返回 `Err(())`）。
+/// 由 Ring 3 进程显式获取前台交互 TTY 归属（若已被其他进程占用则返回 `Err(())`；采用 `SeqCst` 闭合孤儿化/入沙箱 Dekker 对）。
 pub fn acquire_foreground(pid: Tid) -> Result<(), ()> {
     if pid == 0 {
         return Err(());
     }
-    let cur = TTY_FG_PID.load(Ordering::Acquire);
+    let cur = TTY_FG_PID.load(Ordering::SeqCst);
     if cur == pid {
         return Ok(());
     }
     TTY_FG_PID
-        .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
         .map(|_| ())
         .map_err(|_| ())
 }
 
-/// 若当前前台 TTY 归属 `pid` 则释放并唤醒任何残留等待者（供显式释放或进程退出钩子调用）。
+/// 若当前前台 TTY 归属 `pid` 则释放并唤醒任何残留等待者（供显式释放、入沙箱剥离或进程退出钩子调用）。
 pub fn release_foreground_if_owner(pid: Tid) {
     if pid == 0 {
         return;
     }
     if TTY_FG_PID
-        .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
         TTY_STATE.lock().reset();
@@ -267,12 +267,12 @@ pub fn clear_foreground_owner_atomic(pid: Tid) {
     if pid == 0 {
         return;
     }
-    let _ = TTY_FG_PID.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+    let _ = TTY_FG_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// 无条件归还前台 TTY 至内核控制台并清空行缓冲（供 `vexel>` 同步运行子进程返回后兜底回收）。
 pub fn force_release_foreground() {
-    let prev = TTY_FG_PID.swap(0, Ordering::AcqRel);
+    let prev = TTY_FG_PID.swap(0, Ordering::SeqCst);
     if prev != 0 {
         TTY_STATE.lock().reset();
         bump_and_wake();

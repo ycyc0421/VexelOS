@@ -278,6 +278,8 @@ pub(super) fn sys_cap_rights(proc: &UserProcess, fd_raw: u64) -> i64 {
 pub(super) fn sys_cap_enter(proc: &UserProcess) -> i64 {
     let was_entered = proc.in_cap_mode();
     proc.enter_cap_mode();
+    // [E-2] 进入不可逆 Capsicum 沙箱瞬间自动剥离本进程可能持有的前台交互 TTY 归属
+    crate::drivers::tty::release_foreground_if_owner(proc.pid());
     // 进入不可逆 Capsicum 沙箱时自动激活 Zero-on-Free 敏感页帧释放清零策略
     proc.address_space.lock().enable_zero_on_free();
     if !was_entered {

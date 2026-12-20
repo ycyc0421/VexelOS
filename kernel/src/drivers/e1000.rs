@@ -10,6 +10,8 @@
 //! - 采用轮询 + 时钟协同驱动模式（[`recv_frame`] / [`poll_rx`]），出队即释放驱动自旋锁，
 //!   避免上层协议栈回包调用 [`send_frame`] 时发生锁序死锁。
 
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
@@ -31,6 +33,8 @@ pub const DMA_BUF_SIZE: usize = 2048;
 const DMA_BUF_ORDER: usize = 4;
 /// 以太网最大帧长（不含 FCS，14B 头 + 1500B MTU = 1514B，留余量至 1536B）。
 pub const MAX_ETH_FRAME: usize = 1536;
+/// `poll_rx` 单帧出队暂存上限（`recv_frame` 硬限 `<= 1518 B`，无需占用 2048 B 完整 DMA 槽位尺寸）。
+const MAX_RX_ETH_FRAME_BUF: usize = MAX_ETH_FRAME;
 
 // Intel e1000 MMIO 寄存器偏移量
 const REG_CTRL: usize = 0x0000;
@@ -686,10 +690,12 @@ pub fn send_frame_parts(parts: &[&[u8]]) -> Result<(), &'static str> {
             return Ok(());
         }
 
-        // TX 环满时已先释放 IrqSpinLock 恢复 IF=1，有界退避后重试，绝不长时间关中断自旋
+        // TX 环满时已先释放 IrqSpinLock 恢复 IF=1，有界退避后重试，绝不长时间关中断自旋；
+        // 若当前任务自身正处于 `net::poll()` 轮询上下文，仅短自旋退避而不调用 `wait_brief()` 持锁休眠。
         if attempt + 1 < MAX_TX_ATTEMPTS {
             if crate::arch::are_interrupts_enabled()
                 && crate::sync::spinlock::irq_disable_depth() == 0
+                && !crate::net::is_in_net_poll()
             {
                 crate::net::wait_brief();
             } else {
@@ -763,7 +769,57 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
     None
 }
 
-/// 轮询排空当前已到达的 RX 数据帧（单次最多 `RX_RING_LEN` 帧防报文风暴饿死）。
+struct RxScratchCell(UnsafeCell<[u8; MAX_RX_ETH_FRAME_BUF]>);
+
+// SAFETY: `RX_SCRATCH` 的独占可变访问严格由 `RX_SCRATCH_BUSY` 的 `AcqRel` CAS 与 `Release` 归还守卫序列化。
+unsafe impl Sync for RxScratchCell {}
+
+static RX_SCRATCH: RxScratchCell = RxScratchCell(UnsafeCell::new([0u8; MAX_RX_ETH_FRAME_BUF]));
+static RX_SCRATCH_BUSY: AtomicBool = AtomicBool::new(false);
+
+enum RxScratchBuf {
+    Static,
+    Heap(Vec<u8>),
+}
+
+impl RxScratchBuf {
+    #[inline]
+    fn acquire() -> Option<Self> {
+        if RX_SCRATCH_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(Self::Static)
+        } else {
+            let mut fallback = Vec::new();
+            fallback.try_reserve_exact(MAX_RX_ETH_FRAME_BUF).ok()?;
+            fallback.resize(MAX_RX_ETH_FRAME_BUF, 0);
+            Some(Self::Heap(fallback))
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            // SAFETY: 当前 `RxScratchBuf::Static` 实例独占持有 `RX_SCRATCH_BUSY == true` 租约。
+            Self::Static => unsafe { &mut *RX_SCRATCH.0.get() },
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+impl Drop for RxScratchBuf {
+    #[inline]
+    fn drop(&mut self) {
+        if matches!(self, Self::Static) {
+            RX_SCRATCH_BUSY.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// 轮询排空当前已到达的 RX 数据帧（单次最多 `RX_RING_LEN` 帧防报文风暴饿死；
+/// 使用 `.bss` 无锁租借暂存区消除 2048 B 栈上大数组，全程保持 `IF` 状态不关中断）。
+#[inline(never)]
 pub fn poll_rx<F>(mut on_frame: F) -> usize
 where
     F: FnMut(&[u8]),
@@ -771,10 +827,13 @@ where
     if !is_present() {
         return 0;
     }
-    let mut buf = [0u8; DMA_BUF_SIZE];
+    let Some(mut scratch) = RxScratchBuf::acquire() else {
+        return 0;
+    };
+    let buf = scratch.as_mut_slice();
     let mut count = 0usize;
     while count < RX_RING_LEN {
-        match recv_frame(&mut buf) {
+        match recv_frame(buf) {
             Some(n) => {
                 on_frame(&buf[..n]);
                 count += 1;

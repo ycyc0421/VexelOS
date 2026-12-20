@@ -770,8 +770,13 @@ impl IpcChannelEnd {
     }
 
     fn push_front_rollback(&self, msg: IpcMessage) {
-        let mut g = self.core.state.lock();
-        g.queues[self.side].push_front(msg);
+        {
+            let mut g = self.core.state.lock();
+            g.queues[self.side].push_front(msg);
+        }
+        self.core.event_seq.fetch_add(1, Ordering::SeqCst);
+        self.core.wake_side(self.side);
+        epoll::notify_event();
     }
 }
 

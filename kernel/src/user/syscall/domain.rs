@@ -204,12 +204,15 @@ pub(super) fn sys_agent_domain(
                 return EACCES;
             }
             if !proc.set_domain_id_once(domain_id) {
+                crate::drivers::tty::release_foreground_if_owner(proc.pid());
                 domain::abort_enter_domain(domain_id, proc.pid());
                 return EACCES;
             }
             // [P0-1] 入域提交瞬间剥离进程已继承的 TcpSocket 句柄（锁外安全析构，彻底封堵继承句柄网络旁路）
             let stripped_tcp = proc.cap_table.lock().strip_tcp_sockets();
             drop(stripped_tcp);
+            // [E-2] 入域进入受限沙箱瞬间自动剥离本进程可能持有的前台交互 TTY 归属
+            crate::drivers::tty::release_foreground_if_owner(proc.pid());
             // 工具子域强制单调降权至 Worker QoS（若已为 IdleGc 则维持低优不变）
             let _ = crate::sched::set_current_agent_role(crate::sched::task::AgentRole::Worker);
             0
