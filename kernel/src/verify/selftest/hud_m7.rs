@@ -1018,5 +1018,6 @@ pub fn run_all_m4_selftests(kernel_virt_base: u64) {
     test_m7a_review_regressions();
     super::audit_m9::test_m9a_audit_regressions();
     super::audit_m9::test_m9b_audit_regressions();
+    super::slice_c_audit::run_slice_c_audit_regressions();
     test_m5_vmware_console_and_serial();
 }
