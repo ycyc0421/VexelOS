@@ -22,7 +22,7 @@ use crate::sync::spinlock;
 
 use super::pip::release_all_owned_mutexes_locked;
 use super::smp::{send_resched_ipis, switch_locked, switch_or_defer_locked, task_entry_trampoline};
-use super::wait::{sleep_ticks, yield_now};
+use super::wait::{sleep_ticks_uninterruptible, yield_now};
 use super::{
     CpuSchedSnapshot, IDLE_TID, MAX_DYNAMIC_TID, MIN_DYNAMIC_TID, REAP_IN_FLIGHT, REAP_PENDING,
     SCHED, SchedStatus, USER_REAP_PENDING, WakeTarget, find_free_tid, is_active, resched_if_needed,
@@ -531,7 +531,7 @@ pub fn reap_exited() {
         }
         // 等待他核或被抢占任务已在途的 stack.free()/drop(Task) 彻底归还 Buddy/SLUB 帧：
         // 短自旋快速路径覆盖正常跨核收尾；若持续非零（如低优先级/idle-N 持有期间被抢占），
-        // 主动 sleep_ticks(1) 让出 CPU 彻底杜绝多核优先级反转死锁！
+        // 必须调用不可被 is_killed() 短路的 sleep_ticks_uninterruptible(1) 真实让出 CPU，彻底杜绝退出任务占核饿死 idle-N！
         let mut spins = 0u32;
         while REAP_IN_FLIGHT.load(Ordering::Acquire) > 0 {
             spins = spins.saturating_add(1);
@@ -542,7 +542,7 @@ pub fn reap_exited() {
                 {
                     break;
                 }
-                sleep_ticks(1);
+                sleep_ticks_uninterruptible(1);
                 spins = 0;
             } else {
                 core::hint::spin_loop();

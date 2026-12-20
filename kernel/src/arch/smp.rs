@@ -460,14 +460,20 @@ extern "C" fn ap_rust_main(cpu_id: usize, lapic_id_u64: u64) -> ! {
     apic::init_ap(cpu_id);
     crate::arch::random::mix_entropy(((lapic_id as u64) << 32) | (cpu_id as u64));
 
-    // 5. 同步当前 TLB Shootdown 序列号，宣告本 AP 上线；等待 BSP 启动多核调度器后进入每核调度循环
-    let cur_seq = SHOOTDOWN_SEQ.load(Ordering::Acquire);
+    // 5. 按严格无空窗四步顺序发布本 AP 上线并同步跨核 TLB Shootdown 基线：
+    //    ① 先发布 online / ONLINE_CPUS / SMP_ACTIVE（确保此后任何他核发起的新一轮 Shootdown 必覆盖本核并发送 0xF0 IPI）；
+    //    ② 在本地刷新 TLB 之前快照 SHOOTDOWN_SEQ；
+    //    ③ 执行本地全量 TLB 刷新（含 Global 页，清除 ap_entry 装载 CR3 以来可能预取的一切旧 TLB 条目）；
+    //    ④ 单调不回退发布 tlb_ack_seq 并立即轮询一次挂起 Shootdown 请求。
     let me = percpu::current();
-    me.tlb_ack_seq.store(cur_seq, Ordering::Release);
-    me.online.store(true, Ordering::Release);
+    me.online.store(true, Ordering::SeqCst);
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
     // 即使慢速 AP 晚于 BSP 200-tick 等待窗口才完成上线，也必须立即置位 SMP_ACTIVE 以启用跨核 TLB Shootdown
-    SMP_ACTIVE.store(true, Ordering::Release);
+    SMP_ACTIVE.store(true, Ordering::SeqCst);
+    let seq_snap = SHOOTDOWN_SEQ.load(Ordering::SeqCst);
+    vmm::flush_tlb_global_local();
+    me.tlb_ack_seq.fetch_max(seq_snap, Ordering::AcqRel);
+    poll_pending_tlb_shootdown();
 
     while !crate::sched::is_active() {
         arch::cli();
@@ -483,6 +489,14 @@ extern "C" fn ap_rust_main(cpu_id: usize, lapic_id_u64: u64) -> ! {
     }
 
     crate::sched::init_ap(cpu_id);
+}
+
+/// 判定 BSP 等待 AP 上线循环是否已达到超时边界：
+/// - 当 PIT 正常走字（`now_tick > start_tick`）时，严格以 `200` 个 PIT tick（完整 2 秒）为准；
+/// - 仅当 PIT 异常停滞未走字（`now_tick == start_tick`）时，使用 `spins >= 100_000_000` 兜底跳出。
+#[inline]
+pub(crate) fn should_stop_ap_boot_wait(start_tick: u64, now_tick: u64, spins: u64) -> bool {
+    now_tick.saturating_sub(start_tick) >= 200 || (now_tick == start_tick && spins >= 100_000_000)
 }
 
 /// 枚举 Limine `MpRequest` 并启动全部 AP 核（兼容 `-smp 1` 与 `-smp N`）。
@@ -572,14 +586,15 @@ pub fn init() {
 
     let expected_online = 1 + launched;
     if launched > 0 {
-        // 有界等待所有已唤醒 AP 完成上线（最多等待 ~200 个 PIT tick ≈ 2 秒）
+        // 有界等待所有已唤醒 AP 完成上线（PIT 正常走字时等待最多 200 ticks ≈ 2 秒；PIT 停滞时按自旋上限兜底）
         let start_tick = pit::ticks();
         let mut spins: u64 = 0;
         while ONLINE_CPUS.load(Ordering::Acquire) < expected_online {
-            if pit::ticks().saturating_sub(start_tick) >= 200 || spins >= 100_000_000 {
+            let now_tick = pit::ticks();
+            if should_stop_ap_boot_wait(start_tick, now_tick, spins) {
                 break;
             }
-            spins += 1;
+            spins = spins.saturating_add(1);
             core::hint::spin_loop();
         }
     }

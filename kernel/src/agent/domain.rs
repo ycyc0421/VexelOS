@@ -71,7 +71,7 @@ struct AgentDomain {
     root_pid: Option<Tid>,
     members: [Tid; MAX_DOMAIN_MEMBERS],
     member_len: usize,
-    reaping_pids: [Tid; MAX_DOMAIN_MEMBERS],
+    reaping_pids: [Tid; PID_MAP_CAP],
     reaping_len: usize,
     exit_code: i64,
     receipt_flags: u32,
@@ -82,6 +82,29 @@ struct AgentDomain {
 }
 
 impl AgentDomain {
+    const fn empty() -> Self {
+        Self {
+            domain_id: 0,
+            creator_pid: 0,
+            branch_id: 0,
+            flags_cfg: 0,
+            state: DomainState::Closed,
+            mem_account: None,
+            start_tsc: 0,
+            end_tsc: None,
+            root_pid: None,
+            members: [0; MAX_DOMAIN_MEMBERS],
+            member_len: 0,
+            reaping_pids: [0; PID_MAP_CAP],
+            reaping_len: 0,
+            exit_code: 0,
+            receipt_flags: 0,
+            sec_denies: 0,
+            orphans_reaped: 0,
+            frozen_diff: None,
+        }
+    }
+
     fn has_member(&self, pid: Tid) -> bool {
         self.members[..self.member_len].contains(&pid)
     }
@@ -114,7 +137,7 @@ impl AgentDomain {
         if pid == 0 || self.has_reaping_pid(pid) {
             return;
         }
-        if self.reaping_len < MAX_DOMAIN_MEMBERS {
+        if self.reaping_len < PID_MAP_CAP {
             self.reaping_pids[self.reaping_len] = pid;
             self.reaping_len += 1;
         }
@@ -194,23 +217,36 @@ impl DomainRegistry {
             .find(|d| d.domain_id == id)
     }
 
-    fn insert_domain(&mut self, dom: AgentDomain) -> Result<(), DomainError> {
+    fn alloc_empty_domain(&mut self) -> Result<&mut AgentDomain, DomainError> {
         for slot in &mut self.domains {
             if slot.is_none() {
-                *slot = Some(dom);
-                return Ok(());
+                return Ok(slot.insert(AgentDomain::empty()));
             }
         }
         Err(DomainError::SlotsFull)
     }
 
-    fn remove_domain(&mut self, id: u64) -> Option<AgentDomain> {
+    fn remove_domain_and_unmap(&mut self, id: u64) -> Option<Option<Arc<SandboxMemAccount>>> {
+        let mut unmap_buf = [0u32; MAX_DOMAIN_MEMBERS];
+        let mut unmap_len = 0usize;
+        let mut found_acct = None;
         for slot in &mut self.domains {
-            if slot.as_ref().is_some_and(|d| d.domain_id == id) {
-                return slot.take();
+            if let Some(dom) = slot.as_mut()
+                && dom.domain_id == id
+            {
+                unmap_len = dom.member_len.min(MAX_DOMAIN_MEMBERS);
+                unmap_buf[..unmap_len].copy_from_slice(&dom.members[..unmap_len]);
+                found_acct = Some(dom.mem_account.take());
+                *slot = None;
+                break;
             }
         }
-        None
+        if found_acct.is_some() {
+            for &m in &unmap_buf[..unmap_len] {
+                let _ = self.unmap_pid(m);
+            }
+        }
+        found_acct
     }
 
     fn pid_domain(&self, pid: Tid) -> Option<u64> {
@@ -303,28 +339,15 @@ pub fn create_domain(
     }
 
     let mut reg = DOMAIN_REGISTRY.lock();
+    let dom = reg.alloc_empty_domain()?;
     let domain_id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::AcqRel);
-    let dom = AgentDomain {
-        domain_id,
-        creator_pid,
-        branch_id,
-        flags_cfg,
-        state: DomainState::Active,
-        mem_account: child_account,
-        start_tsc: cpu::rdtsc_ordered(),
-        end_tsc: None,
-        root_pid: None,
-        members: [0; MAX_DOMAIN_MEMBERS],
-        member_len: 0,
-        reaping_pids: [0; MAX_DOMAIN_MEMBERS],
-        reaping_len: 0,
-        exit_code: 0,
-        receipt_flags: 0,
-        sec_denies: 0,
-        orphans_reaped: 0,
-        frozen_diff: None,
-    };
-    reg.insert_domain(dom)?;
+    dom.domain_id = domain_id;
+    dom.creator_pid = creator_pid;
+    dom.branch_id = branch_id;
+    dom.flags_cfg = flags_cfg;
+    dom.state = DomainState::Active;
+    dom.mem_account = child_account;
+    dom.start_tsc = cpu::rdtsc_ordered();
     Ok(domain_id)
 }
 
@@ -389,17 +412,28 @@ pub fn check_fork_allowed(domain_id: u64) -> Result<(), DomainError> {
 }
 
 /// 供 `sys_fork` 原子钩子调用（零堆分配，可在 `SCHED` 锁内安全执行）：将新出生的子/孙进程登记到父进程所属 `AgentDomain`；
-/// 若在并发窗口内域已开始关闭或已满 `MAX_DOMAIN_MEMBERS (64)`，绝不静默放行，直接返回 `false`
-/// （调用方立即标记该子进程 killed 杜绝第 65+ 孙进程逃逸收割）。
+/// 若在并发窗口内域已开始关闭或已满 `MAX_DOMAIN_MEMBERS (64)`，绝不静默放行，将其记入 `reaping_pids`
+/// （`Closing` 状态下同步计入 `orphans_reaped`）并返回 `false`，确保调用方标记 `killed(-9)` 后关域同步等待其彻底析构。
 pub fn register_forked_member(domain_id: u64, child_pid: Tid) -> bool {
+    if domain_id == 0 || child_pid == 0 {
+        return false;
+    }
     let mut reg = DOMAIN_REGISTRY.lock();
     let Some(dom) = reg.get_mut(domain_id) else {
         return false;
     };
     if dom.state != DomainState::Active {
+        if dom.state != DomainState::Closed {
+            dom.add_reaping_pid(child_pid);
+            if dom.state == DomainState::Closing {
+                dom.orphans_reaped = dom.orphans_reaped.saturating_add(1);
+                dom.receipt_flags |= RECEIPT_FLAG_ORPHANS_REAPED;
+            }
+        }
         return false;
     }
     if !dom.add_member(child_pid) {
+        dom.add_reaping_pid(child_pid);
         return false;
     }
     reg.map_pid(child_pid, domain_id);
@@ -610,15 +644,23 @@ fn reap_domain_internal(
                 return Err(DomainError::NotFound);
             };
             for &p in &dom.members[..dom.member_len] {
-                if p != 0 && p != exclude_pid && vlen < MAX_DOMAIN_MEMBERS {
-                    victims[vlen] = p;
-                    vlen += 1;
+                if p != 0 && p != exclude_pid {
+                    if vlen < victims.len() {
+                        victims[vlen] = p;
+                        vlen += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
             for &p in &dom.reaping_pids[..dom.reaping_len] {
-                if p != 0 && p != exclude_pid && rlen < MAX_DOMAIN_MEMBERS {
-                    reaping[rlen] = p;
-                    rlen += 1;
+                if p != 0 && p != exclude_pid {
+                    if rlen < reaping.len() {
+                        reaping[rlen] = p;
+                        rlen += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -732,17 +774,11 @@ pub fn destroy_domain(domain_id: u64, caller_pid: Tid) -> Result<(), DomainError
     if need_reap {
         let _ = reap_domain_internal(domain_id, true, caller_pid)?;
     }
-    let removed = {
+    let removed_acct = {
         let mut reg = DOMAIN_REGISTRY.lock();
-        let dom = reg.remove_domain(domain_id);
-        if let Some(ref d) = dom {
-            for &m in &d.members[..d.member_len] {
-                let _ = reg.unmap_pid(m);
-            }
-        }
-        dom
+        reg.remove_domain_and_unmap(domain_id)
     };
-    drop(removed);
+    drop(removed_acct);
     SandboxMemAccount::drain_deferred_vm_refunds();
     Ok(())
 }

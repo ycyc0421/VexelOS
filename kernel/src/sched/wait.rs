@@ -86,6 +86,38 @@ pub fn sleep_ticks(ticks: u64) {
     }
 }
 
+/// 内核内部回收退避专用（供 `reap_exited` 等待被抢占 `idle-N` 完成在途 `REAP_IN_FLIGHT` 收尾）：
+/// 即使当前用户任务已标记 `is_killed()` 也必须真实进入 `Sleeping` 让出本核 1 tick，
+/// 杜绝已标记强杀的任务在退出回收路径空转占核、永久饿死本核钉扎的 `idle-N`。
+pub(super) fn sleep_ticks_uninterruptible(ticks: u64) {
+    if !is_active() || ticks == 0 {
+        return;
+    }
+    if !pit::is_calibrated() {
+        for _ in 0..ticks.min(64) {
+            yield_now();
+        }
+        return;
+    }
+    unsafe {
+        let sched_ptr = SCHED.lock_raw();
+        let sched = &mut *sched_ptr;
+        let cpu_id = percpu::current_cpu_id();
+        let cur_tid = sched.current_tid_on(cpu_id);
+        if cur_tid == sched.idle_tid_on(cpu_id) {
+            SCHED.unlock_raw();
+            return;
+        }
+        let wake_tick = pit::ticks().saturating_add(ticks);
+        sched.prepare_fair_block_locked(cur_tid);
+        if let Some(t) = sched.tasks.get_mut(&cur_tid) {
+            t.state = TaskState::Sleeping { wake_tick };
+        }
+        sched.sleepers.push((cur_tid, wake_tick));
+        switch_locked(sched_ptr, SchedReason::Block, false, false, 0);
+    }
+}
+
 /// 供交互式 Shell 使用：在 `SCHED` 锁（关中断）保护下原子复核 `has_input()` 谓词，
 /// 若输入队列仍为空则原子发布 `INPUT_WAITER_TID` 并置位 `Sleeping` 切出；
 /// 若期间已有 PS/2 IRQ1 入队则直接解锁返回，彻底消除“检查队列 -> 休眠”与 IRQ1 的丢失唤醒竞态。

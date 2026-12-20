@@ -398,11 +398,30 @@ fn wait_for_aps_sched_ready() {
     let start_tick = pit::ticks();
     let mut spins: u64 = 0;
     while SCHED_ONLINE_CPUS.load(Ordering::Acquire) < target {
-        if pit::ticks().saturating_sub(start_tick) >= 100 || spins >= 50_000_000 {
+        let now_tick = pit::ticks();
+        if now_tick.saturating_sub(start_tick) >= 100
+            || (now_tick == start_tick && spins >= 50_000_000)
+        {
             break;
         }
-        spins += 1;
+        spins = spins.saturating_add(1);
         core::hint::spin_loop();
+    }
+}
+
+/// 当极端情况下 AP 未能获取 `idle-N` 槽位时，在关中断轮询 TLB Shootdown + `sti; hlt` 安全循环中待命（零 Panic、零锁内分配）。
+fn park_ap_without_scheduler(cpu_id: usize) -> ! {
+    crate::serial_println!(
+        "[SCHED] WARNING: AP {} failed to bind idle task slot; parking in TLB-service loop",
+        cpu_id
+    );
+    loop {
+        arch::cli();
+        smp::poll_pending_tlb_shootdown();
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        unsafe {
+            core::arch::asm!("sti; hlt", options(nostack));
+        }
     }
 }
 
@@ -413,24 +432,57 @@ pub fn init_ap(cpu_id: usize) -> ! {
     let (stack_top, guard_va) =
         smp::ap_stack_info(cpu_id).expect("sched::init_ap: AP guarded stack missing");
 
-    let ap_idle_tid = {
+    let fast_idle_tid = {
         let mut sched = SCHED.lock();
         let existing = sched.idle_per_cpu[cpu_id];
-        let idle_tid = if existing != IDLE_TID && sched.tasks.contains_key(&existing) {
-            existing
+        if existing != IDLE_TID && sched.tasks.contains_key(&existing) {
+            sched.current_per_cpu[cpu_id] = existing;
+            sched.cpu_sched_ready[cpu_id] = true;
+            sched.sync_atomic_counters();
+            Some(existing)
         } else {
-            let tid = sched
-                .alloc_tid_locked()
-                .expect("sched::init_ap: failed to allocate AP idle TID");
-            let task = Box::new(Task::new_ap_idle(tid, cpu_id, stack_top, guard_va));
-            sched.tasks.insert(tid, task);
-            sched.idle_per_cpu[cpu_id] = tid;
-            sched.current_per_cpu[cpu_id] = tid;
-            tid
-        };
-        sched.cpu_sched_ready[cpu_id] = true;
-        sched.sync_atomic_counters();
-        idle_tid
+            None
+        }
+    };
+
+    let ap_idle_tid = match fast_idle_tid {
+        Some(tid) => tid,
+        None => {
+            // 防御性慢路径：严格在 SCHED 锁外执行可失败堆槽预分配，彻底根除持锁 SLUB 分配与 TID 耗尽 Panic
+            let Ok(slot) = RawTaskSlot::alloc() else {
+                park_ap_without_scheduler(cpu_id);
+            };
+            let mut slot_opt = Some(slot);
+            let assigned = {
+                let mut sched = SCHED.lock();
+                let existing = sched.idle_per_cpu[cpu_id];
+                if existing != IDLE_TID && sched.tasks.contains_key(&existing) {
+                    sched.current_per_cpu[cpu_id] = existing;
+                    sched.cpu_sched_ready[cpu_id] = true;
+                    sched.sync_atomic_counters();
+                    Some(existing)
+                } else if sched.try_reserve_spawn_slot().is_ok()
+                    && let Some(tid) = sched.alloc_tid_locked()
+                    && let Some(reserved_slot) = slot_opt.take()
+                {
+                    let task =
+                        reserved_slot.into_box(Task::new_ap_idle(tid, cpu_id, stack_top, guard_va));
+                    sched.tasks.insert(tid, task);
+                    sched.idle_per_cpu[cpu_id] = tid;
+                    sched.current_per_cpu[cpu_id] = tid;
+                    sched.cpu_sched_ready[cpu_id] = true;
+                    sched.sync_atomic_counters();
+                    Some(tid)
+                } else {
+                    None
+                }
+            };
+            drop(slot_opt);
+            match assigned {
+                Some(tid) => tid,
+                None => park_ap_without_scheduler(cpu_id),
+            }
+        }
     };
 
     let pcpu = percpu::current();
@@ -508,12 +560,12 @@ where
     init_task.switches = 1;
     init_task.last_cpu = 0;
 
-    // 在获取 SCHED 锁前为所有已上线 AP 核预先构建专属 idle-N 控制块（杜绝持锁分配或自检期间晚到分配）
+    // 在获取 SCHED 锁前为所有已分配核栈并拉起的 AP 核预先构建专属 idle-N 控制块（覆盖晚到 AP，杜绝持锁分配或 Panic）
     let total_cpus = smp::total_cpu_count().min(MAX_CPUS);
-    let mut prebuilt_ap_idles: Vec<(usize, u64, u64, RawTaskSlot)> = Vec::new();
+    let mut prebuilt_ap_idles: Vec<(usize, u64, u64, RawTaskSlot)> =
+        Vec::with_capacity(total_cpus.saturating_sub(1));
     for c in 1..total_cpus {
-        if let Some(pcpu) = percpu::get(c)
-            && pcpu.online.load(Ordering::Acquire)
+        if percpu::get(c).is_some()
             && let Some((stack_top, guard_va)) = smp::ap_stack_info(c)
             && let Ok(slot) = RawTaskSlot::alloc()
         {

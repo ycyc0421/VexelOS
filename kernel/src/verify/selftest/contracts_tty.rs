@@ -183,6 +183,7 @@ fn test_hierarchical_quota_unit() {
         for i in 0..64u32 {
             domain::on_process_exit(10_000 + i, 0);
         }
+        domain::on_user_proc_dropped(dom_id, 20_000);
         domain::destroy_domain(dom_id, me).expect("destroy cap test domain");
         drop(sess);
     }
