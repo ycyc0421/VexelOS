@@ -1384,11 +1384,34 @@ pub fn commit_deferred_frame_free_untagged_from_pf(phys: PhysAddr) {
     }
 }
 
-/// 供 `#PF` `UserPfOutcome::Retry` 路径非阻塞协助排空延迟帧释放队列，杜绝极端多核争用下满队停滞。
-pub fn try_drain_deferred_ref_releases_nonblocking() {
-    if DEFERRED_REF_RESERVED.load(Ordering::Acquire) == 0 {
-        return;
+struct LocalIrqGuard;
+
+impl LocalIrqGuard {
+    #[inline]
+    fn new() -> Self {
+        crate::sync::irq_disable_push();
+        Self
     }
+}
+
+impl Drop for LocalIrqGuard {
+    #[inline]
+    fn drop(&mut self) {
+        crate::sync::irq_disable_pop();
+    }
+}
+
+/// 供 `#PF` `UserPfOutcome::Retry` 路径非阻塞协助排空延迟帧释放队列，杜绝极端多核争用下满队停滞。
+#[inline]
+pub fn try_drain_deferred_ref_releases_nonblocking() {
+    if DEFERRED_REF_RESERVED.load(Ordering::Acquire) != 0 {
+        try_drain_deferred_ref_releases_slow();
+    }
+}
+
+#[inline(never)]
+fn try_drain_deferred_ref_releases_slow() {
+    let irq_guard = LocalIrqGuard::new();
     let Some(mut guard) = BUDDY.try_lock() else {
         return;
     };
@@ -1416,7 +1439,6 @@ pub fn try_drain_deferred_ref_releases_nonblocking() {
         if taken == 0 {
             return;
         }
-        DEFERRED_REF_RESERVED.fetch_sub(taken, Ordering::Release);
         taken
     };
 
@@ -1468,70 +1490,89 @@ pub fn try_drain_deferred_ref_releases_nonblocking() {
             crate::mm::address_space::SandboxMemAccount::cancel_deferred_vm_refund_reservation();
         }
     }
+    DEFERRED_REF_RESERVED.fetch_sub(count, Ordering::Release);
+    drop(irq_guard);
 }
 
 /// 在任务上下文中按严格无环单向锁序 `BUDDY -> DEFERRED_REF_RELEASES` 原子排空所有延迟的 CoW 页引用递减请求
-/// 与跨核延迟账本退费缓冲，消除 `reap_idle_nonblocking` 与前台零泄漏快照并发排空时的 SMP 可见性撕裂。
+/// 与跨核延迟账本退费缓冲，消除 `reap_idle_nonblocking` 与前台零泄漏快照并发排空时的 SMP 可见性撕裂，
+/// 并严格保持 `DEFERRED_REF_RESERVED > 0` 直至锁外 `release_vm_by_id` 全部落地。
+#[inline]
 pub fn drain_deferred_refcount_releases() {
     if DEFERRED_REF_RESERVED.load(Ordering::Acquire) > 0 {
-        loop {
-            let mut refunds = [0u32; 32];
-            let mut refund_cnt = 0usize;
-            let done = {
-                let mut guard = BUDDY.lock();
-                let mut q = DEFERRED_REF_RELEASES.lock();
-                if q.len == 0 {
-                    true
-                } else {
-                    let take = q.len.min(32);
-                    for _ in 0..take {
-                        q.len -= 1;
-                        let raw = q.buf[q.len];
-                        if raw != 0 {
-                            let skip_quota = (raw & 1) != 0;
-                            let pa = PhysAddr::new(raw & !1);
-                            if pa.is_aligned(PAGE_SIZE_4K) && guard.initialized {
-                                let pfn = pa.pfn();
-                                if pfn < guard.total_pfn_slots {
-                                    let m = guard.meta_mut(pfn);
-                                    if (m.flags & PG_USABLE) != 0
-                                        && m.state == PageState::Allocated
-                                        && m.order == 0
-                                        && m.refcount > 0
-                                    {
-                                        m.refcount -= 1;
-                                        if m.refcount == 0 {
-                                            let acct = if !skip_quota
-                                                && (m.flags & PG_VM_QUOTA_CHARGED) != 0
-                                            {
-                                                m.prev
-                                            } else {
-                                                0
-                                            };
-                                            guard.free_order(pa, 0, false);
-                                            if acct != 0 && acct != PFN_NONE {
-                                                refunds[refund_cnt] = acct;
-                                                refund_cnt += 1;
-                                            }
+        drain_deferred_refcount_releases_slow();
+    }
+    crate::mm::address_space::SandboxMemAccount::drain_deferred_vm_refunds();
+}
+
+#[inline(never)]
+fn drain_deferred_refcount_releases_slow() {
+    loop {
+        let irq_guard = LocalIrqGuard::new();
+        let mut refunds = [0u32; 32];
+        let mut refund_cnt = 0usize;
+        let (take, done) = {
+            let mut guard = BUDDY.lock();
+            let mut q = DEFERRED_REF_RELEASES.lock();
+            if q.len == 0 {
+                (0, true)
+            } else {
+                let take = q.len.min(32);
+                for _ in 0..take {
+                    q.len -= 1;
+                    let raw = q.buf[q.len];
+                    if raw != 0 {
+                        let skip_quota = (raw & 1) != 0;
+                        let pa = PhysAddr::new(raw & !1);
+                        if pa.is_aligned(PAGE_SIZE_4K) && guard.initialized {
+                            let pfn = pa.pfn();
+                            if pfn < guard.total_pfn_slots {
+                                let m = guard.meta_mut(pfn);
+                                if (m.flags & PG_USABLE) != 0
+                                    && m.state == PageState::Allocated
+                                    && m.order == 0
+                                    && m.refcount > 0
+                                {
+                                    m.refcount -= 1;
+                                    if m.refcount == 0 {
+                                        let acct = if !skip_quota
+                                            && (m.flags & PG_VM_QUOTA_CHARGED) != 0
+                                        {
+                                            m.prev
+                                        } else {
+                                            0
+                                        };
+                                        guard.free_order(pa, 0, false);
+                                        if acct != 0 && acct != PFN_NONE {
+                                            refunds[refund_cnt] = acct;
+                                            refund_cnt += 1;
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    DEFERRED_REF_RESERVED.fetch_sub(take, Ordering::Release);
-                    q.len == 0
                 }
-            };
-            for &acct_id in &refunds[..refund_cnt] {
-                crate::mm::address_space::SandboxMemAccount::release_vm_by_id(acct_id, 1);
+                (take, q.len == 0)
             }
-            if done {
-                break;
-            }
+        };
+        #[cfg(feature = "qemu-test")]
+        if refund_cnt > 0 {
+            crate::mm::address_space::SandboxMemAccount::maybe_pause_stage1_inflight_for_test(
+                &refunds[..refund_cnt],
+            );
+        }
+        for &acct_id in &refunds[..refund_cnt] {
+            crate::mm::address_space::SandboxMemAccount::release_vm_by_id(acct_id, 1);
+        }
+        if take > 0 {
+            DEFERRED_REF_RESERVED.fetch_sub(take, Ordering::Release);
+        }
+        drop(irq_guard);
+        if take == 0 || (done && DEFERRED_REF_RESERVED.load(Ordering::Acquire) == 0) {
+            break;
         }
     }
-    crate::mm::address_space::SandboxMemAccount::drain_deferred_vm_refunds();
 }
 
 /// 获取 `/proc/buddyinfo` 风格统计快照。

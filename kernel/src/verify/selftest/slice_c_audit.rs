@@ -16,8 +16,10 @@
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::agent::checkout;
+use crate::arch::{percpu, smp};
 use crate::drivers::block;
 use crate::fs::{
     self, page_cache,
@@ -343,6 +345,460 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
     }
 
     buddy::drain_deferred_refcount_releases();
+}
+
+#[inline(never)]
+fn wait_for_tail_window_flag(check: fn() -> bool, label: &str) {
+    let mut spins = 0u32;
+    while !check() {
+        spins += 1;
+        assert!(
+            spins < 5_000_000,
+            "R2-P1-1 timed out waiting for {} tail window",
+            label
+        );
+        smp::poll_pending_tlb_shootdown();
+        if (spins & 0x3FF) == 0 {
+            sched::sleep_ticks(1);
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[inline(never)]
+fn slice_c_test_r2_p1_1_stage1_tail_window() {
+    // 真实复现 [R2-P1-1] 第一级排空尾窗：后台线程已在 `buddy::drain_deferred_refcount_releases` 中
+    // 弹出队列最后 1 帧（`q.len == 0`）并归还 Buddy，但尚未执行 `release_vm_by_id`（`used_pages == 1/1`）：
+    // 1. 不变量 I_pending：`buddy::has_pending_deferred_ref_releases()` 必须保持 `true`；
+    // 2. `#PF` `try_charge_vm_from_pf` 在 `q.len == 0` 尾窗内必须返回 `Retry`（`quota_hits == 0`），绝不误杀 `-12`；
+    // 3. 任务态阻塞慢路径（`is_at_or_over_quota_blocking` + `populate_private_page`）必须等待在途退费落地后成功。
+    let acct = Arc::new(SandboxMemAccount::new_unlimited());
+    acct.tighten_quota(1).expect("R2-P1-1 s1 tighten quota=1");
+    let mut user_as =
+        AddressSpace::new_user_with_account(Arc::clone(&acct), false).expect("R2-P1-1 s1 user_as");
+    let va = user_as
+        .alloc_anon_vma(PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "r2p11.s1")
+        .expect("R2-P1-1 s1 alloc_anon_vma");
+
+    let acct_dr = Arc::clone(&acct);
+    let drainer = sched::spawn("sc-r2-s1-drain", move || {
+        let my_tid = sched::current_tid_lockfree();
+        SandboxMemAccount::test_arm_stage1_inflight_pause(acct_dr.id(), my_tid, true);
+        loop {
+            if acct_dr.try_charge_vm(1).is_ok() {
+                let pa = buddy::alloc_user_frame_for_account(
+                    KERNEL_BUDDY_HEADROOM_FRAMES,
+                    false,
+                    acct_dr.id(),
+                )
+                .expect("R2-P1-1 s1 alloc charged frame");
+                assert!(buddy::try_reserve_deferred_ref_release());
+                buddy::commit_deferred_ref_release_from_pf(pa);
+            }
+            buddy::drain_deferred_refcount_releases();
+            if SandboxMemAccount::test_stage1_was_hit() {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    })
+    .expect("R2-P1-1 spawn s1 drainer");
+
+    wait_for_tail_window_flag(
+        SandboxMemAccount::test_stage1_in_tail_window,
+        "stage-1 drain_deferred_refcount_releases",
+    );
+
+    // 此时 `DEFERRED_REF_RELEASES.len == 0` 且锁已全部释放，但 `used_pages` 仍为 1/1
+    assert!(
+        buddy::has_pending_deferred_ref_releases(),
+        "R2-P1-1 I_pending broken: DEFERRED_REF_RESERVED dropped to 0 before release_vm_by_id"
+    );
+    for _ in 0..4 {
+        let pf = user_as
+            .try_handle_user_page_fault(va, 0x6)
+            .expect("R2-P1-1 s1 tail-window #PF");
+        assert_eq!(
+            pf,
+            UserPfOutcome::Retry,
+            "R2-P1-1 #PF in stage-1 q.len==0 inflight tail window must return Retry, not QuotaExceeded"
+        );
+        assert_eq!(acct.quota_hits(), 0);
+    }
+
+    let releaser = sched::spawn("sc-r2-s1-rel", || {
+        sched::sleep_ticks(1);
+        SandboxMemAccount::test_release_stage1_inflight_pause();
+    })
+    .expect("R2-P1-1 spawn s1 releaser");
+
+    assert!(
+        !acct.is_at_or_over_quota_blocking(),
+        "R2-P1-1 is_at_or_over_quota_blocking must wait for inflight stage-1 refund"
+    );
+    user_as
+        .populate_private_page(va, b"R2-P1-1-S1-OK", true)
+        .expect("R2-P1-1 populate_private_page must wait for inflight stage-1 refund");
+    assert_eq!(acct.quota_hits(), 0);
+    assert_eq!(acct.used_pages(), 1);
+
+    sched::join(releaser);
+    sched::join(drainer);
+    drop(user_as);
+    drop(acct);
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+}
+
+#[inline(never)]
+fn slice_c_test_r2_p1_1_stage2_tail_window() {
+    // 真实复现 [R2-P1-1] 第二级非阻塞与阻塞两条排空路径的 `q.len == 0` 尾窗：
+    // 覆盖 `try_drain_deferred_vm_refunds_nonblocking` 与 `drain_deferred_vm_refunds`
+    let acct = Arc::new(SandboxMemAccount::new_unlimited());
+    SandboxMemAccount::register(&acct);
+    acct.tighten_quota(1).expect("R2-P1-1 s2 tighten quota=1");
+    let mut user_as =
+        AddressSpace::new_user_with_account(Arc::clone(&acct), false).expect("R2-P1-1 s2 user_as");
+    let va = user_as
+        .alloc_anon_vma(PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "r2p11.s2")
+        .expect("R2-P1-1 s2 alloc_anon_vma");
+
+    // Phase A: `try_drain_deferred_vm_refunds_nonblocking` 弹出最后一项后、执行 `acct.release_vm(1)` 前尾窗
+    let acct_nb = Arc::clone(&acct);
+    let nb_drainer = sched::spawn("sc-r2-s2nb", move || {
+        let my_tid = sched::current_tid_lockfree();
+        SandboxMemAccount::test_arm_stage2_inflight_pause(acct_nb.id(), my_tid, true);
+        loop {
+            if acct_nb.try_charge_vm(1).is_ok() {
+                assert!(SandboxMemAccount::try_reserve_deferred_vm_refund());
+                SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct_nb.id(), 1);
+            }
+            SandboxMemAccount::try_drain_deferred_vm_refunds_nonblocking();
+            if SandboxMemAccount::test_stage2_was_hit() {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    })
+    .expect("R2-P1-1 spawn s2nb drainer");
+
+    wait_for_tail_window_flag(
+        SandboxMemAccount::test_stage2_in_tail_window,
+        "stage-2 try_drain_deferred_vm_refunds_nonblocking",
+    );
+
+    assert!(!buddy::has_pending_deferred_ref_releases());
+    assert!(
+        SandboxMemAccount::has_pending_deferred_vm_refunds(),
+        "R2-P1-1 I_pending broken: DEFERRED_VM_REFUND_RESERVED dropped to 0 in nonblocking drain before release_vm"
+    );
+    for _ in 0..4 {
+        let pf = user_as
+            .try_handle_user_page_fault(va, 0x6)
+            .expect("R2-P1-1 s2a tail-window #PF");
+        assert_eq!(pf, UserPfOutcome::Retry);
+        assert_eq!(acct.quota_hits(), 0);
+    }
+
+    let nb_rel = sched::spawn("sc-r2-s2nb-rel", || {
+        sched::sleep_ticks(1);
+        SandboxMemAccount::test_release_stage2_inflight_pause();
+    })
+    .expect("R2-P1-1 spawn s2nb releaser");
+
+    acct.try_charge_wt(1)
+        .expect("R2-P1-1 try_charge_wt must wait for inflight stage-2 nonblocking refund");
+    assert_eq!(acct.quota_hits(), 0);
+    assert_eq!(acct.used_pages(), 1);
+    acct.release_wt(1);
+
+    sched::join(nb_rel);
+    sched::join(nb_drainer);
+
+    // Phase B: `drain_deferred_vm_refunds` 弹出最后一项后、执行 `acct.release_vm(1)` 前尾窗
+    let acct_blk = Arc::clone(&acct);
+    let blk_drainer = sched::spawn("sc-r2-s2blk", move || {
+        let my_tid = sched::current_tid_lockfree();
+        SandboxMemAccount::test_arm_stage2_inflight_pause(acct_blk.id(), my_tid, true);
+        loop {
+            if acct_blk.try_charge_vm(1).is_ok() {
+                assert!(SandboxMemAccount::try_reserve_deferred_vm_refund());
+                SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct_blk.id(), 1);
+            }
+            SandboxMemAccount::drain_deferred_vm_refunds();
+            if SandboxMemAccount::test_stage2_was_hit() {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    })
+    .expect("R2-P1-1 spawn s2blk drainer");
+
+    wait_for_tail_window_flag(
+        SandboxMemAccount::test_stage2_in_tail_window,
+        "stage-2 drain_deferred_vm_refunds",
+    );
+
+    assert!(
+        SandboxMemAccount::has_pending_deferred_vm_refunds(),
+        "R2-P1-1 I_pending broken: DEFERRED_VM_REFUND_RESERVED dropped to 0 in blocking drain before release_vm"
+    );
+    assert_eq!(
+        user_as
+            .try_handle_user_page_fault(va, 0x6)
+            .expect("R2-P1-1 s2b tail-window #PF"),
+        UserPfOutcome::Retry
+    );
+    assert_eq!(acct.quota_hits(), 0);
+
+    let blk_rel = sched::spawn("sc-r2-s2blk-rel", || {
+        sched::sleep_ticks(1);
+        SandboxMemAccount::test_release_stage2_inflight_pause();
+    })
+    .expect("R2-P1-1 spawn s2blk releaser");
+
+    acct.try_tighten_quota_with_wt_charge(1, 1)
+        .expect("R2-P1-1 try_tighten_quota_with_wt_charge must wait for inflight stage-2 refund");
+    assert_eq!(acct.quota_hits(), 0);
+    assert_eq!(acct.used_pages(), 1);
+    acct.release_wt(1);
+
+    sched::join(blk_rel);
+    sched::join(blk_drainer);
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+
+    let mut pf_retries = 0u32;
+    let post_pf = loop {
+        match user_as
+            .try_handle_user_page_fault(va, 0x6)
+            .expect("R2-P1-1 s2b post-drain #PF")
+        {
+            UserPfOutcome::Retry if pf_retries < 100_000 => {
+                pf_retries += 1;
+                SandboxMemAccount::try_drain_deferred_vm_refunds_nonblocking();
+                buddy::try_drain_deferred_ref_releases_nonblocking();
+                smp::poll_pending_tlb_shootdown();
+                core::hint::spin_loop();
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(post_pf, UserPfOutcome::DemandPaged);
+    assert_eq!(acct.quota_hits(), 0);
+    assert_eq!(acct.used_pages(), 1);
+
+    drop(user_as);
+    drop(acct);
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+}
+
+#[inline(never)]
+fn slice_c_test_r2_p1_1_smp_irq_disabled_spin_and_stress() {
+    // Part A: 多核 SMP（online_cpu_count >= 3，如 -smp 4 模式）下，验证当前核持 `AddressSpace`（`IrqSpinLock`, `IF=0`）
+    //         执行纯自旋等待（禁止 `yield_now`）直至远端 AP 核在途退费落地成功。
+    let online = smp::online_cpu_count();
+    if online >= 3 {
+        let cur_cpu = percpu::current_cpu_id();
+        let drain_cpu = (cur_cpu + 1) % online;
+        let rel_cpu = (cur_cpu + 2) % online;
+
+        let acct = Arc::new(SandboxMemAccount::new_unlimited());
+        acct.tighten_quota(1).expect("R2-P1-1 smp tighten quota=1");
+        let as_lock = IrqSpinLock::new(
+            AddressSpace::new_user_with_account(Arc::clone(&acct), false)
+                .expect("R2-P1-1 smp user_as"),
+        );
+        let acct_smp = Arc::clone(&acct);
+        let drainer = sched::spawn_on_cpu("sc-r2-smp-d", drain_cpu, move || {
+            let my_tid = sched::current_tid_lockfree();
+            SandboxMemAccount::test_arm_stage1_inflight_pause(acct_smp.id(), my_tid, false);
+            loop {
+                if acct_smp.try_charge_vm(1).is_ok() {
+                    let pa = buddy::alloc_user_frame_for_account(
+                        KERNEL_BUDDY_HEADROOM_FRAMES,
+                        false,
+                        acct_smp.id(),
+                    )
+                    .expect("R2-P1-1 smp alloc charged");
+                    assert!(buddy::try_reserve_deferred_ref_release());
+                    buddy::commit_deferred_ref_release_from_pf(pa);
+                }
+                buddy::drain_deferred_refcount_releases();
+                if SandboxMemAccount::test_stage1_was_hit() {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        })
+        .expect("R2-P1-1 spawn_on_cpu drainer");
+
+        wait_for_tail_window_flag(
+            SandboxMemAccount::test_stage1_in_tail_window,
+            "SMP stage-1 IF=0 tail window",
+        );
+
+        let releaser_live = Arc::new(AtomicBool::new(false));
+        let releaser_go = Arc::new(AtomicBool::new(false));
+        let live_cl = Arc::clone(&releaser_live);
+        let go_cl = Arc::clone(&releaser_go);
+        let releaser = sched::spawn_on_cpu("sc-r2-smp-r", rel_cpu, move || {
+            live_cl.store(true, Ordering::Release);
+            while !go_cl.load(Ordering::Acquire) {
+                smp::poll_pending_tlb_shootdown();
+                core::hint::spin_loop();
+            }
+            for _ in 0..2048 {
+                smp::poll_pending_tlb_shootdown();
+                core::hint::spin_loop();
+            }
+            SandboxMemAccount::test_release_stage1_inflight_pause();
+        })
+        .expect("R2-P1-1 spawn_on_cpu releaser");
+
+        while !releaser_live.load(Ordering::Acquire) {
+            sched::sleep_ticks(1);
+        }
+        // 在持 AddressSpace IrqSpinLock (IF=0, irq_disable_depth > 0) 状态下触发跨核在途等待
+        {
+            let mut guard = as_lock.lock();
+            releaser_go.store(true, Ordering::Release);
+            let va = guard
+                .alloc_anon_vma(PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "r2p11.smp")
+                .expect("R2-P1-1 IF=0 alloc_anon_vma must spin-wait for remote AP refund");
+            guard
+                .populate_private_page(va, b"R2-P1-1-SMP4", true)
+                .expect("R2-P1-1 IF=0 populate_private_page must succeed");
+        }
+        assert_eq!(acct.quota_hits(), 0);
+        assert_eq!(acct.used_pages(), 1);
+
+        sched::join(releaser);
+        sched::join(drainer);
+        drop(as_lock);
+        drop(acct);
+        sched::reap_exited();
+        buddy::drain_deferred_refcount_releases();
+    }
+
+    // Part B: 双后台并发排空线程 + 1 页紧配额前台 `#PF` / 任务态高强度交错压测（64 轮 0 虚假 ENOMEM / 0 虚假 quota_hits）
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop1 = Arc::clone(&stop);
+    let stop2 = Arc::clone(&stop);
+    let bg1 = sched::spawn("sc-r2-bg1", move || {
+        let mut iter = 0u32;
+        while !stop1.load(Ordering::Acquire) {
+            buddy::drain_deferred_refcount_releases();
+            iter = iter.wrapping_add(1);
+            if (iter & 0xFF) == 0 {
+                sched::sleep_ticks(1);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    })
+    .expect("R2-P1-1 spawn bg1");
+    let bg2 = sched::spawn("sc-r2-bg2", move || {
+        let mut iter = 0u32;
+        while !stop2.load(Ordering::Acquire) {
+            buddy::try_drain_deferred_ref_releases_nonblocking();
+            SandboxMemAccount::try_drain_deferred_vm_refunds_nonblocking();
+            SandboxMemAccount::drain_deferred_vm_refunds();
+            iter = iter.wrapping_add(1);
+            if (iter & 0xFF) == 0 {
+                sched::sleep_ticks(1);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    })
+    .expect("R2-P1-1 spawn bg2");
+
+    {
+        let acct = Arc::new(SandboxMemAccount::new_unlimited());
+        SandboxMemAccount::register(&acct);
+        acct.tighten_quota(1).expect("R2-P1-1 stress tighten quota=1");
+        let mut stress_as = AddressSpace::new_user_with_account(Arc::clone(&acct), false)
+            .expect("R2-P1-1 stress_as");
+
+        for round in 0..64u32 {
+            acct.try_charge_vm(1).expect("R2-P1-1 stress pre-charge");
+            if (round & 1) == 0 {
+                let pa = buddy::alloc_user_frame_for_account(
+                    KERNEL_BUDDY_HEADROOM_FRAMES,
+                    false,
+                    acct.id(),
+                )
+                .expect("R2-P1-1 stress alloc frame");
+                while !buddy::try_reserve_deferred_ref_release() {
+                    buddy::try_drain_deferred_ref_releases_nonblocking();
+                    core::hint::spin_loop();
+                }
+                buddy::commit_deferred_ref_release_from_pf(pa);
+
+                let va = stress_as
+                    .alloc_anon_vma(PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "r2.st.pf")
+                    .expect("R2-P1-1 stress alloc_anon_vma even");
+                let mut retries = 0u32;
+                loop {
+                    match stress_as
+                        .try_handle_user_page_fault(va, 0x6)
+                        .expect("R2-P1-1 stress #PF")
+                    {
+                        UserPfOutcome::DemandPaged => break,
+                        UserPfOutcome::Retry => {
+                            retries += 1;
+                            assert!(retries < 1_000_000, "R2-P1-1 stress #PF retry stuck");
+                            SandboxMemAccount::try_drain_deferred_vm_refunds_nonblocking();
+                            buddy::try_drain_deferred_ref_releases_nonblocking();
+                            smp::poll_pending_tlb_shootdown();
+                            if (retries & 0x3FF) == 0 {
+                                sched::sleep_ticks(1);
+                            } else {
+                                core::hint::spin_loop();
+                            }
+                        }
+                        other => panic!("R2-P1-1 stress unexpected #PF outcome: {:?}", other),
+                    }
+                }
+                stress_as
+                    .munmap_range(va, PAGE_SIZE_4K)
+                    .expect("R2-P1-1 stress munmap even");
+            } else {
+                while !SandboxMemAccount::try_reserve_deferred_vm_refund() {
+                    SandboxMemAccount::try_drain_deferred_vm_refunds_nonblocking();
+                    core::hint::spin_loop();
+                }
+                SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct.id(), 1);
+
+                let va = stress_as
+                    .alloc_anon_vma(PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "r2.st.tk")
+                    .expect("R2-P1-1 stress alloc_anon_vma odd");
+                stress_as
+                    .populate_private_page(va, b"R2-STRESS", true)
+                    .expect("R2-P1-1 stress populate_private_page odd");
+                stress_as
+                    .munmap_range(va, PAGE_SIZE_4K)
+                    .expect("R2-P1-1 stress munmap odd");
+            }
+            assert_eq!(
+                acct.quota_hits(),
+                0,
+                "R2-P1-1 concurrent stress observed spurious quota_hit at round {}",
+                round
+            );
+            assert_eq!(acct.used_pages(), 0);
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    sched::join(bg1);
+    sched::join(bg2);
+    sched::reap_exited();
+    buddy::drain_deferred_refcount_releases();
+    SandboxMemAccount::drain_deferred_vm_refunds();
 }
 
 #[inline(never)]
@@ -733,13 +1189,26 @@ fn sample_leak_baseline() -> LeakBaseline {
 pub fn run_slice_c_audit_regressions() {
     let _ = vfs::sync_all();
     checkout::gc_drain();
+    // 预热并发任务槽位与回收路径，确保零泄漏基线不受调度器容器首次扩容影响
+    {
+        let w1 = sched::spawn("sc-warm-1", || sched::yield_now()).expect("sc-warm-1");
+        let w2 = sched::spawn("sc-warm-2", || sched::yield_now()).expect("sc-warm-2");
+        let w3 = sched::spawn("sc-warm-3", || sched::yield_now()).expect("sc-warm-3");
+        sched::join(w1);
+        sched::join(w2);
+        sched::join(w3);
+    }
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
+    SandboxMemAccount::drain_deferred_vm_refunds();
 
     let before = sample_leak_baseline();
 
     slice_c_test_p1_1_atomic_mmap_pin_and_rollback();
     slice_c_test_p1_2_deferred_ref_release_quota_sync();
+    slice_c_test_r2_p1_1_stage1_tail_window();
+    slice_c_test_r2_p1_1_stage2_tail_window();
+    slice_c_test_r2_p1_1_smp_irq_disabled_spin_and_stress();
     slice_c_test_p2_1_zero_on_free_cow_and_wt_priv();
     slice_c_test_p2_2_template_2m_secondary_cow_resident_conservation();
     slice_c_test_p2_3_wt_mmap_quota_audit_and_msync();
@@ -748,6 +1217,7 @@ pub fn run_slice_c_audit_regressions() {
     checkout::gc_drain();
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
+    SandboxMemAccount::drain_deferred_vm_refunds();
 
     let after = sample_leak_baseline();
 

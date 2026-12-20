@@ -194,6 +194,58 @@ pub enum PfQuotaChargeError {
 }
 
 const DEFERRED_VM_REFUND_SLOTS: usize = 512;
+const MAX_DEFERRED_QUOTA_WAIT_SPINS: u32 = 5_000_000;
+
+struct LocalIrqGuard;
+
+impl LocalIrqGuard {
+    #[inline]
+    fn new() -> Self {
+        crate::sync::irq_disable_push();
+        Self
+    }
+}
+
+impl Drop for LocalIrqGuard {
+    #[inline]
+    fn drop(&mut self) {
+        crate::sync::irq_disable_pop();
+    }
+}
+
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE1_PAUSE_ACCT_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE1_PAUSE_TID: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE1_ALLOW_YIELD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE1_IN_TAIL_WINDOW: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE1_WAS_HIT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE1_RELEASE_GATE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE2_PAUSE_ACCT_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE2_PAUSE_TID: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE2_ALLOW_YIELD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE2_IN_TAIL_WINDOW: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE2_WAS_HIT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "qemu-test")]
+static TEST_STAGE2_RELEASE_GATE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
 
 #[derive(Clone, Copy)]
 struct DeferredVmRefund {
@@ -356,7 +408,7 @@ impl SandboxMemAccount {
 
     /// 将 `Arc<SandboxMemAccount>` 幂等登记至全局弱引用表，支持跨进程释放 `PG_VM_QUOTA_CHARGED` 页帧时精准归还。
     pub fn register(account: &Arc<Self>) {
-        buddy::drain_deferred_refcount_releases();
+        Self::drain_and_wait_deferred_quota_refunds_blocking();
         let id = account.account_id;
         let weak = Arc::downgrade(account);
         let old = ACCOUNT_REGISTRY.lock().register(id, weak);
@@ -369,18 +421,70 @@ impl SandboxMemAccount {
         DEFERRED_VM_REFUND_RESERVED.load(Ordering::Acquire) > 0
     }
 
+    #[inline]
+    fn step_deferred_wait_spin(spins: u32) {
+        crate::arch::smp::poll_pending_tlb_shootdown();
+        if (spins & 0xFFF) == 0
+            && crate::arch::are_interrupts_enabled()
+            && crate::sync::spinlock::irq_disable_depth() == 0
+            && crate::sched::is_active()
+        {
+            let pcpu = crate::arch::percpu::current();
+            if pcpu.current_tid.load(Ordering::Acquire)
+                != pcpu.idle_tid.load(Ordering::Acquire)
+            {
+                crate::sched::sleep_ticks(1);
+                return;
+            }
+        }
+        core::hint::spin_loop();
+    }
+
+    /// 循环排空两级延迟释放队列并在他核仍有在途退费（`q.len == 0` 但 `RESERVED > 0`）时有界等待，
+    /// 直至 `try_op()` 成功返回 `true` 或两级 `has_pending_*()` 均归零返回 `false`。
+    #[cold]
+    #[inline(never)]
+    fn wait_until_deferred_drained_or<F>(mut try_op: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let mut spins = 0u32;
+        while (buddy::has_pending_deferred_ref_releases()
+            || Self::has_pending_deferred_vm_refunds())
+            && spins < MAX_DEFERRED_QUOTA_WAIT_SPINS
+        {
+            buddy::drain_deferred_refcount_releases();
+            Self::drain_deferred_vm_refunds();
+            if try_op() {
+                return true;
+            }
+            if !buddy::has_pending_deferred_ref_releases()
+                && !Self::has_pending_deferred_vm_refunds()
+            {
+                break;
+            }
+            spins += 1;
+            Self::step_deferred_wait_spin(spins);
+        }
+        false
+    }
+
+    /// 任务上下文阻塞排空两级延迟队列并有界等待他核在途退费彻底落地至 `used_pages`。
+    pub fn drain_and_wait_deferred_quota_refunds_blocking() {
+        let _ = Self::wait_until_deferred_drained_or(|| false);
+    }
+
     /// 任务态（未持 `VMM_LOCK` / `BUDDY` / `PAGE_CACHE`）配额上限检查：
-    /// 若首次非阻塞检查超限且两级延迟释放队列非空，执行一次阻塞排空后复核，消除 SMP 幻象满配额。
+    /// 若首次非阻塞检查超限且两级延迟释放队列（含他核在途退费）非空，执行阻塞排空与等待后复核，消除 SMP 幻象满配额。
     #[inline]
     pub fn is_at_or_over_quota_blocking(&self) -> bool {
         if !self.is_at_or_over_quota() {
             return false;
         }
-        if buddy::has_pending_deferred_ref_releases() || Self::has_pending_deferred_vm_refunds() {
-            buddy::drain_deferred_refcount_releases();
-            return self.is_at_or_over_quota();
+        if Self::wait_until_deferred_drained_or(|| !self.is_at_or_over_quota()) {
+            return false;
         }
-        true
+        self.is_at_or_over_quota()
     }
 
     /// 供 `#PF` CoW 在修改 PTE 前原子预留 1 个延迟账本退费槽位（满队返回 `false`，交由调用方返回 `Retry`）。
@@ -415,48 +519,204 @@ impl SandboxMemAccount {
         }
     }
 
-    /// 非阻塞协助排空延迟跨账本退费队列（供 `#PF` `Retry` 及账本原子查询/扣费快路径调用，零自旋阻塞）。
-    pub fn try_drain_deferred_vm_refunds_nonblocking() {
-        if DEFERRED_VM_REFUND_RESERVED.load(Ordering::Acquire) == 0 {
+    #[cfg(feature = "qemu-test")]
+    pub fn test_arm_stage1_inflight_pause(account_id: u32, pause_tid: u32, allow_yield: bool) {
+        TEST_STAGE1_IN_TAIL_WINDOW.store(false, Ordering::SeqCst);
+        TEST_STAGE1_WAS_HIT.store(false, Ordering::SeqCst);
+        TEST_STAGE1_ALLOW_YIELD.store(allow_yield, Ordering::SeqCst);
+        TEST_STAGE1_RELEASE_GATE.store(false, Ordering::SeqCst);
+        TEST_STAGE1_PAUSE_TID.store(pause_tid, Ordering::SeqCst);
+        TEST_STAGE1_PAUSE_ACCT_ID.store(account_id, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub fn test_stage1_in_tail_window() -> bool {
+        TEST_STAGE1_IN_TAIL_WINDOW.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub fn test_stage1_was_hit() -> bool {
+        TEST_STAGE1_WAS_HIT.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub fn test_release_stage1_inflight_pause() {
+        TEST_STAGE1_PAUSE_ACCT_ID.store(0, Ordering::SeqCst);
+        TEST_STAGE1_PAUSE_TID.store(0, Ordering::SeqCst);
+        TEST_STAGE1_RELEASE_GATE.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "qemu-test")]
+    #[inline(never)]
+    pub(crate) fn maybe_pause_stage1_inflight_for_test(refunds: &[u32]) {
+        let target = TEST_STAGE1_PAUSE_ACCT_ID.load(Ordering::Relaxed);
+        if target == 0
+            || crate::sched::current_tid_lockfree() != TEST_STAGE1_PAUSE_TID.load(Ordering::Acquire)
+            || !refunds.contains(&target)
+        {
             return;
         }
-        let Some(reg) = ACCOUNT_REGISTRY.try_lock() else {
-            return;
-        };
-        let Some(mut q) = DEFERRED_VM_REFUNDS.try_lock() else {
-            return;
-        };
-        let take = q.len.min(16);
-        if take == 0 {
-            return;
+        TEST_STAGE1_PAUSE_ACCT_ID.store(0, Ordering::SeqCst);
+        TEST_STAGE1_WAS_HIT.store(true, Ordering::SeqCst);
+        let can_reenable_irq = TEST_STAGE1_ALLOW_YIELD.load(Ordering::Acquire)
+            && crate::sync::spinlock::irq_disable_depth() == 1
+            && crate::sync::spinlock::read_outermost_irq_enabled();
+        if can_reenable_irq {
+            crate::sync::irq_disable_pop();
         }
-        let mut targets: [Option<(Arc<Self>, u32)>; 16] = [const { None }; 16];
-        for slot in targets.iter_mut().take(take) {
-            q.len -= 1;
-            let item = q.buf[q.len];
-            if let Some(acct) = reg.upgrade(item.account_id) {
-                *slot = Some((acct, item.pages));
+        TEST_STAGE1_IN_TAIL_WINDOW.store(true, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while !TEST_STAGE1_RELEASE_GATE.load(Ordering::Acquire)
+            && spins < MAX_DEFERRED_QUOTA_WAIT_SPINS
+        {
+            spins += 1;
+            if can_reenable_irq {
+                Self::step_deferred_wait_spin(spins);
+            } else {
+                crate::arch::smp::poll_pending_tlb_shootdown();
+                core::hint::spin_loop();
             }
         }
-        DEFERRED_VM_REFUND_RESERVED.fetch_sub(take, Ordering::Release);
-        drop(q);
-        drop(reg);
-
-        for (acct, pages) in targets.into_iter().flatten() {
-            acct.release_vm(pages);
+        TEST_STAGE1_IN_TAIL_WINDOW.store(false, Ordering::SeqCst);
+        if can_reenable_irq {
+            crate::sync::irq_disable_push();
         }
     }
 
-    /// 在任务上下文完整排空所有延迟的跨账本虚存页退费记录。
-    pub fn drain_deferred_vm_refunds() {
-        if DEFERRED_VM_REFUND_RESERVED.load(Ordering::Acquire) == 0 {
+    #[cfg(feature = "qemu-test")]
+    pub fn test_arm_stage2_inflight_pause(account_id: u32, pause_tid: u32, allow_yield: bool) {
+        TEST_STAGE2_IN_TAIL_WINDOW.store(false, Ordering::SeqCst);
+        TEST_STAGE2_WAS_HIT.store(false, Ordering::SeqCst);
+        TEST_STAGE2_ALLOW_YIELD.store(allow_yield, Ordering::SeqCst);
+        TEST_STAGE2_RELEASE_GATE.store(false, Ordering::SeqCst);
+        TEST_STAGE2_PAUSE_TID.store(pause_tid, Ordering::SeqCst);
+        TEST_STAGE2_PAUSE_ACCT_ID.store(account_id, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub fn test_stage2_in_tail_window() -> bool {
+        TEST_STAGE2_IN_TAIL_WINDOW.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub fn test_stage2_was_hit() -> bool {
+        TEST_STAGE2_WAS_HIT.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "qemu-test")]
+    pub fn test_release_stage2_inflight_pause() {
+        TEST_STAGE2_PAUSE_ACCT_ID.store(0, Ordering::SeqCst);
+        TEST_STAGE2_PAUSE_TID.store(0, Ordering::SeqCst);
+        TEST_STAGE2_RELEASE_GATE.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "qemu-test")]
+    #[inline(never)]
+    fn maybe_pause_stage2_inflight_for_test(targets: &[Option<(Arc<Self>, u32)>]) {
+        let target = TEST_STAGE2_PAUSE_ACCT_ID.load(Ordering::Relaxed);
+        if target == 0
+            || crate::sched::current_tid_lockfree() != TEST_STAGE2_PAUSE_TID.load(Ordering::Acquire)
+            || !targets
+                .iter()
+                .flatten()
+                .any(|(acct, _)| acct.account_id == target)
+        {
             return;
         }
+        TEST_STAGE2_PAUSE_ACCT_ID.store(0, Ordering::SeqCst);
+        TEST_STAGE2_WAS_HIT.store(true, Ordering::SeqCst);
+        let can_reenable_irq = TEST_STAGE2_ALLOW_YIELD.load(Ordering::Acquire)
+            && crate::sync::spinlock::irq_disable_depth() == 1
+            && crate::sync::spinlock::read_outermost_irq_enabled();
+        if can_reenable_irq {
+            crate::sync::irq_disable_pop();
+        }
+        TEST_STAGE2_IN_TAIL_WINDOW.store(true, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while !TEST_STAGE2_RELEASE_GATE.load(Ordering::Acquire)
+            && spins < MAX_DEFERRED_QUOTA_WAIT_SPINS
+        {
+            spins += 1;
+            if can_reenable_irq {
+                Self::step_deferred_wait_spin(spins);
+            } else {
+                crate::arch::smp::poll_pending_tlb_shootdown();
+                core::hint::spin_loop();
+            }
+        }
+        TEST_STAGE2_IN_TAIL_WINDOW.store(false, Ordering::SeqCst);
+        if can_reenable_irq {
+            crate::sync::irq_disable_push();
+        }
+    }
+
+    /// 非阻塞协助排空延迟跨账本退费队列（供 `#PF` `Retry` 及账本原子查询/扣费快路径调用，零自旋阻塞）。
+    ///
+    /// 严格维护不变量 $I_{\text{pending}}$：在锁外完成全部 `acct.release_vm` 更新 `used_pages` 之后
+    /// 才扣减 `DEFERRED_VM_REFUND_RESERVED`，且在全部自旋锁与关中断守卫之外安全 `drop` `Arc<SandboxMemAccount>`。
+    #[inline]
+    pub fn try_drain_deferred_vm_refunds_nonblocking() {
+        if DEFERRED_VM_REFUND_RESERVED.load(Ordering::Acquire) != 0 {
+            Self::try_drain_deferred_vm_refunds_slow();
+        }
+    }
+
+    #[inline(never)]
+    fn try_drain_deferred_vm_refunds_slow() {
+        let mut targets: [Option<(Arc<Self>, u32)>; 16] = [const { None }; 16];
+        let irq_guard = LocalIrqGuard::new();
+        let take = {
+            let Some(reg) = ACCOUNT_REGISTRY.try_lock() else {
+                return;
+            };
+            let Some(mut q) = DEFERRED_VM_REFUNDS.try_lock() else {
+                return;
+            };
+            let take = q.len.min(targets.len());
+            if take == 0 {
+                return;
+            }
+            for slot in targets.iter_mut().take(take) {
+                q.len -= 1;
+                let item = q.buf[q.len];
+                if let Some(acct) = reg.upgrade(item.account_id) {
+                    *slot = Some((acct, item.pages));
+                }
+            }
+            take
+        };
+
+        #[cfg(feature = "qemu-test")]
+        Self::maybe_pause_stage2_inflight_for_test(&targets[..take]);
+
+        for (acct, pages) in targets.iter().take(take).flatten() {
+            acct.release_vm(*pages);
+        }
+        DEFERRED_VM_REFUND_RESERVED.fetch_sub(take, Ordering::Release);
+        drop(irq_guard);
+        drop(targets);
+    }
+
+    /// 在任务上下文完整排空所有延迟的跨账本虚存页退费记录。
+    ///
+    /// 严格在 `ACCOUNT_REGISTRY` 锁外执行 `release_vm` 并在全部退费落地之后扣减 `DEFERRED_VM_REFUND_RESERVED`，
+    /// 最后在自旋锁与关中断守卫之外安全释放临时 `Arc<SandboxMemAccount>`。
+    #[inline]
+    pub fn drain_deferred_vm_refunds() {
+        if DEFERRED_VM_REFUND_RESERVED.load(Ordering::Acquire) != 0 {
+            Self::drain_deferred_vm_refunds_slow();
+        }
+    }
+
+    #[inline(never)]
+    fn drain_deferred_vm_refunds_slow() {
         loop {
             let mut batch = [DeferredVmRefund {
                 account_id: 0,
                 pages: 0,
-            }; 32];
+            }; 8];
+            let mut targets: [Option<(Arc<Self>, u32)>; 8] = [const { None }; 8];
+            let irq_guard = LocalIrqGuard::new();
             let count = {
                 let mut q = DEFERRED_VM_REFUNDS.lock();
                 if q.len == 0 {
@@ -467,10 +727,8 @@ impl SandboxMemAccount {
                     q.len -= 1;
                     *item = q.buf[q.len];
                 }
-                DEFERRED_VM_REFUND_RESERVED.fetch_sub(take, Ordering::Release);
                 take
             };
-            let mut targets: [Option<(Arc<Self>, u32)>; 32] = [const { None }; 32];
             {
                 let reg = ACCOUNT_REGISTRY.lock();
                 for (i, item) in batch.iter().take(count).enumerate() {
@@ -479,9 +737,16 @@ impl SandboxMemAccount {
                     }
                 }
             }
-            for (acct, pages) in targets.into_iter().flatten() {
-                acct.release_vm(pages);
+
+            #[cfg(feature = "qemu-test")]
+            Self::maybe_pause_stage2_inflight_for_test(&targets[..count]);
+
+            for (acct, pages) in targets.iter().take(count).flatten() {
+                acct.release_vm(*pages);
             }
+            DEFERRED_VM_REFUND_RESERVED.fetch_sub(count, Ordering::Release);
+            drop(irq_guard);
+            drop(targets);
         }
     }
 
@@ -591,6 +856,67 @@ impl SandboxMemAccount {
         }
     }
 
+    fn try_tighten_charge_step(
+        &self,
+        new_limit: u32,
+        extra_wt_pages: u32,
+        record_hit: bool,
+    ) -> Result<bool, TightenChargeError> {
+        buddy::try_drain_deferred_ref_releases_nonblocking();
+        Self::try_drain_deferred_vm_refunds_nonblocking();
+        if extra_wt_pages > 0 {
+            let next_self = loop {
+                let cur_q = self.quota_pages.load(Ordering::Acquire);
+                if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
+                    return Err(TightenChargeError::InvalidOrLoosening);
+                }
+                let cur_used = self.used_pages.load(Ordering::Acquire);
+                let Some(next_used) = cur_used.checked_add(extra_wt_pages) else {
+                    if record_hit {
+                        self.record_quota_hit();
+                    }
+                    return Err(TightenChargeError::QuotaExceeded);
+                };
+                if next_used > new_limit {
+                    if record_hit {
+                        self.record_quota_hit();
+                    }
+                    return Err(TightenChargeError::QuotaExceeded);
+                };
+                if self
+                    .used_pages
+                    .compare_exchange(cur_used, next_used, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break next_used;
+                }
+            };
+            if let Some(ref p) = self.parent
+                && p.try_charge_common_inner(extra_wt_pages, record_hit).is_err()
+            {
+                self.rollback_used_self_only(extra_wt_pages);
+                if record_hit {
+                    self.quota_hits.fetch_add(1, Ordering::AcqRel);
+                }
+                return Err(TightenChargeError::QuotaExceeded);
+            }
+            self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
+            Ok(true)
+        } else {
+            let cur_q = self.quota_pages.load(Ordering::Acquire);
+            if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
+                return Err(TightenChargeError::InvalidOrLoosening);
+            }
+            if self.used_pages.load(Ordering::Acquire) > new_limit {
+                if record_hit {
+                    self.record_quota_hit();
+                }
+                return Err(TightenChargeError::QuotaExceeded);
+            }
+            Ok(false)
+        }
+    }
+
     /// 原子校验 `used_pages + extra_wt_pages <= new_limit`、预扣 `extra_wt_pages`（严格 `child -> parent`）并将配额单调收紧至 `new_limit`；
     /// 任意条件失败时完整回滚双层，绝不遗留半收紧或半扣费状态（供 `checkout::tighten_quota_and_bind_account` 在单锁内调用）。
     pub fn try_tighten_quota_with_wt_charge(
@@ -598,11 +924,6 @@ impl SandboxMemAccount {
         new_limit: u32,
         extra_wt_pages: u32,
     ) -> Result<u32, TightenChargeError> {
-        buddy::try_drain_deferred_ref_releases_nonblocking();
-        Self::try_drain_deferred_vm_refunds_nonblocking();
-        if buddy::has_pending_deferred_ref_releases() || Self::has_pending_deferred_vm_refunds() {
-            buddy::drain_deferred_refcount_releases();
-        }
         if new_limit == 0 || new_limit == MEM_QUOTA_UNLIMITED {
             return Err(TightenChargeError::InvalidOrLoosening);
         }
@@ -613,48 +934,32 @@ impl SandboxMemAccount {
             return Err(TightenChargeError::InvalidOrLoosening);
         }
 
-        let charged = if extra_wt_pages > 0 {
-            let next_self = loop {
-                let cur_q = self.quota_pages.load(Ordering::Acquire);
-                if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
-                    return Err(TightenChargeError::InvalidOrLoosening);
-                }
-                let cur_used = self.used_pages.load(Ordering::Acquire);
-                let Some(next_used) = cur_used.checked_add(extra_wt_pages) else {
-                    self.record_quota_hit();
-                    return Err(TightenChargeError::QuotaExceeded);
-                };
-                if next_used > new_limit {
-                    self.record_quota_hit();
-                    return Err(TightenChargeError::QuotaExceeded);
-                }
-                if self
-                    .used_pages
-                    .compare_exchange(cur_used, next_used, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    break next_used;
-                }
-            };
-            if let Some(ref p) = self.parent
-                && p.try_charge_common(extra_wt_pages).is_err()
-            {
-                self.rollback_used_self_only(extra_wt_pages);
-                self.quota_hits.fetch_add(1, Ordering::AcqRel);
-                return Err(TightenChargeError::QuotaExceeded);
-            }
-            self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
-            true
-        } else {
-            let cur_q = self.quota_pages.load(Ordering::Acquire);
-            if cur_q != MEM_QUOTA_UNLIMITED && new_limit > cur_q {
+        let charged = match self.try_tighten_charge_step(new_limit, extra_wt_pages, false) {
+            Ok(c) => c,
+            Err(TightenChargeError::InvalidOrLoosening) => {
                 return Err(TightenChargeError::InvalidOrLoosening);
             }
-            if self.used_pages.load(Ordering::Acquire) > new_limit {
-                self.record_quota_hit();
-                return Err(TightenChargeError::QuotaExceeded);
+            Err(TightenChargeError::QuotaExceeded) => {
+                let mut outcome: Option<Result<bool, TightenChargeError>> = None;
+                let resolved = Self::wait_until_deferred_drained_or(|| {
+                    match self.try_tighten_charge_step(new_limit, extra_wt_pages, false) {
+                        Ok(c) => {
+                            outcome = Some(Ok(c));
+                            true
+                        }
+                        Err(TightenChargeError::InvalidOrLoosening) => {
+                            outcome = Some(Err(TightenChargeError::InvalidOrLoosening));
+                            true
+                        }
+                        Err(TightenChargeError::QuotaExceeded) => false,
+                    }
+                });
+                if resolved && let Some(res) = outcome {
+                    res?
+                } else {
+                    self.try_tighten_charge_step(new_limit, extra_wt_pages, true)?
+                }
             }
-            false
         };
 
         loop {
@@ -789,14 +1094,13 @@ impl SandboxMemAccount {
     }
 
     /// 任务上下文（未持 `VMM_LOCK` / `BUDDY` / `PAGE_CACHE`）VM 配额扣费：
-    /// 若首次非阻塞扣费失败且两级延迟队列非空，执行一次阻塞排空后复核，仅在最终真实超限时计 1 次 `quota_hits`。
+    /// 若首次非阻塞扣费失败且两级延迟队列（含他核在途退费）非空，执行阻塞排空与有界等待后复核，仅在最终真实超限时计 1 次 `quota_hits`。
     pub fn try_charge_vm_blocking(&self, pages: u32) -> Result<(), ()> {
-        if self.try_charge_common_inner(pages, false).is_err() {
-            if buddy::has_pending_deferred_ref_releases()
-                || Self::has_pending_deferred_vm_refunds()
-            {
-                buddy::drain_deferred_refcount_releases();
-            }
+        if self.try_charge_common_inner(pages, false).is_err()
+            && !Self::wait_until_deferred_drained_or(|| {
+                self.try_charge_common_inner(pages, false).is_ok()
+            })
+        {
             self.try_charge_common_inner(pages, true)?;
         }
         self.commit_vm_pages_counter(pages);
@@ -841,12 +1145,11 @@ impl SandboxMemAccount {
     /// 为 Checkout Memory Tier 写缓冲页记账（与虚存共享同一 `quota_pages` 上限并同步计入父账本！）。
     #[inline]
     pub fn try_charge_wt(&self, pages: u32) -> Result<(), ()> {
-        if self.try_charge_common_inner(pages, false).is_err() {
-            if buddy::has_pending_deferred_ref_releases()
-                || Self::has_pending_deferred_vm_refunds()
-            {
-                buddy::drain_deferred_refcount_releases();
-            }
+        if self.try_charge_common_inner(pages, false).is_err()
+            && !Self::wait_until_deferred_drained_or(|| {
+                self.try_charge_common_inner(pages, false).is_ok()
+            })
+        {
             self.try_charge_common_inner(pages, true)?;
         }
         if pages > 0 {
@@ -2140,6 +2443,7 @@ impl AddressSpace {
     /// 供 `#PF` 异常处理程序非阻塞调用：处理用户态 CoW 写缺页与 Demand Paging 缺页。
     ///
     /// 全程仅调用非阻塞 `try_*` 接口，绝不在 Buddy 或 VMM 锁上自旋。
+    #[inline(never)]
     pub fn try_handle_user_page_fault(
         &mut self,
         cr2: u64,
@@ -2384,8 +2688,8 @@ impl AddressSpace {
                         buddy::commit_deferred_frame_free_untagged_from_pf(new_pa);
                     }
                 } else if buddy::try_free_frame(new_pa) {
-                    buddy::cancel_deferred_ref_release_reservation();
                     self.mem_account.release_vm(1);
+                    buddy::cancel_deferred_ref_release_reservation();
                 } else {
                     buddy::commit_deferred_ref_release_from_pf(new_pa);
                 }
@@ -2410,24 +2714,24 @@ impl AddressSpace {
             }
             match buddy::try_dec_page_refcount_and_free_tagged(old_pa) {
                 Ok((0, Some(acct))) => {
-                    buddy::cancel_deferred_ref_release_reservation();
                     if acct == self.mem_account.id() {
-                        SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                         self.mem_account.release_vm(1);
                         self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
+                        SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                     } else if SandboxMemAccount::try_release_vm_by_id(acct, 1) {
                         SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                     } else {
                         SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct, 1);
                     }
+                    buddy::cancel_deferred_ref_release_reservation();
                 }
                 Ok(_) => {
-                    buddy::cancel_deferred_ref_release_reservation();
                     SandboxMemAccount::cancel_deferred_vm_refund_reservation();
+                    buddy::cancel_deferred_ref_release_reservation();
                 }
                 Err(()) => {
-                    SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                     buddy::commit_deferred_ref_release_from_pf(old_pa);
+                    SandboxMemAccount::cancel_deferred_vm_refund_reservation();
                 }
             }
             inc_cow_fault_count();
@@ -2483,8 +2787,8 @@ impl AddressSpace {
                 vmm::try_map_4k_in_from_pf(self.pml4_phys, page_va, frame_pa, page_flags)
             {
                 if buddy::try_free_frame(frame_pa) {
-                    buddy::cancel_deferred_ref_release_reservation();
                     self.mem_account.release_vm(1);
+                    buddy::cancel_deferred_ref_release_reservation();
                 } else {
                     buddy::commit_deferred_ref_release_from_pf(frame_pa);
                 }
