@@ -283,7 +283,7 @@ pub fn load_elf64_into(
         if charge_quota {
             as_ref
                 .mem_account()
-                .try_charge_vm(1)
+                .try_charge_vm_blocking(1)
                 .map_err(|_| ElfError::QuotaExceeded)?;
             match buddy::alloc_user_frame_for_account(KERNEL_BUDDY_HEADROOM_FRAMES, false, account_id)
             {

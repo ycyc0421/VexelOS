@@ -184,6 +184,15 @@ pub enum TightenChargeError {
     QuotaExceeded,
 }
 
+/// `#PF` 非阻塞路径配额预扣失败分类（区分两级延迟释放队列待排空与真实超配额）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PfQuotaChargeError {
+    /// 第一级 `buddy::DEFERRED_REF_RELEASES` 或第二级 `DEFERRED_VM_REFUNDS` 非空，应返回 `Retry` 协助排空（不记 `quota_hits`）。
+    RetryDeferredDrain,
+    /// 两级延迟队列均为空且复核仍超限（已精确记录 `quota_hits`）。
+    QuotaExceeded,
+}
+
 const DEFERRED_VM_REFUND_SLOTS: usize = 512;
 
 #[derive(Clone, Copy)]
@@ -347,11 +356,31 @@ impl SandboxMemAccount {
 
     /// 将 `Arc<SandboxMemAccount>` 幂等登记至全局弱引用表，支持跨进程释放 `PG_VM_QUOTA_CHARGED` 页帧时精准归还。
     pub fn register(account: &Arc<Self>) {
-        Self::drain_deferred_vm_refunds();
+        buddy::drain_deferred_refcount_releases();
         let id = account.account_id;
         let weak = Arc::downgrade(account);
         let old = ACCOUNT_REGISTRY.lock().register(id, weak);
         drop(old);
+    }
+
+    /// 查询当前是否存在待排空或正由 `#PF` 预留提交的第二级跨账本延迟 VM 退费项。
+    #[inline]
+    pub fn has_pending_deferred_vm_refunds() -> bool {
+        DEFERRED_VM_REFUND_RESERVED.load(Ordering::Acquire) > 0
+    }
+
+    /// 任务态（未持 `VMM_LOCK` / `BUDDY` / `PAGE_CACHE`）配额上限检查：
+    /// 若首次非阻塞检查超限且两级延迟释放队列非空，执行一次阻塞排空后复核，消除 SMP 幻象满配额。
+    #[inline]
+    pub fn is_at_or_over_quota_blocking(&self) -> bool {
+        if !self.is_at_or_over_quota() {
+            return false;
+        }
+        if buddy::has_pending_deferred_ref_releases() || Self::has_pending_deferred_vm_refunds() {
+            buddy::drain_deferred_refcount_releases();
+            return self.is_at_or_over_quota();
+        }
+        true
     }
 
     /// 供 `#PF` CoW 在修改 PTE 前原子预留 1 个延迟账本退费槽位（满队返回 `false`，交由调用方返回 `Retry`）。
@@ -509,12 +538,14 @@ impl SandboxMemAccount {
 
     #[inline]
     pub fn used_pages(&self) -> u32 {
+        buddy::try_drain_deferred_ref_releases_nonblocking();
         Self::try_drain_deferred_vm_refunds_nonblocking();
         self.used_pages.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn vm_pages(&self) -> u32 {
+        buddy::try_drain_deferred_ref_releases_nonblocking();
         Self::try_drain_deferred_vm_refunds_nonblocking();
         self.vm_pages.load(Ordering::Acquire)
     }
@@ -531,6 +562,7 @@ impl SandboxMemAccount {
 
     /// 单调收紧沙箱硬内存配额（只紧不松：若尝试调大配额、解除限制或超过父账本上限则返回 `Err(())`）。
     pub fn tighten_quota(&self, new_limit: u32) -> Result<u32, ()> {
+        buddy::try_drain_deferred_ref_releases_nonblocking();
         Self::try_drain_deferred_vm_refunds_nonblocking();
         if new_limit == 0 || new_limit == MEM_QUOTA_UNLIMITED {
             return Err(());
@@ -566,7 +598,11 @@ impl SandboxMemAccount {
         new_limit: u32,
         extra_wt_pages: u32,
     ) -> Result<u32, TightenChargeError> {
+        buddy::try_drain_deferred_ref_releases_nonblocking();
         Self::try_drain_deferred_vm_refunds_nonblocking();
+        if buddy::has_pending_deferred_ref_releases() || Self::has_pending_deferred_vm_refunds() {
+            buddy::drain_deferred_refcount_releases();
+        }
         if new_limit == 0 || new_limit == MEM_QUOTA_UNLIMITED {
             return Err(TightenChargeError::InvalidOrLoosening);
         }
@@ -661,19 +697,21 @@ impl SandboxMemAccount {
         });
     }
 
-    /// 仅在当前账本层执行原子配额检查与扣减（供 `try_charge_common` 按严格 `child -> parent` 序调用）。
-    fn try_charge_self_only(&self, pages: u32) -> Result<u32, ()> {
+    /// 仅在当前账本层执行原子配额检查与扣减（供 `try_charge_common_inner` 按严格 `child -> parent` 序调用）。
+    fn try_charge_self_only(&self, pages: u32, record_hit: bool) -> Result<u32, ()> {
         let quota = self.quota_pages.load(Ordering::Acquire);
         loop {
             let cur = self.used_pages.load(Ordering::Acquire);
             let Some(next) = cur.checked_add(pages) else {
-                self.quota_hits.fetch_add(1, Ordering::AcqRel);
-                SANDBOX_QUOTA_ENFORCED_COUNT.fetch_add(1, Ordering::AcqRel);
+                if record_hit {
+                    self.record_quota_hit();
+                }
                 return Err(());
             };
             if quota != MEM_QUOTA_UNLIMITED && next > quota {
-                self.quota_hits.fetch_add(1, Ordering::AcqRel);
-                SANDBOX_QUOTA_ENFORCED_COUNT.fetch_add(1, Ordering::AcqRel);
+                if record_hit {
+                    self.record_quota_hit();
+                }
                 return Err(());
             }
             if self
@@ -688,31 +726,80 @@ impl SandboxMemAccount {
 
     /// 原子记账检查：按严格 `child -> parent` 顺序尝试向两级账本预扣 `pages` 页；
     /// 任一层超限即原子回滚本层并保留零脏记账，成功后同步更新 `peak_pages`。
-    fn try_charge_common(&self, pages: u32) -> Result<(), ()> {
+    fn try_charge_common_inner(&self, pages: u32, record_hit: bool) -> Result<(), ()> {
         if pages == 0 {
             return Ok(());
         }
+        buddy::try_drain_deferred_ref_releases_nonblocking();
         Self::try_drain_deferred_vm_refunds_nonblocking();
-        let next_self = self.try_charge_self_only(pages)?;
+        let next_self = self.try_charge_self_only(pages, record_hit)?;
         if let Some(ref parent) = self.parent
-            && parent.try_charge_common(pages).is_err()
+            && parent.try_charge_common_inner(pages, record_hit).is_err()
         {
             self.rollback_used_self_only(pages);
-            self.quota_hits.fetch_add(1, Ordering::AcqRel);
+            if record_hit {
+                self.quota_hits.fetch_add(1, Ordering::AcqRel);
+            }
             return Err(());
         }
         self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
         Ok(())
     }
 
-    /// 为虚拟内存按需页 / CoW 私有页记账（同步记入子/父两级账本）。
     #[inline]
-    pub fn try_charge_vm(&self, pages: u32) -> Result<(), ()> {
-        self.try_charge_common(pages)?;
+    fn try_charge_common(&self, pages: u32) -> Result<(), ()> {
+        self.try_charge_common_inner(pages, true)
+    }
+
+    #[inline]
+    fn commit_vm_pages_counter(&self, pages: u32) {
+        if pages == 0 {
+            return;
+        }
         self.vm_pages.fetch_add(pages, Ordering::AcqRel);
         if let Some(ref parent) = self.parent {
             parent.vm_pages.fetch_add(pages, Ordering::AcqRel);
         }
+    }
+
+    /// 为虚拟内存按需页 / CoW 私有页记账（同步记入子/父两级账本；非阻塞，可在持 `VMM_LOCK` 下调用）。
+    #[inline]
+    pub fn try_charge_vm(&self, pages: u32) -> Result<(), ()> {
+        self.try_charge_common(pages)?;
+        self.commit_vm_pages_counter(pages);
+        Ok(())
+    }
+
+    /// 专供 `#PF` 非阻塞路径的 VM 配额预扣：
+    /// 若首次非阻塞扣费未过且两级延迟队列任一非空，不递增 `quota_hits` 并返回 `RetryDeferredDrain`；
+    /// 仅当两级延迟队列均为空且复核仍超限时，精确递增 1 次 `quota_hits` 并返回 `QuotaExceeded`。
+    pub fn try_charge_vm_from_pf(&self, pages: u32) -> Result<(), PfQuotaChargeError> {
+        if self.try_charge_common_inner(pages, false).is_ok() {
+            self.commit_vm_pages_counter(pages);
+            return Ok(());
+        }
+        if buddy::has_pending_deferred_ref_releases() || Self::has_pending_deferred_vm_refunds() {
+            return Err(PfQuotaChargeError::RetryDeferredDrain);
+        }
+        if self.try_charge_common_inner(pages, true).is_ok() {
+            self.commit_vm_pages_counter(pages);
+            return Ok(());
+        }
+        Err(PfQuotaChargeError::QuotaExceeded)
+    }
+
+    /// 任务上下文（未持 `VMM_LOCK` / `BUDDY` / `PAGE_CACHE`）VM 配额扣费：
+    /// 若首次非阻塞扣费失败且两级延迟队列非空，执行一次阻塞排空后复核，仅在最终真实超限时计 1 次 `quota_hits`。
+    pub fn try_charge_vm_blocking(&self, pages: u32) -> Result<(), ()> {
+        if self.try_charge_common_inner(pages, false).is_err() {
+            if buddy::has_pending_deferred_ref_releases()
+                || Self::has_pending_deferred_vm_refunds()
+            {
+                buddy::drain_deferred_refcount_releases();
+            }
+            self.try_charge_common_inner(pages, true)?;
+        }
+        self.commit_vm_pages_counter(pages);
         Ok(())
     }
 
@@ -722,8 +809,9 @@ impl SandboxMemAccount {
         if pages == 0 {
             return Ok(());
         }
+        buddy::try_drain_deferred_ref_releases_nonblocking();
         Self::try_drain_deferred_vm_refunds_nonblocking();
-        let next_self = self.try_charge_self_only(pages)?;
+        let next_self = self.try_charge_self_only(pages, true)?;
         self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
         self.vm_pages.fetch_add(pages, Ordering::AcqRel);
         Ok(())
@@ -753,10 +841,19 @@ impl SandboxMemAccount {
     /// 为 Checkout Memory Tier 写缓冲页记账（与虚存共享同一 `quota_pages` 上限并同步计入父账本！）。
     #[inline]
     pub fn try_charge_wt(&self, pages: u32) -> Result<(), ()> {
-        self.try_charge_common(pages)?;
-        self.wt_mem_pages.fetch_add(pages, Ordering::AcqRel);
-        if let Some(ref parent) = self.parent {
-            parent.wt_mem_pages.fetch_add(pages, Ordering::AcqRel);
+        if self.try_charge_common_inner(pages, false).is_err() {
+            if buddy::has_pending_deferred_ref_releases()
+                || Self::has_pending_deferred_vm_refunds()
+            {
+                buddy::drain_deferred_refcount_releases();
+            }
+            self.try_charge_common_inner(pages, true)?;
+        }
+        if pages > 0 {
+            self.wt_mem_pages.fetch_add(pages, Ordering::AcqRel);
+            if let Some(ref parent) = self.parent {
+                parent.wt_mem_pages.fetch_add(pages, Ordering::AcqRel);
+            }
         }
         Ok(())
     }
@@ -903,6 +1000,7 @@ pub struct AddressSpace {
     mem_account: Arc<SandboxMemAccount>,
     charged_vm_pages: u32,
     zero_on_free: bool,
+    template_bases: [u64; MAX_USER_TEMPLATE_VMAS],
 }
 
 impl AddressSpace {
@@ -935,6 +1033,7 @@ impl AddressSpace {
             mem_account,
             charged_vm_pages: 0,
             zero_on_free,
+            template_bases: [0; MAX_USER_TEMPLATE_VMAS],
         })
     }
 
@@ -1017,7 +1116,7 @@ impl AddressSpace {
         if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
             return Err(VmmError::OutOfMemory);
         }
-        if self.mem_account.try_charge_vm(1).is_err() {
+        if self.mem_account.try_charge_vm_blocking(1).is_err() {
             return Err(VmmError::OutOfMemory);
         }
         let Some(frame_pa) = buddy::alloc_user_frame_for_account(
@@ -1051,20 +1150,72 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// 启用敏感页帧 Zero-on-Free 策略（幂等早退），并仅沿 `PRESENT=1` 页表子树回溯标记已映射的独占可写 4K 私有页。
+    #[inline]
+    fn matches_template_bases(bases: &[u64; MAX_USER_TEMPLATE_VMAS], pa: PhysAddr) -> bool {
+        let addr = pa.as_u64();
+        let mut i = 0;
+        while i < MAX_USER_TEMPLATE_VMAS {
+            let b = bases[i];
+            if b != 0 && addr >= b && addr < b + PAGE_SIZE_2M {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn is_template_backing_frame(&self, pa: PhysAddr) -> bool {
+        is_shared_template_2m_frame(pa) || Self::matches_template_bases(&self.template_bases, pa)
+    }
+
+    /// 启用敏感页帧 Zero-on-Free 策略（幂等早退），并仅沿 `PRESENT=1` 页表子树回溯标记全部用户私有/CoW 4K 叶帧
+    ///（覆盖 `refcount >= 2` 的 `fork()` CoW 共享敏感页与预映射只读 `/wt` `MAP_PRIVATE` 快照页，精确跳过共享模板帧与 `PageCache` 帧）。
     pub fn enable_zero_on_free(&mut self) {
         if self.zero_on_free {
             return;
         }
         self.zero_on_free = true;
+        let tpl_bases = self.template_bases;
         for &area in self.vmas.iter() {
-            if area.kind == VmaKind::FileShared {
+            if matches!(area.kind, VmaKind::FileShared | VmaKind::Guard) {
                 continue;
             }
-            if !area.flags.contains(VmaFlags::USER | VmaFlags::WRITE) {
+            if !area.flags.contains(VmaFlags::USER) {
                 continue;
             }
-            vmm::mark_user_private_pages_zero_on_free(self.pml4_phys, area.start, area.end);
+            let is_wt_priv = area.name == "user.mmap.wt.priv";
+            if !area.flags.contains(VmaFlags::WRITE) && !is_wt_priv {
+                continue;
+            }
+            let tpl_vma = is_template_vma(&area);
+            let file_priv_meta = if area.kind == VmaKind::FilePrivate {
+                let Some(meta) = self.file_mappings.get(&area.start) else {
+                    continue;
+                };
+                Some(meta)
+            } else {
+                None
+            };
+            vmm::mark_user_private_pages_zero_on_free(
+                self.pml4_phys,
+                area.start,
+                area.end,
+                |va, pa| {
+                    if tpl_vma
+                        && (is_shared_template_2m_frame(pa)
+                            || Self::matches_template_bases(&tpl_bases, pa))
+                    {
+                        return false;
+                    }
+                    if let Some(meta) = file_priv_meta
+                        && meta.pinned_blocks.contains_key(&va)
+                    {
+                        return false;
+                    }
+                    true
+                },
+            );
         }
     }
 
@@ -1072,6 +1223,12 @@ impl AddressSpace {
     #[allow(dead_code)]
     pub fn zero_on_free_enabled(&self) -> bool {
         self.zero_on_free
+    }
+
+    #[cfg(feature = "qemu-test")]
+    #[inline]
+    pub const fn resident_pages(&self) -> usize {
+        self.resident_pages
     }
 
     #[inline]
@@ -1156,7 +1313,7 @@ impl AddressSpace {
             return Err(VmmError::OutOfMemory);
         }
         // 若沙箱或其父 Session 账本已触及硬内存配额上限，直接拒绝新匿名映射并返回 OutOfMemory (ENOMEM)
-        if self.mem_account.is_at_or_over_quota() {
+        if self.mem_account.is_at_or_over_quota_blocking() {
             self.mem_account.record_quota_hit();
             return Err(VmmError::OutOfMemory);
         }
@@ -1218,6 +1375,74 @@ impl AddressSpace {
         prot_flags: VmaFlags,
         shared: bool,
     ) -> Result<u64, VmmError> {
+        self.alloc_file_vma_inner(
+            abs_path,
+            ext4,
+            dev_id,
+            dev,
+            ino,
+            file_offset,
+            len,
+            file_size,
+            prot_flags,
+            shared,
+            false,
+        )
+    }
+
+    /// 供已通过 `Ext4Fs::open_and_pin_mmap_info` 在 `Ext4Fs::inner` 临界区内原子完成 `inc_mmap_inode` 钉扎的调用方
+    /// 注册文件映射 VMA：成功则由 `FileVmaMeta` 接管钉扎所有权；任何前置/配额/虚拟空间错误均精确回滚一次 `dec_mmap_inode`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_file_vma_prepinned(
+        &mut self,
+        abs_path: &str,
+        ext4: Arc<crate::fs::ext4::Ext4Fs>,
+        dev_id: u32,
+        dev: Arc<dyn crate::drivers::block::BlockDevice>,
+        ino: u32,
+        file_offset: u64,
+        len: u64,
+        file_size: u64,
+        prot_flags: VmaFlags,
+        shared: bool,
+    ) -> Result<u64, VmmError> {
+        let shared_write = shared && prot_flags.contains(VmaFlags::WRITE);
+        let executable = prot_flags.contains(VmaFlags::EXEC);
+        let rollback_ext4 = Arc::clone(&ext4);
+        let res = self.alloc_file_vma_inner(
+            abs_path,
+            ext4,
+            dev_id,
+            dev,
+            ino,
+            file_offset,
+            len,
+            file_size,
+            prot_flags,
+            shared,
+            true,
+        );
+        if res.is_err() {
+            rollback_ext4.dec_mmap_inode(ino, shared_write, executable);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_file_vma_inner(
+        &mut self,
+        abs_path: &str,
+        ext4: Arc<crate::fs::ext4::Ext4Fs>,
+        dev_id: u32,
+        dev: Arc<dyn crate::drivers::block::BlockDevice>,
+        ino: u32,
+        file_offset: u64,
+        len: u64,
+        file_size: u64,
+        prot_flags: VmaFlags,
+        shared: bool,
+        inode_already_pinned: bool,
+    ) -> Result<u64, VmmError> {
         if len == 0 || len > MAX_FILE_MMAP_BYTES || file_size == 0 {
             return Err(VmmError::InvalidFlags);
         }
@@ -1240,7 +1465,7 @@ impl AddressSpace {
         if self.vmas.len() >= MAX_USER_VMAS {
             return Err(VmmError::OutOfMemory);
         }
-        if self.mem_account.is_at_or_over_quota() {
+        if self.mem_account.is_at_or_over_quota_blocking() {
             self.mem_account.record_quota_hit();
             return Err(VmmError::OutOfMemory);
         }
@@ -1281,12 +1506,16 @@ impl AddressSpace {
                 } else {
                     (VmaKind::FilePrivate, "user.mmap.private")
                 };
-                // 严格在插入 VMA/file_mappings 之前完成 Fail-Closed Inode 跟踪与双 VMA W^X 反别名检查
-                ext4.inc_mmap_inode(ino, shared && writable, executable)
-                    .map_err(|e| match e {
-                        crate::fs::vfs::VfsError::PermissionDenied => VmmError::PermissionDenied,
-                        _ => VmmError::OutOfMemory,
-                    })?;
+                if !inode_already_pinned {
+                    // 严格在插入 VMA/file_mappings 之前完成 Fail-Closed Inode 跟踪与双 VMA W^X 反别名检查
+                    ext4.inc_mmap_inode(ino, shared && writable, executable)
+                        .map_err(|e| match e {
+                            crate::fs::vfs::VfsError::PermissionDenied => {
+                                VmmError::PermissionDenied
+                            }
+                            _ => VmmError::OutOfMemory,
+                        })?;
+                }
                 if self
                     .vmas
                     .insert(VmaArea {
@@ -1298,7 +1527,9 @@ impl AddressSpace {
                     })
                     .is_err()
                 {
-                    ext4.dec_mmap_inode(ino, shared && writable, executable);
+                    if !inode_already_pinned {
+                        ext4.dec_mmap_inode(ino, shared && writable, executable);
+                    }
                     return Err(VmmError::NoVirtualSpace);
                 }
                 self.file_mappings.insert(
@@ -1436,6 +1667,7 @@ impl AddressSpace {
         }
         match area.kind {
             VmaKind::FilePrivate => Ok(None),
+            VmaKind::Anonymous if area.name == "user.mmap.wt.priv" => Ok(None),
             VmaKind::FileShared => {
                 let Some(meta) = self.file_mappings.get(&area.start) else {
                     return Err(VmmError::NotMapped);
@@ -1492,7 +1724,7 @@ impl AddressSpace {
             return Err(VmmError::OutOfMemory);
         }
         // 在分配任何页表帧前先校验沙箱及父 Session 硬内存配额，防止满配额沙箱通过模板映射消耗页表帧
-        if self.mem_account.is_at_or_over_quota() {
+        if self.mem_account.is_at_or_over_quota_blocking() {
             self.mem_account.record_quota_hit();
             return Err(VmmError::OutOfMemory);
         }
@@ -1561,6 +1793,12 @@ impl AddressSpace {
             buddy::dec_2m_subframes_refcount_and_free(base_pa);
             return Err(VmmError::NoVirtualSpace);
         }
+        let raw_base = base_pa.as_u64();
+        if !self.template_bases.contains(&raw_base)
+            && let Some(slot) = self.template_bases.iter_mut().find(|s| **s == 0)
+        {
+            *slot = raw_base;
+        }
         self.next_mmap_va = end.saturating_add(PAGE_SIZE_4K);
         Ok(start)
     }
@@ -1608,7 +1846,12 @@ impl AddressSpace {
         }
 
         // 在克隆页表与文件映射前，先完成子进程 pinned_blocks 1:1 VM 配额预扣与 Ext4Fs Inode 计数递增（任一步失败均完整回滚）
-        if total_pinned > 0 && child.mem_account.try_charge_vm(total_pinned).is_err() {
+        if total_pinned > 0
+            && child
+                .mem_account
+                .try_charge_vm_blocking(total_pinned)
+                .is_err()
+        {
             return Err(VmmError::OutOfMemory);
         }
 
@@ -1648,6 +1891,7 @@ impl AddressSpace {
             .collect();
         child.next_mmap_va = self.next_mmap_va;
         child.resident_pages = self.resident_pages;
+        child.template_bases = self.template_bases;
         if let Err(e) =
             vmm::clone_user_pages_cow_with_shared(self.pml4_phys, child.pml4_phys, &shared_ranges)
         {
@@ -1715,7 +1959,7 @@ impl AddressSpace {
             if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
                 return Err("user resident page quota exceeded on uaccess");
             }
-            if self.mem_account.try_charge_vm(1).is_err() {
+            if self.mem_account.try_charge_vm_blocking(1).is_err() {
                 return Err("sandbox mem_quota_pages exceeded on uaccess");
             }
             let frame_pa = buddy::alloc_user_frame_for_account(
@@ -1752,7 +1996,7 @@ impl AddressSpace {
                 return Err("user resident page quota exceeded on uaccess 2M->4K CoW");
             }
             // 严格在裂变分配 4K PT 帧之前先预扣沙箱硬配额，失败时完整回滚
-            if self.mem_account.try_charge_vm(1).is_err() {
+            if self.mem_account.try_charge_vm_blocking(1).is_err() {
                 return Err("sandbox mem_quota_pages exceeded on uaccess 2M->4K CoW");
             }
             precharged = true;
@@ -1816,12 +2060,13 @@ impl AddressSpace {
                 return Ok(UaccessResolve::Ready(cur_pa));
             }
             // FilePrivate 已钉扎页已为 pinned_blocks 支付过 1 页 VM 配额：CoW 替换时无缝将配额所有权转移给新帧 PG_VM_QUOTA_CHARGED，绝不重复扣费
+            let first_tpl_privatize = template_vma && self.is_template_backing_frame(cur_pa);
             let need_charge = !precharged && !is_file_pinned;
             if need_charge {
-                if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+                if first_tpl_privatize && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
                     return Err("user resident page quota exceeded on uaccess CoW");
                 }
-                if self.mem_account.try_charge_vm(1).is_err() {
+                if self.mem_account.try_charge_vm_blocking(1).is_err() {
                     return Err("sandbox mem_quota_pages exceeded on uaccess CoW");
                 }
             }
@@ -1850,7 +2095,7 @@ impl AddressSpace {
                 }
                 return Err("uaccess CoW remap failed");
             }
-            if template_vma {
+            if first_tpl_privatize {
                 self.resident_pages += 1;
             }
             if precharged || need_charge {
@@ -1952,10 +2197,16 @@ impl AddressSpace {
                         "user resident page quota exceeded on 2M->4K CoW",
                     ));
                 }
-                if self.mem_account.try_charge_vm(1).is_err() {
-                    return Ok(UserPfOutcome::QuotaExceeded(
-                        "mem_quota_pages exceeded on 2M->4K CoW",
-                    ));
+                match self.mem_account.try_charge_vm_from_pf(1) {
+                    Ok(()) => {}
+                    Err(PfQuotaChargeError::RetryDeferredDrain) => {
+                        return Ok(UserPfOutcome::Retry);
+                    }
+                    Err(PfQuotaChargeError::QuotaExceeded) => {
+                        return Ok(UserPfOutcome::QuotaExceeded(
+                            "mem_quota_pages exceeded on 2M->4K CoW",
+                        ));
+                    }
                 }
                 precharged = true;
                 match vmm::try_split_user_2m_in_from_pf(self.pml4_phys, page_va) {
@@ -2037,10 +2288,31 @@ impl AddressSpace {
                 }
             }
 
+            let first_tpl_privatize = template_vma && self.is_template_backing_frame(old_pa);
+            let need_charge = !precharged && !is_file_pinned;
+            if need_charge {
+                if first_tpl_privatize && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+                    return Ok(UserPfOutcome::Denied(
+                        "user resident page quota exceeded on CoW #PF",
+                    ));
+                }
+                match self.mem_account.try_charge_vm_from_pf(1) {
+                    Ok(()) => {}
+                    Err(PfQuotaChargeError::RetryDeferredDrain) => {
+                        return Ok(UserPfOutcome::Retry);
+                    }
+                    Err(PfQuotaChargeError::QuotaExceeded) => {
+                        return Ok(UserPfOutcome::QuotaExceeded(
+                            "mem_quota_pages exceeded on CoW #PF",
+                        ));
+                    }
+                }
+            }
+
             // 在改写硬件 PTE 之前，统一原子预留所有可能触发的延迟队列槽位（PageCache 解钉 + Buddy 帧引用释放 + 跨账本退费）：
             // 若任一队列已满则不改 PTE、退回预扣并返回 Retry 协助排空，数学上彻底根绝 SMP 争用丢页/丢配额。
             if is_file_pinned && !crate::fs::page_cache::try_reserve_deferred_mmap_unpin() {
-                if precharged {
+                if precharged || need_charge {
                     self.mem_account.release_vm(1);
                 }
                 return Ok(UserPfOutcome::Retry);
@@ -2049,7 +2321,7 @@ impl AddressSpace {
                 if is_file_pinned {
                     crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
                 }
-                if precharged {
+                if precharged || need_charge {
                     self.mem_account.release_vm(1);
                 }
                 return Ok(UserPfOutcome::Retry);
@@ -2059,7 +2331,7 @@ impl AddressSpace {
                 if is_file_pinned {
                     crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
                 }
-                if precharged {
+                if precharged || need_charge {
                     self.mem_account.release_vm(1);
                 }
                 return Ok(UserPfOutcome::Retry);
@@ -2071,20 +2343,6 @@ impl AddressSpace {
                     crate::fs::page_cache::cancel_deferred_mmap_unpin_reservation();
                 }
             };
-
-            let need_charge = !precharged && !is_file_pinned;
-            if need_charge {
-                if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
-                    cancel_all_cow_reservations(is_file_pinned);
-                    return Ok(UserPfOutcome::Denied(
-                        "user resident page quota exceeded on CoW #PF",
-                    ));
-                }
-                if self.mem_account.try_charge_vm(1).is_err() {
-                    cancel_all_cow_reservations(is_file_pinned);
-                    return Ok(UserPfOutcome::QuotaExceeded("mem_quota_pages exceeded on CoW #PF"));
-                }
-            }
             let alloc_res = buddy::try_alloc_user_frame_for_account(
                 KERNEL_BUDDY_HEADROOM_FRAMES,
                 self.zero_on_free,
@@ -2136,7 +2394,7 @@ impl AddressSpace {
                     _ => Ok(UserPfOutcome::Denied("CoW remap failed")),
                 };
             }
-            if template_vma {
+            if first_tpl_privatize {
                 self.resident_pages += 1;
             }
             if precharged || need_charge {
@@ -2187,12 +2445,20 @@ impl AddressSpace {
             if self.resident_pages >= MAX_USER_RESIDENT_PAGES {
                 return Ok(UserPfOutcome::Denied("user resident page quota exceeded"));
             }
-            if !buddy::try_reserve_deferred_ref_release() {
-                return Ok(UserPfOutcome::Retry);
+            match self.mem_account.try_charge_vm_from_pf(1) {
+                Ok(()) => {}
+                Err(PfQuotaChargeError::RetryDeferredDrain) => {
+                    return Ok(UserPfOutcome::Retry);
+                }
+                Err(PfQuotaChargeError::QuotaExceeded) => {
+                    return Ok(UserPfOutcome::QuotaExceeded(
+                        "mem_quota_pages exceeded on demand #PF",
+                    ));
+                }
             }
-            if self.mem_account.try_charge_vm(1).is_err() {
-                buddy::cancel_deferred_ref_release_reservation();
-                return Ok(UserPfOutcome::QuotaExceeded("mem_quota_pages exceeded on demand #PF"));
+            if !buddy::try_reserve_deferred_ref_release() {
+                self.mem_account.release_vm(1);
+                return Ok(UserPfOutcome::Retry);
             }
             let alloc_res = buddy::try_alloc_user_frame_for_account(
                 KERNEL_BUDDY_HEADROOM_FRAMES,
@@ -2318,7 +2584,7 @@ pub fn handle_file_page_in(
             return Ok(());
         }
         // 满配额快速拦截：在任何磁盘稀疏块分配或 PageCache 钉扎之前立即止损
-        if as_guard.mem_account.is_at_or_over_quota() {
+        if as_guard.mem_account.is_at_or_over_quota_blocking() {
             as_guard.mem_account.record_quota_hit();
             return Err(FilePfError::QuotaExceeded(
                 "mem_quota_pages exceeded on file mmap #PF",
@@ -2390,7 +2656,7 @@ pub fn handle_file_page_in(
                 crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
                 return Err(FilePfError::Denied("resident page quota exceeded on file mmap"));
             }
-            if as_guard.mem_account.try_charge_vm(1).is_err() {
+            if as_guard.mem_account.try_charge_vm_blocking(1).is_err() {
                 drop(as_guard);
                 crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
                 return Err(FilePfError::QuotaExceeded(
@@ -2429,7 +2695,7 @@ pub fn handle_file_page_in(
         if as_guard.resident_pages >= MAX_USER_RESIDENT_PAGES {
             return Err(FilePfError::Denied("resident page quota exceeded on sparse mmap"));
         }
-        if as_guard.mem_account.try_charge_vm(1).is_err() {
+        if as_guard.mem_account.try_charge_vm_blocking(1).is_err() {
             return Err(FilePfError::QuotaExceeded(
                 "mem_quota_pages exceeded on sparse file mmap",
             ));
@@ -2487,7 +2753,7 @@ pub fn handle_file_page_in(
             crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
             return Err(FilePfError::Denied("resident page quota exceeded on FilePrivate"));
         }
-        if as_guard.mem_account.try_charge_vm(1).is_err() {
+        if as_guard.mem_account.try_charge_vm_blocking(1).is_err() {
             drop(as_guard);
             crate::fs::page_cache::unpin_mmap_block(dev_id, phys_blk, false);
             return Err(FilePfError::QuotaExceeded(
@@ -2531,7 +2797,7 @@ pub fn handle_file_page_in(
     if as_guard.resident_pages >= MAX_USER_RESIDENT_PAGES {
         return Err(FilePfError::Denied("resident page quota exceeded on FilePrivate write"));
     }
-    if as_guard.mem_account.try_charge_vm(1).is_err() {
+    if as_guard.mem_account.try_charge_vm_blocking(1).is_err() {
         return Err(FilePfError::QuotaExceeded(
             "mem_quota_pages exceeded on FilePrivate write",
         ));
@@ -2566,6 +2832,15 @@ pub fn handle_file_page_in(
 
 /// 全局共享 2 MiB 只读模板区句柄（支持多沙箱共享映射与零泄露按需释放）。
 static SHARED_TEMPLATE_2M: IrqSpinLock<Option<PhysAddr>> = IrqSpinLock::new(None);
+/// 无锁缓存 `SHARED_TEMPLATE_2M` 物理基址（`0` 表示未初始化），供 `#PF` / `VMM_LOCK` 零锁判定共享模板帧。
+static SHARED_TEMPLATE_2M_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// 判断给定 4 KiB 物理帧是否仍属于全局 `2 MiB` 共享只读模板物理区 `[base, base + 2 MiB)`。
+#[inline]
+pub fn is_shared_template_2m_frame(pa: PhysAddr) -> bool {
+    let base = SHARED_TEMPLATE_2M_BASE.load(Ordering::Acquire);
+    base != 0 && pa.as_u64() >= base && pa.as_u64() < base + PAGE_SIZE_2M
+}
 
 /// 获取或初始化 2 MiB 共享只读模板物理区（写入确定性校验指纹，供多 Agent 共享映射与 B2 压测使用）。
 pub fn get_or_init_shared_template_2m() -> Result<PhysAddr, VmmError> {
@@ -2584,13 +2859,21 @@ pub fn get_or_init_shared_template_2m() -> Result<PhysAddr, VmmError> {
             (base_ptr.add(off + 8) as *mut u64).write(tag ^ 0x5A5A_5A5A_5A5A_5A5A);
         }
     }
+    SHARED_TEMPLATE_2M_BASE.store(base_pa.as_u64(), Ordering::Release);
     *guard = Some(base_pa);
     Ok(base_pa)
 }
 
 /// 释放内核持有的 2 MiB 共享只读模板区基础引用（若所有用户进程已退出，全部 512 帧归零合并回 Buddy Order 9）。
 pub fn release_shared_template_2m() {
-    let pa = SHARED_TEMPLATE_2M.lock().take();
+    let pa = {
+        let mut guard = SHARED_TEMPLATE_2M.lock();
+        let taken = guard.take();
+        if taken.is_some() {
+            SHARED_TEMPLATE_2M_BASE.store(0, Ordering::Release);
+        }
+        taken
+    };
     if let Some(base_pa) = pa {
         buddy::dec_2m_subframes_refcount_and_free(base_pa);
     }

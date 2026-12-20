@@ -1326,6 +1326,12 @@ static DEFERRED_REF_RELEASES: IrqSpinLock<DeferredRefQueue> =
 /// 已预留与已入队的延迟物理帧释放槽位总数（严格满足 `q.len + active_reservations == DEFERRED_REF_RESERVED <= DEFERRED_REF_SLOTS`）。
 static DEFERRED_REF_RESERVED: AtomicUsize = AtomicUsize::new(0);
 
+/// 查询当前是否存在待排空或正由 `#PF` 预留提交的第一级延迟物理帧释放项。
+#[inline]
+pub fn has_pending_deferred_ref_releases() -> bool {
+    DEFERRED_REF_RESERVED.load(Ordering::Acquire) > 0
+}
+
 /// 供 `#PF` 在修改 PTE 前原子预留 1 个延迟帧释放槽位（队列满返回 `false`，由调用方返回 `Retry` 协助排空）。
 pub fn try_reserve_deferred_ref_release() -> bool {
     DEFERRED_REF_RESERVED

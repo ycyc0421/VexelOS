@@ -507,8 +507,16 @@ where
 
 
 /// 仅沿指定用户地址空间中已存在（`PRESENT=1`）的页表子树遍历 `[start, end)`，
-/// 对全部独占（`refcount == 1`）4 KiB 叶帧标记 `PG_ZERO_ON_FREE`（跳过空 PML4E/PDPTE/PDE 与 2M 共享模板，杜绝未映射空间线性扫描）。
-pub fn mark_user_private_pages_zero_on_free(pml4_phys: PhysAddr, start: u64, end: u64) {
+/// 对满足 `should_mark(va, leaf_pa)` 的全部已映射用户私有/CoW 4 KiB 叶帧（含 `refcount >= 1`）
+/// 标记 `PG_ZERO_ON_FREE`（跳过空 PML4E/PDPTE/PDE 与 2M 共享模板大页，杜绝未映射空间线性扫描）。
+pub fn mark_user_private_pages_zero_on_free<F>(
+    pml4_phys: PhysAddr,
+    start: u64,
+    end: u64,
+    mut should_mark: F,
+) where
+    F: FnMut(u64, PhysAddr) -> bool,
+{
     let start_aligned = start & !(PAGE_SIZE_4K - 1);
     let end_aligned = end.min(crate::mm::addr::USER_LIMIT);
     if start_aligned >= end_aligned {
@@ -562,7 +570,7 @@ pub fn mark_user_private_pages_zero_on_free(pml4_phys: PhysAddr, start: u64, end
                             continue;
                         }
                         let pa = PhysAddr::new(pte & PHYS_ADDR_MASK_4K);
-                        if buddy::page_refcount(pa) == 1 {
+                        if should_mark(va, pa) && buddy::page_refcount(pa) >= 1 {
                             buddy::mark_zero_on_free(pa);
                         }
                     }

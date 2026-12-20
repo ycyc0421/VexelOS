@@ -146,6 +146,8 @@ pub(super) fn sys_mmap_file(
         if want_write {
             vma_prot |= VmaFlags::WRITE;
         }
+        let mem_acct = proc.mem_account();
+        let hits_before = mem_acct.quota_hits();
         let meta = {
             let f = file_arc.lock();
             match f.fs.stat_bound(&f.rel_path, f.ino) {
@@ -174,7 +176,9 @@ pub(super) fn sys_mmap_file(
             .alloc_anon_vma(len, vma_prot, "user.mmap.wt.priv")
         {
             Ok(v) => v,
-            Err(VmmError::OutOfMemory) => return ENOMEM,
+            Err(VmmError::OutOfMemory) => {
+                return record_wt_mmap_quota_oom(proc, &mem_acct, hits_before, fd);
+            }
             Err(VmmError::PermissionDenied) => return EACCES,
             Err(_) => return EINVAL,
         };
@@ -196,14 +200,16 @@ pub(super) fn sys_mmap_file(
                 }
             };
             let page_va = va + (p as u64) * (page_sz as u64);
-            if let Err(e) = proc
+            let pop_res = proc
                 .address_space
                 .lock()
-                .populate_private_page(page_va, &kbuf[..n], want_write)
-            {
+                .populate_private_page(page_va, &kbuf[..n], want_write);
+            if let Err(e) = pop_res {
                 let _ = proc.address_space.lock().munmap_range(va, len);
                 return match e {
-                    VmmError::OutOfMemory => ENOMEM,
+                    VmmError::OutOfMemory => {
+                        record_wt_mmap_quota_oom(proc, &mem_acct, hits_before, fd)
+                    }
                     VmmError::PermissionDenied => EACCES,
                     _ => EINVAL,
                 };
@@ -236,20 +242,18 @@ pub(super) fn sys_mmap_file(
     //    杜绝并发 apply_checkout 多文件写回半途被 SYS_MMAP_FILE 钉扎导致回滚撕裂。
     let _apply_gate = checkout::lock_apply_gate();
 
-    let (ino_u32, dev_id, dev, file_size) = match ext4.open_mmap_info(&rel_path, ino) {
+    let (ino_u32, dev_id, dev, file_size) = match ext4.open_and_pin_mmap_info(
+        &rel_path,
+        ino,
+        offset,
+        len,
+        is_shared && want_write,
+        want_exec,
+    ) {
         Ok(info) => info,
+        Err(crate::fs::vfs::VfsError::NoSpace) => return ENOMEM,
         Err(e) => return vfs_err_to_errno(e),
     };
-    if file_size == 0 {
-        return EINVAL;
-    }
-    let max_aligned = crate::mm::addr::align_up(file_size, crate::mm::addr::PAGE_SIZE_4K);
-    let Some(req_end) = offset.checked_add(len) else {
-        return EINVAL;
-    };
-    if req_end > max_aligned {
-        return EINVAL;
-    }
 
     let raw_abs = if rel_path.is_empty() {
         String::from("/mnt/ext4")
@@ -270,7 +274,7 @@ pub(super) fn sys_mmap_file(
     }
 
     let mut as_guard = proc.address_space.lock();
-    match as_guard.alloc_file_vma(
+    match as_guard.alloc_file_vma_prepinned(
         &norm_abs,
         ext4,
         dev_id,
@@ -308,6 +312,26 @@ pub(super) fn sys_mmap_file(
         }
         Err(_) => ENOMEM,
     }
+}
+
+fn record_wt_mmap_quota_oom(
+    proc: &UserProcess,
+    mem_acct: &address_space::SandboxMemAccount,
+    hits_before: u64,
+    fd: u64,
+) -> i64 {
+    if mem_acct.has_effective_quota() && mem_acct.quota_hits() > hits_before {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::MemQuotaDenied,
+            fd as i32,
+            proc.bound_wt_id(),
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "sys_mmap_file /wt quota wall",
+        );
+    }
+    ENOMEM
 }
 
 pub(super) fn sys_munmap(proc: &UserProcess, addr: u64, len: u64) -> i64 {

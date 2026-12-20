@@ -924,6 +924,56 @@ impl Ext4Fs {
         Ok((ino.ino, g.dev_id, Arc::clone(&g.dev), ino.size))
     }
 
+    /// 为 `SYS_MMAP_FILE` 在单次 `Ext4Fs::inner` 临界区内原子完成只读挂载校验、路径/Inode 身份核对、
+    /// 文件大小与页对齐区间校验以及 `inc_mmap_inode` 活跃钉扎（锁序 `Ext4Fs::inner -> mmap_active_inodes`，
+    /// 彻底闭合 `open_mmap_info` 与 `alloc_file_vma` 之间的跨锁 TOCTOU Inode UAF / 并发截断竞态窗口）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_and_pin_mmap_info(
+        &self,
+        rel_path: &str,
+        expected_ino: u64,
+        offset: u64,
+        len: u64,
+        shared_write: bool,
+        exec: bool,
+    ) -> Result<(u32, u32, Arc<dyn BlockDevice>, u64), VfsError> {
+        if len == 0 || len > crate::mm::address_space::MAX_FILE_MMAP_BYTES {
+            return Err(VfsError::InvalidPath);
+        }
+        if !offset.is_multiple_of(BLOCK_SIZE_4K as u64) {
+            return Err(VfsError::InvalidPath);
+        }
+        if shared_write && exec {
+            return Err(VfsError::PermissionDenied);
+        }
+        let g = self.inner.lock();
+        if shared_write && g.read_only {
+            return Err(VfsError::ReadOnly);
+        }
+        let ino = g.resolve_path(rel_path)?;
+        if (ino.ino as u64) != expected_ino {
+            return Err(VfsError::Stale);
+        }
+        if ino.is_dir() {
+            return Err(VfsError::IsDir);
+        }
+        if !ino.is_reg() || !ino.uses_extents() || ino.is_huge_file() {
+            return Err(VfsError::Unsupported);
+        }
+        if ino.size == 0 {
+            return Err(VfsError::InvalidPath);
+        }
+        let max_aligned = crate::mm::addr::align_up(ino.size, BLOCK_SIZE_4K as u64);
+        let Some(req_end) = offset.checked_add(len) else {
+            return Err(VfsError::InvalidPath);
+        };
+        if req_end > max_aligned {
+            return Err(VfsError::InvalidPath);
+        }
+        self.inc_mmap_inode(ino.ino, shared_write, exec)?;
+        Ok((ino.ino, g.dev_id, Arc::clone(&g.dev), ino.size))
+    }
+
     /// 为 `SYS_MMAP_FILE` 缺页/uaccess 调入解析文件逻辑块 `logical_blk` 对应的磁盘物理块号：
     /// - 已分配且已初始化的数据块直接返回 `Ok(Some(phys_blk))`；
     /// - 稀疏空洞或未写入区间（`unwritten`）：若 `for_shared_write == true`，在标准 JBD2 WAL 事务内
