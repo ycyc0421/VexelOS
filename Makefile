@@ -16,6 +16,7 @@ DOCKER_RUN = docker run --rm \
 DOCKER_RUN_KVM = docker run --rm \
 	-u $(UID_GID) \
 	$(DOCKER_KVM) \
+	$(if $(SMOKE_TIMEOUT),-e SMOKE_TIMEOUT=$(SMOKE_TIMEOUT)) \
 	-v "$(CURDIR):/workspace" \
 	-v "$(CARGO_CACHE_VOL):/cargo-cache" \
 	-w /workspace \

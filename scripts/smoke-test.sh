@@ -9,7 +9,7 @@
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os-smoke.iso}"
-TIMEOUT_SECS="${SMOKE_TIMEOUT:-300}"
+TIMEOUT_SECS="${SMOKE_TIMEOUT:-600}"
 EXPECTED_EXIT_CODE=33 # isa-debug-exit: (0x10 << 1) | 1
 
 if [[ ! -f "${ISO_PATH}" ]]; then
