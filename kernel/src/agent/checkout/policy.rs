@@ -123,7 +123,48 @@ pub fn normalize_rel_path(rel: &str) -> Result<String, CheckoutError> {
     Ok(norm)
 }
 
-/// 内置路径语义分类器（先基于规范化相对路径判定，首条命中生效，目录级非 Source 规则自动覆盖整棵子树）。
+#[inline]
+fn is_hidden_segment(seg: &str) -> bool {
+    matches!(
+        seg,
+        ".venv" | ".tox" | ".nox" | ".DS_Store" | "Thumbs.db" | "desktop.ini"
+    ) || seg.starts_with("._")
+}
+
+#[inline]
+fn is_secret_segment(seg: &str) -> bool {
+    matches!(seg, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker") || is_secret_basename(seg)
+}
+
+#[inline]
+fn is_cache_segment(seg: &str) -> bool {
+    matches!(
+        seg,
+        "target"
+            | "build"
+            | "cache"
+            | "node_modules"
+            | "__pycache__"
+            | ".next"
+            | ".nuxt"
+            | ".turbo"
+            | ".gradle"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+    ) || seg.ends_with(".o")
+        || seg.ends_with(".a")
+        || seg.ends_with(".d")
+        || seg.ends_with(".rlib")
+        || seg.ends_with(".pyc")
+}
+
+#[inline]
+fn is_local_non_secret_segment(seg: &str) -> bool {
+    seg.ends_with(".local") || seg.ends_with(".log")
+}
+
+/// 内置路径语义分类器（对规范化相对路径的全部非空分量按严格优先级单调求值，目录级非 Source 规则 100% 覆盖整棵子树）。
 pub fn classify_path(rel_path: &str) -> PathClass {
     let norm = match normalize_rel_path_allow_root(rel_path) {
         Ok(s) => s,
@@ -133,67 +174,40 @@ pub fn classify_path(rel_path: &str) -> PathClass {
         return PathClass::Source;
     }
 
-    let mut last_seg = "";
+    let mut has_secret = false;
+    let mut has_cache = false;
+    let mut has_local = false;
+
     for seg in norm.split('/') {
         if seg.is_empty() {
             continue;
         }
-        last_seg = seg;
-        // 1. Hidden 规则优先（虚拟环境与系统元数据彻底隐身）
-        if matches!(
-            seg,
-            ".venv" | ".tox" | ".nox" | ".DS_Store" | "Thumbs.db" | "desktop.ini"
-        ) || seg.starts_with("._")
-        {
+        // 1. Hidden 规则最高优先（虚拟环境与系统元数据彻底隐身）
+        if is_hidden_segment(seg) {
             return PathClass::Hidden;
         }
-        // 2. Secret 目录规则（整棵凭据目录划入 Local{is_secret: true}）
-        if matches!(seg, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker") {
-            return PathClass::Local { is_secret: true };
+        // 2. Secret 目录与凭据名规则（整棵子树划入 Local { is_secret: true }）
+        if is_secret_segment(seg) {
+            has_secret = true;
+        } else if is_cache_segment(seg) {
+            // 3. Cache 目录与构建产物后缀规则（零拷贝原位共享 + Change-Time Fence）
+            has_cache = true;
+        } else if is_local_non_secret_segment(seg) {
+            // 4. 普通 Local 忽略规则（不进 diff/apply/snap）
+            has_local = true;
         }
     }
 
-    // 3. Secret 文件名规则
-    if is_secret_basename(last_seg) {
-        return PathClass::Local { is_secret: true };
+    if has_secret {
+        PathClass::Local { is_secret: true }
+    } else if has_cache {
+        PathClass::Cache
+    } else if has_local {
+        PathClass::Local { is_secret: false }
+    } else {
+        // 5. 默认归为 Source 主源码树
+        PathClass::Source
     }
-
-    // 4. Cache 目录与构建产物后缀规则（零拷贝原位共享 + Change-Time Fence）
-    for seg in norm.split('/') {
-        if matches!(
-            seg,
-            "target"
-                | "build"
-                | "cache"
-                | "node_modules"
-                | "__pycache__"
-                | ".next"
-                | ".nuxt"
-                | ".turbo"
-                | ".gradle"
-                | ".pytest_cache"
-                | ".mypy_cache"
-                | ".ruff_cache"
-        ) {
-            return PathClass::Cache;
-        }
-    }
-    if last_seg.ends_with(".o")
-        || last_seg.ends_with(".a")
-        || last_seg.ends_with(".d")
-        || last_seg.ends_with(".rlib")
-        || last_seg.ends_with(".pyc")
-    {
-        return PathClass::Cache;
-    }
-
-    // 5. 普通 Local 忽略规则（不进 diff/apply/snap）
-    if last_seg.ends_with(".local") || last_seg.ends_with(".log") {
-        return PathClass::Local { is_secret: false };
-    }
-
-    // 6. 默认归为 Source 主源码树
-    PathClass::Source
 }
 
 /// Checkout 引擎错误码。

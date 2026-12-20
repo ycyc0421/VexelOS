@@ -1,6 +1,7 @@
 //! 虚拟内存映射类系统调用（`mmap_anon` / `mmap_file` / `munmap` / `msync`）。
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::agent::checkout;
 use crate::fs::vfs::{self, FileType, Filesystem};
@@ -11,9 +12,9 @@ use crate::user::cap::{self, AuditEventKind, CapRights, FdTarget};
 use crate::user::UserProcess;
 
 use super::{
-    EACCES, EINVAL, EIO, ENODEV, ENOMEM, EROFS, MAP_PRIVATE, MAP_SHARED, MS_ASYNC, MS_SYNC,
-    O_ACCMODE, O_RDWR, PROT_ALLOWED, PROT_EXEC, PROT_READ, PROT_WRITE, lookup_and_check_fd,
-    vfs_err_to_errno,
+    EACCES, EINVAL, EIO, ENODEV, ENOMEM, EROFS, IO_BOUNCE_SIZE, MAP_PRIVATE, MAP_SHARED,
+    MS_ASYNC, MS_SYNC, O_ACCMODE, O_RDWR, PROT_ALLOWED, PROT_EXEC, PROT_READ, PROT_WRITE,
+    lookup_and_check_fd, vfs_err_to_errno,
 };
 
 pub(super) fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64) -> i64 {
@@ -60,6 +61,7 @@ pub(super) fn sys_mmap_anon(proc: &UserProcess, _hint: u64, len: u64, prot: u64)
     }
 }
 
+#[inline(never)]
 pub(super) fn sys_mmap_file(
     proc: &UserProcess,
     fd: u64,
@@ -161,6 +163,11 @@ pub(super) fn sys_mmap_file(
         if req_end > max_aligned {
             return EINVAL;
         }
+        let mut kbuf = Vec::new();
+        if kbuf.try_reserve_exact(IO_BOUNCE_SIZE).is_err() {
+            return ENOMEM;
+        }
+        kbuf.resize(IO_BOUNCE_SIZE, 0);
         let va = match proc
             .address_space
             .lock()
@@ -174,7 +181,6 @@ pub(super) fn sys_mmap_file(
         let page_sz = crate::mm::addr::PAGE_SIZE_4K as usize;
         let num_pages = crate::mm::addr::align_up(len, crate::mm::addr::PAGE_SIZE_4K) as usize
             / page_sz;
-        let mut kbuf = [0u8; 4096];
         for p in 0..num_pages {
             kbuf.fill(0);
             let file_pos = offset + (p as u64) * (page_sz as u64);

@@ -30,8 +30,8 @@ mod wait;
 pub use lifecycle::{
     cpu_snapshots, current_agent_role, current_ticks_run, current_tid, current_tid_lockfree,
     current_user_proc, exit_current, handle_current_user_file_pf, has_any_direct_user_child,
-    is_direct_user_child, join, kill_user_task, pin_current_to_cpu, reap_exited,
-    reparent_children_to_orphan,
+    is_direct_user_child, is_live_user_task, join, kill_user_task, pin_current_to_cpu,
+    reap_exited, reparent_children_to_orphan,
     set_current_agent_role, set_current_cpu_mask, spawn, spawn_on_cpu, spawn_user_task,
     spawn_user_task_with_role, spawn_user_task_with_role_and_hook, spawn_with_config,
     spawn_with_config_on_cpu, status, task_snapshots, total_ipi_resched,

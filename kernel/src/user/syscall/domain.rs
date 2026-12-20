@@ -115,6 +115,18 @@ pub(super) fn sys_agent_domain(
             }
         }
         DOMAIN_OP_ENTER => {
+            if proc.in_cap_mode() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "DOMAIN_ENTER_CAPMODE_DENIED",
+                );
+                return ECAPMODE;
+            }
             let domain_id = a1;
             if domain_id == 0 {
                 return EINVAL;
@@ -139,6 +151,19 @@ pub(super) fn sys_agent_domain(
                 Ok(v) => v,
                 Err(e) => return domain_err_to_errno(e),
             };
+            if proc.bound_wt_id() != 0 && branch_id != proc.bound_wt_id() {
+                domain::abort_enter_domain(domain_id, proc.pid());
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapDenied,
+                    -1,
+                    domain_id,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "DOMAIN_ENTER_WT_REBIND_DENIED",
+                );
+                return EACCES;
+            }
             let branch_ctx_opt = if branch_id != 0 {
                 match BranchContext::from_wt_id(branch_id) {
                     Ok(c) => Some(c),
@@ -150,11 +175,27 @@ pub(super) fn sys_agent_domain(
             } else {
                 None
             };
-            if let Some(child_acct) = child_acct_opt
-                && proc.adopt_mem_account(child_acct).is_err()
-            {
-                domain::abort_enter_domain(domain_id, proc.pid());
-                return ENOMEM;
+            if let Some(child_acct) = child_acct_opt {
+                match proc.adopt_mem_account(child_acct) {
+                    Ok(()) => {}
+                    Err(crate::mm::vmm::VmmError::PermissionDenied) => {
+                        domain::abort_enter_domain(domain_id, proc.pid());
+                        cap::record_cap_event(
+                            proc.pid(),
+                            AuditEventKind::RoleEscalationDenied,
+                            -1,
+                            domain_id,
+                            CapRights::EMPTY,
+                            CapRights::EMPTY,
+                            "DOMAIN_ENTER_QUOTA_LOOSEN_DENIED",
+                        );
+                        return EPERM;
+                    }
+                    Err(_) => {
+                        domain::abort_enter_domain(domain_id, proc.pid());
+                        return ENOMEM;
+                    }
+                }
             }
             if let Some(ctx) = branch_ctx_opt
                 && !proc.bind_branch_ctx_once(ctx)
@@ -174,6 +215,18 @@ pub(super) fn sys_agent_domain(
             0
         }
         DOMAIN_OP_CLOSE => {
+            if proc.in_cap_mode() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "DOMAIN_CLOSE_CAPMODE_DENIED",
+                );
+                return ECAPMODE;
+            }
             let domain_id = a1;
             let flags = a2;
             let receipt_out_ptr = a3;
@@ -199,6 +252,18 @@ pub(super) fn sys_agent_domain(
             0
         }
         DOMAIN_OP_RECEIPT => {
+            if proc.in_cap_mode() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::READ,
+                    "DOMAIN_RECEIPT_CAPMODE_DENIED",
+                );
+                return ECAPMODE;
+            }
             let domain_id = a1;
             let receipt_out_ptr = a2;
             if domain_id == 0 || receipt_out_ptr == 0 {
@@ -220,6 +285,18 @@ pub(super) fn sys_agent_domain(
             0
         }
         DOMAIN_OP_DESTROY => {
+            if proc.in_cap_mode() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "DOMAIN_DESTROY_CAPMODE_DENIED",
+                );
+                return ECAPMODE;
+            }
             let domain_id = a1;
             if domain_id == 0 {
                 return EINVAL;
@@ -330,21 +407,6 @@ pub(super) fn sys_agent_domain(
         DOMAIN_OP_WRITE_IF_GEN => {
             let wt_id = a1;
             let req_ptr = a2;
-            if req_ptr == 0 {
-                return EINVAL;
-            }
-            let mut req_bytes = [0u8; core::mem::size_of::<GenWriteReq>()];
-            if let Err(e) = uaccess::copy_from_user(&proc.address_space, req_ptr, &mut req_bytes) {
-                return e;
-            }
-            let req: GenWriteReq =
-                unsafe { core::ptr::read_unaligned(req_bytes.as_ptr() as *const GenWriteReq) };
-            let Ok(data_len) = usize::try_from(req.data_len) else {
-                return EINVAL;
-            };
-            if data_len > MAX_IO_CHUNK {
-                return EINVAL;
-            }
             if wt_id != 0 {
                 if proc.in_cap_mode() || proc.has_branch_ctx() {
                     if proc.bound_wt_id() != wt_id {
@@ -379,6 +441,21 @@ pub(super) fn sys_agent_domain(
                     "WRITE_IF_GEN_HOST_CONFINED",
                 );
                 return ECAPMODE;
+            }
+            if req_ptr == 0 {
+                return EINVAL;
+            }
+            let mut req_bytes = [0u8; core::mem::size_of::<GenWriteReq>()];
+            if let Err(e) = uaccess::copy_from_user(&proc.address_space, req_ptr, &mut req_bytes) {
+                return e;
+            }
+            let req: GenWriteReq =
+                unsafe { core::ptr::read_unaligned(req_bytes.as_ptr() as *const GenWriteReq) };
+            let Ok(data_len) = usize::try_from(req.data_len) else {
+                return EINVAL;
+            };
+            if data_len > MAX_IO_CHUNK {
+                return EINVAL;
             }
 
             let path = match uaccess::copy_user_str(

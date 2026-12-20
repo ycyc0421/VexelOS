@@ -309,11 +309,23 @@ impl SandboxMemAccount {
     /// 返回本账本或其父 `Session` 账本是否施加了有效硬内存配额。
     #[inline]
     pub fn has_effective_quota(&self) -> bool {
-        self.quota_pages().is_some()
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|p| p.quota_pages().is_some())
+        self.effective_quota_pages().is_some()
+    }
+
+    /// 计算本账本叠加父 `Session` 账本后的真实有效硬内存配额上限页数（两者皆未设限才返回 `None`，否则取较小值）。
+    #[inline]
+    pub fn effective_quota_pages(&self) -> Option<usize> {
+        let self_q = self.quota_pages().map(|q| q as usize);
+        let parent_q = self
+            .parent
+            .as_ref()
+            .and_then(|p| p.quota_pages().map(|q| q as usize));
+        match (self_q, parent_q) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// 检查本账本或其父 `Session` 账本是否已触及/超过硬配额上限。
@@ -940,6 +952,13 @@ impl AddressSpace {
         if Arc::ptr_eq(&self.mem_account, &new_account) {
             self.enable_zero_on_free();
             return Ok(());
+        }
+        // 单调不放宽硬不变量：若旧账本已有有效配额上限，新账本有效配额上限必须存在且 <= 旧有效配额上限
+        if let Some(old_q) = self.mem_account.effective_quota_pages() {
+            match new_account.effective_quota_pages() {
+                Some(new_q) if new_q <= old_q => {}
+                _ => return Err(VmmError::PermissionDenied),
+            }
         }
         SandboxMemAccount::register(&new_account);
         let pinned_file_pages_usize: usize = self

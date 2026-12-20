@@ -71,6 +71,8 @@ struct AgentDomain {
     root_pid: Option<Tid>,
     members: [Tid; MAX_DOMAIN_MEMBERS],
     member_len: usize,
+    reaping_pids: [Tid; MAX_DOMAIN_MEMBERS],
+    reaping_len: usize,
     exit_code: i64,
     receipt_flags: u32,
     sec_denies: u32,
@@ -101,6 +103,31 @@ impl AgentDomain {
             self.member_len -= 1;
             self.members[pos] = self.members[self.member_len];
             self.members[self.member_len] = 0;
+        }
+    }
+
+    fn has_reaping_pid(&self, pid: Tid) -> bool {
+        self.reaping_pids[..self.reaping_len].contains(&pid)
+    }
+
+    fn add_reaping_pid(&mut self, pid: Tid) {
+        if pid == 0 || self.has_reaping_pid(pid) {
+            return;
+        }
+        if self.reaping_len < MAX_DOMAIN_MEMBERS {
+            self.reaping_pids[self.reaping_len] = pid;
+            self.reaping_len += 1;
+        }
+    }
+
+    fn remove_reaping_pid(&mut self, pid: Tid) {
+        if let Some(pos) = self.reaping_pids[..self.reaping_len]
+            .iter()
+            .position(|&m| m == pid)
+        {
+            self.reaping_len -= 1;
+            self.reaping_pids[pos] = self.reaping_pids[self.reaping_len];
+            self.reaping_pids[self.reaping_len] = 0;
         }
     }
 
@@ -289,6 +316,8 @@ pub fn create_domain(
         root_pid: None,
         members: [0; MAX_DOMAIN_MEMBERS],
         member_len: 0,
+        reaping_pids: [0; MAX_DOMAIN_MEMBERS],
+        reaping_len: 0,
         exit_code: 0,
         receipt_flags: 0,
         sec_denies: 0,
@@ -397,6 +426,8 @@ pub fn on_process_exit(pid: Tid, exit_code: i32) {
     if pid == 0 {
         return;
     }
+    // 在获取叶级 DOMAIN_REGISTRY 前判定是否为真实调度器托管用户任务（严守 SCHED 与 DOMAIN_REGISTRY 零反向嵌套）
+    let track_reaping = sched::is_live_user_task(pid);
     let mut auto_kill_pids = [0u32; MAX_DOMAIN_MEMBERS];
     let mut auto_kill_len = 0usize;
     let hit_domain_id;
@@ -408,6 +439,9 @@ pub fn on_process_exit(pid: Tid, exit_code: i32) {
         hit_domain_id = domain_id;
         if let Some(dom) = reg.get_mut(domain_id) {
             dom.remove_member(pid);
+            if track_reaping && dom.state != DomainState::Closed {
+                dom.add_reaping_pid(pid);
+            }
             if exit_code == -12 {
                 dom.receipt_flags |= RECEIPT_FLAG_OOM_HIT;
             }
@@ -441,6 +475,18 @@ pub fn on_process_exit(pid: Tid, exit_code: i32) {
                 dom.receipt_flags |= RECEIPT_FLAG_ORPHANS_REAPED;
             }
         }
+    }
+}
+
+/// 由 `UserProcess` 末尾成员守卫 `DomainProcDropGuard::drop` 在 `AddressSpace` 与 `CapTable`
+/// 完整析构后调用（纯叶级 `DOMAIN_REGISTRY` 自旋锁，零堆分配，IRQ 安全）。
+pub fn on_user_proc_dropped(domain_id: u64, pid: Tid) {
+    if domain_id == 0 || pid == 0 {
+        return;
+    }
+    let mut reg = DOMAIN_REGISTRY.lock();
+    if let Some(dom) = reg.get_mut(domain_id) {
+        dom.remove_reaping_pid(pid);
     }
 }
 
@@ -549,11 +595,13 @@ fn reap_domain_internal(
         dom.branch_id
     };
 
-    // 迭代强杀并等待域内所有成员离核（最多 8 轮覆盖并发 fork 收敛）
+    // 迭代强杀并等待域内所有存活成员与正在退出/析构的成员（reaping_pids）彻底离核析构完毕
     let mut total_killed = 0u32;
-    for _ in 0..8 {
+    loop {
         let mut victims = [0u32; MAX_DOMAIN_MEMBERS];
         let mut vlen = 0usize;
+        let mut reaping = [0u32; MAX_DOMAIN_MEMBERS];
+        let mut rlen = 0usize;
         {
             let reg = DOMAIN_REGISTRY.lock();
             let Some(dom) = reg.get(domain_id) else {
@@ -565,8 +613,14 @@ fn reap_domain_internal(
                     vlen += 1;
                 }
             }
+            for &p in &dom.reaping_pids[..dom.reaping_len] {
+                if p != 0 && p != exclude_pid && rlen < MAX_DOMAIN_MEMBERS {
+                    reaping[rlen] = p;
+                    rlen += 1;
+                }
+            }
         }
-        if vlen == 0 {
+        if vlen == 0 && rlen == 0 {
             break;
         }
         for &pid in &victims[..vlen] {
@@ -577,7 +631,28 @@ fn reap_domain_internal(
         for &pid in &victims[..vlen] {
             sched::join(pid);
         }
+        for &pid in &reaping[..rlen] {
+            sched::join(pid);
+        }
         sched::reap_exited();
+        buddy::drain_deferred_refcount_releases();
+        SandboxMemAccount::drain_deferred_vm_refunds();
+
+        let still_pending = {
+            let reg = DOMAIN_REGISTRY.lock();
+            reg.get(domain_id).is_some_and(|dom| {
+                dom.members[..dom.member_len]
+                    .iter()
+                    .any(|&p| p != 0 && p != exclude_pid)
+                    || dom.reaping_pids[..dom.reaping_len]
+                        .iter()
+                        .any(|&p| p != 0 && p != exclude_pid)
+            })
+        };
+        if !still_pending {
+            break;
+        }
+        sched::yield_now();
     }
 
     // 强制排空所有延迟页帧引用与跨账本配额退费，确保返回瞬间 1:1 归零

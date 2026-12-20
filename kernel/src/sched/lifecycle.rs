@@ -639,6 +639,18 @@ pub fn wake_parent_for_child_exit(parent_tid: Tid) {
     }
 }
 
+/// 检查 `tid` 是否为调度器当前托管的活跃 Ring 3 用户任务（尚未进入 `Exited`）。
+pub fn is_live_user_task(tid: Tid) -> bool {
+    if !is_active() || tid == IDLE_TID {
+        return false;
+    }
+    let sched = SCHED.lock();
+    sched
+        .tasks
+        .get(&tid)
+        .is_some_and(|t| t.state != TaskState::Exited && t.user_proc.is_some())
+}
+
 /// 查询 `child_tid` 是否为 `parent_tid` 的活跃直接用户子进程。
 pub fn is_direct_user_child(parent_tid: Tid, child_tid: Tid) -> bool {
     if !is_active() {

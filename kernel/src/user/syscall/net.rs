@@ -4,21 +4,30 @@ use alloc::sync::Arc;
 
 use crate::drivers::e1000;
 use crate::net::{self, tcp};
-use crate::user::cap::{self, AuditEventKind, CapRights, FdTarget, TcpSocketFd};
+use crate::user::cap::{
+    self, AuditEventKind, CapError, CapRights, CapTokenId, FdTarget, TcpSocketFd,
+};
 use crate::user::{UserProcess, uaccess};
 
 use super::{
-    ECAPMODE, EFAULT, EINVAL, GETRANDOM_SCRATCH_SIZE, MAX_GETRANDOM_BYTES, UserNetInfo,
-    cap_err_to_errno, net_err_to_errno,
+    ECAPMODE, ECONNRESET, EFAULT, EINTR, EINVAL, EREVOKED, ETIMEDOUT, GETRANDOM_SCRATCH_SIZE,
+    MAX_GETRANDOM_BYTES, UserNetInfo, cap_err_to_errno, net_err_to_errno,
 };
 
 #[inline(never)]
-pub(super) fn sys_tcp_read(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usize) -> i64 {
+pub(super) fn sys_tcp_read(
+    proc: &UserProcess,
+    fd: i32,
+    token_id: CapTokenId,
+    sock: &TcpSocketFd,
+    buf_ptr: u64,
+    len: usize,
+) -> i64 {
     if proc.domain_id() != 0 || proc.has_branch_ctx() {
         cap::record_cap_event(
             proc.pid(),
             AuditEventKind::NetDenied,
-            -1,
+            fd,
             0,
             CapRights::EMPTY,
             CapRights::READ,
@@ -28,33 +37,120 @@ pub(super) fn sys_tcp_read(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64,
     }
     const NET_BOUNCE_SIZE: usize = 1024;
     let chunk = len.min(NET_BOUNCE_SIZE);
+    if chunk == 0 {
+        return 0;
+    }
     if let Err(e) = uaccess::validate_user_range(buf_ptr, chunk) {
         return e;
     }
+    let mut deadline = net::NetDeadline::new(15_000);
     let mut kbuf = [0u8; NET_BOUNCE_SIZE];
-    // 串行化跨 fork() 共享套接字并发 sys_read（IF=1 礼让守卫，绝不在 copy_to_user 期间持有 IrqSpinLock）
-    let _rd_guard = sock.lock_read();
-    // 先窥视再拷贝到用户态，仅在 copy_to_user 成功后推进 TCP RX 游标，杜绝 EFAULT 丢字节
-    match tcp::peek_recv(sock.handle, &mut kbuf[..chunk], 15_000) {
-        Ok(0) => 0,
-        Ok(n) => match uaccess::copy_to_user(&proc.address_space, buf_ptr, &kbuf[..n]) {
-            Ok(()) => {
-                tcp::consume_recv(sock.handle, n);
-                n as i64
+
+    loop {
+        if proc.is_killed() {
+            return ECONNRESET;
+        }
+        if crate::drivers::tty::poll_and_consume_intr_if_foreground(proc.pid()) {
+            return EINTR;
+        }
+        if let Err((CapError::Revoked, cur_rights)) =
+            cap::check_rights(token_id, CapRights::READ)
+        {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::CapRevokedDenied,
+                fd,
+                token_id,
+                cur_rights,
+                CapRights::READ,
+                "sys_tcp_read",
+            );
+            return EREVOKED;
+        }
+
+        let rx_seq = net::irq_event_seq();
+        // 仅在 `try_peek -> check_rights -> copy_to_user -> consume_recv` 窗口内持有 `read_busy`，
+        // 空缓冲休眠前必须释放，杜绝共享套接字并发读端相互阻塞饥饿
+        let rd_guard = sock.lock_read();
+        if let Err((CapError::Revoked, cur_rights)) =
+            cap::check_rights(token_id, CapRights::READ)
+        {
+            drop(rd_guard);
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::CapRevokedDenied,
+                fd,
+                token_id,
+                cur_rights,
+                CapRights::READ,
+                "sys_tcp_read",
+            );
+            return EREVOKED;
+        }
+
+        match tcp::try_peek_recv(sock.handle, &mut kbuf[..chunk]) {
+            Some(Ok(0)) => {
+                drop(rd_guard);
+                return 0;
             }
-            Err(e) => e,
-        },
-        Err(e) => net_err_to_errno(e),
+            Some(Ok(n)) => {
+                if let Err((CapError::Revoked, cur_rights)) =
+                    cap::check_rights(token_id, CapRights::READ)
+                {
+                    drop(rd_guard);
+                    cap::record_cap_event(
+                        proc.pid(),
+                        AuditEventKind::CapRevokedDenied,
+                        fd,
+                        token_id,
+                        cur_rights,
+                        CapRights::READ,
+                        "sys_tcp_read",
+                    );
+                    return EREVOKED;
+                }
+                match uaccess::copy_to_user(&proc.address_space, buf_ptr, &kbuf[..n]) {
+                    Ok(()) => {
+                        tcp::consume_recv(sock.handle, n);
+                        drop(rd_guard);
+                        return n as i64;
+                    }
+                    Err(e) => {
+                        drop(rd_guard);
+                        return e;
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                drop(rd_guard);
+                return net_err_to_errno(e);
+            }
+            None => {
+                drop(rd_guard);
+            }
+        }
+
+        if deadline.expired() {
+            return ETIMEDOUT;
+        }
+        net::wait_for_rx_or_timeout(rx_seq, 2);
     }
 }
 
 #[inline(never)]
-pub(super) fn sys_tcp_write(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64, len: usize) -> i64 {
+pub(super) fn sys_tcp_write(
+    proc: &UserProcess,
+    fd: i32,
+    token_id: CapTokenId,
+    sock: &TcpSocketFd,
+    buf_ptr: u64,
+    len: usize,
+) -> i64 {
     if proc.domain_id() != 0 || proc.has_branch_ctx() {
         cap::record_cap_event(
             proc.pid(),
             AuditEventKind::NetDenied,
-            -1,
+            fd,
             0,
             CapRights::EMPTY,
             CapRights::WRITE,
@@ -66,6 +162,20 @@ pub(super) fn sys_tcp_write(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64
     let mut kbuf = [0u8; NET_BOUNCE_SIZE];
     let mut total = 0usize;
     while total < len {
+        if let Err((CapError::Revoked, cur_rights)) =
+            cap::check_rights(token_id, CapRights::WRITE)
+        {
+            cap::record_cap_event(
+                proc.pid(),
+                AuditEventKind::CapRevokedDenied,
+                fd,
+                token_id,
+                cur_rights,
+                CapRights::WRITE,
+                "sys_tcp_write",
+            );
+            return if total > 0 { total as i64 } else { EREVOKED };
+        }
         let chunk = (len - total).min(NET_BOUNCE_SIZE);
         let Some(src_va) = buf_ptr.checked_add(total as u64) else {
             return if total > 0 { total as i64 } else { EFAULT };
@@ -73,14 +183,30 @@ pub(super) fn sys_tcp_write(proc: &UserProcess, sock: &TcpSocketFd, buf_ptr: u64
         if let Err(e) = uaccess::copy_from_user(&proc.address_space, src_va, &mut kbuf[..chunk]) {
             return if total > 0 { total as i64 } else { e };
         }
-        match tcp::send(sock.handle, &kbuf[..chunk], 15_000) {
+        match tcp::send_with_cap(sock.handle, &kbuf[..chunk], 15_000, Some(token_id)) {
             Ok(n) => {
                 total += n;
                 if n < chunk {
                     break;
                 }
             }
-            Err(e) => {
+            Err(tcp::TcpCapIoError::Revoked {
+                transferred,
+                cur_rights,
+            }) => {
+                total += transferred;
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapRevokedDenied,
+                    fd,
+                    token_id,
+                    cur_rights,
+                    CapRights::WRITE,
+                    "sys_tcp_write",
+                );
+                return if total > 0 { total as i64 } else { EREVOKED };
+            }
+            Err(tcp::TcpCapIoError::Net(e)) => {
                 return if total > 0 {
                     total as i64
                 } else {
@@ -101,8 +227,8 @@ pub fn test_tcp_read_write_in_domain(
     len: usize,
 ) -> (i64, i64) {
     (
-        sys_tcp_read(proc, sock, buf_ptr, len),
-        sys_tcp_write(proc, sock, buf_ptr, len),
+        sys_tcp_read(proc, -1, 0, sock, buf_ptr, len),
+        sys_tcp_write(proc, -1, 0, sock, buf_ptr, len),
     )
 }
 

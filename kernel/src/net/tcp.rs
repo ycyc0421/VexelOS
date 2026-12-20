@@ -734,8 +734,39 @@ pub fn connect(dst_ip: u32, dst_port: u16, timeout_ms: u64) -> Result<TcpHandle,
     }
 }
 
+/// 带 Capsicum 能力令牌实时复检的 TCP I/O 错误（支持阻塞中途被 `SYS_CAP_REVOKE` 即时唤醒中止）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpCapIoError {
+    Net(NetError),
+    Revoked {
+        transferred: usize,
+        cur_rights: crate::user::cap::CapRights,
+    },
+}
+
 /// 通过已建立的 TCP 连接可靠发送数据（严格遵守 `snd_wnd - in_flight` 流控、对端 MSS 分段与超时重传）。
 pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, NetError> {
+    match send_with_cap(handle, data, timeout_ms, None) {
+        Ok(n) => Ok(n),
+        Err(TcpCapIoError::Net(e)) => Err(e),
+        Err(TcpCapIoError::Revoked { transferred, .. }) => {
+            if transferred > 0 {
+                Ok(transferred)
+            } else {
+                Err(NetError::Interrupted)
+            }
+        }
+    }
+}
+
+/// 带可选 Capsicum `CapTokenId` 吊销复检的可靠 TCP 发送：
+/// 在每轮分段入队前及阻塞等待窗口/ACK 循环每次唤醒迭代中重检 `CapRights::WRITE`，一旦吊销立即中止等待。
+pub fn send_with_cap(
+    handle: TcpHandle,
+    data: &[u8],
+    timeout_ms: u64,
+    cap_token: Option<crate::user::cap::CapTokenId>,
+) -> Result<usize, TcpCapIoError> {
     if data.is_empty() {
         return Ok(0);
     }
@@ -743,22 +774,33 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
     let mut offset = 0usize;
 
     while offset < data.len() {
+        if let Some(tok) = cap_token
+            && let Err((crate::user::cap::CapError::Revoked, cur_rights)) =
+                crate::user::cap::check_rights(tok, crate::user::cap::CapRights::WRITE)
+        {
+            return Err(TcpCapIoError::Revoked {
+                transferred: offset,
+                cur_rights,
+            });
+        }
         // 按对端通告窗口 `snd_wnd - in_flight` 与 MSS 分段发送，绝不超窗发送
         let (seg_to_send, persist_probe): (Option<(TcpCtrlSeg, usize, usize)>, Option<TcpCtrlSeg>) = {
             let mut tbl = TCP_TABLE.lock();
-            let c = tbl.get_mut(handle).ok_or(NetError::ConnReset)?;
+            let c = tbl
+                .get_mut(handle)
+                .ok_or(TcpCapIoError::Net(NetError::ConnReset))?;
             if c.reset_by_peer {
                 return if offset > 0 {
                     Ok(offset)
                 } else {
-                    Err(NetError::ConnReset)
+                    Err(TcpCapIoError::Net(NetError::ConnReset))
                 };
             }
             if !matches!(c.state, TcpState::Established | TcpState::CloseWait) {
                 return if offset > 0 {
                     Ok(offset)
                 } else {
-                    Err(NetError::ConnReset)
+                    Err(TcpCapIoError::Net(NetError::ConnReset))
                 };
             }
             let mss = (c.peer_mss as usize).clamp(536, TCP_LOCAL_MSS as usize);
@@ -807,7 +849,16 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
         // 若已发完、TX 缓冲已满或对端接收窗口已满，等待对端 ACK / 窗口更新
         loop {
             if crate::sched::current_user_proc().is_some_and(|p| p.is_killed()) {
-                return Err(NetError::ConnReset);
+                return Err(TcpCapIoError::Net(NetError::ConnReset));
+            }
+            if let Some(tok) = cap_token
+                && let Err((crate::user::cap::CapError::Revoked, cur_rights)) =
+                    crate::user::cap::check_rights(tok, crate::user::cap::CapRights::WRITE)
+            {
+                return Err(TcpCapIoError::Revoked {
+                    transferred: offset,
+                    cur_rights,
+                });
             }
             let rx_seq = net::irq_event_seq();
             net::poll();
@@ -817,14 +868,14 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
                     return if offset > 0 {
                         Ok(offset)
                     } else {
-                        Err(NetError::ConnReset)
+                        Err(TcpCapIoError::Net(NetError::ConnReset))
                     };
                 };
                 if c.reset_by_peer {
-                    return Err(NetError::ConnReset);
+                    return Err(TcpCapIoError::Net(NetError::ConnReset));
                 }
                 if c.timed_out {
-                    return Err(NetError::TimedOut);
+                    return Err(TcpCapIoError::Net(NetError::TimedOut));
                 }
                 if offset >= data.len() {
                     c.tx_len == 0
@@ -842,7 +893,7 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
                 break;
             }
             if deadline.expired() {
-                return Err(NetError::TimedOut);
+                return Err(TcpCapIoError::Net(NetError::TimedOut));
             }
             net::wait_for_rx_or_timeout(rx_seq, 2);
         }
@@ -851,8 +902,48 @@ pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, Ne
     Ok(offset)
 }
 
+/// 非阻塞窥视一次 TCP 接收环数据（不推进读游标；尚无可读数据且连接未关闭时返回 `None`）。
+pub fn try_peek_recv(handle: TcpHandle, out: &mut [u8]) -> Option<Result<usize, NetError>> {
+    if out.is_empty() {
+        return Some(Ok(0));
+    }
+    net::poll();
+    let tbl = TCP_TABLE.lock();
+    let Some(c) = tbl.get(handle) else {
+        return Some(Ok(0));
+    };
+    if c.rx_len > 0 {
+        let n = c.rx_peek(out);
+        Some(Ok(n))
+    } else if c.peer_fin || matches!(c.state, TcpState::CloseWait | TcpState::LastAck) {
+        Some(Ok(0))
+    } else if c.reset_by_peer {
+        Some(Err(NetError::ConnReset))
+    } else if c.timed_out {
+        Some(Err(NetError::TimedOut))
+    } else if c.state == TcpState::Closed {
+        Some(Ok(0))
+    } else {
+        None
+    }
+}
+
 /// 阻塞窥视 TCP 接收环数据但不推进读游标（供 `SYS_READ` 在 `copy_to_user` 成功后再提交消费，防 `EFAULT` 丢字节）。
 pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<usize, NetError> {
+    match peek_recv_with_cap(handle, out, timeout_ms, None) {
+        Ok(n) => Ok(n),
+        Err(TcpCapIoError::Net(e)) => Err(e),
+        Err(TcpCapIoError::Revoked { .. }) => Err(NetError::Interrupted),
+    }
+}
+
+/// 带可选 Capsicum `CapTokenId` 吊销复检的阻塞 TCP 接收环窥视（每轮唤醒即刻复核，绝不消费任何接收环字节）。
+pub fn peek_recv_with_cap(
+    handle: TcpHandle,
+    out: &mut [u8],
+    timeout_ms: u64,
+    cap_token: Option<crate::user::cap::CapTokenId>,
+) -> Result<usize, TcpCapIoError> {
     if out.is_empty() {
         return Ok(0);
     }
@@ -861,40 +952,36 @@ pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<u
     loop {
         if let Some(p) = crate::sched::current_user_proc() {
             if p.is_killed() {
-                return Err(NetError::ConnReset);
+                return Err(TcpCapIoError::Net(NetError::ConnReset));
             }
             if crate::drivers::tty::poll_and_consume_intr_if_foreground(p.pid()) {
-                return Err(NetError::Interrupted);
+                return Err(TcpCapIoError::Net(NetError::Interrupted));
             }
+        }
+        if let Some(tok) = cap_token
+            && let Err((crate::user::cap::CapError::Revoked, cur_rights)) =
+                crate::user::cap::check_rights(tok, crate::user::cap::CapRights::READ)
+        {
+            return Err(TcpCapIoError::Revoked {
+                transferred: 0,
+                cur_rights,
+            });
         }
         let rx_seq = net::irq_event_seq();
-        net::poll();
-        let res = {
-            let tbl = TCP_TABLE.lock();
-            let Some(c) = tbl.get(handle) else {
-                return Ok(0);
-            };
-            if c.rx_len > 0 {
-                let n = c.rx_peek(out);
-                Some(Ok(n))
-            } else if c.peer_fin || matches!(c.state, TcpState::CloseWait | TcpState::LastAck) {
-                Some(Ok(0))
-            } else if c.reset_by_peer {
-                Some(Err(NetError::ConnReset))
-            } else if c.timed_out {
-                Some(Err(NetError::TimedOut))
-            } else if c.state == TcpState::Closed {
-                Some(Ok(0))
-            } else {
-                None
+        if let Some(res) = try_peek_recv(handle, out) {
+            if let Some(tok) = cap_token
+                && let Err((crate::user::cap::CapError::Revoked, cur_rights)) =
+                    crate::user::cap::check_rights(tok, crate::user::cap::CapRights::READ)
+            {
+                return Err(TcpCapIoError::Revoked {
+                    transferred: 0,
+                    cur_rights,
+                });
             }
-        };
-
-        if let Some(r) = res {
-            return r;
+            return res.map_err(TcpCapIoError::Net);
         }
         if deadline.expired() {
-            return Err(NetError::TimedOut);
+            return Err(TcpCapIoError::Net(NetError::TimedOut));
         }
         net::wait_for_rx_or_timeout(rx_seq, 2);
     }

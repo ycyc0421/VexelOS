@@ -351,6 +351,33 @@ impl Drop for ProcessPrompt {
     }
 }
 
+/// `UserProcess` 末尾成员析构守卫：利用 Rust RFC 1857 结构体字段按声明顺序析构保证，
+/// 确保 `address_space`（解绑全部 `ext4` `mmap_active_inodes` 并退还 `ToolCall`/`Session` 页帧）
+/// 与 `cap_table`（关闭全部管道写端/FD/能力令牌）100% 析构完毕后，才通知 `AgentDomain` 移除 `reaping_pids`。
+struct DomainProcDropGuard {
+    pid: AtomicU32,
+    domain_id: AtomicU64,
+}
+
+impl DomainProcDropGuard {
+    const fn new(domain_id: u64) -> Self {
+        Self {
+            pid: AtomicU32::new(0),
+            domain_id: AtomicU64::new(domain_id),
+        }
+    }
+}
+
+impl Drop for DomainProcDropGuard {
+    fn drop(&mut self) {
+        let pid = self.pid.load(Ordering::Acquire);
+        let domain_id = self.domain_id.load(Ordering::Acquire);
+        if pid != 0 && domain_id != 0 {
+            crate::agent::domain::on_user_proc_dropped(domain_id, pid);
+        }
+    }
+}
+
 /// Ring 3 用户进程控制块（绑定于 `Task::user_proc`）。
 pub struct UserProcess {
     pid: AtomicU32,
@@ -377,6 +404,8 @@ pub struct UserProcess {
     pub address_space: IrqSpinLock<AddressSpace>,
     pub cap_table: IrqSpinLock<CapTable>,
     children: IrqSpinLock<ChildSlots>,
+    /// 必须始终保持为 `UserProcess` 最后一个字段，严禁在其后追加任何持有资源的字段。
+    domain_drop_guard: DomainProcDropGuard,
 }
 
 impl UserProcess {
@@ -454,6 +483,7 @@ impl UserProcess {
             address_space: IrqSpinLock::new(address_space),
             cap_table: IrqSpinLock::new(cap_table),
             children: IrqSpinLock::new(ChildSlots::new()),
+            domain_drop_guard: DomainProcDropGuard::new(domain_id),
         }
     }
 
@@ -479,9 +509,14 @@ impl UserProcess {
 
     #[inline]
     pub fn set_domain_id_once(&self, id: u64) -> bool {
-        self.domain_id
+        let ok = self
+            .domain_id
             .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_ok();
+        if ok {
+            self.domain_drop_guard.domain_id.store(id, Ordering::Release);
+        }
+        ok
     }
 
     #[inline]
@@ -494,10 +529,14 @@ impl UserProcess {
         self.branch_ctx.lock().is_some()
     }
 
-    /// 不可逆绑定进程树级分支视图（一旦绑定禁止解绑或切换，同步更新 `bound_wt_id`）。
+    /// 不可逆绑定进程树级分支视图（一旦绑定禁止解绑或切换，且严禁覆写已绑定的不同 `bound_wt_id`）。
     pub fn bind_branch_ctx_once(&self, ctx: BranchContext) -> bool {
         let mut g = self.branch_ctx.lock();
         if g.is_some() {
+            return false;
+        }
+        let cur_wt = self.bound_wt_id.load(Ordering::Acquire);
+        if cur_wt != 0 && cur_wt != ctx.branch_id {
             return false;
         }
         self.bound_wt_id.store(ctx.branch_id, Ordering::Release);
@@ -599,6 +638,7 @@ impl UserProcess {
     #[inline]
     pub fn bind_pid(&self, pid: Tid) {
         self.pid.store(pid, Ordering::Release);
+        self.domain_drop_guard.pid.store(pid, Ordering::Release);
     }
 
     #[inline]
@@ -656,6 +696,7 @@ impl UserProcess {
 /// 子进程孤儿化、重读并校验活跃 `parent_pid`、清理名下孤儿僵尸、写入退出状态、唤醒父进程并永久切离，
 /// 彻底消除父子并发退出导致的僵尸槽永久泄漏竞态。
 pub fn terminate_current_user_task(exit_code: i32) -> ! {
+    sched::reap_exited();
     let pid = sched::current_tid_lockfree();
     if let Some(proc) = sched::current_user_proc() {
         proc.scrub_prompt();

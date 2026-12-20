@@ -1,6 +1,7 @@
 //! 文件与 VFS 类系统调用（`read` / `write` / `open` / `close` / `stat` / `unlink`）。
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::agent::branch::{self, BranchRoute};
 use crate::agent::checkout::{self, CheckoutError};
@@ -14,12 +15,41 @@ use crate::user::{UserProcess, uaccess};
 
 use super::net::{sys_tcp_read, sys_tcp_write};
 use super::{
-    EACCES, EBADF, EBUSY, ECAPMODE, EEXIST, EFAULT, EINVAL, EISDIR, ENOTDIR, EROFS,
+    EACCES, EBADF, EBUSY, ECAPMODE, EEXIST, EFAULT, EINVAL, EISDIR, ENOMEM, ENOTDIR, EROFS,
     IO_BOUNCE_SIZE, MAX_IO_CHUNK, O_ACCMODE, O_CREAT, O_EXCL, O_EXEC, O_RDONLY, O_RDWR, O_TRUNC,
     O_WRONLY, UserStat, cap_err_to_errno, checkout_err_to_errno, lookup_and_check_fd,
     vfs_err_to_errno,
 };
 
+#[inline(never)]
+fn write_console_chunks(proc: &UserProcess, buf_ptr: u64, len: usize) -> i64 {
+    const CONSOLE_BOUNCE_SIZE: usize = 512;
+    let mut kbuf = [0u8; CONSOLE_BOUNCE_SIZE];
+    let mut total = 0usize;
+    while total < len {
+        let chunk = (len - total).min(CONSOLE_BOUNCE_SIZE);
+        let Some(src_va) = buf_ptr.checked_add(total as u64) else {
+            return if total > 0 { total as i64 } else { EFAULT };
+        };
+        if let Err(e) = uaccess::copy_from_user(&proc.address_space, src_va, &mut kbuf[..chunk]) {
+            return if total > 0 { total as i64 } else { e };
+        }
+        // 将 Ring 3 控制台输出镜像至 GOP 双缓冲控制台与 COM1 串口
+        if let Ok(s) = core::str::from_utf8(&kbuf[..chunk]) {
+            kprint!("{}", s);
+        } else {
+            for &b in &kbuf[..chunk] {
+                if b.is_ascii_graphic() || b == b' ' || b == b'\n' || b == b'\t' {
+                    kprint!("{}", b as char);
+                }
+            }
+        }
+        total += chunk;
+    }
+    total as i64
+}
+
+#[inline(never)]
 pub(super) fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
     let (token_id, target) = match lookup_and_check_fd(proc, fd, CapRights::READ, "sys_read") {
         Ok(v) => v,
@@ -34,12 +64,17 @@ pub(super) fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) 
         FdTarget::ConsoleStdin => crate::drivers::tty::read_stdin(proc, token_id, buf_ptr, len),
         FdTarget::ConsoleStdout | FdTarget::ConsoleStderr => EBADF,
         FdTarget::VfsFile(file_arc) => {
-            // 持有可休眠 RtMutex 串行化共享 OpenFile 游标偏移，并以固定 4 KiB 栈上中转缓冲分块读取（零 SLUB 分配）
+            // 可失败堆分配 4 KiB 中转块（压降单函数内核栈帧至 < 512 B，调用结束即刻释放零泄漏），并持 RtMutex 串行化共享游标
+            let alloc_sz = len.min(IO_BOUNCE_SIZE);
+            let mut kbuf = Vec::new();
+            if kbuf.try_reserve_exact(alloc_sz).is_err() {
+                return ENOMEM;
+            }
+            kbuf.resize(alloc_sz, 0);
             let mut f = file_arc.lock();
-            let mut kbuf = [0u8; IO_BOUNCE_SIZE];
             let mut total = 0usize;
             while total < len {
-                let chunk = (len - total).min(IO_BOUNCE_SIZE);
+                let chunk = (len - total).min(alloc_sz);
                 let n = {
                     let OpenFileInner {
                         ref fs,
@@ -83,7 +118,7 @@ pub(super) fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) 
             }
             total as i64
         }
-        FdTarget::TcpSocket(sock) => sys_tcp_read(proc, &sock, buf_ptr, len),
+        FdTarget::TcpSocket(sock) => sys_tcp_read(proc, fd as i32, token_id, &sock, buf_ptr, len),
         FdTarget::Pipe(pipe) => {
             if pipe.is_write() {
                 EBADF
@@ -95,6 +130,7 @@ pub(super) fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) 
     }
 }
 
+#[inline(never)]
 pub(super) fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
     let (token_id, target) = match lookup_and_check_fd(proc, fd, CapRights::WRITE, "sys_write") {
         Ok(v) => v,
@@ -107,40 +143,21 @@ pub(super) fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64)
 
     match target {
         FdTarget::ConsoleStdout | FdTarget::ConsoleStderr => {
-            let mut kbuf = [0u8; IO_BOUNCE_SIZE];
-            let mut total = 0usize;
-            while total < len {
-                let chunk = (len - total).min(IO_BOUNCE_SIZE);
-                let Some(src_va) = buf_ptr.checked_add(total as u64) else {
-                    return if total > 0 { total as i64 } else { EFAULT };
-                };
-                if let Err(e) =
-                    uaccess::copy_from_user(&proc.address_space, src_va, &mut kbuf[..chunk])
-                {
-                    return if total > 0 { total as i64 } else { e };
-                }
-                // 将 Ring 3 控制台输出镜像至 GOP 双缓冲控制台与 COM1 串口
-                if let Ok(s) = core::str::from_utf8(&kbuf[..chunk]) {
-                    kprint!("{}", s);
-                } else {
-                    for &b in &kbuf[..chunk] {
-                        if b.is_ascii_graphic() || b == b' ' || b == b'\n' || b == b'\t' {
-                            kprint!("{}", b as char);
-                        }
-                    }
-                }
-                total += chunk;
-            }
-            total as i64
+            write_console_chunks(proc, buf_ptr, len)
         }
         FdTarget::ConsoleStdin => EBADF,
         FdTarget::VfsFile(file_arc) => {
-            // 持有可休眠 RtMutex 串行化共享 OpenFile 游标偏移，并以固定 4 KiB 栈上中转缓冲分块写入（零 SLUB 分配）
+            // 可失败堆分配 4 KiB 中转块（压降单函数内核栈帧至 < 512 B，调用结束即刻释放零泄漏），并持 RtMutex 串行化共享游标
+            let alloc_sz = len.min(IO_BOUNCE_SIZE);
+            let mut kbuf = Vec::new();
+            if kbuf.try_reserve_exact(alloc_sz).is_err() {
+                return ENOMEM;
+            }
+            kbuf.resize(alloc_sz, 0);
             let mut f = file_arc.lock();
-            let mut kbuf = [0u8; IO_BOUNCE_SIZE];
             let mut total = 0usize;
             while total < len {
-                let chunk = (len - total).min(IO_BOUNCE_SIZE);
+                let chunk = (len - total).min(alloc_sz);
                 let Some(src_va) = buf_ptr.checked_add(total as u64) else {
                     return if total > 0 { total as i64 } else { EFAULT };
                 };
@@ -178,7 +195,7 @@ pub(super) fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64)
             }
             total as i64
         }
-        FdTarget::TcpSocket(sock) => sys_tcp_write(proc, &sock, buf_ptr, len),
+        FdTarget::TcpSocket(sock) => sys_tcp_write(proc, fd as i32, token_id, &sock, buf_ptr, len),
         FdTarget::Pipe(pipe) => {
             if !pipe.is_write() {
                 EBADF

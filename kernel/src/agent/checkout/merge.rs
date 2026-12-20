@@ -14,7 +14,7 @@ use crate::user::cap::{self, AuditEventKind, CapRights};
 use super::{BranchStatus, Checkout, REGISTRY};
 use super::fence::{
     STAT_CONFLICT_DENIALS, STAT_TOTAL_APPLIES, STAT_TOTAL_SNAPS, current_change_epoch,
-    note_host_path_change,
+    host_path_epoch, note_host_path_change,
 };
 use super::mem_tier::{
     CapturedSourceEntry, ChunkedBytes, FrozenLayer, SharedFrozenCharge, TrashItem, UpperLayer,
@@ -80,6 +80,22 @@ impl Checkout {
             ResolvedEntry::Base(base_rel) => {
                 if base_rel != rel {
                     if !classify_path(&base_rel).is_source() {
+                        return Ok(None);
+                    }
+                    if let Some(src_base) = self.base.sources.get(&base_rel) {
+                        let unchanged = self.base.sources.get(rel).is_some_and(|b| {
+                            b.size == src_base.size
+                                && b.mode == src_base.mode
+                                && b.fnv64 == src_base.fnv64
+                                && b.crc32c == src_base.crc32c
+                        });
+                        if !unchanged {
+                            return Ok(Some(if self.base.sources.contains_key(rel) {
+                                'M'
+                            } else {
+                                'A'
+                            }));
+                        }
                         return Ok(None);
                     }
                     let abs = self.safe_base_abs_path(&base_rel)?;
@@ -440,6 +456,71 @@ impl Checkout {
         Ok(changes)
     }
 
+    /// 在 `APPLY_LOCK` 保护下核验所有经目录 `Redirect` 回落至宿主机基线的 `ResolvedEntry::Base(base_rel)`（`base_rel != rel`）：
+    /// 即使旧路径 `base_rel` 在 Upper 中被原位重建了同指纹文件而未出现在 `changes` 中，
+    /// 仍强制核验宿主机实时 `base_rel` 为常规文件且四元组指纹与 `self.base.sources[base_rel]` 完全相等。
+    fn verify_redirected_base_sources(&self, wt_id: u64) -> Result<(), CheckoutError> {
+        let any_redirects = !self.upper.redirects.is_empty()
+            || self.frozen_layers.iter().any(|l| !l.redirects.is_empty());
+        if !any_redirects {
+            return Ok(());
+        }
+        let mut redirected_srcs: Vec<String> = Vec::new();
+        for k in self.base.sources.keys() {
+            let mut dummy_trunc = false;
+            let mut collect_src = |proj_rel: &str, _trunc: &mut bool| -> Result<(), CheckoutError> {
+                if !classify_path(proj_rel).is_source() {
+                    return Ok(());
+                }
+                if let ResolvedEntry::Base(base_rel) = self.resolve_view(proj_rel)
+                    && base_rel != proj_rel
+                    && classify_path(&base_rel).is_source()
+                    && !redirected_srcs.iter().any(|s| s == &base_rel)
+                {
+                    redirected_srcs
+                        .try_reserve(1)
+                        .map_err(|_| CheckoutError::QuotaExceeded)?;
+                    redirected_srcs.push(base_rel);
+                }
+                Ok(())
+            };
+            self.visit_projected_layers(k.as_str(), 0, &mut dummy_trunc, &mut collect_src)?;
+        }
+
+        for base_rel in &redirected_srcs {
+            let Some(exp) = self.base.sources.get(base_rel.as_str()) else {
+                return Err(record_apply_conflict(
+                    wt_id,
+                    "wt_apply redirect uncaptured base conflict",
+                ));
+            };
+            let src_abs = self.safe_base_abs_path(base_rel)?;
+            match vfs::stat(&src_abs) {
+                Ok(meta) if meta.file_type == FileType::File => {
+                    let (live_len, l_fnv, l_crc) = vfs_file_fingerprint_streaming(&src_abs)?;
+                    if exp.size != live_len
+                        || exp.mode != (meta.mode & 0o7777)
+                        || exp.fnv64 != l_fnv
+                        || exp.crc32c != l_crc
+                    {
+                        return Err(record_apply_conflict(
+                            wt_id,
+                            "wt_apply redirect source hash conflict",
+                        ));
+                    }
+                }
+                Ok(_) | Err(VfsError::NotFound) | Err(VfsError::NotDir) => {
+                    return Err(record_apply_conflict(
+                        wt_id,
+                        "wt_apply redirect source missing/type conflict",
+                    ));
+                }
+                Err(e) => return Err(CheckoutError::from(e)),
+            }
+        }
+        Ok(())
+    }
+
     /// $O(1)$ 冻结当前 Upper 为不可变层并开启新空 Upper（受 `MAX_FROZEN_LAYERS` 硬上限保护）。
     pub(super) fn snap(&mut self, next_snap_id: &mut u64) -> Result<u64, CheckoutError> {
         if self.frozen_layers.len() >= MAX_FROZEN_LAYERS {
@@ -456,6 +537,127 @@ impl Checkout {
         STAT_TOTAL_SNAPS.fetch_add(1, Ordering::AcqRel);
         Ok(snap_id)
     }
+}
+
+fn record_apply_conflict(wt_id: u64, reason: &'static str) -> CheckoutError {
+    STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
+    let pid = sched::current_tid_lockfree();
+    cap::record_cap_event(
+        pid,
+        AuditEventKind::ConflictDenied,
+        -1,
+        wt_id,
+        CapRights::EMPTY,
+        CapRights::WRITE,
+        reason,
+    );
+    CheckoutError::Conflict
+}
+
+/// 迭代核验宿主机目录目标 `abs` 是否属于合法的「清空目录内基线文件后替换为同名常规文件」：
+/// - 若基线原本是常规文件（宿主并发换成了目录）、当前变更为 `Delete`、或目录及任一子目录 `host_path_epoch >= wt.fence_epoch`
+///   （宿主在 Checkout 创建后并发新建/改动）、或目录子树下存在任何未被本次 `changes` 中 `Delete` 覆盖的现存宿主文件，
+///   立即记录 `ConflictDenied` 并返回 `CheckoutError::Conflict` (`ECONFLICT`)；
+/// - 合法时按自顶向下顺序返回待移除目录列表 `(dir_abs, dir_mode)`（Phase 2 逆序自底向上 `unlink`，回滚时逆序自顶向下 `mkdir`）。
+fn validate_and_plan_dir_replacement(
+    wt: &Checkout,
+    wt_id: u64,
+    ch: &SourceChange,
+    abs: &str,
+    base_was_file: bool,
+    changes: &[SourceChange],
+) -> Result<Vec<(String, u16)>, CheckoutError> {
+    if base_was_file
+        || matches!(ch.kind, SourceChangeKind::Delete { .. })
+        || host_path_epoch(abs) >= wt.fence_epoch
+    {
+        return Err(record_apply_conflict(
+            wt_id,
+            "wt_apply 3-way dir target conflict",
+        ));
+    }
+
+    let mut dirs_top_down: Vec<(String, u16)> = Vec::new();
+    let mut worklist: Vec<(String, String)> = Vec::new();
+    worklist
+        .try_reserve(1)
+        .map_err(|_| CheckoutError::QuotaExceeded)?;
+    worklist.push((ch.rel_path.clone(), String::from(abs)));
+
+    let mut scanned = 0usize;
+    while let Some((cur_rel, cur_abs)) = worklist.pop() {
+        if scanned >= MAX_REVIEWABLE_DIFFS.saturating_mul(2) {
+            return Err(CheckoutError::TooManyChanges);
+        }
+        scanned += 1;
+        let meta = match vfs::stat(&cur_abs) {
+            Ok(m) => m,
+            Err(VfsError::NotFound) | Err(VfsError::NotDir) => {
+                return Err(record_apply_conflict(
+                    wt_id,
+                    "wt_apply 3-way dir subtree race",
+                ));
+            }
+            Err(e) => return Err(CheckoutError::from(e)),
+        };
+        if meta.file_type != FileType::Dir || host_path_epoch(&cur_abs) >= wt.fence_epoch {
+            return Err(record_apply_conflict(
+                wt_id,
+                "wt_apply 3-way dir subtree epoch conflict",
+            ));
+        }
+        dirs_top_down
+            .try_reserve(1)
+            .map_err(|_| CheckoutError::QuotaExceeded)?;
+        dirs_top_down.push((cur_abs.clone(), meta.mode & 0o7777));
+
+        let entries = vfs::readdir(&cur_abs).map_err(CheckoutError::from)?;
+        for e in entries {
+            if e.name == "." || e.name == ".." {
+                continue;
+            }
+            let child_rel = alloc::format!("{}/{}", cur_rel, e.name);
+            let child_abs = alloc::format!("{}/{}", cur_abs, e.name);
+            let child_meta = match vfs::stat(&child_abs) {
+                Ok(m) => m,
+                Err(VfsError::NotFound) | Err(VfsError::NotDir) => {
+                    return Err(record_apply_conflict(
+                        wt_id,
+                        "wt_apply 3-way dir child race",
+                    ));
+                }
+                Err(e) => return Err(CheckoutError::from(e)),
+            };
+            match child_meta.file_type {
+                FileType::Dir => {
+                    worklist
+                        .try_reserve(1)
+                        .map_err(|_| CheckoutError::QuotaExceeded)?;
+                    worklist.push((child_rel, child_abs));
+                }
+                FileType::File => {
+                    let scheduled_delete = changes.iter().any(|other| {
+                        matches!(other.kind, SourceChangeKind::Delete { .. })
+                            && other.rel_path == child_rel
+                    });
+                    if !scheduled_delete {
+                        return Err(record_apply_conflict(
+                            wt_id,
+                            "wt_apply 3-way non-empty dir conflict",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(record_apply_conflict(
+                        wt_id,
+                        "wt_apply 3-way special entry conflict",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(dirs_top_down)
 }
 
 /// 全局 `apply` 串行化互斥锁（锁序严格在 `REGISTRY` 与 `AddressSpace` 之前，消除并发 `apply` / `SYS_MMAP_FILE` TOCTOU）。
@@ -535,6 +737,7 @@ pub fn apply_checkout_checked(
     if truncated {
         return Err(CheckoutError::TooManyChanges);
     }
+    wt.verify_redirected_base_sources(wt_id)?;
     let mut files_created = 0u32;
     let mut files_modified = 0u32;
     let mut files_deleted = 0u32;
@@ -599,24 +802,46 @@ pub fn apply_checkout_checked(
         return Ok(0);
     }
 
-    // 三阶段排序：
+    // 四阶段排序：
     // 0: 被同名目录替换的旧基线常规文件删除（确保先删文件再建同名目录及子文件）
-    // 1: 新增/修改（优先安全落盘新路径，保证普通目录重命名时基线旧文件仍可读）
-    // 2: 其余常规删除
+    // 1: 被同名常规文件替换的旧基线目录内子文件删除（确保先清空旧目录再删目录并建同名常规文件）
+    // 2: 新增/修改（优先安全落盘新路径，保证普通目录重命名时基线旧文件仍可读）
+    // 3: 其余常规删除
+    let mut file_target_paths: Vec<String> = Vec::new();
+    for c in &changes {
+        if matches!(c.kind, SourceChangeKind::ModifyOrCreate { .. }) {
+            file_target_paths
+                .try_reserve(1)
+                .map_err(|_| CheckoutError::QuotaExceeded)?;
+            file_target_paths.push(c.rel_path.clone());
+        }
+    }
     changes.sort_by_key(|c| match c.kind {
         SourceChangeKind::Delete {
             replaced_by_dir: true,
         } => 0u8,
-        SourceChangeKind::ModifyOrCreate { .. } => 1u8,
         SourceChangeKind::Delete {
             replaced_by_dir: false,
-        } => 2u8,
+        } if file_target_paths.iter().any(|m| {
+            !m.is_empty()
+                && c.rel_path.len() > m.len()
+                && c.rel_path.starts_with(m.as_str())
+                && c.rel_path.as_bytes()[m.len()] == b'/'
+        }) =>
+        {
+            1u8
+        }
+        SourceChangeKind::ModifyOrCreate { .. } => 2u8,
+        SourceChangeKind::Delete {
+            replaced_by_dir: false,
+        } => 3u8,
     });
 
     struct BeforeImage {
         abs: String,
         old_data: Option<ChunkedBytes>,
         old_mode: u16,
+        dirs_to_remove: Vec<(String, u16)>,
     }
 
     // 阶段一：严格流式三路冲突检测 + 有界 4 KiB 分块采集每条受影响路径的 before-image（绝不 OOM Panic）
@@ -628,11 +853,20 @@ pub fn apply_checkout_checked(
     for ch in &changes {
         let abs = wt.safe_base_abs_path(&ch.rel_path)?;
         let base_cap = wt.base.sources.get(&ch.rel_path);
+        let mut dirs_to_remove: Vec<(String, u16)> = Vec::new();
         let (live_fp, live_mode) = match vfs::stat(&abs) {
+            Ok(meta) if meta.file_type == FileType::Dir => {
+                dirs_to_remove = validate_and_plan_dir_replacement(
+                    wt,
+                    wt_id,
+                    ch,
+                    &abs,
+                    base_cap.is_some(),
+                    &changes,
+                )?;
+                (None, 0o644)
+            }
             Ok(meta) => {
-                if meta.file_type == FileType::Dir {
-                    return Err(CheckoutError::IsDir);
-                }
                 // Phase 1 活跃 mmap 预检（持 APPLY_LOCK 且未改写任何磁盘块前）：严禁覆写/截断/删除正被 mmap 钉扎的 ext4 文件
                 if (abs == "/mnt/ext4" || abs.starts_with("/mnt/ext4/"))
                     && let Some(ext4) = crate::fs::mounted_ext4()
@@ -713,6 +947,7 @@ pub fn apply_checkout_checked(
             abs,
             old_data,
             old_mode: live_mode,
+            dirs_to_remove,
         });
     }
 
@@ -731,7 +966,9 @@ pub fn apply_checkout_checked(
     }
 
     // 阶段二：无冲突，经 VFS / ext4 JBD2 WAL 逐 4 KiB 块流式落盘并流式回读核验完整性；任一步失败立即全量回滚
+    let mut created_files: Vec<String> = Vec::new();
     let mut created_dirs: Vec<String> = Vec::new();
+    let mut replaced_host_dirs: Vec<(String, u16)> = Vec::new();
     let mut applied = 0usize;
     let mut touched_count = 0usize;
     let mut apply_err: Option<CheckoutError> = None;
@@ -747,6 +984,18 @@ pub fn apply_checkout_checked(
                 fnv64: exp_fnv,
                 crc32c: exp_crc,
             } => {
+                if !before_images[idx].dirs_to_remove.is_empty() {
+                    for (dir_abs, dir_mode) in before_images[idx].dirs_to_remove.iter().rev() {
+                        if let Err(e) = vfs::unlink(dir_abs) {
+                            apply_err = Some(CheckoutError::from(e));
+                            break;
+                        }
+                        replaced_host_dirs.push((dir_abs.clone(), *dir_mode));
+                    }
+                    if apply_err.is_some() {
+                        break;
+                    }
+                }
                 if let Some(slash) = ch.rel_path.rfind('/') {
                     let parent_rel = &ch.rel_path[..slash];
                     let mut prefix = String::new();
@@ -776,6 +1025,9 @@ pub fn apply_checkout_checked(
                     if apply_err.is_some() {
                         break;
                     }
+                }
+                if before_images[idx].old_data.is_none() {
+                    created_files.push(abs.clone());
                 }
                 let write_res = match source {
                     SourceChangeSource::CheckoutMemTier => match wt.resolve_view(&ch.rel_path) {
@@ -826,14 +1078,14 @@ pub fn apply_checkout_checked(
     }
 
     if let Some(err) = apply_err {
-        for i in (0..touched_count).rev() {
-            let bi = &before_images[i];
-            if bi.old_data.is_none() {
-                let _ = vfs::unlink(&bi.abs);
-            }
+        for f_abs in created_files.iter().rev() {
+            let _ = vfs::unlink(f_abs);
         }
         for dir in created_dirs.iter().rev() {
             let _ = vfs::unlink(dir);
+        }
+        for (dir_abs, dir_mode) in replaced_host_dirs.iter().rev() {
+            let _ = vfs::mkdir(dir_abs, *dir_mode);
         }
         for i in (0..touched_count).rev() {
             let bi = &before_images[i];
@@ -878,6 +1130,9 @@ pub fn apply_checkout_checked(
                 new_base.sources.remove(&ch.rel_path);
             }
         }
+    }
+    for (dir_abs, _) in &replaced_host_dirs {
+        let _ = note_host_path_change(dir_abs);
     }
     for bi in &before_images {
         let _ = note_host_path_change(&bi.abs);

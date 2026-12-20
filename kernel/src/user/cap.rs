@@ -430,7 +430,12 @@ pub fn derive_token(
 
 /// 级联吊销目标令牌及其全部传递派生后代。
 pub fn revoke_token(id: CapTokenId) -> Result<(usize, CapRights), CapError> {
-    CAP_TREE.lock().revoke_cascade(id)
+    let res = CAP_TREE.lock().revoke_cascade(id);
+    if res.is_ok() && crate::sync::spinlock::irq_disable_depth() == 0 {
+        crate::net::notify_rx_irq();
+        crate::net::wake_rx_waiters();
+    }
+    res
 }
 
 /// 核验令牌未被吊销且包含所需权限位。
