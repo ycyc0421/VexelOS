@@ -50,9 +50,15 @@ mod proc_ipc;
 #[cfg(feature = "qemu-test")]
 pub use agent::{test_sandbox_allow_net, test_sandbox_bind_wt, test_wt_ctl};
 #[cfg(feature = "qemu-test")]
+pub use domain::test_agent_domain;
+#[cfg(feature = "qemu-test")]
+pub use fs::{test_sys_close, test_sys_open, test_sys_read, test_sys_write};
+#[cfg(feature = "qemu-test")]
+pub use mm::{test_sys_mmap_file, test_sys_munmap};
+#[cfg(feature = "qemu-test")]
 pub use net::test_tcp_read_write_in_domain;
 #[cfg(feature = "qemu-test")]
-pub use proc_ipc::test_epoll_ctl_in_domain;
+pub use proc_ipc::{test_epoll_ctl_in_domain, test_sys_cap_derive, test_sys_cap_revoke};
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

@@ -994,3 +994,13 @@ pub(super) fn sys_epoll_wait(
     let max_ev = usize::try_from(max_events).unwrap_or(epoll::MAX_EPOLL_TARGETS);
     ep.wait(proc, ep_token_id, events_out_ptr, max_ev, timeout_ms)
 }
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_cap_derive(proc: &UserProcess, fd: u64, mask_bits: u32) -> i64 {
+    sys_cap_derive(proc, fd, mask_bits)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_cap_revoke(proc: &UserProcess, fd: u64) -> i64 {
+    sys_cap_revoke(proc, fd)
+}

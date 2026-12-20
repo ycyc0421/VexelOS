@@ -344,3 +344,20 @@ pub(super) fn sys_msync(proc: &UserProcess, addr: u64, len: u64, flags: u64) -> 
         0
     }
 }
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_mmap_file(
+    proc: &UserProcess,
+    fd: u64,
+    offset: u64,
+    len: u64,
+    prot: u64,
+    flags: u64,
+) -> i64 {
+    sys_mmap_file(proc, fd, offset, len, prot, flags)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_munmap(proc: &UserProcess, addr: u64, len: u64) -> i64 {
+    sys_munmap(proc, addr, len)
+}

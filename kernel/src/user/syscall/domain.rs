@@ -529,3 +529,9 @@ pub(super) fn sys_agent_domain(
         _ => EINVAL,
     }
 }
+
+/// 仅限 `qemu-test`：直接调用 `sys_agent_domain` 验证 `ECAPMODE` 隔离与配额单调不放宽。
+#[cfg(feature = "qemu-test")]
+pub fn test_agent_domain(proc: &UserProcess, op: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    sys_agent_domain(proc, op, a1, a2, a3, a4)
+}

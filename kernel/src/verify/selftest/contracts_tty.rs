@@ -446,6 +446,9 @@ pub fn test_stage2a_contracts_and_tty() {
     checkout::gc_drain();
     buddy::drain_deferred_refcount_releases();
     SandboxMemAccount::drain_deferred_vm_refunds();
+    sched::sleep_ticks(1);
+    buddy::drain_deferred_refcount_releases();
+    SandboxMemAccount::drain_deferred_vm_refunds();
 
     let b0 = buddy::stats();
     let s0 = slub::snapshot();
@@ -464,10 +467,15 @@ pub fn test_stage2a_contracts_and_tty() {
         exit_code
     );
 
+    super::slice_b_audit::run_slice_b_audit_regressions();
+
     let _ = vfs::sync_all();
     sched::reap_exited();
     checkout::gc_drain();
     checkout::clear_host_change_log_prefix("/mnt/ext4/var");
+    buddy::drain_deferred_refcount_releases();
+    SandboxMemAccount::drain_deferred_vm_refunds();
+    sched::sleep_ticks(1);
     buddy::drain_deferred_refcount_releases();
     SandboxMemAccount::drain_deferred_vm_refunds();
 

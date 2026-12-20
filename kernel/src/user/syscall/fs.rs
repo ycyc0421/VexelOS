@@ -658,3 +658,23 @@ pub(super) fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -
         Err(e) => vfs_err_to_errno(e),
     }
 }
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    sys_read(proc, fd, buf_ptr, len)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    sys_write(proc, fd, buf_ptr, len)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16) -> i64 {
+    sys_open(proc, path_ptr, flags, mode)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_close(proc: &UserProcess, fd: u64) -> i64 {
+    sys_close(proc, fd)
+}

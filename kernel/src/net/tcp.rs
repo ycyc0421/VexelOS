@@ -289,6 +289,11 @@ pub fn active_count() -> usize {
 
 /// 锁外零大栈数组序列化并发送一条 TCP 分段（栈上仅占 24B TCP 头，载荷直接切片聚合发送）。
 fn transmit_seg_inner(seg: &TcpCtrlSeg, payload: &[u8], nonblocking: bool) -> Result<(), &'static str> {
+    #[cfg(feature = "qemu-test")]
+    if (seg.dst_ip >> 24) == 127 {
+        // RFC 1122 §3.2.1.3 环回地址段：合成静默套接字黑洞吸收，严禁外发至物理网卡触发 SLiRP RST
+        return Ok(());
+    }
     let cfg = net::config();
     let src_ip = cfg.ipv4_be;
     let hdr_len = if seg.include_mss { 24usize } else { 20usize };
@@ -1152,8 +1157,37 @@ pub fn test_alloc_silent_established_slot(remote_ip: u32, remote_port: u16) -> O
     conn.snd_una = 1000;
     conn.snd_nxt = 1000;
     conn.rcv_nxt = 2000;
+    conn.last_tx_tick = pit::ticks();
     Some(TcpHandle {
         slot: slot_idx as u8,
         generation,
     })
+}
+
+/// 仅限 `qemu-test`：向合成已建立 TCP 接收环注入报文并触发网络等待队列唤醒。
+#[cfg(feature = "qemu-test")]
+pub fn test_inject_rx_bytes(handle: TcpHandle, data: &[u8]) -> usize {
+    let n = {
+        let mut tbl = TCP_TABLE.lock();
+        let Some(c) = tbl.get_mut(handle) else {
+            return 0;
+        };
+        let wrote = c.rx_push(data);
+        c.rcv_nxt = c.rcv_nxt.wrapping_add(wrote as u32);
+        wrote
+    };
+    net::notify_rx_irq();
+    net::wake_rx_waiters();
+    n
+}
+
+/// 仅限 `qemu-test`：设置合成 TCP 连接的对端通告窗口 `snd_wnd`（用于复现零窗/半窗分块阻塞写）。
+#[cfg(feature = "qemu-test")]
+pub fn test_set_snd_wnd(handle: TcpHandle, wnd: u16) {
+    if let Some(c) = TCP_TABLE.lock().get_mut(handle) {
+        c.snd_wnd = wnd;
+        c.last_tx_tick = pit::ticks();
+    }
+    net::notify_rx_irq();
+    net::wake_rx_waiters();
 }

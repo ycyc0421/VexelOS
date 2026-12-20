@@ -786,3 +786,12 @@ pub fn active_domain_count() -> usize {
         .filter(|s| s.is_some())
         .count()
 }
+
+/// 仅限 `qemu-test`：获取目标自治域关联的 `ToolCall` 子内存配额账本句柄（用于验证收割返回瞬间双层账本归零）。
+#[cfg(feature = "qemu-test")]
+pub fn debug_domain_mem_account(domain_id: u64) -> Option<Arc<SandboxMemAccount>> {
+    DOMAIN_REGISTRY
+        .lock()
+        .get(domain_id)
+        .and_then(|d| d.mem_account.clone())
+}
