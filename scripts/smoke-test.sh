@@ -4,7 +4,6 @@
 # - Disposable-media ATA PIO ext4 persistence + post-QEMU e2fsck -fn (separate from clean fixture)
 # - Unwritten extent zero-read/write, 340->341 interior full-leaf split, in-place truncate, JBD2 replay/torn rejection
 # - Streaming 4 KiB cat, VFS intermediate dir & confined resolve checks, InitRD hardening
-# - Genuine Btrfs ROOT_REF RW+RO subvolumes + btrfs check --readonly exit 0
 # - UEFI ISO-Only RAMDisk fallback + BIOS/UEFI -serial none verification
 set -euo pipefail
 
@@ -17,7 +16,7 @@ if [[ ! -f "${ISO_PATH}" ]]; then
     exit 1
 fi
 
-for tool in qemu-system-x86_64 e2fsck debugfs btrfs mkfs.ext4 mkfs.btrfs openssl sha256sum; do
+for tool in qemu-system-x86_64 e2fsck debugfs mkfs.ext4 openssl sha256sum; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "ERROR: required tool '${tool}' is not installed in PATH" >&2
         exit 1
@@ -69,15 +68,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [smoke-test] Generating clean baseline ext4 & Btrfs test disk fixtures..."
+echo "==> [smoke-test] Generating clean baseline ext4 test disk fixture..."
 bash scripts/gen-disk-images.sh "${WORK_DIR}/base"
 
-echo "==> [smoke-test] Verifying clean baseline fixtures (e2fsck -fn + base-fixture read-only btrfs check --readonly + ROOT_REF)..."
+echo "==> [smoke-test] Verifying clean baseline ext4 fixture (e2fsck -fn)..."
 e2fsck -fn "${WORK_DIR}/base/ext4.img"
-btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
-BTRFS_BASE_DUMP="$(btrfs inspect-internal dump-tree -t root "${WORK_DIR}/base/btrfs.img")"
-grep -Fq "ROOT_REF" <<<"${BTRFS_BASE_DUMP}"
-grep -Fq "RDONLY" <<<"${BTRFS_BASE_DUMP}"
 
 run_case() {
     local mode="$1"
@@ -98,8 +93,6 @@ run_case() {
             -device isa-ide,id=ide0
             -drive "id=ataext4,file=${ext4_work},format=raw,if=none"
             -device ide-hd,drive=ataext4,bus=ide0.0,unit=0
-            -drive "id=atabtrfs,file=${WORK_DIR}/base/btrfs.img,format=raw,if=none,snapshot=on"
-            -device ide-hd,drive=atabtrfs,bus=ide0.0,unit=1
         )
         expected_src="ata-pio"
     fi
@@ -169,12 +162,10 @@ run_case() {
         "unwritten-zero + 340->341 interior leaf split ok"
         "[PASS] ext4 JBD2 Recovery:"
         "[PASS] ext4 TxGuard & Checkpoint Safety:"
-        "[PASS] Btrfs CRC32C + B-Tree:"
-        "root_refs=2, rw+ro verified"
         "[SMOKE] PASS: M1 assertions verified"
         "[SMOKE] PASS: M2 assertions verified"
         "[SMOKE] PASS: M3a assertions verified"
-        "ext4=${expected_src}, btrfs=${expected_src}"
+        "ext4=${expected_src},"
         "[PASS] ELF64 Loader Hardening: W^X + bounds + PT_INTERP/DYNAMIC + entry-range + budget + zero-leak verified"
         "[PASS] Ring 3 /bin/hello.elf:"
         "[PASS] Ring 3 CoW fork() (/bin/cow_demo.elf):"
@@ -279,7 +270,6 @@ run_case() {
             echo "FAIL [${mode}]: M10b SMP4 marker missing non-zero resched_ipi or zero_leak=ok" >&2
             return 1
         fi
-        btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
     else
         if ! grep -Fq "[PASS] M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus=1 distinct_worker_cpus=1 parallel_ring3=ok" "${log_file}"; then
             echo "FAIL [${mode}]: missing required M10b -smp 1 marker" >&2
@@ -339,8 +329,6 @@ sys.exit(1)
         -device isa-ide,id=ide0 \
         -drive "id=ataext4,file=${ext4_work},format=raw,if=none" \
         -device ide-hd,drive=ataext4,bus=ide0.0,unit=0 \
-        -drive "id=atabtrfs,file=${WORK_DIR}/base/btrfs.img,format=raw,if=none,snapshot=on" \
-        -device ide-hd,drive=atabtrfs,bus=ide0.0,unit=1 \
         -netdev user,id=n0 \
         -device e1000,netdev=n0 >"${log_file}" 2>&1
     local rc=$?
@@ -419,13 +407,12 @@ sys.exit(1)
         echo "FAIL [${mode}]: /.pi_workspace/src/app.rs does not contain committed 'pub fn add(a: i32, b: i32) -> i32'!" >&2
         return 1
     }
-    btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
     DBG_NET_LS="$(debugfs -R "ls /" "${ext4_work}")"
     if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_NET_LS}"; then
         echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
         return 1
     fi
-    echo "PASS [${mode^^}]: exit code ${rc}, all ${#net_markers[@]} M8a+M8c e1000/DHCP/ping/HTTP/CAP_NET/Mini-Pi markers + debugfs app.rs + e2fsck -fn=0 + btrfs check=0 verified!"
+    echo "PASS [${mode^^}]: exit code ${rc}, all ${#net_markers[@]} M8a+M8c e1000/DHCP/ping/HTTP/CAP_NET/Mini-Pi markers + debugfs app.rs + e2fsck -fn=0 verified!"
 }
 
 run_serial_none_case() {
@@ -524,6 +511,8 @@ for port in (18080, 18443):
     echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + -smp 4 + AHCI SATA DMA + Intel e1000 IRQ + Mini-Pi TLS 1.3 HTTPS, iso=${ISO_PATH})"
     echo "============================================================"
 
+    truncate -s 64K "${WORK_DIR}/ahci-scratch.raw"
+
     set +e
     timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
         -M q35 \
@@ -541,8 +530,8 @@ for port in (18080, 18443):
         -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on" \
         -drive "id=sataext4,file=${ext4_work},format=raw,if=none" \
         -device ide-hd,drive=sataext4,bus=ide.0 \
-        -drive "id=satabtrfs,file=${WORK_DIR}/base/btrfs.img,format=raw,if=none,snapshot=on" \
-        -device ide-hd,drive=satabtrfs,bus=ide.1 \
+        -drive "id=satascratch,file=${WORK_DIR}/ahci-scratch.raw,format=raw,if=none" \
+        -device ide-hd,drive=satascratch,bus=ide.1 \
         -netdev user,id=n0 \
         -device e1000,netdev=n0 >"${log_file}" 2>&1
     local rc=$?
@@ -566,7 +555,7 @@ for port in (18080, 18443):
         "[VexelOS] SMP: online=4/4 cpus"
         "[VexelOS] AHCI:"
         "[VexelOS] AHCI SATA DMA detected:"
-        "ext4=ahci-dma, btrfs=ahci-dma"
+        "ext4=ahci-dma,"
         "[VexelOS] NET: Intel e1000"
         "[VexelOS] NET: DHCP ok ip=10.0.2.15"
         "[PASS] M10a SMP + xAPIC/IOAPIC + IPI TLB Shootdown: cpus=4 apic=on ioapic=on"
@@ -614,8 +603,8 @@ for port in (18080, 18443):
         return 1
     fi
 
-    if ! grep -Eq '\[PASS\] M11 DMA & Hardware IRQ I/O: storage=ahci-dma ahci_disks=[1-9][0-9]* ahci_irq=[1-9][0-9]*\([^)]+\) e1000_irq=[1-9][0-9]*\([^)]+\) zero_leak=ok' "${log_file}"; then
-        echo "FAIL [${mode}]: M11 marker missing non-zero ahci_irq or e1000_irq or zero_leak=ok" >&2
+    if ! grep -Eq '\[PASS\] M11 DMA & Hardware IRQ I/O: storage=ahci-dma ahci_disks=2 ahci_irq=[1-9][0-9]*\([^)]+\) e1000_irq=[1-9][0-9]*\([^)]+\) zero_leak=ok' "${log_file}"; then
+        echo "FAIL [${mode}]: M11 marker missing ahci_disks=2 or non-zero ahci_irq/e1000_irq or zero_leak=ok" >&2
         return 1
     fi
 
@@ -641,13 +630,12 @@ for port in (18080, 18443):
     grep -Fq "Type: regular" <<<"${DBG_STAT_1}"
     DBG_STAT_4="$(debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}")"
     grep -Fq "Size: 2777096" <<<"${DBG_STAT_4}"
-    btrfs check --readonly "${WORK_DIR}/base/btrfs.img"
     DBG_AHCI_LS="$(debugfs -R "ls /" "${ext4_work}")"
     if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_AHCI_LS}"; then
         echo "FAIL [${mode}]: residual scratch file/dir found on AHCI ext4!" >&2
         return 1
     fi
-    echo "PASS [${mode^^}]: exit code ${rc}, SMP4 + AHCI SATA DMA + e1000 IRQ + Mini-Pi TLS 1.3 HTTPS (X25519+ChaCha20-Poly1305+SPKI pin) + debugfs app.rs + e2fsck -fn=0 + btrfs check=0 verified!"
+    echo "PASS [${mode^^}]: exit code ${rc}, SMP4 + AHCI SATA DMA (2 ports) + e1000 IRQ + Mini-Pi TLS 1.3 HTTPS (X25519+ChaCha20-Poly1305+SPKI pin) + debugfs app.rs + e2fsck -fn=0 verified!"
 }
 
 run_case "bios" "X86BIOS" "ata" -boot d
@@ -663,5 +651,5 @@ run_ahci_smp4_net_case
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL 8 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP plaintext HTTP mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode + 1 M11+M13c UEFI -smp 4 AHCI SATA DMA + Intel e1000 Hardware IRQ + Mini-Pi TLS 1.3 HTTPS mode (online=4/4, ahci-dma, ahci_irq>0, e1000_irq>0, TLS1.3+SPKI pin, e2fsck=0, btrfs check=0, zero-leak)"
+echo "==> ALL 8 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP plaintext HTTP mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode + 1 M11+M13c UEFI -smp 4 AHCI SATA DMA (2 ports) + Intel e1000 Hardware IRQ + Mini-Pi TLS 1.3 HTTPS mode (online=4/4, ahci-dma, ahci_disks=2, ahci_irq>0, e1000_irq>0, TLS1.3+SPKI pin, e2fsck=0, zero-leak)"
 echo "============================================================"

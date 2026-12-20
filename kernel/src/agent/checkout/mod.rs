@@ -286,7 +286,7 @@ fn capture_base_sources(base_root: &str) -> Result<BaseCapture, CheckoutError> {
     })
 }
 
-/// 在指定基线目录（`/mnt/ext4/...`、`/mnt/btrfs/...` 等）上创建一个新 Checkout，返回句柄 `wt_id`。
+/// 在指定基线目录（`/mnt/ext4/...` 等）上创建一个新 Checkout，返回句柄 `wt_id`。
 pub fn create_checkout(
     name: &str,
     base_root: &str,

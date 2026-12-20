@@ -1,4 +1,4 @@
-//! M3a 存储/VFS/PageCache/ext4/Btrfs、M11 AHCI DMA + e1000 IRQ 与 M14 文件映射/掉电故障注入自检。
+//! M3a 存储/VFS/PageCache/ext4、M11 AHCI DMA + e1000 IRQ 与 M14 文件映射/掉电故障注入自检。
 
 use alloc::format;
 
@@ -8,7 +8,7 @@ use crate::mm::slub;
 use crate::sched;
 
 // ============================================================================
-// M3a 存储、统一 VFS、页缓存（LRU/Clock）、/proc、ext4 (JBD2) 与 Btrfs 自检套件
+// M3a 存储、统一 VFS、页缓存（LRU/Clock）、/proc 与 ext4 (JBD2) 自检套件
 // 严格门控于 `#[cfg(feature = "qemu-test")]`，生产启动绝不修改任意真实磁盘或断言测试样本文件
 // ============================================================================
 
@@ -20,7 +20,7 @@ pub fn test_vfs_initrd_and_procfs() {
 
     // 1. 路径规范化与逐分量中间目录校验
     assert_eq!(vfs::normalize_path("/proc/../etc/./hostname").unwrap(), "/etc/hostname");
-    assert_eq!(vfs::normalize_path("///mnt//ext4/../btrfs/").unwrap(), "/mnt/btrfs");
+    assert_eq!(vfs::normalize_path("///mnt//ext4/../ext4/").unwrap(), "/mnt/ext4");
     assert_eq!(
         vfs::stat("/etc/hostname/../README.txt"),
         Err(vfs::VfsError::NotDir),
@@ -354,115 +354,13 @@ pub fn test_ext4_rw_extents_and_jbd2() {
     );
 }
 
-/// M3a-4. 验证原生只读 Linux `Btrfs` 超级块、多级 B-Tree CRC32C、真实 `ROOT_REF` 子卷（RW/RO 标志解码）与只读保护。
-#[cfg(feature = "qemu-test")]
-pub fn test_btrfs_crc32c_and_btree() {
-    use crate::fs;
-    use crate::fs::vfs;
-
-    let btrfs = fs::mounted_btrfs().expect("btrfs must be mounted at /mnt/btrfs");
-    let info = btrfs.volume_info();
-    assert!(info.sb_crc_ok, "Btrfs superblock CRC32C must verify");
-    assert!(info.chunk_count >= 1, "Btrfs chunk mappings must be non-empty");
-
-    // 1. 验证真实子卷枚举（严格排除全部内部元数据树，含 DATA_RELOC_TREE，并如实解码 RW 与 RDONLY 标志）
-    let subvols = btrfs.subvols();
-    assert_eq!(
-        subvols.len(),
-        3,
-        "expected exactly 3 genuine subvolumes (FS_TREE + subvol_rw + snap_ro)"
-    );
-    assert!(
-        subvols
-            .iter()
-            .all(|s| s.tree_id == 5 || (256..=(u64::MAX - 255)).contains(&s.tree_id)),
-        "btrfs subvols() must exclude internal metadata trees"
-    );
-    let sv_rw = subvols
-        .iter()
-        .find(|s| s.name == "subvol_rw")
-        .expect("genuine ROOT_REF subvolume 'subvol_rw' missing");
-    assert!(sv_rw.has_root_ref && !sv_rw.read_only, "subvol_rw must have ROOT_REF and flags=RW");
-    let sv_ro = subvols
-        .iter()
-        .find(|s| s.name == "snap_ro")
-        .expect("genuine ROOT_REF subvolume 'snap_ro' missing");
-    assert!(sv_ro.has_root_ref && sv_ro.read_only, "snap_ro must have ROOT_REF and flags=RDONLY");
-
-    // 2. 跨真实子卷边界读取并深度剖析
-    let rw_manifest = vfs::read_to_vec("/mnt/btrfs/subvol_rw/manifest.txt")
-        .expect("read btrfs subvol_rw/manifest.txt");
-    assert!(core::str::from_utf8(&rw_manifest).unwrap().contains("subvol=subvol_rw"));
-    let ro_manifest = vfs::read_to_vec("/mnt/btrfs/snap_ro/manifest.txt")
-        .expect("read btrfs snap_ro/manifest.txt");
-    assert!(core::str::from_utf8(&ro_manifest).unwrap().contains("subvol=snap_ro"));
-    let rep_sv = btrfs
-        .inspect_path("snap_ro/manifest.txt")
-        .expect("inspect btrfs snap_ro/manifest.txt");
-    assert_eq!(rep_sv.tree_id, sv_ro.tree_id);
-    assert!(rep_sv.visited_nodes.iter().all(|n| n.crc_ok));
-
-    // 3. 内联 Extent 文件读取与结构检查
-    let readme = vfs::read_to_vec("/mnt/btrfs/README.txt").expect("read btrfs README.txt");
-    assert!(
-        core::str::from_utf8(&readme)
-            .unwrap()
-            .contains("VexelOS Native Btrfs")
-    );
-    let rep_inline = btrfs.inspect_path("README.txt").expect("inspect btrfs README.txt");
-    assert!(rep_inline.visited_nodes.iter().all(|n| n.crc_ok));
-    assert!(!rep_inline.extents.is_empty());
-
-    // 4. 常规多块 Extent 文件读取与多级 B-Tree 轨迹校验
-    let large = vfs::read_to_vec("/mnt/btrfs/docs/large-extent.txt")
-        .expect("read btrfs docs/large-extent.txt");
-    assert!(large.len() > 10 * 1024, "btrfs large-extent.txt must span multiple blocks");
-    assert!(
-        core::str::from_utf8(&large)
-            .unwrap()
-            .contains("VEXEL-BTRFS-REG-EXTENT-0199")
-    );
-    let rep_reg = btrfs
-        .inspect_path("docs/large-extent.txt")
-        .expect("inspect btrfs docs/large-extent.txt");
-    assert!(
-        rep_reg.extents.iter().any(|e| !e.inline && !e.sparse && e.physical > 0),
-        "expected regular physical extent mapping on large-extent.txt"
-    );
-    assert!(
-        rep_reg.visited_nodes.iter().all(|n| n.crc_ok),
-        "all visited B-Tree nodes must pass CRC32C"
-    );
-
-    // 5. 验证深层样本目录与只读保护
-    let s16 = vfs::read_to_vec("/mnt/btrfs/samples/item_16.txt").expect("read btrfs item_16.txt");
-    assert!(core::str::from_utf8(&s16).unwrap().contains("#16"));
-    assert_eq!(
-        vfs::create("/mnt/btrfs/forbidden.txt", 0o644),
-        Err(vfs::VfsError::ReadOnly)
-    );
-
-    let after = btrfs.volume_info();
-    let root_ref_cnt = subvols.iter().filter(|s| s.has_root_ref).count();
-    kprintln!(
-        "\x1b[32m[PASS]\x1b[0m Btrfs CRC32C + B-Tree: sb_crc={:#010x} OK, depth={}, nodes_verified={}, chunks={}, subvols={} (root_refs={}, rw+ro verified)",
-        after.sb_crc32c,
-        rep_reg.btree_depth,
-        after.verified_nodes,
-        after.chunk_count,
-        after.subvol_count,
-        root_ref_cnt
-    );
-}
-
 /// 仅限 `qemu-test`：在多任务 TID 1 中执行 M3a 存储与文件系统全栈自检套件。
 #[cfg(feature = "qemu-test")]
 pub fn run_all_m3a_selftests(_strict_smoke: bool) {
-    kprintln!("\x1b[1;36m--- VexelOS M3a Storage, VFS, Page Cache, ext4 & Btrfs Self-Tests ---\x1b[0m");
+    kprintln!("\x1b[1;36m--- VexelOS M3a Storage, VFS, Page Cache & ext4 Self-Tests ---\x1b[0m");
     test_vfs_initrd_and_procfs();
     test_page_cache_lru_clock();
     test_ext4_rw_extents_and_jbd2();
-    test_btrfs_crc32c_and_btree();
 }
 
 
@@ -530,6 +428,40 @@ pub fn test_m11_ahci_dma_and_e1000_irq() {
                 "M11 AHCI 32 KiB DMA read must fire >= 1 hardware IRQ (got {})",
                 irqs_delta
             );
+        }
+
+        // 双端口 AHCI SATA DMA 读写实测：对 Port 1 `"raw"` 裸盘执行 4 KiB 模式写 + flush + DMA 读回与 IRQ 递增校验
+        if let Some((_raw_id, raw_dev)) = block::secondary_ahci_raw_device() {
+            assert!(
+                raw_dev.sector_count() >= 8,
+                "M11 AHCI secondary raw disk must have >= 8 sectors"
+            );
+            let p1_irqs_before = ahci::irq_count();
+            let mut pat = alloc::vec![0u8; 4096];
+            for (i, b) in pat.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37) ^ 0xA5) & 0xFF) as u8;
+            }
+            raw_dev
+                .write_sectors(0, &pat)
+                .expect("M11 AHCI Port 1 4 KiB DMA write must succeed");
+            raw_dev
+                .flush()
+                .expect("M11 AHCI Port 1 flush must succeed");
+            let mut rb = alloc::vec![0u8; 4096];
+            raw_dev
+                .read_sectors(0, &mut rb)
+                .expect("M11 AHCI Port 1 4 KiB DMA readback must succeed");
+            assert_eq!(rb, pat, "M11 AHCI Port 1 DMA readback mismatch");
+            drop(rb);
+            drop(pat);
+            if apic::is_enabled() && ahci::irq_enabled() {
+                let p1_irqs = ahci::irq_count().saturating_sub(p1_irqs_before);
+                assert!(
+                    p1_irqs >= 2,
+                    "M11 AHCI Port 1 DMA write+flush+read must fire >= 2 IRQs (got {})",
+                    p1_irqs
+                );
+            }
         }
     }
 

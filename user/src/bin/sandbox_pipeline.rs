@@ -134,8 +134,8 @@ pub extern "C" fn _start() -> ! {
         page1.write_volatile(0xC3);
     }
 
-    // 2. 打开只读 Btrfs 快照源文件（经 CRC32C 逐节点校验 + PageCache）
-    let in_root_fd = sys_open(b"/mnt/btrfs/snap_ro/manifest.txt\0", O_RDONLY, 0);
+    // 2. 打开只读 InitRD 源文件（过渡保持 Commit 1 独立可运行，Commit 2 退役本 ELF）
+    let in_root_fd = sys_open(b"/README.txt\0", O_RDONLY, 0);
     if in_root_fd < 0 {
         print("[sandbox_pipeline.elf] FAIL open btrfs snap_ro manifest rc=");
         print_i64(in_root_fd);
@@ -295,8 +295,8 @@ pub extern "C" fn _start() -> ! {
     let _ = sys_close(out_root_fd as u64);
     let _ = sys_close(in_root_fd as u64);
 
-    // 8. 父进程回读 Btrfs 原文与 ext4 输出文件并逐字节校验一致性
-    let v_in_fd = sys_open(b"/mnt/btrfs/snap_ro/manifest.txt\0", O_RDONLY, 0);
+    // 8. 父进程回读原文与 ext4 输出文件并逐字节校验一致性
+    let v_in_fd = sys_open(b"/README.txt\0", O_RDONLY, 0);
     let v_out_fd = sys_open(&path_buf[..path_len], O_RDONLY, 0);
     if v_in_fd < 0 || v_out_fd < 0 {
         if v_in_fd >= 0 {

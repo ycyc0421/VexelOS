@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Automated reproducible M4 quantitative microbenchmark runner (`make bench`).
-# Boots the exact production VexelOS ISO under UEFI/OVMF with disposable ATA PIO ext4+Btrfs
-# fixtures, drives `bench-all` via PS/2 sendkey, enforces fail-closed backend/integrity/leak
+# Boots the exact production VexelOS ISO under UEFI/OVMF with disposable ATA PIO ext4
+# fixture, drives `bench-all` via PS/2 sendkey, enforces fail-closed backend/integrity/leak
 # gates, verifies post-QEMU `e2fsck -fn == 0`, and writes verified measured tables + metadata
 # atomically into `docs/BENCHMARKS.md`.
 set -euo pipefail
@@ -15,7 +15,7 @@ if [[ ! -f "${ISO_PATH}" ]]; then
     exit 1
 fi
 
-for tool in qemu-system-x86_64 e2fsck btrfs python3 sha256sum; do
+for tool in qemu-system-x86_64 e2fsck python3 sha256sum; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "ERROR: Required tool '${tool}' not found in PATH" >&2
         exit 1
@@ -67,12 +67,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [bench] Generating disposable ext4 + Btrfs fixtures..."
+echo "==> [bench] Generating disposable ext4 fixture..."
 bash scripts/gen-disk-images.sh "${WORK_DIR}/imgs" >/dev/null
 EXT4_WORK="${WORK_DIR}/imgs/ext4.img"
-BTRFS_WORK="${WORK_DIR}/imgs/btrfs.img"
 e2fsck -fn "${EXT4_WORK}" >/dev/null
-btrfs check --readonly "${BTRFS_WORK}" >/dev/null
 
 ISO_SHA256="$(sha256sum "${ISO_PATH}" | awk '{print $1}')"
 QEMU_VER="$(qemu-system-x86_64 --version | head -n 1)"
@@ -87,8 +85,6 @@ qemu-system-x86_64 \
     -device isa-ide,id=ide0 \
     -drive "id=ataext4,file=${EXT4_WORK},format=raw,if=none" \
     -device ide-hd,drive=ataext4,bus=ide0.0,unit=0 \
-    -drive "id=atabtrfs,file=${BTRFS_WORK},format=raw,if=none,snapshot=on" \
-    -device ide-hd,drive=atabtrfs,bus=ide0.0,unit=1 \
     -display none \
     -serial "file:${SERIAL_LOG}" \
     -monitor "unix:${MON_SOCK},server,nowait" \
@@ -179,8 +175,6 @@ QEMU_PID=""
 
 echo "==> [bench] Verifying post-benchmark mutated ATA ext4 with 'e2fsck -fn'..."
 e2fsck -fn "${EXT4_WORK}"
-echo "==> [bench] Verifying base-fixture read-only Btrfs image consistency with 'btrfs check --readonly'..."
-btrfs check --readonly "${BTRFS_WORK}" >/dev/null
 
 echo "==> [bench] Raw benchmark markers from serial log:"
 grep -E '^\[BENCH\]' "${SERIAL_LOG}"
@@ -225,18 +219,13 @@ end_kv = {}
 # P1-2: Strict independent storage backend verification (no fallback defaults!)
 ext4_mode = None
 ext4_backend = None
-btrfs_mode = None
-btrfs_backend = None
 
 in_measured_ring3 = False
 for line in raw_lines:
-    if "Storage" in line and "ext4=" in line and "btrfs=" in line:
+    if "Storage" in line and "ext4=" in line:
         m_ext4 = re.search(r"ext4=([A-Z]+)\(([^)]+)\)", line)
-        m_btrfs = re.search(r"btrfs=([A-Z]+)\(([^)]+)\)", line)
         if m_ext4:
             ext4_mode, ext4_backend = m_ext4.group(1), m_ext4.group(2)
-        if m_btrfs:
-            btrfs_mode, btrfs_backend = m_btrfs.group(1), m_btrfs.group(2)
     if line.startswith("[BENCH][BEGIN]"):
         begin = parse_kv(line)
     elif line.startswith("[BENCH][MEM]"):
@@ -282,10 +271,6 @@ for line in raw_lines:
 if ext4_mode != "RW" or ext4_backend != "ata-pio":
     raise SystemExit(
         f"ERROR: Expected ext4=RW(ata-pio) in boot log, got ext4={ext4_mode}({ext4_backend}); refusing to write {out_md}"
-    )
-if btrfs_mode != "RO" or btrfs_backend != "ata-pio":
-    raise SystemExit(
-        f"ERROR: Expected btrfs=RO(ata-pio) in boot log, got btrfs={btrfs_mode}({btrfs_backend}); refusing to write {out_md}"
     )
 
 required = [
@@ -491,7 +476,7 @@ md = f"""# VexelOS v0.7.0 Quantitative Microbenchmark & End-to-End Workload Repo
 | **Machine / RAM / Video** | `q35` / `256 MiB` / `-vga std` (GOP 1280×800) |
 | **Firmware** | `UEFI (OVMF: {ovmf_code})` |
 | **Acceleration** | `{accel_mode}` |
-| **Storage Backend** | `ext4={ext4_mode}({ext4_backend})` (post-bench mutated image `e2fsck -fn` exit `0`), `btrfs={btrfs_mode}({btrfs_backend})` (base-fixture read-only image consistency check `btrfs check --readonly` exit `0`) |
+| **Storage Backend** | `ext4={ext4_mode}({ext4_backend})` (post-bench mutated image `e2fsck -fn` exit `0`) |
 | **Guest CPU Telemetry** | {tsc_telemetry} |
 | **Active Hardware Protections** | `NXE={begin.get('nx', '?')}`, `CPUID.PCID={pcid_cap}` / `CR4.PCIDE={pcide_active}`, `SMEP={begin.get('smep', '?')}` |
 | **Production ISO** | `{iso_path}` (`sha256={iso_sha}`) |

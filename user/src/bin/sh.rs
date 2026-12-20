@@ -545,9 +545,8 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
                 (b"proc/meminfo", b"/proc/meminfo\0"),
                 (b"proc/mounts", b"/proc/mounts\0"),
                 (b"mnt/ext4/welcome.txt", b"/mnt/ext4/welcome.txt\0"),
-                (b"mnt/btrfs/README.txt", b"/mnt/btrfs/README.txt\0"),
             ];
-            write_all(1, b"D bin\nD etc\nD proc\nD mnt/ext4\nD mnt/btrfs\n");
+            write_all(1, b"D bin\nD etc\nD proc\nD mnt/ext4\n");
             ls_probe_entries(ROOT_ENTRIES)
         }
         b"/bin" | b"bin" => {
@@ -597,15 +596,6 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
                 (b".pi_workspace/src/app.rs", b"/mnt/ext4/.pi_workspace/src/app.rs\0"),
             ];
             ls_probe_entries(EXT4_ENTRIES)
-        }
-        b"/mnt/btrfs" | b"mnt/btrfs" => {
-            const BTRFS_ENTRIES: &[(&[u8], &[u8])] = &[
-                (b"README.txt", b"/mnt/btrfs/README.txt\0"),
-                (b"docs/btrfs-arch.txt", b"/mnt/btrfs/docs/btrfs-arch.txt\0"),
-                (b"subvol_rw/manifest.txt", b"/mnt/btrfs/subvol_rw/manifest.txt\0"),
-                (b"snap_ro/manifest.txt", b"/mnt/btrfs/snap_ro/manifest.txt\0"),
-            ];
-            ls_probe_entries(BTRFS_ENTRIES)
         }
         other => {
             let mut path_buf = [0u8; MAX_PATH];

@@ -93,7 +93,7 @@ fi
 
 echo "==> [build-iso] Staging hybrid ISO filesystem (${STAGE_DIR})..."
 rm -rf "${STAGE_DIR}"
-echo "==> [build-iso] Generating M3b InitRD (with /bin/*.elf), ext4 (JBD2) & Btrfs disk images..."
+echo "==> [build-iso] Generating InitRD (with /bin/*.elf) & ext4 (JBD2) disk images..."
 IMG_DIR="${STAGE_DIR}/boot"
 mkdir -p build "${STAGE_DIR}/boot/limine" "${STAGE_DIR}/EFI/BOOT" "${STAGE_DIR}/notices"
 USER_BIN_DIR="${USER_BIN_DIR}" MINI_PI_BIN="${MINI_PI_BIN}" bash scripts/gen-disk-images.sh "${IMG_DIR}"

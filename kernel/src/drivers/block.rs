@@ -5,7 +5,7 @@
 //! - 提供基于 4 KiB 页叠加（Copy-on-Write Overlay）的 [`RamDisk`] 与 [`OverlayBlockDevice`]，
 //!   既支持零拷贝挂载 Limine 启动模块（避免突破 Buddy 4 MiB 单次连续分配上限），
 //!   又支持读写叠加与隔离沙箱演示；
-//! - 启动时优先探测物理 ATA PIO 硬盘并按真实超级块魔数（`ext4` `0xEF53` / `btrfs` `_BHRfS_M`）自动识别，
+//! - 启动时优先探测物理 AHCI/ATA 硬盘并按真实超级块魔数（`ext4` `0xEF53`）自动识别，
 //!   在 VMware 零配置单 ISO（无外挂 IDE 磁盘）场景下无缝回退到 Limine 模块后备 RAMDisk。
 
 use alloc::collections::BTreeMap;
@@ -69,7 +69,7 @@ impl fmt::Display for BlockError {
 
 /// 统一块设备接口（512B 扇区寻址，线程/中断安全）。
 pub trait BlockDevice: Send + Sync {
-    /// 设备名称（如 `"ata0"`, `"ram-ext4"`, `"ram-btrfs"`）。
+    /// 设备名称（如 `"ahci0"`, `"ata0"`, `"ram-ext4"`）。
     fn name(&self) -> &str;
     /// 设备总扇区数（每扇区 512 字节）。
     fn sector_count(&self) -> u64;
@@ -352,12 +352,9 @@ struct BlockRegistry {
     next_id: u32,
     devices: Vec<RegisteredDevice>,
     ext4_ata_ids: Vec<u32>,
-    btrfs_ata_ids: Vec<u32>,
     ext4_fallback_id: Option<u32>,
-    btrfs_fallback_id: Option<u32>,
     initrd_bytes: Option<&'static [u8]>,
     ext4_fallback_bytes: Option<&'static [u8]>,
-    btrfs_fallback_bytes: Option<&'static [u8]>,
 }
 
 impl BlockRegistry {
@@ -366,12 +363,9 @@ impl BlockRegistry {
             next_id: 1,
             devices: Vec::new(),
             ext4_ata_ids: Vec::new(),
-            btrfs_ata_ids: Vec::new(),
             ext4_fallback_id: None,
-            btrfs_fallback_id: None,
             initrd_bytes: None,
             ext4_fallback_bytes: None,
-            btrfs_fallback_bytes: None,
         }
     }
 }
@@ -388,19 +382,6 @@ pub fn probe_ext4_magic(dev: &dyn BlockDevice) -> bool {
         return false;
     }
     u16::from_le_bytes([sec[56], sec[57]]) == 0xEF53
-}
-
-/// 检测块设备是否包含标准 Linux Btrfs 超级块魔数（偏移 `0x10040` 处为 `"_BHRfS_M"`）。
-pub fn probe_btrfs_magic(dev: &dyn BlockDevice) -> bool {
-    // 0x10000 = 65536 = sector 128
-    if dev.sector_count() < 136 {
-        return false;
-    }
-    let mut sec = [0u8; SECTOR_SIZE];
-    if dev.read_sectors(128, &mut sec).is_err() {
-        return false;
-    }
-    &sec[0x40..0x48] == b"_BHRfS_M"
 }
 
 /// 检测模块是否匹配给定关键字（检查 `cmdline` 与 `path`）。
@@ -428,12 +409,11 @@ pub fn unregister_device(dev_id: u32) {
     reg.devices.retain(|d| d.dev_id != dev_id);
 }
 
-/// 探测全部物理 ATA PIO 硬盘，并记录 Limine 启动模块作为无缝回退源（ATA 挂载失败时自动回退 RAMDisk）。
+/// 探测全部物理 AHCI/ATA 硬盘，并记录 Limine 启动模块作为无缝回退源（磁盘挂载失败时自动回退 RAMDisk）。
 pub fn init(boot_modules: &[BootModule]) {
-    // 1. 保存 InitRD 与 ext4/btrfs 回退静态模块切片
+    // 1. 保存 InitRD 与 ext4 回退静态模块切片
     let mut initrd_slice: Option<&'static [u8]> = None;
     let mut mod_ext4: Option<&'static [u8]> = None;
-    let mut mod_btrfs: Option<&'static [u8]> = None;
 
     for m in boot_modules {
         let bytes = m.as_bytes();
@@ -444,29 +424,22 @@ pub fn init(boot_modules: &[BootModule]) {
             initrd_slice = Some(bytes);
         } else if mod_ext4.is_none() && module_matches(m, "ext4") {
             mod_ext4 = Some(bytes);
-        } else if mod_btrfs.is_none() && module_matches(m, "btrfs") {
-            mod_btrfs = Some(bytes);
         }
     }
 
     // 2. 统一存储探测序：PCI AHCI SATA DMA 优先 -> Legacy ATA PIO 回退 -> Limine RAMDisk 兜底
     let mut ext4_disk_ids: Vec<u32> = Vec::new();
-    let mut btrfs_disk_ids: Vec<u32> = Vec::new();
 
     for dev in ahci::probe_all() {
         let dev_arc: Arc<dyn BlockDevice> = Arc::new(dev);
         let fs_tag = if probe_ext4_magic(dev_arc.as_ref()) {
             "ext4"
-        } else if probe_btrfs_magic(dev_arc.as_ref()) {
-            "btrfs"
         } else {
             "raw"
         };
         let id = register_device(Arc::clone(&dev_arc), "ahci-dma", fs_tag);
         if fs_tag == "ext4" {
             ext4_disk_ids.push(id);
-        } else if fs_tag == "btrfs" {
-            btrfs_disk_ids.push(id);
         }
     }
 
@@ -476,25 +449,19 @@ pub fn init(boot_modules: &[BootModule]) {
         let dev_arc: Arc<dyn BlockDevice> = Arc::new(dev);
         let fs_tag = if probe_ext4_magic(dev_arc.as_ref()) {
             "ext4"
-        } else if probe_btrfs_magic(dev_arc.as_ref()) {
-            "btrfs"
         } else {
             "raw"
         };
         let id = register_device(Arc::clone(&dev_arc), "ata-pio", fs_tag);
         if fs_tag == "ext4" {
             ext4_disk_ids.push(id);
-        } else if fs_tag == "btrfs" {
-            btrfs_disk_ids.push(id);
         }
     }
 
     let mut reg = REGISTRY.lock();
     reg.initrd_bytes = initrd_slice;
     reg.ext4_fallback_bytes = mod_ext4;
-    reg.btrfs_fallback_bytes = mod_btrfs;
     reg.ext4_ata_ids = ext4_disk_ids;
-    reg.btrfs_ata_ids = btrfs_disk_ids;
 }
 
 /// 返回 Limine 加载的 InitRD 静态字节切片（若存在）。
@@ -508,10 +475,15 @@ pub fn ext4_fallback_bytes() -> Option<&'static [u8]> {
     REGISTRY.lock().ext4_fallback_bytes
 }
 
-/// 返回 Limine 加载的 `btrfs` 回退镜像静态字节切片（若存在）。
-#[allow(dead_code)]
-pub fn btrfs_fallback_bytes() -> Option<&'static [u8]> {
-    REGISTRY.lock().btrfs_fallback_bytes
+/// 返回首个标记为 `"raw"` 的 PCI AHCI SATA DMA 裸盘句柄（供 M11 双端口硬件 DMA 读写自检使用）。
+#[cfg(feature = "qemu-test")]
+pub fn secondary_ahci_raw_device() -> Option<(u32, Arc<dyn BlockDevice>)> {
+    REGISTRY
+        .lock()
+        .devices
+        .iter()
+        .find(|d| d.kind == "ahci-dma" && d.detected_fs == "raw")
+        .map(|d| (d.dev_id, Arc::clone(&d.dev)))
 }
 
 /// 按 `dev_id` 获取已注册块设备句柄。
@@ -553,18 +525,6 @@ pub fn ext4_ata_candidates() -> Vec<(u32, Arc<dyn BlockDevice>, &'static str)> {
     out
 }
 
-/// 返回按探测顺序排列的全部物理 ATA `btrfs` 候选设备。
-pub fn btrfs_ata_candidates() -> Vec<(u32, Arc<dyn BlockDevice>, &'static str)> {
-    let reg = REGISTRY.lock();
-    let mut out = Vec::with_capacity(reg.btrfs_ata_ids.len());
-    for &id in &reg.btrfs_ata_ids {
-        if let Some(entry) = reg.devices.iter().find(|d| d.dev_id == id) {
-            out.push((entry.dev_id, Arc::clone(&entry.dev), entry.kind));
-        }
-    }
-    out
-}
-
 /// 按需激活并返回 Limine `ext4` 模块 RAMDisk 回退设备（当无 ATA `ext4` 或 ATA 挂载失败时调用）。
 pub fn activate_ext4_ramdisk_fallback() -> Option<(u32, Arc<dyn BlockDevice>, &'static str)> {
     let (existing_id, raw_opt) = {
@@ -583,27 +543,6 @@ pub fn activate_ext4_ramdisk_fallback() -> Option<(u32, Arc<dyn BlockDevice>, &'
     }
     let id = register_device(Arc::clone(&rd), "limine-ramdisk", "ext4");
     REGISTRY.lock().ext4_fallback_id = Some(id);
-    Some((id, rd, "limine-ramdisk"))
-}
-
-/// 按需激活并返回 Limine `btrfs` 模块 RAMDisk 回退设备（当无 ATA `btrfs` 或 ATA 挂载失败时调用）。
-pub fn activate_btrfs_ramdisk_fallback() -> Option<(u32, Arc<dyn BlockDevice>, &'static str)> {
-    let (existing_id, raw_opt) = {
-        let reg = REGISTRY.lock();
-        (reg.btrfs_fallback_id, reg.btrfs_fallback_bytes)
-    };
-    if let Some(id) = existing_id {
-        let reg = REGISTRY.lock();
-        let entry = reg.devices.iter().find(|d| d.dev_id == id)?;
-        return Some((entry.dev_id, Arc::clone(&entry.dev), entry.kind));
-    }
-    let raw = raw_opt?;
-    let rd: Arc<dyn BlockDevice> = Arc::new(RamDisk::from_static("ram-btrfs", raw, true));
-    if !probe_btrfs_magic(rd.as_ref()) {
-        return None;
-    }
-    let id = register_device(Arc::clone(&rd), "limine-ramdisk", "btrfs");
-    REGISTRY.lock().btrfs_fallback_id = Some(id);
     Some((id, rd, "limine-ramdisk"))
 }
 

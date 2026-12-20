@@ -24,11 +24,9 @@ use crate::console::{self, HUD_MIN_HEIGHT, HUD_MIN_WIDTH, HudSurface};
 use crate::drivers::ps2::{self, KeyEvent};
 use crate::fb::Color;
 use crate::font::FONT_WIDTH;
-use crate::fs::btrfs::BtrfsSubvolInfo;
 use crate::agent::checkout::{self, CheckoutTelemetry};
 use crate::fs::page_cache::{self, CachePolicy, PageCacheStats};
 use crate::fs::vfs::{self, MountInfo};
-use crate::fs;
 use crate::mm::addr::{
     HUD_HUGE_DEMO_VA, PAGE_SIZE_4K, PhysAddr, VirtAddr, hhdm_offset,
 };
@@ -97,7 +95,7 @@ pub enum HudPanel {
     Vmm = 2,
     /// F3: EEVDF / MLFQ / RR Trace Gantt Chart + Live Task Table + Mars Pathfinder PIP
     Sched = 3,
-    /// F4: Page Cache (LRU/Clock) + VFS/ext4/Btrfs Subvolumes + Capsicum Security Audit
+    /// F4: Page Cache (LRU/Clock) + VFS/ext4 + `/wt` Workspace Engine + Capsicum Security Audit
     FsSec = 4,
 }
 
@@ -503,22 +501,12 @@ impl HudController {
             HudPanel::FsSec => {
                 let pc = page_cache::stats();
                 let mounts = vfs::list_mounts();
-                let (btrfs_nodes, btrfs_crc, btrfs_subvols) = match fs::mounted_btrfs() {
-                    Some(b) => {
-                        let info = b.volume_info();
-                        (info.verified_nodes, info.sb_crc32c, b.subvols().to_vec())
-                    }
-                    None => (0, 0, Vec::new()),
-                };
                 let audit_st = cap::audit_stats();
                 let audit_events = cap::audit_snapshot();
                 let wt = checkout::telemetry();
                 let fs_snap = FsSecSnap {
                     pc,
                     mounts,
-                    btrfs_nodes,
-                    btrfs_crc,
-                    btrfs_subvols,
                     audit_st,
                     audit_events,
                     wt,
@@ -571,9 +559,6 @@ struct AiMemSnap {
 struct FsSecSnap {
     pc: PageCacheStats,
     mounts: Vec<MountInfo>,
-    btrfs_nodes: u64,
-    btrfs_crc: u32,
-    btrfs_subvols: Vec<BtrfsSubvolInfo>,
     audit_st: AuditStats,
     audit_events: Vec<CapAuditEvent>,
     wt: CheckoutTelemetry,

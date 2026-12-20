@@ -104,7 +104,7 @@ pub(super) fn sys_mmap_file(
         Err(e) => return e,
     };
 
-    // 3. 仅支持直接映射 `/mnt/ext4` 常规文件（拒绝管道/IPC/TCP/epoll/目录/Checkout/procfs/initrd/btrfs）
+    // 3. 仅支持直接映射 `/mnt/ext4` 常规文件（拒绝管道/IPC/TCP/epoll/目录/Checkout/procfs/initrd）
     let FdTarget::VfsFile(file_arc) = target else {
         return ENODEV;
     };

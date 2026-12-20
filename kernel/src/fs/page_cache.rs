@@ -1750,7 +1750,7 @@ pub struct CacheBenchResult {
 /// 隔离保证：
 /// - `LRU` 与 `Clock` 各自从**完全空白、容量相同 (`cap = 16`)、零无关设备页面占用**的独立 `PageCache` 实例启动，
 ///   使用与全局页缓存完全一致的 `PageCache::pick_unpinned_victim` / `remove_slot_swap` 算法与真实 Buddy 4 KiB 物理页帧；
-/// - 绝不淘汰或污染已挂载 `ext4`/`btrfs` 的实时全局页缓存状态；
+/// - 绝不淘汰或污染已挂载 `ext4` 的实时全局页缓存状态；
 /// - 每轮结束后无论成功或出错均归还全部分配的 Buddy 物理帧，保证零页帧泄漏且 `evictions == misses - capacity`。
 pub fn benchmark_lru_vs_clock() -> Result<CacheBenchResult, BlockError> {
     use crate::drivers::block::RamDisk;

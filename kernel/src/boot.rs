@@ -245,7 +245,7 @@ pub struct BootInfo<'a> {
     pub memory_map: MemoryMap,
     /// 首个可用的线性帧缓冲设备（若固件未提供则为 `None`）。
     pub framebuffer: Option<Framebuffer<'a>>,
-    /// Limine 加载的启动模块表（InitRD、ext4/btrfs 回退镜像等）。
+    /// Limine 加载的启动模块表（InitRD、ext4 回退镜像等）。
     modules: [BootModule; MAX_BOOT_MODULES],
     module_count: usize,
 }

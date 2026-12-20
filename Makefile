@@ -72,7 +72,7 @@ help:
 	@echo "  make run           Alias for 'make run-uefi'"
 	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
 	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
-	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests + e2fsck/btrfs checks"
+	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests + e2fsck checks"
 	@echo "  make bench         Run automated M4 RDTSC benchmark suite -> docs/BENCHMARKS.md"
 	@echo "  make screenshot    Capture all 4 1280x800 HUD screenshots -> docs/assets/m4-hud-*.png"
 	@echo "  make clean         Remove build/ and target/ artifacts"

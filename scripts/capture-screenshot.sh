@@ -8,7 +8,7 @@
 #   <OUT_DIR>/m4-hud-mem.png       & <IMG_DIR>/hud-f1-memory.png    (F1: Buddy + SLUB + AI-Native MM)
 #   <OUT_DIR>/m4-hud-vmm.png       & <IMG_DIR>/hud-f2-vmm.png       (F2: 4-Level/3-Level walk_va + VMA + #PF/2M Split)
 #   <OUT_DIR>/m4-hud-sched.png     & <IMG_DIR>/hud-f3-sched-pip.png (F3: EEVDF/MLFQ/RR Gantt + Live Tasks + Mars Pathfinder PIP)
-#   <OUT_DIR>/m4-hud-fs-sec.png    & <IMG_DIR>/hud-f4-fs-audit.png  (F4: Page Cache + VFS/Btrfs /wt + AI-Native Audit)
+#   <OUT_DIR>/m4-hud-fs-sec.png    & <IMG_DIR>/hud-f4-fs-audit.png  (F4: Page Cache + VFS/ext4 /wt + AI-Native Audit)
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
@@ -267,7 +267,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     send_key(s, "p", delay=0.9)
     capture(s, "sched", os.path.join(out_dir, "m4-hud-sched.png"), os.path.join(img_dir, "hud-f3-sched-pip.png"))
 
-    # 5. F4: Storage & Security Audit Panel (Page Cache + VFS/Btrfs /wt + AI-Native Checkouts/NET_DENY/SECRET_DENY)
+    # 5. F4: Storage & Security Audit Panel (Page Cache + VFS/ext4 /wt + AI-Native Checkouts/NET_DENY/SECRET_DENY)
     send_key(s, "f4", delay=0.9)
     capture(s, "fs-sec", os.path.join(out_dir, "m4-hud-fs-sec.png"), os.path.join(img_dir, "hud-f4-fs-audit.png"))
 

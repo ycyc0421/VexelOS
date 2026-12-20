@@ -1,4 +1,4 @@
-//! HUD F4 面板：Page Cache (LRU/Clock) + VFS/ext4/Btrfs + `/wt` Checkout + Capsicum 安全审计。
+//! HUD F4 面板：Page Cache (LRU/Clock) + VFS/ext4 + `/wt` Checkout + Capsicum 安全审计。
 
 use crate::console::{HUD_MIN_HEIGHT, HUD_MIN_WIDTH, HudSurface};
 use crate::fs::vfs::MountInfo;
@@ -11,7 +11,7 @@ use super::{
 };
 
 // ============================================================================
-// F4 面板：Page Cache (LRU/Clock) + VFS/ext4/Btrfs + Capsicum Security Audit
+// F4 面板：Page Cache (LRU/Clock) + VFS/ext4 + `/wt` Workspace + Capsicum Security Audit
 // ============================================================================
 
 pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
@@ -26,7 +26,7 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
     let top = TOP_BAR_H + 10;
     let bottom = h.saturating_sub(FOOTER_H + 8);
 
-    // 1. 顶部双列：左 = Page Cache (LRU/Clock)，右 = VFS Mounts & Btrfs Subvolumes
+    // 1. 顶部双列：左 = Page Cache (LRU/Clock)，右 = VFS Mounts & /wt Workspace Engine
     let top_h = if bottom.saturating_sub(top) >= 620 { 252 } else { 204 };
     let left_w = (cw * 46) / 100;
     let right_x = cx + left_w + 10;
@@ -127,15 +127,18 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         ),
     );
 
-    // 右卡：VFS Mounts + Real Btrfs ROOT_REF Subvolumes
+    // 右卡：VFS Mounts & /wt Workspace Engine
     draw_card(
         fb,
         right_x,
         top,
         right_w,
         top_h,
-        "VFS Mounts & Native Btrfs ROOT_REF Subvolumes",
-        Some(format_args!("CRC32C={:#010x} ({} nodes)", f.btrfs_crc, f.btrfs_nodes)),
+        "VFS Mounts & /wt Workspace Engine",
+        Some(format_args!(
+            "active={} epoch={}",
+            f.wt.active_checkouts, f.wt.change_epoch
+        )),
     );
 
     let narrow = cw < 860;
@@ -195,31 +198,28 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             right_w.saturating_sub(24),
             ACCENT_AMBER,
             Some(BG_CARD),
-            format_args!("Btrfs Subvolumes ({} ROOT_ITEM/ROOT_REF entries):", f.btrfs_subvols.len()),
+            format_args!(
+                "Workspace /wt: created={} snaps={} forks={} applies={}",
+                f.wt.total_created, f.wt.total_snaps, f.wt.total_forks, f.wt.total_applies
+            ),
         );
         my += if narrow { 18 } else { 20 };
-        let sv_step = if narrow { 17 } else { 18 };
-        for sv in f.btrfs_subvols.iter().take(4) {
-            if my + 16 > top.saturating_add(top_h).saturating_sub(4) {
-                break;
-            }
+        if my + 16 <= top.saturating_add(top_h).saturating_sub(4) {
             fb.draw_fmt_clipped(
                 right_x + 12,
                 my,
                 right_w.saturating_sub(24),
-                if sv.read_only { ACCENT_CYAN } else { ACCENT_GREEN },
+                ACCENT_CYAN,
                 Some(BG_CARD),
                 format_args!(
-                    "id={:<3} {:<14} [{}] gen={} lvl={} phys={:#x}",
-                    sv.tree_id,
-                    sv.name,
-                    if sv.read_only { "ro" } else { "rw" },
-                    sv.generation,
-                    sv.level,
-                    sv.root_phys
+                    "MemTier={}p ({} KiB) | Trash={} (reclaimed={} items / {}p)",
+                    f.wt.mem_tier_pages,
+                    f.wt.mem_tier_pages * 4,
+                    f.wt.trash_pending,
+                    f.wt.trash_reclaimed_items,
+                    f.wt.trash_reclaimed_pages,
                 ),
             );
-            my += sv_step;
         }
     }
 

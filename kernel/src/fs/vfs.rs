@@ -2,8 +2,8 @@
 //!
 //! 设计遵循 Linux VFS 语义：
 //! - 强类型 [`FileType`]、[`Metadata`]、[`DirEntry`]、[`StatFs`]、[`VfsNode`] 与 [`Filesystem`] trait；
-//! - 全局挂载表支持按最长路径前缀解析 `/` (`initrd`)、`/proc` (`procfs`)、`/mnt/ext4` (`ext4`)、
-//!   `/mnt/btrfs` (`btrfs`)，并完整实现 POSIX 路径规范化（`.` / `..` / 多余 `/` 折叠）；
+//! - 全局挂载表支持按最长路径前缀解析 `/` (`initrd`)、`/proc` (`procfs`)、`/mnt/ext4` (`ext4`) 与
+//!   `/wt` (`checkout`)，并完整实现 POSIX 路径规范化（`.` / `..` / 多余 `/` 折叠）；
 //! - 向上层 Shell 与未来 M3b Ring 3 系统调用（`open`/`read`/`write`/`stat`/`getdents`）提供统一入口。
 
 use alloc::string::String;
@@ -137,7 +137,7 @@ pub struct VfsNode {
 
 /// 底层具体文件系统必须实现的统一接口。
 pub trait Filesystem: Send + Sync {
-    /// 文件系统类型名称（如 `"initrd"`, `"procfs"`, `"ext4"`, `"btrfs"`）。
+    /// 文件系统类型名称（如 `"initrd"`, `"procfs"`, `"ext4"`, `"checkout"`）。
     fn fs_type(&self) -> &'static str;
     /// 是否以只读模式挂载。
     fn read_only(&self) -> bool;

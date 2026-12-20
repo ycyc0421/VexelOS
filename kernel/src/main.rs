@@ -139,7 +139,7 @@ pub extern "C" fn _start() -> ! {
     verify::selftest::run_all_boot_selftests(cfg!(feature = "qemu-test"));
     console::refresh_status_bar();
 
-    // 5.5 探测存储子系统（ATA PIO 优先，Limine 模块 RAMDisk 回退）并挂载统一 VFS（/, /proc, /mnt/ext4, /mnt/btrfs）
+    // 5.5 探测存储子系统（AHCI/ATA 优先，Limine 模块 RAMDisk 回退）并挂载统一 VFS（/, /proc, /mnt/ext4, /wt）
     drivers::block::init(info.modules());
     let fs_summary = fs::init();
     let mounts = fs::vfs::list_mounts();
@@ -153,23 +153,11 @@ pub extern "C" fn _start() -> ! {
         }
         _ => "NO",
     };
-    let btrfs_mode = match mounts.iter().find(|m| m.mountpoint == "/mnt/btrfs") {
-        Some(m) if fs_summary.btrfs_mounted => {
-            if m.read_only || fs_summary.btrfs_read_only {
-                "RO"
-            } else {
-                "RW"
-            }
-        }
-        _ => "NO",
-    };
     kprintln!(
-        "  \x1b[36mStorage\x1b[0m  : InitRD={} entries  |  ext4={}({})  |  btrfs={}({})  |  PageCache={}",
+        "  \x1b[36mStorage\x1b[0m  : InitRD={} entries  |  ext4={}({})  |  PageCache={}",
         fs_summary.initrd_entries,
         ext4_mode,
         fs_summary.ext4_source_kind,
-        btrfs_mode,
-        fs_summary.btrfs_source_kind,
         fs::page_cache::current_policy()
     );
     // 5.6 探测 Intel e1000 网卡并尝试轻量 DHCPv4（无网卡静默降级，失败不阻断启动）
@@ -404,12 +392,10 @@ fn run_qemu_smoke_assertions(meta: &SmokeBootMeta) -> ! {
     );
     let pc = fs::page_cache::stats();
     assert!(meta.fs_summary.ext4_mounted, "ext4 must be mounted");
-    assert!(meta.fs_summary.btrfs_mounted, "btrfs must be mounted");
     serial_println!(
-        "[SMOKE] PASS: M3a assertions verified (initrd={}, ext4={}, btrfs={}, cache_policy={}, hits={}, misses={}, evictions={}, writebacks={})",
+        "[SMOKE] PASS: M3a assertions verified (initrd={}, ext4={}, cache_policy={}, hits={}, misses={}, evictions={}, writebacks={})",
         meta.fs_summary.initrd_entries,
         meta.fs_summary.ext4_source_kind,
-        meta.fs_summary.btrfs_source_kind,
         pc.policy,
         pc.hits,
         pc.misses,

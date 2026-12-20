@@ -410,7 +410,6 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "mount" => cmd_mount(),
         "sync" => cmd_sync(),
         "cache" => cmd_cache(parts.next()),
-        "btrfs" => cmd_btrfs(parts.next(), parts.next()),
         "ext4-journal-demo" => cmd_ext4_journal_demo(),
         "bench-crash" => cmd_bench_crash(),
         "hud" => cmd_hud(parts.next(), hud),
@@ -459,7 +458,6 @@ fn cmd_help() {
         kprintln!("  \x1b[33mwrite <path> <text>\x1b[0m / \x1b[33mmkdir <path>\x1b[0m / \x1b[33mrm <path>\x1b[0m  VFS/ext4 write & mutate");
         kprintln!("  \x1b[33mmount\x1b[0m / \x1b[33msync\x1b[0m              Show mounted filesystems & block devices / flush dirty pages");
         kprintln!("  \x1b[33mcache [status|lru|clock|bench]\x1b[0m  Page Cache telemetry, hot-switch & benchmark");
-        kprintln!("  \x1b[33mbtrfs [info|subvols|inspect <path>]\x1b[0m  Native Btrfs CRC32C & B-Tree inspector");
         kprintln!("  \x1b[33mext4-journal-demo\x1b[0m / \x1b[33mbench-crash\x1b[0m  JBD2 recovery demo & power-loss/torn-sector fault injection sweep");
         kprintln!("  \x1b[33mexec <path>\x1b[0m               Load & execute Ring 3 ELF64 binary (e.g. /bin/hello.elf)");
         kprintln!("  \x1b[33msh\x1b[0m                        Launch Ring 3 interactive userland shell (/bin/sh.elf with pipes & builtins)");
@@ -1579,114 +1577,6 @@ fn cmd_cache(arg: Option<&str>) {
             Err(e) => kprintln!("\x1b[31mcache bench failed:\x1b[0m {}", e),
         },
         other => kprintln!("\x1b[33mUsage:\x1b[0m cache [status|lru|clock|bench]  (got '{}')", other),
-    });
-}
-
-fn cmd_btrfs(subcmd: Option<&str>, arg: Option<&str>) {
-    console::with_batch(|| {
-        let Some(btrfs) = fs::mounted_btrfs() else {
-            kprintln!("\x1b[31m[BTRFS]\x1b[0m No Btrfs filesystem mounted at /mnt/btrfs");
-            return;
-        };
-        match subcmd.unwrap_or("info") {
-            "info" => {
-                let info = btrfs.volume_info();
-                kprintln!("\x1b[1;36m=== Native Linux Btrfs Inspector (RO) ===\x1b[0m");
-                kprintln!(
-                    "  Label: '{}'  |  UUID: {}",
-                    info.label, info.uuid_str
-                );
-                kprintln!(
-                    "  Superblock CRC32C: \x1b[32m{:#010x} [MATCH]\x1b[0m  |  Verified B-Tree Nodes: {}",
-                    info.sb_crc32c, info.verified_nodes
-                );
-                kprintln!(
-                    "  Geometry : sectorsize={}B  nodesize={}B  gen={}  used={} KiB / {} KiB",
-                    info.sectorsize,
-                    info.nodesize,
-                    info.generation,
-                    info.bytes_used / 1024,
-                    info.total_bytes / 1024
-                );
-                kprintln!(
-                    "  Roots    : root_logical={:#x} (phys={:#x})  chunk_root={:#x}  chunks={}  trees={}",
-                    info.root_logical,
-                    info.root_phys,
-                    info.chunk_root_logical,
-                    info.chunk_count,
-                    info.subvol_count
-                );
-            }
-            "subvols" => {
-                let svs = btrfs.subvols();
-                kprintln!("\x1b[1;36m=== Btrfs Root Tree / Subvolumes ({} entries) ===\x1b[0m", svs.len());
-                kprintln!("  ID     NAME               LVL  GEN   ROOT_LOGICAL    ROOT_PHYS       RO");
-                for s in svs {
-                    kprintln!(
-                        "  {:5}  {:<17}  {:3}  {:4}  {:#014x}  {:#014x}  {}",
-                        s.tree_id,
-                        s.name,
-                        s.level,
-                        s.generation,
-                        s.root_bytenr,
-                        s.root_phys,
-                        if s.read_only { "ro" } else { "rw" }
-                    );
-                }
-            }
-            "inspect" => {
-                let Some(raw_path) = arg else {
-                    kprintln!("\x1b[33mUsage:\x1b[0m btrfs inspect <path>  (e.g. btrfs inspect /docs/large-extent.txt)");
-                    return;
-                };
-                let rel = raw_path
-                    .strip_prefix("/mnt/btrfs")
-                    .unwrap_or(raw_path)
-                    .trim_start_matches('/');
-                match btrfs.inspect_path(rel) {
-                    Ok(rep) => {
-                        kprintln!("\x1b[1;36m=== Btrfs B-Tree & Extent Inspect: {} ===\x1b[0m", rep.path);
-                        kprintln!(
-                            "  Tree={}  Ino={}  Type={}  Size={} B  Mode={:04o}  B-Tree Depth={}",
-                            rep.tree_id,
-                            rep.ino,
-                            rep.file_type.short_tag().trim(),
-                            rep.size,
-                            rep.mode,
-                            rep.btree_depth
-                        );
-                        kprintln!("  Visited B-Tree Nodes ({}):", rep.visited_nodes.len());
-                        for n in &rep.visited_nodes {
-                            kprintln!(
-                                "    lvl={}  logical={:#010x} -> phys={:#010x}  items={:<3}  crc32c={:#010x} [\x1b[32mOK\x1b[0m]",
-                                n.level, n.logical, n.physical, n.nritems, n.crc32c
-                            );
-                        }
-                        kprintln!("  EXTENT_DATA Mappings ({}):", rep.extents.len());
-                        for e in &rep.extents {
-                            if e.inline {
-                                kprintln!(
-                                    "    file_off={:<6}  INLINE  len={} B (embedded inside leaf item)",
-                                    e.file_offset, e.length
-                                );
-                            } else if e.sparse {
-                                kprintln!(
-                                    "    file_off={:<6}  SPARSE  len={} B (zero hole)",
-                                    e.file_offset, e.length
-                                );
-                            } else {
-                                kprintln!(
-                                    "    file_off={:<6}  REG     logical={:#010x} -> phys={:#010x}  len={} B",
-                                    e.file_offset, e.logical, e.physical, e.length
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => kprintln!("\x1b[31mbtrfs inspect '{}':\x1b[0m {}", raw_path, e),
-                }
-            }
-            other => kprintln!("\x1b[33mUsage:\x1b[0m btrfs [info|subvols|inspect <path>]  (got '{}')", other),
-        }
     });
 }
 

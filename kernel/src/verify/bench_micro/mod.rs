@@ -172,9 +172,9 @@ pub fn run_demo_workload() -> Result<WorkloadReport, &'static str> {
     let orig_policy = sched::current_policy();
     let prev_pip = pip_enabled();
 
-    // 确认 Btrfs RO 快照源可读并记录源字节数
-    let btrfs_meta = vfs::stat("/mnt/btrfs/snap_ro/manifest.txt")
-        .map_err(|_| "workload: /mnt/btrfs/snap_ro/manifest.txt unavailable")?;
+    // 过渡指向只读 InitRD /README.txt（将在 Commit 2 随旧 Workload 套件一并移除）
+    let btrfs_meta = vfs::stat("/README.txt")
+        .map_err(|_| "workload: /README.txt unavailable")?;
     let btrfs_bytes = btrfs_meta.size;
 
     // 首次冷启动预热 1 轮，仅在预热成功后置位 WORKLOAD_WARMED，避免失败后永久跳过预热
