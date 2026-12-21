@@ -232,4 +232,5 @@ pub fn test_stage2b_shell_repl() {
         sh_pid,
         rerun_pid
     );
+    super::slice_f_audit::run_slice_f_audit_regressions();
 }

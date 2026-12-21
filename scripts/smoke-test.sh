@@ -268,6 +268,7 @@ run_case() {
         "quoted_pipe"
         "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
+        "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -404,6 +405,7 @@ run_net_case() {
         "quoted_pipe"
         "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
+        "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -549,6 +551,7 @@ run_ahci_smp4_net_case() {
         "quoted_pipe"
         "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
+        "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 

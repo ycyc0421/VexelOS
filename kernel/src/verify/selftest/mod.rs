@@ -6,6 +6,8 @@
 //! 3. 交互式内核控制台命令：`test-hugepage`、`test-demand`、`bench-mem`。
 
 #[cfg(feature = "qemu-test")]
+mod slice_f_audit;
+#[cfg(feature = "qemu-test")]
 mod slice_e_audit;
 #[cfg(feature = "qemu-test")]
 mod slice_c_audit;

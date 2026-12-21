@@ -29,6 +29,22 @@ const STATUS_REFRESH_TICKS: u64 = 25;
 
 static CRASH_BENCH_WARMED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "qemu-test")]
+#[derive(Clone, Copy, Debug)]
+pub struct ShellCrashBenchOutcome {
+    pub crash_points: usize,
+    pub whole_block_cuts: usize,
+    pub torn_4k_sector_cuts: usize,
+    pub corruptions: usize,
+    pub buddy_leaked: isize,
+    pub slub_leaked: isize,
+    pub did_cold_warmup: bool,
+}
+
+#[cfg(feature = "qemu-test")]
+static LAST_SHELL_CRASH_BENCH: crate::sync::IrqSpinLock<Option<ShellCrashBenchOutcome>> =
+    crate::sync::IrqSpinLock::new(None);
+
 struct SysMeta<'a> {
     bootloader_name: &'a str,
     bootloader_ver: &'a str,
@@ -728,11 +744,17 @@ fn cmd_bench_crash() {
             kprintln!("\x1b[31mbench-crash:\x1b[0m /mnt/ext4 is not mounted");
             return;
         };
+        #[cfg(feature = "qemu-test")]
+        let mut did_cold_warmup = false;
         if !CRASH_BENCH_WARMED.swap(true, Ordering::AcqRel) {
             if let Err(e) = ext4.run_crash_consistency_bench() {
                 CRASH_BENCH_WARMED.store(false, Ordering::Release);
                 kprintln!("\x1b[31mbench-crash failed:\x1b[0m {}", e);
                 return;
+            }
+            #[cfg(feature = "qemu-test")]
+            {
+                did_cold_warmup = true;
             }
         }
         let (b0_free, b0_slab, s0_objs, pc0, rd0) = sample_crash_bench_mem_baseline();
@@ -744,6 +766,18 @@ fn cmd_bench_crash() {
                     - ((pc1 as isize) - (pc0 as isize))
                     - ((rd1 as isize) - (rd0 as isize));
                 let slub_leaked = (s1_objs as isize) - (s0_objs as isize);
+                #[cfg(feature = "qemu-test")]
+                {
+                    *LAST_SHELL_CRASH_BENCH.lock() = Some(ShellCrashBenchOutcome {
+                        crash_points: r.crash_points,
+                        whole_block_cuts: r.whole_block_cuts,
+                        torn_4k_sector_cuts: r.torn_4k_sector_cuts,
+                        corruptions: r.corruptions,
+                        buddy_leaked,
+                        slub_leaked,
+                        did_cold_warmup,
+                    });
+                }
                 kprintln!(
                     "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection: crash_points={} (whole_block={}, torn_4k_sector={}, traced_writes={}, traced_flushes={}) | state_S0={} state_S1={} state_S2={} | jbd2_replays={} torn_rollbacks={} | corruptions={} | avg_recovery={} cyc | buddy_leaked={} slub_leaked={} zero_leak={}",
                     r.crash_points, r.whole_block_cuts, r.torn_4k_sector_cuts, r.total_traced_writes,
@@ -952,4 +986,54 @@ fn cmd_hud(arg: Option<&str>, hud: &mut HudController) {
     if let Err(reason) = hud.open(panel) {
         kprintln!("\x1b[33m[HUD]\x1b[0m Cannot open HUD: {}", reason);
     }
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_is_crash_bench_warmed() -> bool {
+    CRASH_BENCH_WARMED.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_reset_crash_bench_warmed_for_test() {
+    CRASH_BENCH_WARMED.store(false, Ordering::Release);
+    *LAST_SHELL_CRASH_BENCH.lock() = None;
+}
+
+/// 仅限 `qemu-test`：在调用者当前受保护 16 KiB 内核任务栈上构造与 `shell::run` 等价的交互栈状态，
+/// 逐字节经 `serial_byte_to_key` -> `dispatch_key_event` -> `execute_command` 真实驱动交互命令分发链。
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+pub fn debug_dispatch_serial_line_for_test(serial_bytes: &[u8]) -> Option<ShellCrashBenchOutcome> {
+    let ctx = SysMeta {
+        bootloader_name: "Limine",
+        bootloader_ver: "qemu-test",
+        firmware_name: "QEMU",
+        kernel_phys: 0,
+        kernel_virt: 0xffff_ffff_8000_0000,
+    };
+    let mut line = String::with_capacity(MAX_LINE_LEN);
+    let mut history: Vec<String> = Vec::new();
+    let mut hist_pos: Option<usize> = None;
+    let mut hud = HudController::new(ctx.kernel_virt);
+    let mut prompt_after_hud_exit = false;
+
+    *LAST_SHELL_CRASH_BENCH.lock() = None;
+    for &byte in serial_bytes {
+        if let Some(ev) = serial_byte_to_key(byte) {
+            dispatch_key_event(
+                ev,
+                false,
+                &mut line,
+                &mut history,
+                &mut hist_pos,
+                &ctx,
+                &mut hud,
+                &mut prompt_after_hud_exit,
+            );
+        }
+    }
+    if hud.is_active() {
+        let _ = hud.close();
+    }
+    LAST_SHELL_CRASH_BENCH.lock().take()
 }
