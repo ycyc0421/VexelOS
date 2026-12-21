@@ -1,13 +1,13 @@
 //! Stream/file built-in commands and POSIX `<`, `>`, `>>` redirection helpers for `/bin/sh.elf`.
 
 use vexel_user::{
-    ENOENT, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, UserStat, sys_close, sys_dup2, sys_open,
-    sys_read, sys_stat, sys_unlink, sys_write, sys_wt_rename,
+    EBADF, ENOENT, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, UserStat, sys_close, sys_dup2,
+    sys_open, sys_read, sys_stat, sys_unlink, sys_write, sys_wt_rename,
 };
 
 use crate::parse::{
-    MAX_PATH, Pipeline, RedirOutMode, contains_subslice, is_space, make_nul_path, write_all,
-    write_i64, write_u64,
+    MAX_PATH, Pipeline, RedirOutMode, contains_subslice, is_space, make_nul_path, normalize_path,
+    same_mount_namespace, write_all, write_i64, write_u64,
 };
 use crate::wt_dom::WtTable;
 
@@ -18,27 +18,71 @@ const SAVE_FD_OUT: u64 = 31;
 pub struct SavedStdio {
     saved_in: bool,
     saved_out: bool,
+    stdin_was_closed: bool,
+    stdout_was_closed: bool,
 }
 
 impl SavedStdio {
+    #[inline(never)]
     pub fn apply(pipe: &Pipeline, st_idx: usize) -> Result<Self, i32> {
-        let in_fd = match pipe.redir_in(st_idx) {
+        let redir_in = pipe.redir_in(st_idx);
+        let redir_out = pipe.redir_out(st_idx);
+        let mut guard = Self {
+            saved_in: false,
+            saved_out: false,
+            stdin_was_closed: false,
+            stdout_was_closed: false,
+        };
+        if redir_in.is_none() && redir_out.is_none() {
+            return Ok(guard);
+        }
+
+        // Save original stdin/stdout into SAVE_FD_IN/SAVE_FD_OUT BEFORE opening any redirection
+        // targets so open() can never land on 30/31 and get overwritten, nor capture a newly
+        // opened target fd when parent fd 0/1 started closed (-EBADF).
+        if redir_in.is_some() {
+            let rc = sys_dup2(0, SAVE_FD_IN);
+            if rc >= 0 {
+                guard.saved_in = true;
+            } else if rc == EBADF {
+                guard.stdin_was_closed = true;
+            } else {
+                write_all(2, b"vexel-sh: failed to save stdin\n");
+                return Err(1);
+            }
+        }
+        if redir_out.is_some() {
+            let rc = sys_dup2(1, SAVE_FD_OUT);
+            if rc >= 0 {
+                guard.saved_out = true;
+            } else if rc == EBADF {
+                guard.stdout_was_closed = true;
+            } else {
+                guard.restore();
+                write_all(2, b"vexel-sh: failed to save stdout\n");
+                return Err(1);
+            }
+        }
+
+        let in_fd = match redir_in {
             Some(path) => match open_redir_in(path) {
                 Ok(fd) => Some(fd),
                 Err(rc) => {
+                    guard.restore();
                     report_redir_error(path, rc);
                     return Err(1);
                 }
             },
             None => None,
         };
-        let out_fd = match pipe.redir_out(st_idx) {
+        let out_fd = match redir_out {
             Some((path, mode)) => match open_redir_out(path, mode) {
                 Ok(fd) => Some(fd),
                 Err(rc) => {
                     if let Some(fd) = in_fd {
                         let _ = sys_close(fd);
                     }
+                    guard.restore();
                     report_redir_error(path, rc);
                     return Err(1);
                 }
@@ -46,37 +90,30 @@ impl SavedStdio {
             None => None,
         };
 
-        let mut guard = Self {
-            saved_in: false,
-            saved_out: false,
-        };
-        if let Some(fd) = in_fd {
-            if sys_dup2(0, SAVE_FD_IN) < 0 {
+        if let Some(fd) = in_fd
+            && fd != 0
+        {
+            if sys_dup2(fd, 0) < 0 {
                 let _ = sys_close(fd);
                 if let Some(ofd) = out_fd {
                     let _ = sys_close(ofd);
                 }
-                write_all(2, b"vexel-sh: failed to save stdin\n");
+                guard.restore();
+                write_all(2, b"vexel-sh: failed to redirect stdin\n");
                 return Err(1);
             }
-            guard.saved_in = true;
-            if fd != 0 {
-                let _ = sys_dup2(fd, 0);
-                let _ = sys_close(fd);
-            }
+            let _ = sys_close(fd);
         }
-        if let Some(fd) = out_fd {
-            if sys_dup2(1, SAVE_FD_OUT) < 0 {
+        if let Some(fd) = out_fd
+            && fd != 1
+        {
+            if sys_dup2(fd, 1) < 0 {
                 let _ = sys_close(fd);
                 guard.restore();
-                write_all(2, b"vexel-sh: failed to save stdout\n");
+                write_all(2, b"vexel-sh: failed to redirect stdout\n");
                 return Err(1);
             }
-            guard.saved_out = true;
-            if fd != 1 {
-                let _ = sys_dup2(fd, 1);
-                let _ = sys_close(fd);
-            }
+            let _ = sys_close(fd);
         }
         Ok(guard)
     }
@@ -86,11 +123,17 @@ impl SavedStdio {
             let _ = sys_dup2(SAVE_FD_OUT, 1);
             let _ = sys_close(SAVE_FD_OUT);
             self.saved_out = false;
+        } else if self.stdout_was_closed {
+            let _ = sys_close(1);
+            self.stdout_was_closed = false;
         }
         if self.saved_in {
             let _ = sys_dup2(SAVE_FD_IN, 0);
             let _ = sys_close(SAVE_FD_IN);
             self.saved_in = false;
+        } else if self.stdin_was_closed {
+            let _ = sys_close(0);
+            self.stdin_was_closed = false;
         }
     }
 }
@@ -468,6 +511,41 @@ fn builtin_rm(pipe: &Pipeline, st_idx: usize) -> i32 {
     rc
 }
 
+/// Double-defense same-file detector:
+/// 1. Lexical path normalization byte equality (collapsing `//`, `.`, `..`, trailing `/`); OR
+/// 2. Same mount/worktree namespace prefix + read-only `sys_stat` non-zero `ino` equality.
+#[inline(never)]
+fn is_same_file(src: &[u8], dst: &[u8], sfd: u64, dst_nul: &[u8]) -> bool {
+    let mut ns = [0u8; MAX_PATH];
+    let mut nd = [0u8; MAX_PATH];
+    let same_ns = if let (Some(sl), Some(dl)) =
+        (normalize_path(src, &mut ns), normalize_path(dst, &mut nd))
+    {
+        if &ns[..sl] == &nd[..dl] {
+            return true;
+        }
+        same_mount_namespace(&ns[..sl], &nd[..dl])
+    } else {
+        false
+    };
+    if !same_ns {
+        return false;
+    }
+    let mut s_st = UserStat::default();
+    if sys_stat(sfd, &mut s_st) != 0 || s_st.ino == 0 {
+        return false;
+    }
+    let dfd = sys_open(dst_nul, O_RDONLY, 0);
+    if dfd < 0 {
+        return false;
+    }
+    let mut d_st = UserStat::default();
+    let ok = sys_stat(dfd as u64, &mut d_st) == 0;
+    let _ = sys_close(dfd as u64);
+    ok && d_st.ino == s_st.ino
+}
+
+#[inline(never)]
 fn copy_file_paths(src: &[u8], dst: &[u8]) -> i32 {
     let mut src_buf = [0u8; MAX_PATH];
     let mut dst_buf = [0u8; MAX_PATH];
@@ -482,6 +560,11 @@ fn copy_file_paths(src: &[u8], dst: &[u8]) -> i32 {
         write_all(2, b" (rc=");
         write_i64(2, sfd);
         write_all(2, b")\n");
+        return 1;
+    }
+    if is_same_file(src, dst, sfd as u64, &dst_buf[..dn]) {
+        let _ = sys_close(sfd as u64);
+        write_all(2, b"cp: source and destination are the same file\n");
         return 1;
     }
     let dfd = sys_open(&dst_buf[..dn], O_WRONLY | O_CREAT | O_TRUNC, 0o644);
@@ -584,36 +667,65 @@ fn split_wt_abs(path: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&rest[..slash], &rest[slash + 1..]))
 }
 
+#[inline(never)]
+fn try_wt_same_branch_rename(src: &[u8], dst: &[u8], wts: &WtTable) -> Option<i32> {
+    let mut ns = [0u8; MAX_PATH];
+    let mut nd = [0u8; MAX_PATH];
+    let (sl, dl) = (normalize_path(src, &mut ns)?, normalize_path(dst, &mut nd)?);
+    let (b1, r1) = split_wt_abs(&ns[..sl])?;
+    let (b2, r2) = split_wt_abs(&nd[..dl])?;
+    if b1 != b2 {
+        return None;
+    }
+    let wt_id = wts.lookup(b1)?;
+    let mut p1 = [0u8; MAX_PATH];
+    let mut p2 = [0u8; MAX_PATH];
+    let (n1, n2) = (make_nul_path(r1, &mut p1)?, make_nul_path(r2, &mut p2)?);
+    let ret = sys_wt_rename(wt_id, &p1[..n1], &p2[..n2]);
+    if ret == 0 {
+        return Some(0);
+    }
+    write_all(2, b"mv: rename failed (rc=");
+    write_i64(2, ret);
+    write_all(2, b")\n");
+    Some(1)
+}
+
+#[inline(never)]
 fn builtin_mv(pipe: &Pipeline, st_idx: usize, wts: Option<&WtTable>) -> i32 {
     let (Some(src), Some(dst)) = (pipe.arg(st_idx, 1), pipe.arg(st_idx, 2)) else {
         write_all(2, b"Usage: mv <src> <dst>\n");
         return 2;
     };
-    if let (Some(tbl), Some((b1, r1)), Some((b2, r2))) =
-        (wts, split_wt_abs(src), split_wt_abs(dst))
-        && b1 == b2
-        && let Some(wt_id) = tbl.lookup(b1)
+    let mut src_buf = [0u8; MAX_PATH];
+    let mut dst_buf = [0u8; MAX_PATH];
+    let (Some(sn), Some(dn)) = (make_nul_path(src, &mut src_buf), make_nul_path(dst, &mut dst_buf)) else {
+        write_all(2, b"mv: invalid path\n");
+        return 1;
+    };
+    let sfd = sys_open(&src_buf[..sn], O_RDONLY, 0);
+    if sfd < 0 {
+        write_all(2, b"mv: cannot open ");
+        write_all(2, src);
+        write_all(2, b" (rc=");
+        write_i64(2, sfd);
+        write_all(2, b")\n");
+        return 1;
+    }
+    let same = is_same_file(src, dst, sfd as u64, &dst_buf[..dn]);
+    let _ = sys_close(sfd as u64);
+    if same {
+        return 0;
+    }
+
+    if let Some(tbl) = wts
+        && let Some(rc) = try_wt_same_branch_rename(src, dst, tbl)
     {
-        let mut p1 = [0u8; MAX_PATH];
-        let mut p2 = [0u8; MAX_PATH];
-        if let (Some(n1), Some(n2)) = (make_nul_path(r1, &mut p1), make_nul_path(r2, &mut p2)) {
-            let ret = sys_wt_rename(wt_id, &p1[..n1], &p2[..n2]);
-            if ret == 0 {
-                return 0;
-            }
-            write_all(2, b"mv: rename failed (rc=");
-            write_i64(2, ret);
-            write_all(2, b")\n");
-            return 1;
-        }
+        return rc;
     }
     if copy_file_paths(src, dst) != 0 {
         return 1;
     }
-    let mut src_buf = [0u8; MAX_PATH];
-    let Some(sn) = make_nul_path(src, &mut src_buf) else {
-        return 1;
-    };
     let ret = sys_unlink(&src_buf[..sn], 0);
     if ret < 0 {
         write_all(2, b"mv: unlink source failed (rc=");

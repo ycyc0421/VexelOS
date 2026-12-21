@@ -1,8 +1,8 @@
-# Lab 4: `LayerFS` 4 KiB SHA-256 CAS Deduplication & `Secret` Path Sandbox
+# Lab 4: `LayerFS` Page-Backed SHA-256 CAS Deduplication & `Secret` Path Sandbox
 
 ## Learning Objectives
 
-1. Implement content-addressed storage (CAS) deduplication for immutable 4 KiB page blobs indexed by pure-integer FIPS 180-4 SHA-256 digests.
+1. Implement content-addressed storage (CAS) deduplication for immutable page-backed WriteBuffer blobs indexed by pure-integer FIPS 180-4 SHA-256 digests.
 2. Respect kernel lock ordering by releasing duplicate Buddy frames strictly *outside* the leaf `CAS_STORE` spinlock.
 3. Enforce kernel-level `Secret` path classification (`PathClass::Local { is_secret: true }`) so sandboxed workspaces deterministically block credential reads with `EACCES`.
 
@@ -36,3 +36,4 @@
    ```bash
    python3 scripts/grade-labs.py --restore lab4
    ```
+   *(If you already edited the `TODO` lines and `git apply -R` rejects the reverse patch, discard local edits with `git checkout -- kernel/src/fs/layerfs/cas.rs kernel/src/fs/layerfs/policy.rs`.)*

@@ -87,6 +87,41 @@ impl Pipeline {
         Some((self.span_bytes(sp)?, mode))
     }
 
+    /// Populates `self` as a single-stage pipeline from `src`'s already-parsed arguments starting
+    /// at `start_arg`, preserving empty (`""`) and space/quote-containing arguments verbatim.
+    #[inline(never)]
+    pub fn populate_from_subargs(&mut self, src: &Pipeline, st_idx: usize, start_arg: usize) {
+        self.buf_len = 0;
+        self.stage_count = 0;
+        let Some(st) = src.stages.get(st_idx) else {
+            return;
+        };
+        if start_arg >= st.argc {
+            return;
+        }
+        let mut cur = Stage::empty();
+        let mut i = start_arg;
+        while i < st.argc && cur.argc < MAX_ARGS {
+            if let Some(tok) = src.arg(st_idx, i)
+                && self.buf_len + tok.len() <= MAX_LINE
+            {
+                let off = self.buf_len;
+                self.buf[off..off + tok.len()].copy_from_slice(tok);
+                self.buf_len += tok.len();
+                cur.args[cur.argc] = TokSpan {
+                    off: off as u16,
+                    len: tok.len() as u16,
+                };
+                cur.argc += 1;
+            }
+            i += 1;
+        }
+        if cur.argc > 0 {
+            self.stages[0] = cur;
+            self.stage_count = 1;
+        }
+    }
+
     fn read_word(&mut self, line: &[u8], i: &mut usize) -> Result<TokSpan, &'static str> {
         let start = self.buf_len;
         let mut had_quote = false;
@@ -311,6 +346,132 @@ pub fn make_nul_path(src: &[u8], dst: &mut [u8; MAX_PATH]) -> Option<usize> {
     dst[..src.len()].copy_from_slice(src);
     dst[src.len()] = 0;
     Some(src.len() + 1)
+}
+
+/// Lexically normalizes `raw` on the stack, collapsing repeated `/`, `.`, `..`, and trailing `/`.
+///
+/// Absolute paths normalize to `/...` (root `/`); relative paths (e.g., inside `domrun` sandboxes)
+/// normalize relative to a consistent implicit prefix without leading `/`.
+#[inline(never)]
+pub fn normalize_path(raw: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
+    if raw.is_empty() || raw.len() >= MAX_PATH {
+        return None;
+    }
+    for &b in raw {
+        if b == 0 {
+            return None;
+        }
+    }
+    let is_abs = raw[0] == b'/';
+    let mut segs = [(0u16, 0u16); 32];
+    let mut seg_cnt = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        while i < raw.len() && raw[i] == b'/' {
+            i += 1;
+        }
+        if i >= raw.len() {
+            break;
+        }
+        let start = i;
+        while i < raw.len() && raw[i] != b'/' {
+            i += 1;
+        }
+        let seg = &raw[start..i];
+        if seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            if seg_cnt > 0 {
+                let (poff, plen) = segs[seg_cnt - 1];
+                let prev = &raw[poff as usize..(poff + plen) as usize];
+                if prev != b".." {
+                    seg_cnt -= 1;
+                    continue;
+                }
+            }
+            if is_abs {
+                continue;
+            }
+        }
+        if seg_cnt >= segs.len() {
+            return None;
+        }
+        segs[seg_cnt] = (start as u16, seg.len() as u16);
+        seg_cnt += 1;
+    }
+
+    let mut pos = 0usize;
+    if is_abs {
+        out[0] = b'/';
+        pos = 1;
+    }
+    let mut k = 0usize;
+    while k < seg_cnt {
+        if k > 0 {
+            if pos >= MAX_PATH {
+                return None;
+            }
+            out[pos] = b'/';
+            pos += 1;
+        }
+        let (off, len) = segs[k];
+        let seg = &raw[off as usize..(off + len) as usize];
+        if pos + seg.len() > MAX_PATH {
+            return None;
+        }
+        out[pos..pos + seg.len()].copy_from_slice(seg);
+        pos += seg.len();
+        k += 1;
+    }
+    if pos == 0 {
+        out[0] = b'.';
+        pos = 1;
+    }
+    Some(pos)
+}
+
+/// Returns `true` when two normalized paths reside in the same mount/worktree namespace,
+/// ensuring inode equality checks never confuse distinct files across `/wt/<a>`, `/wt/<b>`,
+/// `/mnt/ext4`, or relative `domrun` sandboxes.
+pub fn same_mount_namespace(norm_a: &[u8], norm_b: &[u8]) -> bool {
+    let a_abs = norm_a.first() == Some(&b'/');
+    let b_abs = norm_b.first() == Some(&b'/');
+    if !a_abs && !b_abs {
+        return true;
+    }
+    if a_abs != b_abs {
+        return false;
+    }
+    if let (Some(wa), Some(wb)) = (wt_branch_prefix(norm_a), wt_branch_prefix(norm_b)) {
+        return wa == wb;
+    }
+    if wt_branch_prefix(norm_a).is_some() || wt_branch_prefix(norm_b).is_some() {
+        return false;
+    }
+    let a_ext4 = norm_a == b"/mnt/ext4" || norm_a.starts_with(b"/mnt/ext4/");
+    let b_ext4 = norm_b == b"/mnt/ext4" || norm_b.starts_with(b"/mnt/ext4/");
+    if a_ext4 || b_ext4 {
+        return a_ext4 && b_ext4;
+    }
+    let a_proc = norm_a == b"/proc" || norm_a.starts_with(b"/proc/");
+    let b_proc = norm_b == b"/proc" || norm_b.starts_with(b"/proc/");
+    if a_proc || b_proc {
+        return a_proc && b_proc;
+    }
+    true
+}
+
+fn wt_branch_prefix(norm: &[u8]) -> Option<&[u8]> {
+    if !norm.starts_with(b"/wt/") {
+        return None;
+    }
+    let rest = &norm[4..];
+    let mut end = 0usize;
+    while end < rest.len() && rest[end] != b'/' {
+        end += 1;
+    }
+    if end == 0 { None } else { Some(&rest[..end]) }
 }
 
 pub fn resolve_bin_path(cmd: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {

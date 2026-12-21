@@ -37,3 +37,4 @@
    ```bash
    python3 scripts/grade-labs.py --restore lab1
    ```
+   *(If you already edited the `TODO` lines and `git apply -R` rejects the reverse patch, discard local edits with `git checkout -- kernel/src/mm/address_space.rs`.)*

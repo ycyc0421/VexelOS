@@ -12,6 +12,8 @@ mod slice_e_audit;
 #[cfg(feature = "qemu-test")]
 mod slice_c_audit;
 #[cfg(feature = "qemu-test")]
+mod slice_c_r2_audit;
+#[cfg(feature = "qemu-test")]
 mod audit_m9;
 mod boot_mm;
 #[cfg(feature = "qemu-test")]

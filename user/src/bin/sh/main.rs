@@ -298,6 +298,7 @@ extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *cons
         }
 
         let mut len = 0usize;
+        let mut too_long = false;
         let mut got_eof = false;
         let mut got_intr = false;
 
@@ -314,6 +315,8 @@ extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *cons
                 if len < MAX_LINE {
                     line[len] = b[0];
                     len += 1;
+                } else {
+                    too_long = true;
                 }
             } else if n == EINTR {
                 got_intr = true;
@@ -326,6 +329,15 @@ extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *cons
 
         if got_intr {
             print("^C\n");
+            continue;
+        }
+
+        if too_long {
+            write_all(2, b"sh: command line too long\n");
+            last_status = 2;
+            if got_eof {
+                break;
+            }
             continue;
         }
 

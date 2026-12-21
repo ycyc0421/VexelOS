@@ -386,10 +386,60 @@ pub fn builtin_wt(pipe: &Pipeline, st_idx: usize, wts: &mut WtTable) -> i32 {
     }
 }
 
+#[inline(never)]
+fn exec_domrun_stream_builtin(pipe: &Pipeline, st_idx: usize) -> ! {
+    let mut sub_pipe = Pipeline::new();
+    sub_pipe.populate_from_subargs(pipe, st_idx, 3);
+    if sub_pipe.stage_count > 0 {
+        let rc = run_stream_builtin(&sub_pipe, 0, None);
+        sys_exit(rc);
+    }
+    sys_exit(126);
+}
+
+#[inline(never)]
+fn exec_domrun_external(pipe: &Pipeline, st_idx: usize, cmd: &[u8]) -> ! {
+    let argc = pipe.stages[st_idx].argc;
+    let mut path_buf = [0u8; MAX_PATH];
+    let Some(path_len) = resolve_bin_path(cmd, &mut path_buf) else {
+        write_all(2, b"domrun: invalid command path\n");
+        sys_exit(127);
+    };
+    let mut arg_storage = [0u8; MAX_LINE + MAX_ARGS + 2];
+    let mut argv_ptrs: [*const u8; MAX_ARGS + 1] = [core::ptr::null(); MAX_ARGS + 1];
+    let argv0_len = path_len - 1;
+    arg_storage[..argv0_len].copy_from_slice(&path_buf[..argv0_len]);
+    arg_storage[argv0_len] = 0;
+    argv_ptrs[0] = arg_storage.as_ptr();
+    let mut off = argv0_len + 1;
+    let mut ptr_idx = 1usize;
+    let mut i = 4usize;
+    while i < argc && ptr_idx < MAX_ARGS {
+        if let Some(a) = pipe.arg(st_idx, i) {
+            if off + a.len() + 1 > arg_storage.len() {
+                break;
+            }
+            arg_storage[off..off + a.len()].copy_from_slice(a);
+            arg_storage[off + a.len()] = 0;
+            argv_ptrs[ptr_idx] = unsafe { arg_storage.as_ptr().add(off) };
+            off += a.len() + 1;
+            ptr_idx += 1;
+        }
+        i += 1;
+    }
+    argv_ptrs[ptr_idx] = core::ptr::null();
+    let envp: [*const u8; 1] = [core::ptr::null()];
+    let rc = sys_execve(&path_buf[..path_len], argv_ptrs.as_ptr(), envp.as_ptr());
+    write_all(2, b"domrun: exec failed (rc=");
+    write_i64(2, rc);
+    write_all(2, b")\n");
+    sys_exit(127);
+}
+
 /// Runs a subcommand inside an isolated zero-network `AgentDomain` bound to `/wt/<branch>`
 /// and prints the kernel-issued 72-byte `ExecutionReceipt`.
+#[inline(never)]
 pub fn builtin_domrun(pipe: &Pipeline, st_idx: usize, wts: &mut WtTable) -> i32 {
-    let argc = pipe.stages[st_idx].argc;
     let (Some(branch), Some(mem_kb_s), Some(cmd)) = (
         pipe.arg(st_idx, 1),
         pipe.arg(st_idx, 2),
@@ -476,75 +526,9 @@ pub fn builtin_domrun(pipe: &Pipeline, st_idx: usize, wts: &mut WtTable) -> i32 
             sys_exit(126);
         }
         if is_stream_builtin(cmd) {
-            let mut sub_pipe = Pipeline::new();
-            let mut sub_line = [0u8; MAX_LINE];
-            let mut pos = 0usize;
-            let mut i = 3usize;
-            while i < argc {
-                if let Some(tok) = pipe.arg(st_idx, i) {
-                    if i > 3 && pos < MAX_LINE {
-                        sub_line[pos] = b' ';
-                        pos += 1;
-                    }
-                    let need_quote = tok.iter().any(|&b| matches!(b, b' ' | b'\t' | b'|' | b'<' | b'>'));
-                    if need_quote && pos < MAX_LINE {
-                        sub_line[pos] = b'"';
-                        pos += 1;
-                    }
-                    for &b in tok {
-                        if pos < MAX_LINE {
-                            sub_line[pos] = b;
-                            pos += 1;
-                        }
-                    }
-                    if need_quote && pos < MAX_LINE {
-                        sub_line[pos] = b'"';
-                        pos += 1;
-                    }
-                }
-                i += 1;
-            }
-            if sub_pipe.parse(&sub_line[..pos]).is_ok() && sub_pipe.stage_count > 0 {
-                let rc = run_stream_builtin(&sub_pipe, 0, None);
-                sys_exit(rc);
-            }
-            sys_exit(126);
+            exec_domrun_stream_builtin(pipe, st_idx);
         }
-
-        let mut path_buf = [0u8; MAX_PATH];
-        let Some(path_len) = resolve_bin_path(cmd, &mut path_buf) else {
-            write_all(2, b"domrun: invalid command path\n");
-            sys_exit(127);
-        };
-        let mut arg_storage = [0u8; MAX_LINE + MAX_ARGS + 2];
-        let mut argv_ptrs: [*const u8; MAX_ARGS + 1] = [core::ptr::null(); MAX_ARGS + 1];
-        let argv0_len = path_len - 1;
-        arg_storage[..argv0_len].copy_from_slice(&path_buf[..argv0_len]);
-        arg_storage[argv0_len] = 0;
-        argv_ptrs[0] = arg_storage.as_ptr();
-        let mut off = argv0_len + 1;
-        let mut ptr_idx = 1usize;
-        let mut i = 4usize;
-        while i < argc && ptr_idx < MAX_ARGS {
-            if let Some(a) = pipe.arg(st_idx, i) {
-                if off + a.len() + 1 > arg_storage.len() {
-                    break;
-                }
-                arg_storage[off..off + a.len()].copy_from_slice(a);
-                arg_storage[off + a.len()] = 0;
-                argv_ptrs[ptr_idx] = unsafe { arg_storage.as_ptr().add(off) };
-                off += a.len() + 1;
-                ptr_idx += 1;
-            }
-            i += 1;
-        }
-        argv_ptrs[ptr_idx] = core::ptr::null();
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        let rc = sys_execve(&path_buf[..path_len], argv_ptrs.as_ptr(), envp.as_ptr());
-        write_all(2, b"domrun: exec failed (rc=");
-        write_i64(2, rc);
-        write_all(2, b")\n");
-        sys_exit(127);
+        exec_domrun_external(pipe, st_idx, cmd);
     }
 
     let mut child_status = 0i32;

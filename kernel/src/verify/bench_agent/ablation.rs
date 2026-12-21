@@ -4,6 +4,7 @@
 //! and pure 64/128-bit integer arithmetic (zero FP/SIMD). Buffers `>= 256 B` use heap
 //! allocation and every sub-benchmark is `#[inline(never)]` to keep kernel stack frames small.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::sync::Arc;
@@ -136,6 +137,25 @@ fn alloc_copy_frames(src: &[u8]) -> Result<FrameBag, &'static str> {
 }
 
 #[inline(never)]
+fn copy_frames_into_buf(bag: &FrameBag, dst: &mut [u8]) {
+    let mut off = 0usize;
+    for &pa in &bag.0 {
+        if off >= dst.len() {
+            break;
+        }
+        let chunk = (dst.len() - off).min(PAGE_SIZE_4K as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                pa.as_mut_ptr::<u8>() as *const u8,
+                dst.as_mut_ptr().add(off),
+                chunk,
+            );
+        }
+        off += chunk;
+    }
+}
+
+#[inline(never)]
 fn copy_ext4_workspace(src: &str, dst: &str, src_files: usize, cache_files: usize) -> Result<(), &'static str> {
     vfs::mkdir(dst, 0o755).map_err(|_| "G1 ext4 mkdir dst")?;
     vfs::mkdir(&format!("{}/src", dst), 0o755).map_err(|_| "G1 ext4 mkdir src")?;
@@ -157,11 +177,280 @@ fn copy_ext4_workspace(src: &str, dst: &str, src_files: usize, cache_files: usiz
     Ok(())
 }
 
+#[inline(never)]
+fn g1_level1_ext4(
+    base: &str,
+    copy_dir: &str,
+    snap_dir: &str,
+    patch_4k: &[u8],
+    src_files: usize,
+    cache_files: usize,
+) -> Result<(u64, u64, u64, u64, u64), &'static str> {
+    const EXT4_ROUNDS: usize = 3;
+    let mut ext4_create = vec![0u64; EXT4_ROUNDS];
+    let mut ext4_commit = vec![0u64; EXT4_ROUNDS];
+    let mut ext4_rewind = vec![0u64; EXT4_ROUNDS];
+    let mut ext4_wb = 0u64;
+    for r in 0..EXT4_ROUNDS {
+        let _ = vfs::sync_all();
+        let wb0 = page_cache::stats().writebacks;
+
+        let t0 = cpu::rdtsc_start();
+        copy_ext4_workspace(base, copy_dir, src_files, cache_files)?;
+        let _ = vfs::sync_all();
+        ext4_create[r] = cpu::rdtsc_end().saturating_sub(t0);
+
+        let _ = vfs::write_at(&format!("{}/src/big.rs", copy_dir), 0, patch_4k);
+        let t1 = cpu::rdtsc_start();
+        copy_ext4_workspace(copy_dir, snap_dir, src_files, cache_files)?;
+        let _ = vfs::sync_all();
+        ext4_commit[r] = cpu::rdtsc_end().saturating_sub(t1);
+
+        let t2 = cpu::rdtsc_start();
+        let snap_big = vfs::read_to_vec(&format!("{}/src/big.rs", snap_dir))
+            .map_err(|_| "G1 ext4 rewind read")?;
+        vfs::write_all(&format!("{}/src/big.rs", copy_dir), &snap_big)
+            .map_err(|_| "G1 ext4 rewind write")?;
+        let _ = vfs::sync_all();
+        ext4_rewind[r] = cpu::rdtsc_end().saturating_sub(t2);
+
+        if r == 0 {
+            ext4_wb = page_cache::stats().writebacks.saturating_sub(wb0);
+        }
+        remove_ext4_tree(snap_dir);
+        remove_ext4_tree(copy_dir);
+    }
+    let (create_med, create_p95, _) = stats_med_p95_avg(&mut ext4_create);
+    let (commit_med, _, _) = stats_med_p95_avg(&mut ext4_commit);
+    let (rewind_med, _, _) = stats_med_p95_avg(&mut ext4_rewind);
+    Ok((create_med, create_p95, commit_med, rewind_med, ext4_wb))
+}
+
+#[inline(never)]
+fn g1_level2_naive(
+    base: &str,
+    src_blob: &[u8],
+    big_blob: &[u8],
+    patch_4k: &[u8],
+    cache_files: usize,
+    rounds: usize,
+    depth: usize,
+) -> Result<(u64, u64, u64, u64, usize), &'static str> {
+    let mut naive_create = vec![0u64; rounds];
+    let mut naive_commit32 = vec![0u64; rounds];
+    let mut naive_rewind = vec![0u64; rounds];
+    let mut naive_pages = 0usize;
+    for r in 0..=rounds {
+        let t0 = cpu::rdtsc_start();
+        let mut init_bags: Vec<FrameBag> = Vec::with_capacity(cache_files + 1);
+        for i in 0..cache_files {
+            let d = vfs::read_to_vec(&format!("{}/cache/obj_{}.o", base, i))
+                .map_err(|_| "G1 naive read cache")?;
+            init_bags.push(alloc_copy_frames(&d)?);
+        }
+        let c_cyc = cpu::rdtsc_end().saturating_sub(t0);
+
+        let mut working_big = big_blob.to_vec();
+        let mut working_mod0 = src_blob.to_vec();
+        let t1 = cpu::rdtsc_start();
+        let mut snaps: Vec<(FrameBag, Option<FrameBag>)> = Vec::with_capacity(depth);
+        for step in 0..depth {
+            if step <= 1 {
+                working_big[..4096].copy_from_slice(patch_4k);
+                snaps.push((alloc_copy_frames(&working_big)?, None));
+            } else {
+                let tag = [b'0' + (step as u8 % 10); 16];
+                working_mod0.clear();
+                working_mod0.extend_from_slice(&tag);
+                snaps.push((
+                    alloc_copy_frames(&working_big)?,
+                    Some(alloc_copy_frames(&working_mod0)?),
+                ));
+            }
+        }
+        let cm_cyc = cpu::rdtsc_end().saturating_sub(t1);
+        if r == 1 {
+            let snap_pgs: usize = snaps
+                .iter()
+                .map(|(b, m)| b.0.len() + m.as_ref().map_or(0, |mb| mb.0.len()))
+                .sum();
+            let cache_pgs: usize = init_bags.iter().map(|b| b.0.len()).sum();
+            naive_pages = snap_pgs + cache_pgs;
+        }
+
+        let mut restore_buf = vec![0u8; big_blob.len()];
+        let t2 = cpu::rdtsc_start();
+        copy_frames_into_buf(&snaps[0].0, &mut restore_buf);
+        let restored = alloc_copy_frames(&restore_buf)?;
+        let rw_cyc = cpu::rdtsc_end().saturating_sub(t2);
+        core::hint::black_box((restored.0.len(), restore_buf[0]));
+        drop(restored);
+        drop(snaps);
+        drop(init_bags);
+
+        if r > 0 {
+            naive_create[r - 1] = c_cyc;
+            naive_commit32[r - 1] = cm_cyc;
+            naive_rewind[r - 1] = rw_cyc;
+        }
+    }
+    let (create_med, _, _) = stats_med_p95_avg(&mut naive_create);
+    let (commit32_med, commit32_p95, _) = stats_med_p95_avg(&mut naive_commit32);
+    let (rewind_med, _, _) = stats_med_p95_avg(&mut naive_rewind);
+    Ok((create_med, commit32_med, commit32_p95, rewind_med, naive_pages))
+}
+
+#[inline(never)]
+fn g1_level3_ovnfs(
+    base: &str,
+    src_blob: &[u8],
+    big_blob: &[u8],
+    patch_4k: &[u8],
+    rounds: usize,
+    depth: usize,
+) -> Result<(u64, u64, u64, u64, usize, u64), &'static str> {
+    let mut ovnfs_create = vec![0u64; rounds];
+    let mut ovnfs_commit32 = vec![0u64; rounds];
+    let mut ovnfs_rewind = vec![0u64; rounds];
+    let mut ovnfs_pages = 0usize;
+    let mut ovnfs_wb = 0u64;
+    for r in 0..=rounds {
+        let wb0 = page_cache::stats().writebacks;
+        let name = format!("ab_g1_ov_{}", r);
+        let big_path = format!("/wt/{}/src/big.rs", name);
+        let mod0_path = format!("/wt/{}/src/mod_0.rs", name);
+        let t0 = cpu::rdtsc_start();
+        let wt_id = checkout::create_checkout(&name, base, None).map_err(|_| "G1 ov create")?;
+        let c_cyc = cpu::rdtsc_end().saturating_sub(t0);
+        let _wt_g = CheckoutCleanupGuard(Some(wt_id));
+
+        let mut working_big = big_blob.to_vec();
+        let mut working_mod0 = src_blob.to_vec();
+        let t1 = cpu::rdtsc_start();
+        let mut snaps: Vec<(FrameBag, Option<FrameBag>)> = Vec::with_capacity(depth);
+        for step in 0..depth {
+            if step <= 1 {
+                vfs::write_at(&big_path, 0, patch_4k).map_err(|_| "G1 ov write big")?;
+                working_big[..4096].copy_from_slice(patch_4k);
+                snaps.push((alloc_copy_frames(&working_big)?, None));
+            } else {
+                let tag = [b'0' + (step as u8 % 10); 16];
+                vfs::write_all(&mod0_path, &tag).map_err(|_| "G1 ov edit mod_0")?;
+                working_mod0.clear();
+                working_mod0.extend_from_slice(&tag);
+                snaps.push((
+                    alloc_copy_frames(&working_big)?,
+                    Some(alloc_copy_frames(&working_mod0)?),
+                ));
+            }
+        }
+        let cm_cyc = cpu::rdtsc_end().saturating_sub(t1);
+        if r == 1 {
+            ovnfs_pages = snaps
+                .iter()
+                .map(|(b, m)| b.0.len() + m.as_ref().map_or(0, |mb| mb.0.len()))
+                .sum();
+            ovnfs_wb = page_cache::stats().writebacks.saturating_sub(wb0);
+        }
+
+        let mut restore_big = vec![0u8; big_blob.len()];
+        let t2 = cpu::rdtsc_start();
+        copy_frames_into_buf(&snaps[0].0, &mut restore_big);
+        vfs::write_all(&big_path, &restore_big).map_err(|_| "G1 ov rewind big")?;
+        vfs::write_all(&mod0_path, src_blob).map_err(|_| "G1 ov rewind mod_0")?;
+        let rw_cyc = cpu::rdtsc_end().saturating_sub(t2);
+        core::hint::black_box(restore_big[0]);
+        drop(snaps);
+        drop(_wt_g);
+
+        if r > 0 {
+            ovnfs_create[r - 1] = c_cyc;
+            ovnfs_commit32[r - 1] = cm_cyc;
+            ovnfs_rewind[r - 1] = rw_cyc;
+        }
+    }
+    let (create_med, _, _) = stats_med_p95_avg(&mut ovnfs_create);
+    let (commit32_med, commit32_p95, _) = stats_med_p95_avg(&mut ovnfs_commit32);
+    let (rewind_med, _, _) = stats_med_p95_avg(&mut ovnfs_rewind);
+    Ok((create_med, commit32_med, commit32_p95, rewind_med, ovnfs_pages, ovnfs_wb))
+}
+
+#[inline(never)]
+fn g1_level4_layerfs(
+    base: &str,
+    patch_4k: &[u8],
+    rounds: usize,
+    depth: usize,
+) -> Result<(u64, u64, u64, u64, u64, usize, u64, u64), &'static str> {
+    let mut lfs_create = vec![0u64; rounds];
+    let mut lfs_commit32 = vec![0u64; rounds];
+    let mut lfs_rewind = vec![0u64; rounds];
+    let mut lfs_pages = 0usize;
+    let mut lfs_cas_saved = 0u64;
+    let mut lfs_wb = 0u64;
+    for r in 0..=rounds {
+        let wb0 = page_cache::stats().writebacks;
+        let saved0 = cas::dedup_saved_pages();
+        let name = format!("ab_g1_lf_{}", r);
+        let big_path = format!("/wt/{}/src/big.rs", name);
+        let mod0_path = format!("/wt/{}/src/mod_0.rs", name);
+        let t0 = cpu::rdtsc_start();
+        let wt_id = checkout::create_checkout(&name, base, None).map_err(|_| "G1 lfs create")?;
+        let c_cyc = cpu::rdtsc_end().saturating_sub(t0);
+        let _wt_g = CheckoutCleanupGuard(Some(wt_id));
+
+        let mut first_cid = 0u64;
+        let t1 = cpu::rdtsc_start();
+        for step in 0..depth {
+            if step <= 1 {
+                vfs::write_at(&big_path, 0, patch_4k).map_err(|_| "G1 lfs write big")?;
+            } else {
+                let tag = [b'0' + (step as u8 % 10); 16];
+                vfs::write_all(&mod0_path, &tag).map_err(|_| "G1 lfs edit mod_0")?;
+            }
+            let ent = checkout::commit_checkout(wt_id, false).map_err(|_| "G1 lfs commit")?;
+            if step == 0 {
+                first_cid = ent.commit_id;
+            }
+        }
+        let cm_cyc = cpu::rdtsc_end().saturating_sub(t1);
+
+        if r == 1 {
+            lfs_pages = cas::active_blob_pages();
+            lfs_cas_saved = cas::dedup_saved_pages().saturating_sub(saved0);
+            lfs_wb = page_cache::stats().writebacks.saturating_sub(wb0);
+        }
+
+        let t2 = cpu::rdtsc_start();
+        let _ = checkout::rewind_checkout(wt_id, first_cid).map_err(|_| "G1 lfs rewind")?;
+        let rw_cyc = cpu::rdtsc_end().saturating_sub(t2);
+        drop(_wt_g);
+
+        if r > 0 {
+            lfs_create[r - 1] = c_cyc;
+            lfs_commit32[r - 1] = cm_cyc;
+            lfs_rewind[r - 1] = rw_cyc;
+        }
+    }
+    let (create_med, _, _) = stats_med_p95_avg(&mut lfs_create);
+    let (commit32_med, commit32_p95, _) = stats_med_p95_avg(&mut lfs_commit32);
+    let (rewind_med, rewind_p95, _) = stats_med_p95_avg(&mut lfs_rewind);
+    Ok((
+        create_med,
+        commit32_med,
+        commit32_p95,
+        rewind_med,
+        rewind_p95,
+        lfs_pages,
+        lfs_cas_saved,
+        lfs_wb,
+    ))
+}
+
 /// Group 1: 4-level progressive workspace storage ablation (ext4 full copy -> naive file CoW ->
 /// PathClass+MemTier without CAS -> full LayerFS with SHA-256 CAS + immutable flat Manifest).
 #[inline(never)]
 pub(super) fn run_g1_storage_ablation() -> Result<AblationG1Report, &'static str> {
-    const EXT4_ROUNDS: usize = 3;
     const MEM_ROUNDS: usize = 9;
     const DEPTH: usize = 32;
     const SRC_FILES: usize = 4;
@@ -202,197 +491,28 @@ pub(super) fn run_g1_storage_ablation() -> Result<AblationG1Report, &'static str
     }
     let _ = vfs::sync_all();
 
-    // Level 1: ext4 full directory tree copy + snapshot + overwrite rewind.
-    let mut ext4_create = vec![0u64; EXT4_ROUNDS];
-    let mut ext4_commit = vec![0u64; EXT4_ROUNDS];
-    let mut ext4_rewind = vec![0u64; EXT4_ROUNDS];
-    let mut ext4_wb = 0u64;
-    for r in 0..EXT4_ROUNDS {
-        let _ = vfs::sync_all();
-        let wb0 = page_cache::stats().writebacks;
-
-        let t0 = cpu::rdtsc_start();
-        copy_ext4_workspace(base, copy_dir, SRC_FILES, CACHE_FILES)?;
-        let _ = vfs::sync_all();
-        ext4_create[r] = cpu::rdtsc_end().saturating_sub(t0);
-
-        let _ = vfs::write_at(&format!("{}/src/big.rs", copy_dir), 0, &patch_4k);
-        let t1 = cpu::rdtsc_start();
-        copy_ext4_workspace(copy_dir, snap_dir, SRC_FILES, CACHE_FILES)?;
-        let _ = vfs::sync_all();
-        ext4_commit[r] = cpu::rdtsc_end().saturating_sub(t1);
-
-        let t2 = cpu::rdtsc_start();
-        let snap_big = vfs::read_to_vec(&format!("{}/src/big.rs", snap_dir))
-            .map_err(|_| "G1 ext4 rewind read")?;
-        vfs::write_all(&format!("{}/src/big.rs", copy_dir), &snap_big)
-            .map_err(|_| "G1 ext4 rewind write")?;
-        let _ = vfs::sync_all();
-        ext4_rewind[r] = cpu::rdtsc_end().saturating_sub(t2);
-
-        if r == 0 {
-            ext4_wb = page_cache::stats().writebacks.saturating_sub(wb0);
-        }
-        remove_ext4_tree(snap_dir);
-        remove_ext4_tree(copy_dir);
-    }
-
-    // Level 2: Naive whole-file CoW overlay (no PathClass filtering, no CAS deduplication).
-    let mut naive_create = vec![0u64; MEM_ROUNDS];
-    let mut naive_commit32 = vec![0u64; MEM_ROUNDS];
-    let mut naive_rewind = vec![0u64; MEM_ROUNDS];
-    let mut naive_pages = 0usize;
-    for r in 0..=MEM_ROUNDS {
-        let t0 = cpu::rdtsc_start();
-        let mut init_bags: Vec<FrameBag> = Vec::with_capacity(CACHE_FILES + 1);
-        for i in 0..CACHE_FILES {
-            let d = vfs::read_to_vec(&format!("{}/cache/obj_{}.o", base, i))
-                .map_err(|_| "G1 naive read cache")?;
-            init_bags.push(alloc_copy_frames(&d)?);
-        }
-        let c_cyc = cpu::rdtsc_end().saturating_sub(t0);
-
-        let mut working = big_blob.clone();
-        working[..4096].copy_from_slice(&patch_4k);
-        let t1 = cpu::rdtsc_start();
-        let mut snaps: Vec<FrameBag> = Vec::with_capacity(DEPTH);
-        for step in 0..DEPTH {
-            working[0] = (step as u8).wrapping_add(1);
-            snaps.push(alloc_copy_frames(&working)?);
-        }
-        let cm_cyc = cpu::rdtsc_end().saturating_sub(t1);
-        if r == 1 {
-            let snap_pgs: usize = snaps.iter().map(|b| b.0.len()).sum();
-            let cache_pgs: usize = init_bags.iter().map(|b| b.0.len()).sum();
-            naive_pages = snap_pgs + cache_pgs;
-        }
-
-        let t2 = cpu::rdtsc_start();
-        let restored = alloc_copy_frames(&working)?;
-        let rw_cyc = cpu::rdtsc_end().saturating_sub(t2);
-        core::hint::black_box(restored.0.len());
-        drop(restored);
-        drop(snaps);
-        drop(init_bags);
-
-        if r > 0 {
-            naive_create[r - 1] = c_cyc;
-            naive_commit32[r - 1] = cm_cyc;
-            naive_rewind[r - 1] = rw_cyc;
-        }
-    }
-
-    // Level 3: PathClass zero-copy sharing + Change-Time Fence + MemTier absorption,
-    // cloning full modified file frames per commit without SHA-256 CAS dedup.
-    let mut ovnfs_create = vec![0u64; MEM_ROUNDS];
-    let mut ovnfs_commit32 = vec![0u64; MEM_ROUNDS];
-    let mut ovnfs_rewind = vec![0u64; MEM_ROUNDS];
-    let mut ovnfs_pages = 0usize;
-    let mut ovnfs_wb = 0u64;
-    for r in 0..=MEM_ROUNDS {
-        let wb0 = page_cache::stats().writebacks;
-        let name = format!("ab_g1_ov_{}", r);
-        let t0 = cpu::rdtsc_start();
-        let wt_id = checkout::create_checkout(&name, base, None).map_err(|_| "G1 ov create")?;
-        let c_cyc = cpu::rdtsc_end().saturating_sub(t0);
-        let _wt_g = CheckoutCleanupGuard(Some(wt_id));
-
-        vfs::write_at(&format!("/wt/{}/src/big.rs", name), 0, &patch_4k)
-            .map_err(|_| "G1 ov write big")?;
-        let mut working = big_blob.clone();
-        working[..4096].copy_from_slice(&patch_4k);
-        let t1 = cpu::rdtsc_start();
-        let mut snaps: Vec<FrameBag> = Vec::with_capacity(DEPTH);
-        for _ in 0..DEPTH {
-            snaps.push(alloc_copy_frames(&working)?);
-        }
-        let cm_cyc = cpu::rdtsc_end().saturating_sub(t1);
-        if r == 1 {
-            ovnfs_pages = snaps.iter().map(|b| b.0.len()).sum();
-            ovnfs_wb = page_cache::stats().writebacks.saturating_sub(wb0);
-        }
-
-        let t2 = cpu::rdtsc_start();
-        let head_bag = snaps.swap_remove(0);
-        let rw_cyc = cpu::rdtsc_end().saturating_sub(t2);
-        core::hint::black_box(head_bag.0.len());
-        drop(head_bag);
-        drop(snaps);
-        drop(_wt_g);
-
-        if r > 0 {
-            ovnfs_create[r - 1] = c_cyc;
-            ovnfs_commit32[r - 1] = cm_cyc;
-            ovnfs_rewind[r - 1] = rw_cyc;
-        }
-    }
-
-    // Level 4: Full 4-layer LayerFS (PathClass + MemTier + SHA-256 CAS + immutable flat Manifest).
-    let mut lfs_create = vec![0u64; MEM_ROUNDS];
-    let mut lfs_commit32 = vec![0u64; MEM_ROUNDS];
-    let mut lfs_rewind = vec![0u64; MEM_ROUNDS];
-    let mut lfs_pages = 0usize;
-    let mut lfs_cas_saved = 0u64;
-    let mut lfs_wb = 0u64;
-    for r in 0..=MEM_ROUNDS {
-        let wb0 = page_cache::stats().writebacks;
-        let saved0 = cas::dedup_saved_pages();
-        let name = format!("ab_g1_lf_{}", r);
-        let t0 = cpu::rdtsc_start();
-        let wt_id = checkout::create_checkout(&name, base, None).map_err(|_| "G1 lfs create")?;
-        let c_cyc = cpu::rdtsc_end().saturating_sub(t0);
-        let _wt_g = CheckoutCleanupGuard(Some(wt_id));
-
-        vfs::write_at(&format!("/wt/{}/src/big.rs", name), 0, &patch_4k)
-            .map_err(|_| "G1 lfs write big")?;
-        let mut first_cid = 0u64;
-        let t1 = cpu::rdtsc_start();
-        for step in 0..DEPTH {
-            if step == 1 {
-                vfs::write_at(&format!("/wt/{}/src/big.rs", name), 0, &patch_4k)
-                    .map_err(|_| "G1 lfs rewrite big")?;
-            } else if step > 1 {
-                let tag = [b'0' + (step as u8 % 10); 16];
-                vfs::write_all(&format!("/wt/{}/src/mod_0.rs", name), &tag)
-                    .map_err(|_| "G1 lfs edit mod_0")?;
-            }
-            let ent = checkout::commit_checkout(wt_id, false).map_err(|_| "G1 lfs commit")?;
-            if step == 0 {
-                first_cid = ent.commit_id;
-            }
-        }
-        let cm_cyc = cpu::rdtsc_end().saturating_sub(t1);
-
-        if r == 1 {
-            lfs_pages = cas::active_blob_pages();
-            lfs_cas_saved = cas::dedup_saved_pages().saturating_sub(saved0);
-            lfs_wb = page_cache::stats().writebacks.saturating_sub(wb0);
-        }
-
-        let t2 = cpu::rdtsc_start();
-        let _ = checkout::rewind_checkout(wt_id, first_cid).map_err(|_| "G1 lfs rewind")?;
-        let rw_cyc = cpu::rdtsc_end().saturating_sub(t2);
-        drop(_wt_g);
-
-        if r > 0 {
-            lfs_create[r - 1] = c_cyc;
-            lfs_commit32[r - 1] = cm_cyc;
-            lfs_rewind[r - 1] = rw_cyc;
-        }
-    }
-
-    let (ext4_create_med, ext4_create_p95, _) = stats_med_p95_avg(&mut ext4_create);
-    let (ext4_commit_med, _, _) = stats_med_p95_avg(&mut ext4_commit);
-    let (ext4_rewind_med, _, _) = stats_med_p95_avg(&mut ext4_rewind);
-    let (naive_create_med, _, _) = stats_med_p95_avg(&mut naive_create);
-    let (naive_commit32_med, naive_commit32_p95, _) = stats_med_p95_avg(&mut naive_commit32);
-    let (naive_rewind_med, _, _) = stats_med_p95_avg(&mut naive_rewind);
-    let (ovnfs_create_med, _, _) = stats_med_p95_avg(&mut ovnfs_create);
-    let (ovnfs_commit32_med, ovnfs_commit32_p95, _) = stats_med_p95_avg(&mut ovnfs_commit32);
-    let (ovnfs_rewind_med, _, _) = stats_med_p95_avg(&mut ovnfs_rewind);
-    let (lfs_create_med, _, _) = stats_med_p95_avg(&mut lfs_create);
-    let (lfs_commit32_med, lfs_commit32_p95, _) = stats_med_p95_avg(&mut lfs_commit32);
-    let (lfs_rewind_med, lfs_rewind_p95, _) = stats_med_p95_avg(&mut lfs_rewind);
+    let (ext4_create_med, ext4_create_p95, ext4_commit_med, ext4_rewind_med, ext4_wb) =
+        g1_level1_ext4(base, copy_dir, snap_dir, &patch_4k, SRC_FILES, CACHE_FILES)?;
+    let (naive_create_med, naive_commit32_med, naive_commit32_p95, naive_rewind_med, naive_pages) =
+        g1_level2_naive(base, &src_blob, &big_blob, &patch_4k, CACHE_FILES, MEM_ROUNDS, DEPTH)?;
+    let (
+        ovnfs_create_med,
+        ovnfs_commit32_med,
+        ovnfs_commit32_p95,
+        ovnfs_rewind_med,
+        ovnfs_pages,
+        ovnfs_wb,
+    ) = g1_level3_ovnfs(base, &src_blob, &big_blob, &patch_4k, MEM_ROUNDS, DEPTH)?;
+    let (
+        lfs_create_med,
+        lfs_commit32_med,
+        lfs_commit32_p95,
+        lfs_rewind_med,
+        lfs_rewind_p95,
+        lfs_pages,
+        lfs_cas_saved,
+        lfs_wb,
+    ) = g1_level4_layerfs(base, &patch_4k, MEM_ROUNDS, DEPTH)?;
 
     Ok(AblationG1Report {
         rounds: MEM_ROUNDS,
@@ -675,7 +795,7 @@ pub(super) fn run_g3_template_and_unified_quota() -> Result<AblationG3Report, &'
 
 /// Runs all 5 single-factor ablation groups and checks zero CAS / Domain residue.
 #[inline(never)]
-pub(super) fn run_all_ablation_groups() -> Result<AblationSuiteReport, &'static str> {
+pub(super) fn run_all_ablation_groups() -> Result<Box<AblationSuiteReport>, &'static str> {
     let g1 = run_g1_storage_ablation()?;
     let g2 = run_g2_branch_vs_ipc_daemon()?;
     let g3 = run_g3_template_and_unified_quota()?;
@@ -707,7 +827,7 @@ pub(super) fn run_all_ablation_groups() -> Result<AblationSuiteReport, &'static 
         && cas_leaked == 0
         && domains_leaked == 0;
 
-    Ok(AblationSuiteReport {
+    Ok(Box::new(AblationSuiteReport {
         g1,
         g2,
         g3,
@@ -716,5 +836,5 @@ pub(super) fn run_all_ablation_groups() -> Result<AblationSuiteReport, &'static 
         cas_leaked,
         domains_leaked,
         all_ok,
-    })
+    }))
 }

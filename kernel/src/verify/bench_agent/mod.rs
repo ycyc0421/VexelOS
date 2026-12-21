@@ -11,7 +11,6 @@ mod suites;
 
 pub use suites::{AgentB1Report, AgentB2Report, AgentB3Report, AgentB4Report};
 
-use alloc::boxed::Box;
 use alloc::format;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -439,7 +438,7 @@ pub struct AgentBenchReport {
 
 #[inline(never)]
 fn run_and_print_ablation(tsc_hz: u64) -> Result<bool, &'static str> {
-    let ab = Box::new(ablation::run_all_ablation_groups()?);
+    let ab = ablation::run_all_ablation_groups()?;
     print_ablation_report(&ab, tsc_hz);
     Ok(ab.all_ok)
 }

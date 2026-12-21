@@ -41,6 +41,136 @@ fn spawn_tty_injector(name: &str, payload: &'static [u8]) -> sched::task::Tid {
     .expect("spawn Stage 2B TTY injector")
 }
 
+#[inline(never)]
+fn test_stage2b_same_file_cp_mv_and_domrun_args() {
+    // 1. `/mnt/ext4` same-file `cp` (must fail & preserve) and `mv` (must succeed & preserve),
+    //    covering exact paths and lexically equivalent redundant `/` & `./` paths.
+    let ext4_path = "/mnt/ext4/.sh_sf_probe.txt";
+    let _ = vfs::unlink(ext4_path);
+    vfs::write_all(ext4_path, b"keep_ext4_data\n").expect("stage2b seed ext4 same-file probe");
+
+    let run_c = |cmd: &str| -> i32 {
+        let (_, rc) = user::run_elf_with_args_and_prompt_and_wait(
+            "/bin/sh.elf",
+            &[
+                String::from("/bin/sh.elf"),
+                String::from("-c"),
+                String::from(cmd),
+            ],
+            "",
+        )
+        .expect("run /bin/sh.elf -c same-file check");
+        rc
+    };
+
+    assert_ne!(
+        run_c("cp /mnt/ext4/.sh_sf_probe.txt /mnt/ext4/.sh_sf_probe.txt"),
+        0,
+        "P1-1: ext4 cp a a must return non-zero"
+    );
+    assert_eq!(
+        vfs::read_to_vec(ext4_path).expect("read ext4 after cp a a").as_slice(),
+        b"keep_ext4_data\n",
+        "P1-1: ext4 cp a a must not truncate source file"
+    );
+    assert_ne!(
+        run_c("cp /mnt/ext4/.sh_sf_probe.txt /mnt/ext4//./.sh_sf_probe.txt"),
+        0,
+        "P1-1: ext4 cp with redundant //./ must return non-zero"
+    );
+    assert_eq!(
+        vfs::read_to_vec(ext4_path).expect("read ext4 after cp //./").as_slice(),
+        b"keep_ext4_data\n",
+        "P1-1: ext4 cp //./ must not truncate source file"
+    );
+    assert_eq!(
+        run_c("mv /mnt/ext4/.sh_sf_probe.txt /mnt/ext4//./.sh_sf_probe.txt"),
+        0,
+        "P1-1: ext4 mv a //./a must succeed without deleting file"
+    );
+    assert_eq!(
+        vfs::read_to_vec(ext4_path).expect("read ext4 after mv //./").as_slice(),
+        b"keep_ext4_data\n",
+        "P1-1: ext4 mv //./ must preserve source file contents"
+    );
+    vfs::unlink(ext4_path).expect("stage2b unlink ext4 same-file probe");
+    checkout::clear_host_change_log_prefix(ext4_path);
+
+    // 2. `/wt` same-file `cp`/`mv` (with redundant `//./`) + `domrun` relative
+    //    same-file `cp`/`mv` + `domrun` empty `""` and spaced quoted args preservation.
+    //    Create `/wt` workspaces inside `/bin/sh.elf` so `WorktreeFs` owner auth permits access.
+    tty::reset_for_test();
+    let sf_inj = spawn_tty_injector(
+        "s2b-sh-sf",
+        b"wt create sh_sf2 /mnt/ext4/var\n\
+wt create sh_sflog /mnt/ext4/var\n\
+echo keep_dom > /wt/sh_sf2/a.txt\n\
+cp /wt/sh_sf2/a.txt /wt/sh_sf2//./a.txt > /wt/sh_sflog/wt_cp_out.txt\n\
+cat /wt/sh_sf2/a.txt > /wt/sh_sflog/wt_after_cp.txt\n\
+mv /wt/sh_sf2/a.txt /wt/sh_sf2//./a.txt\n\
+cat /wt/sh_sf2/a.txt > /wt/sh_sflog/wt_after_mv.txt\n\
+domrun sh_sf2 256 cp a.txt ./a.txt > /wt/sh_sflog/dom_cp.txt\n\
+domrun sh_sf2 256 mv a.txt ./a.txt > /wt/sh_sflog/dom_mv.txt\n\
+domrun sh_sf2 256 echo \"\" \"hello world\" > /wt/sh_sflog/dom_args.txt\n\
+cat /wt/sh_sf2/a.txt > /wt/sh_sflog/dom_after.txt\n\
+wt discard sh_sf2\n\
+exit 0\n",
+    );
+    let (_, sf_exit) = user::run_elf_with_args_and_prompt_and_wait(
+        "/bin/sh.elf",
+        &[String::from("/bin/sh.elf")],
+        "",
+    )
+    .expect("run /bin/sh.elf /wt + domrun same-file check");
+    sched::join(sf_inj);
+    assert_eq!(sf_exit, 0, "P1-1/P3-1 /wt + domrun same-file session exited {}", sf_exit);
+
+    {
+        let wt_after_cp = vfs::read_to_vec("/wt/sh_sflog/wt_after_cp.txt").expect("read wt_after_cp.txt");
+        assert_eq!(
+            wt_after_cp.as_slice(),
+            b"keep_dom\n",
+            "P1-1: /wt cp with redundant //./ must not truncate source file"
+        );
+        let wt_after_mv = vfs::read_to_vec("/wt/sh_sflog/wt_after_mv.txt").expect("read wt_after_mv.txt");
+        assert_eq!(
+            wt_after_mv.as_slice(),
+            b"keep_dom\n",
+            "P1-1: /wt mv with redundant //./ must preserve source file"
+        );
+        let dom_cp_raw = vfs::read_to_vec("/wt/sh_sflog/dom_cp.txt").expect("read dom_cp.txt");
+        let dom_cp = core::str::from_utf8(&dom_cp_raw).expect("dom_cp utf8");
+        assert!(
+            dom_cp.contains("[receipt] branch=sh_sf2") && dom_cp.contains("exit=1"),
+            "P1-1: domrun cp a.txt ./a.txt must fail with exit=1, got: {}",
+            dom_cp
+        );
+        let dom_mv_raw = vfs::read_to_vec("/wt/sh_sflog/dom_mv.txt").expect("read dom_mv.txt");
+        let dom_mv = core::str::from_utf8(&dom_mv_raw).expect("dom_mv utf8");
+        assert!(
+            dom_mv.contains("[receipt] branch=sh_sf2") && dom_mv.contains("exit=0"),
+            "P1-1: domrun mv a.txt ./a.txt must succeed with exit=0, got: {}",
+            dom_mv
+        );
+        let dom_after = vfs::read_to_vec("/wt/sh_sflog/dom_after.txt").expect("read dom_after.txt");
+        assert_eq!(
+            dom_after.as_slice(),
+            b"keep_dom\n",
+            "P1-1: domrun same-file cp/mv must preserve a.txt contents"
+        );
+        let dom_args_raw = vfs::read_to_vec("/wt/sh_sflog/dom_args.txt").expect("read dom_args.txt");
+        let dom_args = core::str::from_utf8(&dom_args_raw).expect("dom_args utf8");
+        assert!(
+            dom_args.starts_with(" hello world\n") && dom_args.contains("[receipt] branch=sh_sf2"),
+            "P3-1: domrun stream builtin must preserve empty \"\" and spaced args, got: {:?}",
+            dom_args
+        );
+    }
+    if let Some(log_id) = checkout::find_id_by_name("sh_sflog") {
+        let _ = checkout::discard_checkout(log_id, None, true);
+    }
+}
+
 /// 阶段 2B 端到端自检入口：验证 `/bin/sh.elf` 管道、`hello.elf` 执行、3 连嵌套 TTY 移交回收与零泄漏。
 pub fn test_stage2b_shell_repl() {
     sched::reap_exited();
@@ -294,6 +424,8 @@ exit 0\n",
             && checkout::find_id_by_name("sh_log").is_none(),
         "shell_repl POSIX/domrun branches must all be discarded"
     );
+
+    test_stage2b_same_file_cp_mv_and_domrun_args();
 
     let _ = vfs::sync_all();
     sched::reap_exited();

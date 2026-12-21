@@ -127,9 +127,8 @@ bench: $(DEFAULT_ISO)
 screenshot: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets
 
-grade:
-	@if [ ! -f "$(SMOKE_ISO)" ]; then $(MAKE) iso-smoke; fi
-	$(DOCKER_RUN_KVM) python3 scripts/grade-labs.py --iso $(SMOKE_ISO)
+grade: iso-smoke
+	$(DOCKER_RUN_KVM) python3 scripts/grade-labs.py --iso $(SMOKE_ISO) --no-build
 
 check-labs: grade
 
