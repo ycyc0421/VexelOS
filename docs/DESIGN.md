@@ -1,610 +1,350 @@
 # VexelOS 系统设计文档
 
-> **项目名称**：VexelOS `v0.7.0`（M0–M8 全栈闭环 · 冻结内核基线 `7c3f3e7` · 分支 `ycyc/m8-net-stack`）  
-> **核心定位**：面向 AI Agent 并发联网执行的白盒教学操作系统内核（`x86_64` · Rust `no_std + alloc`）  
+> **项目名称**：VexelOS `v0.7.0`  
+> **核心定位**：面向 AI Agent 并发沙箱执行的 `no_std` Rust x86_64 多核白盒教学操作系统内核  
 > **赛事与赛道**：2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK` · 方向 1：操作系统内核实现）  
-> **参赛队伍 ID**：`T2026102699913644` · **工具链**：Rust Edition 2024（`nightly-2026-12-08`，强制 `--locked`）  
-> **生产 ISO 指纹**：`build/vexel-os.iso`（`31,377,408` 字节，SHA-256 `23aca531d005e43c6e16ad97c5bbc30a3cb2bbfe9b8eb2ce1e6c313ca1ea20a0`）  
-> **伴生独立仓**：[`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi)（锁定 `1be4f3c3f7e9753dc45505cecf6de748b3eba6b2`，MIT，0 外部 Crate）  
+> **参赛队伍 ID**：`T2026102699913644` · **工具链**：Rust Edition 2024（`nightly-2026-12-08`，强制 `cargo build --locked`）  
+> **生产 ISO 指纹**：`build/vexel-os.iso`（`15,161,344` 字节，~14.46 MiB，SHA-256 `d61429f3b6db497023cc5aa841e279f8987f8e9721c3c23817d4f75edc92edf1`）  
 > **许可协议**：文档与配图采用 [CC BY-SA 4.0](./LICENSE-DOCS.md) · 源代码采用 [MIT License](../LICENSE) · 第三方声明见 [THIRD_PARTY.md](./THIRD_PARTY.md)
 
 ---
 
 ## 目录
 
-1. [第 1 章 问题定义、设计目标与 AI-Native 核心命题](#第-1-章-问题定义设计目标与-ai-native-核心命题)
-2. [第 2 章 引导协议、中断架构与零 VirtIO 硬件抽象层](#第-2-章-引导协议中断架构与零-virtio-硬件抽象层)
-3. [第 3 章 内存管理、统一硬配额与 2M→4K 在线模板裂变](#第-3-章-内存管理统一硬配额与-2m4k-在线模板裂变)
-4. [第 4 章 抢占式调度、三级单调 AgentRole QoS 与公平带 PIP](#第-4-章-抢占式调度三级单调-agentrole-qos-与公平带-pip)
-5. [第 5 章 双标准存储底座与内核原生 /wt Checkout 引擎](#第-5-章-双标准存储底座与内核原生-wt-checkout-引擎)
-6. [第 6 章 Ring 3 隔离、23 受控系统调用与 Capsicum 不可逆能力模式](#第-6-章-ring-3-隔离23-受控系统调用与-capsicum-不可逆能力模式)
-7. [第 7 章 M8 裸机网络协议栈、CAP_NET 能力化隔离与独立仓 mini-pi 实战闭环](#第-7-章-m8-裸机网络协议栈cap_net-能力化隔离与独立仓-mini-pi-实战闭环)
-8. [第 8 章 开中断 IF=1 四面板白盒遥测 HUD 设计与实测截图](#第-8-章-开中断-if1-四面板白盒遥测-hud-设计与实测截图)
-9. [第 9 章 全栈测试验证、Suite 1–6 实证评测与客观工程收敛边界](#第-9-章-全栈测试验证suite-16-实证评测与客观工程收敛边界)
-10. [第 10 章 构建复现、VMware 实机验收与 9 单元课程教学应用](#第-10-章-构建复现vmware-实机验收与-9-单元课程教学应用)
-11. [第 11 章 AI 辅助开发合规披露专章、开源协议与参考文献](#第-11-章-ai-辅助开发合规披露专章开源协议与参考文献)
+1. [第 1 章 系统总体定位与分层架构](#第-1-章-系统总体定位与分层架构)
+2. [第 2 章 多核启动与零 VirtIO 硬件抽象层](#第-2-章-多核启动与零-virtio-硬件抽象层)
+3. [第 3 章 内存管理与统一文件映射](#第-3-章-内存管理与统一文件映射)
+4. [第 4 章 多核并发调度与实时同步](#第-4-章-多核并发调度与实时同步)
+5. [第 5 章 持久化存储底座与 4 层内核 LayerFS](#第-5-章-持久化存储底座与-4-层内核-layerfs)
+6. [第 6 章 AI Agent 内核执行契约与能力沙箱](#第-6-章-ai-agent-内核执行契约与能力沙箱)
+7. [第 7 章 Ring 3 用户态生态与 F1 到 F4 白盒 HUD](#第-7-章-ring-3-用户态生态与-f1-到-f4-白盒-hud)
+8. [第 8 章 定量性能评测与 5 组单因素消融分析](#第-8-章-定量性能评测与-5-组单因素消融分析)
+9. [第 9 章 零侵入四实验教学体系与自动判分](#第-9-章-零侵入四实验教学体系与自动判分)
+10. [第 10 章 工程边界、VMware 兼容性与 AI 合规披露](#第-10-章-工程边界vmware-兼容性与-ai-合规披露)
 
 ---
 
-## 第 1 章 问题定义、设计目标与 AI-Native 核心命题
+## 第 1 章 系统总体定位与分层架构
 
-### 1.1 问题定义：为什么 AI Agent 并发联网执行需要内核原生协同
+### 1.1 问题定义与核心命题
 
-随着多 Agent 编码、工具调用、联网调用大语言模型（LLM）与并行探索工作流成为新型高频系统负载，传统通用操作系统的用户态拼装方案暴露出四类结构性失配：
+现代 AI Agent 工作流（并行代码探索、工具子进程派发、高频快照回滚与多租户沙箱执行）对底层操作系统提出了与传统批处理/Web 负载截然不同的结构性需求：
 
-1. **文件系统隔离与进程沙箱割裂**：传统并行工作树依赖 `git worktree`、`cp -r` 全量拷贝构建目录或用户态 `fuse-overlayfs`，不仅创建与丢弃成本随代码库/缓存体积线性膨胀、频繁触发磁盘写放大，更无法对“源码（可合并）、缓存（受控复用）、机密配置（严禁外泄）”施加差异化内核语义。即便在文件语义层面高度先进的用户态方案（如 `stencil-hq/ovnfs`），其自身也明确界定了“**仅隔离文件视图、并非进程安全沙箱**”的边界——一旦被隔离进程拥有环境路径权限或绕过挂载边界，仍可读取宿主机敏感文件或逃逸目录作用域。
-2. **内存记账割裂引发 OOM 连坐与跨租户残留**：当多个探索型 Agent 共享同一 256–512 MiB 受限单核虚拟机或容器节点时，用户态虚拟内存（Demand Paging / CoW）与临时工作树内存叠加层分属不同子系统记账，单个失控 Worker 暴涨堆内存或疯狂写临时文件极易耗尽全局物理页帧导致兄弟沙箱与宿主协调者连坐崩溃；同时，未在物理页归还前执行确定性擦除的释放路径会留下跨沙箱明文残留风险。
-3. **混合工作负载下的控制面尾延迟尖峰**：AI Agent 运行时同时存在三类极不对称的任务形态——低延迟交互型 **Coordinator**（工具路由与策略决策）、CPU/内存密集型 **Worker**（编译/测试/探索）以及后台 **Trash GC**（废置工作树回收）。在传统均匀时间片轮转（RR）或缺少公平带优先级继承（PIP）的内核中，一旦后台 Worker 持有共享元数据锁且遭遇 CPU 竞争，Coordinator 的工具调用 P95 尾延迟会被拉长至数十毫秒甚至秒级。
-4. **联网 Coding Agent 的数据外泄与非受控落盘风险**：真实的 Coding Agent 必须通过网络访问 LLM 接口，但传统容器往往开放宽泛的出站网络与 DNS 解析权限，一旦提示词注入发生，恶意载荷即可通过 DNS 隧道或任意外连 IP 窃取本地 `.env` 凭据，或未经人工/协调者审阅直接覆盖宿主机代码库。
+1. **文件视图隔离与进程安全边界割裂**：用户态 `git worktree`、`cp -r` 或 `fuse-overlayfs` 方案不仅在频繁创建/回滚分支时引发严重的磁盘写放大，且无法在统一内核边界内对源码（可合并）、缓存（受控共享）与凭据（禁止读取）施加强制语义隔离；一旦沙箱进程通过路径穿越或脱管子进程绕过用户态目录约束，即可造成越权读取或资源逃逸。
+2. **虚拟内存与临时文件层分账引发 OOM 连坐**：在受限内存虚拟机内并行运行多个探索型 Worker 时，用户态虚拟内存（Demand Paging / CoW）与工作树叠加层分属不同子系统记账，单个失控任务极易耗尽全局物理页帧导致协调者与兄弟沙箱连坐崩溃，且未清零的物理页释放存在跨沙箱残留风险。
+3. **多核混合负载下的控制面尾延迟与孤儿进程泄露**：低延迟交互型控制面（Coordinator）、计算密集型探索任务（Worker）与后台垃圾回收（IdleGc）共享多核处理器与内核锁；缺少跨核传递性优先级继承（PIP）时极易发生多锁链优先级反转，而工具调用产生的双层 `fork()` 孤儿孙进程在传统 POSIX 模型下往往脱离父进程管控成为长存残留。
+4. **传统教学内核的黑盒与脱节困境**：多数教学内核停留在单核玩具文件系统与纯串口日志阶段，学生难以直观看见真实 4 核 SMP 调度、4K/2M 页表裂变、JBD2 日志崩溃恢复与能力沙箱如何协同工作。
 
-与此同时，传统本科教学内核常采用玩具文件系统与黑盒串口日志，难以让学生直观观测真实分页裂变、调度抢占、日志崩溃恢复、能力沙箱与裸机 TCP/IP 协议栈如何协同应对现代系统负载。
+为此，**VexelOS `v0.7.0`** 确立了清晰统一的内核命题：**面向 AI Agent 并发沙箱执行的 `no_std` Rust x86_64 多核白盒教学操作系统内核**。系统在 **142 个 Rust 源文件 / 83,933 行**零第三方算法依赖的源码内，将 **4 核 SMP 硬件底座**、**统一 `VMM↔PageCache` 内存子系统与层次配额**、**`ext4` JBD2 WAL + 4 层内核原生 `LayerFS`**、**四大 AI Agent 执行契约 + Capsicum 能力沙箱 + 裸机 `e1000` 网络栈**、**开中断 (`IF=1`) 4 面板 GOP 教学 HUD** 与 **4 套零侵入自动判分实验**融合为完整自洽的工程闭环。
 
-### 1.2 核心命题（Kernel Thesis）与架构设计目标
+### 1.2 四层模块化总体架构
 
-**VexelOS** 提出并落地了清晰的唯一核心命题：
+VexelOS 自底向上划分为严格无环的四层模块化架构，跨层调用遵循统一 14 级单向锁序，杜绝关中断持锁睡眠与跨核死锁：
 
-> **VexelOS：面向 AI Agent 并发联网执行的白盒教学操作系统内核（`x86_64` · Rust `no_std + alloc`）**  
-> 在 **77 个核心 Rust 源文件 / 52,617 行**零第三方算法依赖的内核与用户态基线（辅以伴生独立开源仓 [`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi) **9 个 `.rs` / 3,735 行**零外部 Crate 源码）内，将 **内核原生 `/wt` Checkout 引擎**、**统一 `SandboxMemAccount` 硬配额与 `2M→4K` 在线模板裂变**、**不可逆 Capsicum (`cap_enter` + `CAP_NET`) 文件/网络双隔离**、**裸机 Intel `e1000` + 原生 L2–L4 TCP/IP 与真实 Ring 3 `mini-pi` Coding Agent**、**三级单调 `AgentRole` QoS 与公平带 `PIP`**、**双标准存储底座（`ext4 RW JBD2 WAL` & `Btrfs RO CRC32C`）** 以及 **开中断 (`IF=1`) 4 面板白盒遥测 HUD** 融合为可实测、可消融、可联网实战、可教学的统一内核执行闭环。
+![VexelOS v0.7.0 四层模块化多核内核总体架构图](./images/vexelos-arch.svg)
 
-![VexelOS AI-Native 并发执行闭环架构](./images/ai-native-checkout-arch.svg)
-
-围绕该核心命题，VexelOS 坚持五项可核验工程目标：
-
-| 对比维度 | 传统教学内核 | 用户态拼装（`git worktree` / `ovnfs` / 容器） | **VexelOS v0.7.0 M0–M8（内核原生协同）** |
-| :--- | :--- | :--- | :--- |
-| **工作树隔离** | 无，或仅单根玩具 FS | 文件视图隔离，**非进程沙箱**；全量拷贝写放大高 | **`/wt` 原生 Checkout**：4 类 PathClass + `Change-Time Fence` + 53-bit `Slot+Gen` ID + 512 项有界 `3-Way Apply` (`b.size` 校验) + `IDLE_GC` |
-| **内存与防连坐** | 无每沙箱统一配额 | VM 内存与临时文件缓存分账，易触发全局 OOM 连坐 | **统一 `SandboxMemAccount` 硬配额**（VM + `/wt MemTier` + `frozen_layers` 同账本）+ `2M→4K` CoW 裂变（512× 节省）+ `PG_ZERO_ON_FREE` |
-| **进程与网络隔离** | 无能力模式或无网络栈 | 依赖外部容器/seccomp/iptables 胶水配置，易留 DNS 隧道 | **不可逆 `Capsicum cap_enter` (`ECAPMODE`) + `CAP_NET` 单端点白名单** + 永久封禁 DNS 外泄 + `Secret` 路径硬拦截 + `CAP_REVOKE` 即时熔断 + 64 条审计环 |
-| **真实 Agent 联网闭环** | 仅停留在本地模拟脚本 | Agent 直接拥有宿主机凭据或宽泛写权限 | **裸机 PCI Intel `e1000` + 原生 L2–L4 TCP/IP + `/bin/mini_pi.elf`**：沙箱内完成多轮 ReAct 改码，协调者经 `pi diff` → `pi apply` 原子落盘 `ext4` JBD2 WAL |
-| **混合调度与白盒观测** | 单一 RR + 纯串口打印 | 难以把文件 GC/锁竞争纳入统一调度原语 | **`EEVDF / MLFQ / RR` 热切换** + 三级 `AgentRole` + **公平带/实时 `PIP`**（B3 P95 压平 448×）+ 双标准存储互验 + **`F1–F4` `IF=1` HUD** |
-
-### 1.3 四层模块化总体架构与代码规模分布
-
-VexelOS 自底向上划分为严格无循环依赖的四层结构，全系统坚持单向锁序（`SLUB -> BUDDY`、`SCHED -> TRACE`、I/O 层与 Checkout 注册表采用开中断 `TaskMutex`，叶级数据结构采用嵌套关中断 `IrqSpinLock`，网络层引入 `IN_NET_POLL` 非重入守卫与锁外 `IF=1` 析构）：
-
-![VexelOS v0.7.0 M0-M8 四层模块化内核总体架构图](./images/vexelos-arch.svg)
-
-当前冻结内核基线（`7c3f3e7`）中，核心仓库（`kernel/` + `user/`）共包含 **77 个 Rust 源文件，合计 52,617 行代码**（其中 `kernel/` 67 文件 50,170 行，`user/` 10 文件 2,447 行，强制 `cargo build --locked` 零编译警告通过，全仓仅 **1 个直接外部 Crate：`limine 0.5.0` 及其传递依赖 `bitflags 2.13.2`**）；另独立伴生仓库快照 `third_party/mini-pi/`（[`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi) @ `1be4f3c`，MIT，**0 外部 Crate**）包含 **9 个 Rust 源文件，合计 3,735 行**及纯标准库 Python 桥接器 `bridge/llm_bridge.py`（1,235 行）：
-
-| 子系统目录 | 文件数 | 代码行数 | 核心职责与代表模块 |
-| :--- | ---: | ---: | :--- |
-| `kernel/src/arch/` | 7 | 2,455 | CPUID/PAT/控制寄存器 (`cpu.rs`)、GDT/TSS/IST (`gdt.rs`)、256 项 IDT (`idt.rs`)、双 PIC/100Hz PIT (`pic.rs`/`pit.rs`)、`SYSCALL`/`swapgs` (`syscall.rs`) |
-| `kernel/src/mm/` | 7 | 5,600 | 地址布局 (`addr.rs`)、Buddy + `PG_ZERO_ON_FREE` + 全图 BAR 校验 (`buddy.rs`)、SLUB (`slub.rs`)、4K/2M VMM + `PAT WC` + `UC MMIO` (`vmm.rs`)、VMA (`vma.rs`)、`AddressSpace` + `SandboxMemAccount` + `2M→4K` (`address_space.rs`) |
-| `kernel/src/sched/` | 8 | 4,937 | `GuardedStack` & `AgentRole` (`task.rs`)、汇编切换 (`switch.rs`)、EEVDF (`eevdf.rs`)、MLFQ (`mlfq.rs`)、RR (`rr.rs`)、1024 轨迹环 (`trace.rs`)、唤醒抢占与公平带 PIP (`mod.rs`)、PIP 演示 (`demo.rs`) |
-| `kernel/src/sync/` | 4 | 638 | 嵌套关中断自旋锁 (`spinlock.rs`)、阻塞信号量 (`semaphore.rs`)、传递性 `RtMutex<T>` (Fair/RT PIP) 与 `TaskMutex<T>` (`rt_mutex.rs`) |
-| `kernel/src/drivers/` | 6 | 2,877 | 加固 `i8042` PS/2 含 AUX 过滤 (`ps2.rs`)、ATA PIO LBA28/48 (`ata.rs`)、块设备/Buddy `RamDisk` (`block.rs`)、**PCI 总线/桥接枚举 (`pci.rs`) 与 Intel `e1000` 裸机网卡 (`e1000.rs`)** |
-| `kernel/src/net/` | 9 | 2,845 | **零第三方 Crate 原生 L2–L4 TCP/IP 协议栈**：`eth.rs`、`arp.rs`、`ipv4.rs`、`icmp.rs`、`udp.rs`、`dhcp.rs`、`dns.rs`、RFC 9293 16 槽 `tcp.rs`、非重入 `mod.rs` |
-| `kernel/src/fs/` | 9 | 12,109 | 统一 VFS + 有界 `readdir_bounded` + Fence 钩子 (`vfs.rs`)、1024 桶零堆 `PageCache` (`page_cache.rs`)、InitRD (`initrd.rs`)、`/proc` (`procfs.rs`)、`ext4` + `Ext4TxGuard` + JBD2 (`ext4.rs`)、`Btrfs` RO (`btrfs.rs`)、标量 `CRC32C` (`crc32c.rs`)、**`/wt` 原生 Checkout 引擎 (`checkout.rs`)** |
-| `kernel/src/user/` | 5 | 3,727 | 进程/血缘/配额/Prompt 擦除 (`mod.rs`)、**23 受控系统调用 (`syscall.rs`)**、静态 `W^X` ELF64 (`elf.rs`)、Capsicum + `CAP_NET` 与 64 条审计环 (`cap.rs`)、`uaccess` (`uaccess.rs`) |
-| `kernel/src/` 顶层 | 11 | 14,974 | 引导入口 + `memmap_truncated` (`main.rs`/`boot.rs`)、COM1 熔断 (`serial.rs`)、Spleen/64-bit GOP (`font.rs`/`fb.rs`)、16M 分片控制台 (`console.rs`)、4 面板 HUD (`hud.rs`)、Shell 含 `net`/`pi` (`shell.rs`)、Suite 1–5 (`bench.rs`)、M7 `agent_bench.rs`、全栈回归自检 (`selftest.rs`) |
-| `user/src/` | 9 | 2,439 | 零依赖 Ring 3 系统调用封装 (`lib.rs`) 与 **8 个内置用户态 ELF64**（`hello`、`cow_demo`、`cap_demo`、`fault_demo`、`bench_syscall`、`sandbox_pipeline`、`agent_demo`、**`net_demo`**） |
-| `kernel/build.rs` & `user/build.rs` | 2 | 16 | 链接脚本重编触发声明 |
-| **核心仓合计 (`kernel/` + `user/`)** | **77** | **52,617** | 仅 1 直接 Crate (`limine 0.5.0`)，`--locked` 零警告通过 |
-| 伴生仓快照 (`third_party/mini-pi/`) | 9 `.rs` (+1 `.py`) | 3,735 (+1,235) | 独立仓 `ycyc0421/mini-pi@1be4f3c`（MIT，**0 外部 Crate**）：`mini-pi-core` (5 文件 2,331 行，20/20 单测) + `mini-pi-vexel` (4 文件 1,404 行 → 第 9 个 ELF `/bin/mini_pi.elf`) + `llm_bridge.py` (1,235 行纯标准库) |
-
-### 1.4 里程碑演进概览（M0–M8）
-
-| 里程碑 | 核心交付内容 | 独立交叉审查与加固成果 | 自动化验证规模 |
-| :--- | :--- | :--- | :--- |
-| **M0–M1** | Limine v9.6.7 混合 ISO、GDT/TSS/IST1 Guard、256 项 IDT、100 Hz PIT、Linux Buddy/SLUB、4K/2M 分页 + PCID、VMA、`i8042` PS/2 与双缓冲 Shell | Astra 两轮审查修复 `PageMeta` 初始化 UB、有界 PIT/TSC 标定、`IrqSpinLock` 嵌套深度、PS/2 输入加固 | 18/18 标记 + `-serial none` 双启 |
-| **M2** | 20 KiB `GuardedStack`、`switch_context`、EEVDF / MLFQ / RR 热切换、1024 轨迹环、`Semaphore`、传递性 `RtMutex` PIP 与 20-tick 试验 | 修复死锁环检测、授信唤醒防伪唤醒、EEVDF `vlag`/余数无漂移、`TSS.RSP0` 追踪 | 28/28 标记 + 零泄漏 |
-| **M3a–M3b** | ATA PIO + RAMDisk、统一 VFS、`/proc`、Page Cache (`LRU`/`Clock`)、受控 `ext4` (Extent+JBD2)、只读 `Btrfs` (CRC32C+`ROOT_REF`)；Ring 3 `SYSCALL/SYSRET`、CoW `fork()`、Capsicum 能力树与审计环 | 累计闭环 14 P0 + 15 P1（`ext4` RW 白名单与满叶分裂、统一 `sanitize_user_frame`、`CR0.TS/EM` 硬件 FP 陷阱、独立 IST 诊断桩、零堆释放地址空间） | 50/50 标记 + `e2fsck=0` + `btrfs check=0` |
-| **M4–M5** | `IF=1` 分片双缓冲 4 面板 GOP HUD (`F1–F4`，16 MiB 上限支持 1920×1080 与 640×480 窄屏)、512B 批处理 + 64-bit MMIO + COM1 熔断、序列化 `RDTSC` 微基准与纯开源字体 PDF 流水线 | 三轮 Astra M4 审查 + M5 VMware 专项加固（`35d529f` 修复版经项目所有者 VMware 实机确认） | 5 模式冒烟（66/66）+ 4 张 HUD 截图 |
-| **M6** | 不可逆 `SYS_CAP_ENTER (203)` / `ECAPMODE`、`O_EXCL` + `SYS_UNLINK (87)`、RAII `Ext4TxGuard`、`EEVDF/MLFQ` 同步唤醒抢占、`PAT WC`、旗舰 `demo workload` (`/bin/sandbox_pipeline.elf`) | 响应 Carbon & Astra 双独立审计，关闭全局 `SYS_OPEN` 环境权限后门并补齐非 IRQ0 `SemWake2Dispatch` | 5 模式冒烟（70/70）+ 6/6 用户 ELF 洁净 |
-| **M7 (`43e160d`)** | **全面升级为 AI-Native 并发执行内核**：内核原生 `/wt` Checkout 引擎、统一 `SandboxMemAccount` 硬配额、`2M→4K` 模板裂变、`PG_ZERO_ON_FREE`、三级单调 `AgentRole` + 公平带 `PIP`、`/bin/agent_demo.elf` (`demo agent`)、`bench-agent` (B1–B4) 与 F1/F4 AI-Native 遥测 | **Carbon (`PASS`) + Astra (三轮终审 `PASS`) 双模型零 P0/P1 放行**：闭环修复 `ext4` WAL 失败路径、1024 桶零堆 `PageIndex`、`cap_mode` 绑定顺序与血缘校验、`/` 重入自锁、`frozen_layers` 配额迁移与 B3 严格四组单因子消融 | 5 模式冒烟（78/78 标记）+ 7/7 ELF 洁净 + Suite 1–6 全量实测 |
-| **M8 (`7c3f3e7`)** | **裸机网络栈 + `CAP_NET` + 独立仓 `mini-pi` 实战闭环**：PCI + Intel `e1000` (`UC` MMIO/DMA)、零依赖 L2–L4 TCP/IP、23 系统调用 + `CAP_NET` 单端点隔离、伴生仓 `ycyc0421/mini-pi@1be4f3c` (`/bin/mini_pi.elf` + `llm_bridge.py`)、Shell `net`/`pi`/`pi diff`/`pi apply` 与 Mode 6 端到端冒烟 | **5 轮 Carbon + Astra 独立双审零 P0/P1 终审放行**：闭环修复 `SYS_CLOSE` `IF=0` 死锁、`net::poll` 16 KiB 栈递归、`chunked` `end+2` 回绕、全内存图 BAR + `memmap_truncated` 强拒绝、DNS 逐 Wire Label 防欺骗、`fork()` 共享套接字读竞争、`apply` 提交后清层与 `b.size` 冲突检验、`llm_bridge.py` 禁 3xx 重定向与线程前并发限流 | **6 模式冒烟全绿**（含 Mode 6 `e1000`+`mini-pi` 4 轮 ReAct + `wt_apply` + `debugfs` + `e2fsck=0`）+ **9/9 页级 `W^X` ELF** + 20/20 `mini-pi-core` 单测 |
-
----
-
-## 第 2 章 引导协议、中断架构与零 VirtIO 硬件抽象层
-
-### 2.1 Limine v9.6.7 UEFI+BIOS 混合 ISO 与 HHDM
-
-`scripts/build-iso.sh` 使用锁定版本 `limine v9.6.7-binary`（commit `ee5d29cd0a8034612dcd1df3f00052480db785c5`）与 `xorriso` 生成单一 UEFI + Legacy BIOS 混合光盘镜像 `build/vexel-os.iso`，同时打包 `/boot/{vexel-os,initrd.tar,ext4.img,btrfs.img}` 与 `/notices/{LICENSE,LICENSE-DOCS.md,THIRD_PARTY.md}`。`kernel/src/boot.rs` 基于 Limine Base Revision 3 校验 `HhdmRequest`（高半直映基址 `0xffff_8000_0000_0000`）、`KernelAddressRequest`（`0xffff_ffff_8000_0000`）、`MemoryMapRequest`（256 项全量物理内存图）、`ModuleRequest`（HHDM 落界与非空校验）与 `FramebufferRequest`（严格核验 RGB 掩码、stride 溢出与 `bpp ∈ {16, 24, 32}`，异常时优雅降级纯串口）。
-
-### 2.2 CPUID 硬件安全激活、GOP `PAT WC` 与分片 `ScanlineBuffer`
-
-`kernel/src/arch/cpu.rs` 按安全顺序激活硬件保护与加速特性：
-
-1. **硬件权限与隔离位**：开启 `IA32_EFER.NXE`（用户态 `W^X` 硬件根基）、`CR0.WP`（内核态写保护）、`CR4.PGE`（内核全局页）、`CR4.SMEP`（若支持，禁止内核执行用户页）与 `CR4.PCIDE`（若硬件支持 12-bit PCID 则清零 `CR3[11:0]` 后激活；不支持时自动回落标准全刷 `CR3`）。
-2. **强制零 XMM/x87 硬件防线**：永久置位 `CR0.MP=1, CR0.EM=1, CR0.TS=1` 并清零 `CR4.OSFXSR/OSXMMEXCPT/OSXSAVE`（全内核零 `clts`），从硬件根除跨进程浮点/向量寄存器侧信道泄露，任何 Ring 3 非法 x87/SSE/AVX 指令均被确定性拦截并以 `-4 SIGILL` 终止违规进程。
-3. **`IA32_PAT` 探测与 GOP `WC (Write-Combining)` 重映射**：启动期探测 `CPUID.PAT` 与 `IA32_PAT (0x277)`，复用固件 `WC (0x01)` 槽位（或安全写入 `PA4`），经 `vmm::configure_framebuffer_pat_wc()` 遍历帧缓冲映射区（妥善处理 4K `PTE.PAT(bit 7)`、2M `PDE.PAT(bit 12)` 及边界 `split_2m_page` + `invlpg`），并在横幅与 `sysinfo` 中实报 `FB cache: WC (PAT PA...)`。
-4. **最高 `16 MiB` 分片 `ScanlineBuffer` 与批处理提交**：控制台与 HUD 均采用按扫描行分片（单片 `<= 1 MiB`、`Vec<u64>` 8 字节对齐、可失败 `try_reserve_exact`）的双缓冲结构，彻底突破单块 4 MiB Buddy 上限，在 `1280×800`、`1920×1080` 乃至 `2560×1440` 高分 UEFI GOP 下仍保持 `2xBUF`；配合 512B 栈聚合、可嵌套 `console::with_batch` 与标量 64-bit 对齐 `blit_scanline_slice`，消除多行 Shell 输出的 MMIO 刷新风暴。
-
-### 2.3 GDT/TSS/IST1 Guard、256 项 IDT 与零 VirtIO 外设加固
-
-- **7 槽位 `SYSRET` 序 GDT + IST1 Guard（`arch/gdt.rs`）**：精准满足 `STAR[63:48]+8 | 3 == User Data (0x1B)` 与 `+16 | 3 == User Code64 (0x23)` 硬件布局；VMM 就绪后在 `PML4[480]` 为 `#DF` 分配 **1 页未映射 Guard Page + 4 页 Buddy `RW+NX` 栈（20 KiB）** 并迁移 `TSS.ist[0]`。
-- **256 项 `naked_asm!` IDT（`arch/idt.rs`）**：常规异常/中断保存 16 字节对齐 `TrapFrame`，对 CPL3 对称执行 `swapgs` 并经 `sanitize_user_frame()` 校验 `RIP`/`RSP`/`RFLAGS`；`#NMI` (IST2)、`#DF` (IST1)、`#MC` (IST3) 绑定独立非调度 `ist_diag_stub`，绝不执行 `swapgs` 或获取常规锁。
-- **双 PIC + 100 Hz PIT + COM1 熔断 + 加固 PS/2**：PIT Channel 0 以 `11932` 分频产生 100 Hz 节拍；COM1 (`0x3F8`) 具备浮空总线/Scratch/Loopback 三段探测、常规路径阻塞锁 `SERIAL_LOCK.lock()` 与连续 8 次 TX 超时自动熔断；`i8042` PS/2 驱动在读取配置字节时经 `read_controller_non_aux_byte()` 过滤 `STATUS_AUX_DATA (0x20)` 防止在途鼠标字节干扰，并结合 IRQ1 与 100 Hz `ps2::poll()` 有界排空。
-
----
-
-## 第 3 章 内存管理、统一硬配额与 2M→4K 在线模板裂变
-
-### 3.1 虚拟地址空间布局与 Buddy / SLUB 底座
-
-<div class="diagram-box">
-<svg viewBox="0 0 920 355" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="VexelOS x86_64 虚拟地址空间与 AI-Native 内存管理联动图">
-  <rect x="0" y="0" width="920" height="355" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="460" y="25" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">x86_64 虚拟地址空间分区 (PML4[0..511]) 与 Buddy / SLUB / SandboxMemAccount 联动</text>
-  <text x="225" y="49" text-anchor="middle" fill="#38bdf8" font-size="11.5" font-weight="700">48-bit Canonical 虚拟地址空间</text>
-  <rect x="24" y="58" width="402" height="34" rx="4" fill="#1e3a5f" stroke="#38bdf8"/>
-  <text x="34" y="74" fill="#f8fafc" font-size="10.2" font-weight="600">0xffff_ffff_8000_0000+  [PML4 511] 内核 ELF 镜像</text>
-  <text x="34" y="87" fill="#94a3b8" font-size="9">.text (RX) · .rodata (RO+NX) · .data+.bss (RW+NX) · Global</text>
-  <rect x="24" y="98" width="402" height="58" rx="4" fill="#1e293b" stroke="#fbbf24"/>
-  <text x="34" y="114" fill="#fde68a" font-size="10.2" font-weight="600">0xffff_f000_0000_0000+  [PML4 480] 内核动态区与受保护栈</text>
-  <text x="34" y="128" fill="#cbd5e1" font-size="8.6">+0x0000_0000: IST1 Guard(4K)+Stack(16K) · +0x0020_0000: HugePage</text>
-  <text x="34" y="140" fill="#cbd5e1" font-size="8.6">+0x0100_0000: Demand · +0x0200/0220_0000: Bench · +0x0300_0000: HUD</text>
-  <text x="34" y="152" fill="#94a3b8" font-size="8.6">+0x1000_0000: 256 槽位 Task GuardedStack 池 (32 KiB = 1G + 4S)</text>
-  <rect x="24" y="162" width="402" height="34" rx="4" fill="#1e293b" stroke="#34d399"/>
-  <text x="34" y="178" fill="#a7f3d0" font-size="10.2" font-weight="600">0xffff_8000_0000_0000+  [PML4 256..] HHDM 物理直映与 GOP WC</text>
-  <text x="34" y="191" fill="#94a3b8" font-size="9">Buddy PageMeta · SLUB · PageCache · RamDisk · /wt MemTier 帧</text>
-  <rect x="24" y="202" width="402" height="22" rx="3" fill="#0b1120" stroke="#475569" stroke-dasharray="4 3"/>
-  <text x="225" y="217" text-anchor="middle" fill="#64748b" font-size="9.2">Non-Canonical Hole (硬件强制 #GP，CVE-2012-0217 拦截界)</text>
-  <rect x="24" y="230" width="402" height="108" rx="4" fill="#172554" stroke="#a78bfa"/>
-  <text x="34" y="246" fill="#ddd6fe" font-size="9.5" font-weight="700">0x0000_0000_0000_1000..0x0000_8000_0000_0000 [PML4 0..255] 用户区</text>
-  <text x="34" y="262" fill="#cbd5e1" font-size="8.7">• 0x0000_7FFF_F000_0000 向下: 16 KiB 用户栈 (RW+NX) + 4K Guard</text>
-  <text x="34" y="276" fill="#fde68a" font-size="8.7">• 0x0000_0000_6000_0000 起: 2 MiB 共享 RO 模板 (在线 2M→4K CoW)</text>
-  <text x="34" y="290" fill="#cbd5e1" font-size="8.7">• 0x0000_0000_4000_0000 起: SYS_MMAP_ANON 按需/CoW (受配额硬限)</text>
-  <text x="34" y="304" fill="#cbd5e1" font-size="8.7">• 0x0000_0000_0040_0000 起: 静态 W^X ELF64 (.text RX / .rodata / .data)</text>
-  <text x="34" y="318" fill="#f87171" font-size="8.7">• 0x0000_0000_0000_0000..0xFFF: 0 号页永久未映射 (NULL 捕获)</text>
-  <text x="674" y="49" text-anchor="middle" fill="#fbbf24" font-size="11.5" font-weight="700">AI-Native 内存底座与统一硬配额协作链</text>
-  <rect x="452" y="58" width="444" height="72" rx="6" fill="#1e293b" stroke="#f59e0b"/>
-  <text x="464" y="75" fill="#fde68a" font-size="10.8" font-weight="700">1. Linux Buddy + PG_ZERO_ON_FREE (mm/buddy.rs)</text>
-  <text x="464" y="91" fill="#cbd5e1" font-size="9.4">• Order 0..10 (4 KiB..4 MiB) O(1) 侵入式双向链 + 20B PageMeta (refcount)</text>
-  <text x="464" y="105" fill="#cbd5e1" font-size="9.4">• PG_ZERO_ON_FREE 位：释放归还 Buddy 前整页擦除 4096B (+400 cyc)</text>
-  <text x="464" y="119" fill="#94a3b8" font-size="9.2">• KERNEL_BUDDY_HEADROOM_FRAMES = 256 帧保护内核余量</text>
-  <rect x="452" y="140" width="444" height="62" rx="6" fill="#1e293b" stroke="#34d399"/>
-  <text x="464" y="157" fill="#a7f3d0" font-size="10.8" font-weight="700">2. Linux SLUB #[global_allocator] (mm/slub.rs)</text>
-  <text x="464" y="173" fill="#cbd5e1" font-size="9.4">• 8 档 kmalloc-16..2048，元数据叠加于 PageMeta，页内零对象头部</text>
-  <text x="464" y="188" fill="#94a3b8" font-size="9.2">• 空 Slab 立即归还 Buddy；单向锁序 SLUB -&gt; BUDDY，全量零泄漏断言</text>
-  <rect x="452" y="212" width="444" height="126" rx="6" fill="#1e293b" stroke="#38bdf8"/>
-  <text x="464" y="229" fill="#bae6fd" font-size="10.8" font-weight="700">3. 统一 SandboxMemAccount 硬配额与 2M→4K 模板裂变</text>
-  <text x="464" y="246" fill="#fde68a" font-size="9.4">• 单一原子账本覆盖：用户态 VM (Demand/CoW) + /wt MemTier + frozen_layers</text>
-  <text x="464" y="261" fill="#cbd5e1" font-size="9.4">• fork() 共享父配额账本，仅允许单调收紧（尝试调大返 EPERM + ROLE_DENY）</text>
-  <text x="464" y="276" fill="#cbd5e1" font-size="9.4">• 2 MiB 共享 RO 模板按大页享受 TLB 加速；写缺页在线 2M→4K CoW 仅增 1 页</text>
-  <text x="464" y="291" fill="#cbd5e1" font-size="9.4">• 触发硬墙立即返回 -12 (ENOMEM) 并写入 F4 AUDIT_RING (MEM_QUOTA)</text>
-  <text x="464" y="306" fill="#94a3b8" font-size="9.2">• enable_zero_on_free() 回溯标记既有私有页及 refcount==1 就地晋升页</text>
-  <text x="464" y="321" fill="#94a3b8" font-size="9.2">• unmap / reclaim_empty_pt 严格“先刷 TLB/PCID，再归还页表帧至 Buddy”</text>
-</svg>
-</div>
-
-- **Linux Buddy（`mm/buddy.rs`）与 Linux SLUB（`mm/slub.rs`）**：Buddy 采用 Order `0..=10`（`4 KiB ~ 4 MiB`）侵入式双向链与 20 字节紧凑 `PageMeta`（承载 `prev`/`next`、CoW `refcount: u32`、SLUB `slab_freelist`/`slab_inuse`/`slab_cache` 以及 M7 新增的 `PG_ZERO_ON_FREE` 标志位）；SLUB 提供 `kmalloc-16..2048` 8 档零对象头内核堆，空 Slab 即刻归还 Buddy。
-- **4K/2M 混合 VMM 与 PCID（`mm/vmm.rs`、`mm/vma.rs`）**：支持 4 KiB / 2 MiB 混合映射与在线 `split_2m_page`（将 `PD.PAT(bit 12)` 正确转换至 `PTE.PAT(bit 7)`）；12-bit PCID（`0` 内核，`1..=4095` 用户）随硬件能力自动回落标准 `CR3` 刷新；`#PF` 路径带 `PF_DEPTH` 防重入守卫与非阻塞 `try_lock()`。
-
-### 3.2 统一 `SandboxMemAccount` 硬配额（防多 Agent OOM 连坐）
-
-在资源受限虚拟机中，仅限制虚拟地址空间大小无法阻止失控 Agent 通过向 `/wt` 写入海量临时文件耗尽物理页帧。VexelOS 在 `mm/address_space.rs` 与 `fs/checkout.rs` 之间建立统一的 **`SandboxMemAccount`**（`Arc` 共享原子页账本）：
-
-- **跨子系统单一记账面**：同一沙箱的用户态按需调页（Demand `#PF`）、CoW 私有页复制、`/wt` Checkout Upper `MemTierFile` 页帧以及经 `wt_snap` / `wt_fork` 冻结的 `frozen_layers` 独占页帧，全部通过原子 `try_charge(pages)` / `uncharge(pages)` 记入同一 `SandboxMemAccount`。
-- **血缘共享与单调收紧防绕过**：当进程设置了有限配额后执行 `fork()`，子进程强制共享父进程的 `Arc<SandboxMemAccount>`（防止通过 `fork()` 乘数效应突破沙箱总限额）；`SANDBOX_OP_SET_MEM_QUOTA` 严格遵循单调收紧语义——任何试图调高上限或解除限额的调用立即拒绝返回 `EPERM (-1)` 并记录 `ROLE_DENY (mem_quota raise denied)`；将进程绑定至已有 Upper/frozen 数据的 Checkout 时，`checkout::bind_account()` 先原子校验并迁移全部既有内存页配额，超额则在修改任何状态前拒绝 `ENOMEM`。
-- **精确熔断与零兄弟连坐**：一旦失控 Worker 在 `#PF` 或 `/wt` 写入中撞击配额硬墙，内核立即向 `AUDIT_RING` 写入 `MEM_QUOTA`（记录精确 `fault_va` 与 `rip`），并以 `-12 (ENOMEM)` 隔离终止违规进程、同步释放其全部页帧；同机并发运行的兄弟 Agent 与宿主协调者毫发无损。
-
-### 3.3 `2M→4K` 在线共享模板裂变与 `PG_ZERO_ON_FREE` 回溯擦除
-
-- **2 MiB 共享只读模板 + 在线 `2M→4K` CoW 裂变**：多个 AI Agent 常加载相同的只读运行时镜像、只读词表或只读代码索引。VexelOS 通过 `SANDBOX_OP_MAP_SHARED_2M` 在用户态只读映射 2 MiB 对齐的共享大页模板（`PDE.PS=1, U=1, W=0, NX=1`），让所有只读扫描享受单条 2M TLB 加速；一旦某个 Agent 需要修改其中某一 4 KiB 子页，写缺页 `#PF (P=1, W=1)` 触发在线 **`2M→4K` CoW 裂变**：为该进程分配新 4 KiB PT 页表，将其余 511 个子页以只读方式继续共享原物理模板页，仅为被写目标页分配 **1 帧（4 KiB）** 私有物理页拷贝并记账至 `SandboxMemAccount`，相比整块 2 MiB 私有拷贝节省 **512×** 物理内存增量（B2 实测 `4 KiB` vs `2048 KiB`，`cow_2m_splits=+1`）。
-- **`PG_ZERO_ON_FREE` 确定性物理页擦除**：沙箱启用 `SANDBOX_OP_ENABLE_ZERO_ON_FREE`（及所有 `/wt MemTier` 页）后，内核在页帧释放归还 Buddy 前强制执行确定性 4096 字节清零并累加 `ZERO_ON_FREE_PAGES` 与 `RDTSC` 成本统计。经 Astra 独立复审加固，`enable_zero_on_free()` 不仅对未来新分配页生效，还会**立即遍历并回溯标记进程既有全部私有可写 4K 物理页**，同时覆盖 `refcount == 1` 就地 CoW 晋升路径，杜绝旧私有页逃逸擦除。
-
----
-
-## 第 4 章 抢占式调度、三级单调 AgentRole QoS 与公平带 PIP
-
-### 4.1 20 KiB `GuardedStack`、三策略热切换与同步唤醒抢占
-
-VexelOS 多任务内核（`kernel/src/sched/`）为每个任务在高半虚拟池（`0xffff_f000_1000_0000`，256 槽位）分配 1 页未映射 Guard Page + 4 页 Buddy `RW+NX` 栈（20 KiB），任务退出通过延迟 `reap_queue` / `user_reap_queue` 在开中断安全点回收，杜绝自栈自释。`naked_asm!` `switch_context` 同步更新 `CR3`/PCID、`TSS.RSP0`、`PER_CPU.kernel_rsp0` 与 `CURRENT_USER_PROC_PTR` 并严格守恒 `IRQ_DISABLE_DEPTH`。
-
-系统支持运行时零堆分配热切换三种经典调度策略，并配备 1024 条全序列化 `RDTSC` 轨迹环（`sched/trace.rs`）：
-
-| 调度策略 | 核心算法与防漂移设计 | 唤醒抢占判定 (`should_preempt_for_wakeup`) |
+| 架构层次 | 核心模块 | 关键设计特性 |
 | :--- | :--- | :--- |
-| **Linux 6.6+ EEVDF**（默认） | 全整数定点 `VTIME_SCALE = 1024`（零 FP/SSE），40 项 `SCHED_PRIO_TO_WEIGHT` 表；跨 tick 保留余数 `vtime_rem` 防混合权重漂移，跨休眠保留有界符号 `vlag`；仅合格任务（$ve_i \le V$）按最早虚拟截止时间 $vd_i$ 调度 | 被唤醒任务合格（$ve \le V$）且当前任务失格或 $vd_{\text{woken}} < vd_{\text{cur}}$ 时立即抢占 |
-| **Unix MLFQ** | 4 级队列 `Q0..Q3`（时间片 `2/4/8/16 ticks`），每 `100 ticks` 全局 Boost（`AgentRole::IdleGc` 跨 Boost 始终钳位在 `Q3`） | 被唤醒任务队列严格高于当前任务（`woken.mlfq_level < cur.mlfq_level`）时立即抢占 |
-| **Round-Robin (RR)** | FIFO 就绪队列，固定 `4 ticks` 轮转 | 仅保留 RT 抢占，作为基准对照组量化队头阻塞 |
+| **L4 · 用户态、白盒 HUD 与教学层** | `user/src/`（8 个静态 `W^X` ELF）、`kernel/src/hud/`、`kernel/src/shell.rs`、`labs/` | 交互式 `/bin/sh.elf`（管道、重定向、`wt`、`domrun`）；`IF=1` 4 面板 GOP HUD；4 套零侵入补丁实验与 100 分制判分器 |
+| **L3 · 存储、LayerFS、契约与网络层** | `kernel/src/fs/`（`ext4/`、`layerfs/`）、`kernel/src/agent/`、`kernel/src/user/`、`kernel/src/net/` | 1024 桶零堆 Page Cache；`ext4` Extent + JBD2 WAL；4 层 `LayerFS`；38 项受控系统调用；Capsicum + `CAP_NET`；四大 Agent 执行契约 |
+| **L2 · 内存管理与 4 核实时同步层** | `kernel/src/mm/`、`kernel/src/sched/`、`kernel/src/sync/` | Linux Buddy + SLUB + `PG_ZERO_ON_FREE`；`2M→4K` CoW 裂变；`VMM↔PageCache` `mmap`；EEVDF/MLFQ/RR + 传递性 `RtMutex` PIP |
+| **L1 · 双模引导与零 VirtIO HAL 层** | `kernel/src/boot.rs`、`kernel/src/arch/`、`kernel/src/drivers/`、`kernel/src/fb.rs`、`kernel/src/console.rs` | Limine `v9.6.7` BIOS/UEFI 单 ISO；4 核 xAPIC/IOAPIC + IPI TLB Shootdown；PCI AHCI SATA DMA；Intel `e1000`；PAT WC 双缓冲控制台 |
 
-全部 6 条非 `IRQ0` 唤醒/派生路径（`on_input_irq`、`wake_for_semaphore`、`rt_mutex_unlock`、`wake_parent_for_child_exit`、`spawn_with_config`、`spawn_user_task`）统一接入 `should_preempt_for_wakeup`，彻底消除同步 `Semaphore::up()` 唤醒被迫等待下一 10 ms 时钟滴答的盲区。
+### 1.3 源码规模与极简依赖统计
 
-### 4.2 三级单调 `AgentRole` QoS 与公平带 / 实时传递性 `PIP`
+全仓强制采用 `cargo build --locked` 离线构建，**仅依赖 1 个直接外部 Crate（`limine 0.5.0` 及其传递依赖 `bitflags 2.13.2`）**，零第三方内存分配器、文件系统、密码学、网络协议栈或 ELF 加载库。精确源码分布统计如下（共计 **142 个 `.rs` 文件 / 83,933 行**，其中核心源码目录 `kernel/src/` + `user/src/` 为 140 文件 83,917 行，另含 2 个 `build.rs` 共 16 行）：
 
-针对多 Agent 混合工作负载的尾延迟问题，M7 在调度器与 `RtMutex<T>` 中引入三级单调角色与公平带优先级继承：
-
-- **单调公平带优先级梯队（不侵占硬实时带）**：
-  $$\text{PRIO\_IDLE\_GC}\ (8,\ w=110)\ <\ \text{PRIO\_NORMAL / Worker}\ (10,\ w=1024)\ <\ \text{PRIO\_COORDINATOR}\ (12,\ w=9548)\ <\ \text{PRIO\_RT\_LOW}\ (25)$$
-  进程角色由 `SYS_SANDBOX_CTL(SANDBOX_OP_SET_ROLE)` 配置，严格遵循**单调降权**安全法则（仅允许保持或降低角色，严禁 Worker 自行提权为 Coordinator，越权立即返回 `EPERM` 并写入 `ROLE_DENY` 审计项）；发生角色降级时立即复核 `NEED_RESCHED`；内核后台垃圾回收线程 `wt-trash-gc` 以 `AgentRole::IdleGc` 运行，在 EEVDF 下仅分配极低权重（`110`）、在 MLFQ 下永久钳位 `Q3`，确保回收绝不冲击控制面。
-- **公平带 + 实时带统一传递性 `PIP`（`sync/rt_mutex.rs`、`sched/mod.rs`）**：
-  - `RtMutex::lock()` 先执行有界环路检测（防自锁与 AB-BA 死锁，遇环返回 `Deadlock`），发生阻塞时沿等待链传递性捐赠有效优先级；
-  - 当较高优先级的 `Coordinator (12)` 阻塞在 `Worker (10)` 持有的元数据锁（如 `/wt` Checkout 注册表锁）上时，除提升有效优先级外，调度器同步向持锁 `Worker` 传播**临时 EEVDF 权重（`9548`）/ 紧迫 `vdeadline` 与 MLFQ 队列提升**，并在解锁瞬间完整恢复原始权重与队列——在 B3 严苛四组单因子消融中，该单一机制将 P95 尾延迟从 `24,979,425 cyc` 直线压平至 **`55,775 cyc`（448× 降延，`pip=16`）**。
-
-<div class="diagram-box">
-<svg viewBox="0 0 920 265" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="有界 20-Tick 火星探路者优先级反转与 PIP 优先级继承时序对比图">
-  <rect x="0" y="0" width="920" height="265" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="460" y="25" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">有界 20-Tick「火星探路者」优先级反转 (PIP OFF) vs 优先级继承 (PIP ON) 时序对比</text>
-  <text x="26" y="54" fill="#f87171" font-size="11.2" font-weight="700">A. PIP OFF（无优先级继承：mpf-high 被中等优先级 mpf-mid 抢占阻塞 22 ticks / 220 ms）</text>
-  <text x="26" y="76" fill="#cbd5e1" font-size="10">mpf-high (P60)</text>
-  <rect x="135" y="64" width="750" height="16" rx="2" fill="#1e293b"/>
-  <rect x="195" y="64" width="540" height="16" rx="2" fill="#7f1d1d" stroke="#f87171" stroke-dasharray="3 2"/>
-  <text x="465" y="76" text-anchor="middle" fill="#fecaca" font-size="9.5">BLOCKED ON bus_mutex (22 ticks / 548.89M cycles)</text>
-  <rect x="735" y="64" width="56" height="16" rx="2" fill="#34d399"/>
-  <text x="763" y="76" text-anchor="middle" fill="#052e16" font-size="9" font-weight="700">RUN</text>
-  <text x="26" y="102" fill="#cbd5e1" font-size="10">mpf-mid (P40)</text>
-  <rect x="135" y="90" width="750" height="16" rx="2" fill="#1e293b"/>
-  <rect x="210" y="90" width="490" height="16" rx="2" fill="#f59e0b"/>
-  <text x="455" y="102" text-anchor="middle" fill="#451a03" font-size="9.5" font-weight="700">CPU-BOUND SPIN (20 ticks 抢占持锁低优任务)</text>
-  <text x="26" y="128" fill="#cbd5e1" font-size="10">mpf-low (P25)</text>
-  <rect x="135" y="116" width="750" height="16" rx="2" fill="#1e293b"/>
-  <rect x="135" y="116" width="60" height="16" rx="2" fill="#38bdf8"/>
-  <rect x="700" y="116" width="35" height="16" rx="2" fill="#38bdf8"/>
-  <text x="26" y="160" fill="#34d399" font-size="11.2" font-weight="700">B. PIP ON（传递性优先级继承：mpf-low 瞬时继承 P60，mpf-high 等待降至 2 ticks / 11.00× 加速）</text>
-  <text x="26" y="182" fill="#cbd5e1" font-size="10">mpf-high (P60)</text>
-  <rect x="135" y="170" width="750" height="16" rx="2" fill="#1e293b"/>
-  <rect x="195" y="170" width="52" height="16" rx="2" fill="#7f1d1d" stroke="#f87171"/>
-  <rect x="247" y="170" width="60" height="16" rx="2" fill="#34d399"/>
-  <text x="277" y="182" text-anchor="middle" fill="#052e16" font-size="9" font-weight="700">DONE 2t</text>
-  <text x="26" y="208" fill="#cbd5e1" font-size="10">mpf-mid (P40)</text>
-  <rect x="135" y="196" width="750" height="16" rx="2" fill="#1e293b"/>
-  <rect x="307" y="196" width="490" height="16" rx="2" fill="#f59e0b"/>
-  <text x="552" y="208" text-anchor="middle" fill="#451a03" font-size="9.5" font-weight="700">仅在 mpf-high 完成后执行 (零优先级反转)</text>
-  <text x="26" y="234" fill="#cbd5e1" font-size="10">mpf-low (P25)</text>
-  <rect x="135" y="222" width="750" height="16" rx="2" fill="#1e293b"/>
-  <rect x="135" y="222" width="60" height="16" rx="2" fill="#38bdf8"/>
-  <rect x="195" y="222" width="52" height="16" rx="2" fill="#c084fc"/>
-  <text x="221" y="234" text-anchor="middle" fill="#3b0764" font-size="8.5" font-weight="700">PIP=60</text>
-  <line x1="195" y1="170" x2="195" y2="246" stroke="#fbbf24" stroke-width="1.6"/>
-  <line x1="247" y1="170" x2="247" y2="246" stroke="#34d399" stroke-width="1.6"/>
-  <text x="195" y="258" text-anchor="middle" fill="#fbbf24" font-size="9">PipInherit (1)</text>
-  <text x="268" y="258" text-anchor="middle" fill="#34d399" font-size="9">PipRestore (1)</text>
-</svg>
-</div>
-
----
-
-## 第 5 章 双标准存储底座与内核原生 `/wt` Checkout 引擎
-
-### 5.1 块设备层、零堆 1024 桶页缓存与双标准磁盘底座（`ext4 RW` + `Btrfs RO`）
-
-- **ATA PIO + Buddy `RamDisk` 回退（`drivers/ata.rs`、`drivers/block.rs`）**：ATA PIO 支持 LBA28/LBA48、浮空总线快速跳过、开中断 `TaskMutex` 序列化，并为 `CMD_CACHE_FLUSH` 配置独立 15 秒 PIT / 30M 轮询预算；无外挂物理盘或遇到未支持特性盘时，内核绝不篡改宿主介质，自动回退至由 Buddy 页帧支撑写叠加（显式追踪 `RAMDISK_OVERLAY_FRAMES`）的零配置 `RamDisk`。
-- **零堆分配 1024 桶开放寻址 `PageCache`（`fs/page_cache.rs`）**：默认管理 128 帧真实 4 KiB Buddy 页，支持 `LRU` / `Clock` 热切换；M7 彻底将原 `BTreeMap` 索引替换为固定容量 **1024 桶线性探测开放寻址 `PageIndex`**（在 `PAGE_CACHE_IO` 开中断路径预分配，消除关中断路径堆分配；带至少 1 空槽哨兵保护与有界后移删除循环）；`discard_block()` 与 `abort_wal_blocks()` 均在 `PAGE_CACHE_IO` 下严格串行化。
-- **标准 `ext4` RW 驱动（`fs/ext4.rs`）**：受控白名单覆盖 `4 KiB` 块、32-bit BGDT、Extent Tree（`EXT4_EXTENTS_FL = 0x0008_0000`，`EXT4_EXT_MAGIC = 0xF30A`，支持 depth `0..2` 分裂与未写入区间）与 `inode 8` JBD2 WAL：
-  ```text
-  [1. data=ordered 写盘+flush] → [2. 钉扎脏元数据主页(wal_pinned)]
-    → [3. JBD2 Descriptor+日志块+flush] → [4. Commit+flush] → [5. 更新 s_start+flush]
-    → [6. 解钉并 Checkpoint 主页+flush] → [7. 推进 s_sequence, 清零 s_start+flush]
-  ```
-  全部事务由 RAII **`Ext4TxGuard`** 托管：任意 `?` 早退、Step 1 数据写回失败或非 JBD2 写回错误均触发 `abort_tx()`，经 `page_cache::abort_wal_blocks()` 丢弃未提交脏页并重载干净前像（或立即冻结 `read_only = true`），防止后续 `vfs::sync_all()` 绕过 WAL 落盘；单锁原子 `unlink_bound` 根除 TOCTOU，全部冒烟与评测变更盘均通过宿主机 `e2fsck -fn == 0`。
-- **原生 `Btrfs` RO 检查器（`fs/btrfs.rs`、`fs/crc32c.rs`）**：纯标量 256 项查表 Castagnoli CRC32C（零 SSE4.2），校验 Superblock、Chunk Tree 与多级 B-Tree 节点，真实解析 `FS_TREE (5)`、`subvol_rw (256, RW)` 与 `snap_ro (257, RDONLY)` `ROOT_REF` 子卷，经宿主机 `btrfs check --readonly == 0` 互验。
-
-### 5.2 内核原生 `/wt` Checkout 文件系统引擎（`kernel/src/fs/checkout.rs`）
-
-VexelOS 在统一 VFS 的 `/wt` 挂载点实现了原生 `WorktreeFs`（架构理念受 `stencil-hq/ovnfs` 隔离语义启发，100% 独立以 `no_std` Rust 原生重写并与内核进程安全、统一内存配额和调度器深度融合）：
-
-1. **四类 `PathClass` 差异化语义分流**：
-   - **`Source`**（源码文件）：执行写时复制（Copy-on-Write）落入沙箱 Upper `MemTier`，自动计算标量 FNV-1a/CRC32C 内容指纹，完整参与 `wt_diff`、`wt_snap`、`wt_fork` 与三路哈希冲突检测 `wt_apply`；
-   - **`Cache`**（构建缓存/产物，如 `cache/app.o`、`target/*`）：零拷贝直通基线以消除重复拷贝开销，同时受单调 **`Change-Time Fence`** 保护——若基线文件在 Checkout 创建后被宿主机修改，旧 Checkout 自动屏蔽该更新，而新建 Checkout 立即看见最新版本；宿主机变更事件（含 `SYS_OPEN O_CREAT/O_TRUNC`、`write`、`unlink`、`mkdir`）通过 VFS 钩子沿祖先目录传播 `host_path_epoch`；
-   - **`Local { is_secret }`**（本地状态与机密凭据，如 `.env`）：执行 Copy-Up 且永久排除在 `diff`/`snap`/`apply` 之外；标记为 `is_secret` 的路径在 `cap_mode` 下由内核强制拒绝返回 `EACCES` 并立即写入 `F4 AUDIT_RING`（`SECRET_DENY`）；
-   - **`Hidden`**（隐藏目录/元数据）：向沙箱恒返 `ENOENT`。
-2. **稳定 53-bit `Slot+Gen` `file_id`、Whiteout + `opaque` 与 $O(1)$ 目录 `Redirect`**：
-   - 每个虚拟文件/目录分配唯一 **53-bit `file_id`**（内嵌 14-bit Checkout 代际 `generation` + Slot 索引 + 实体标识）；Checkout 销毁或槽位复用后，陈旧句柄在单 `REGISTRY` 锁覆写的 `stat_bound`/`read_bound`/`write_bound`/`unlink_bound` 中立即被核验并返回 **`ESTALE (-116)`**，消除跨代际别名碰撞与绑定 I/O TOCTOU；
-   - 删除基线文件记录 Whiteout 墓碑；删除并重建目录标记 `opaque` 阻止已删基线成员“复活”；目录重命名采用 $O(1)$ **`Redirect`** 表映射（禁止目录自嵌套、重命名时重写嵌套子节点重定向、并将重定向正确投影至 `collect_source_changes`），无需递归拷贝整棵基线子树；
-   - `capture_base_sources` 严格拒绝 `"/"`、`"/wt"`、`"/wt/*"`、`"/wt"` 祖先与 `"/proc"`，并防范全部基线回退路径重入 `/wt`，彻底消除同线程 `REGISTRY TaskMutex` 自死锁。
-3. **$O(1)$ 不可变快照/派生、有界三路并发合并与异步 `IDLE_GC`**：
-   - **`wt_snap` / `wt_fork`**：仅以 $O(1)$ 将当前可写 Upper 层封装进只读 `frozen_layers`（B1 实测 **`4,750 cyc`**），支撑并发 Agent 瞬间从同一中间探索态派生多个子分支；
-   - **统一 `MAX_REVIEWABLE_DIFFS = 512` 有界审阅与 `wt_apply` 原子回滚**：底层 `readdir_bounded_by_id` 与前置有界 `collect_source_diff_summary` 对 `diff` 与 `apply` 统一施加 `512` 项硬上限（超限即返 `TooManyChanges / E2BIG`，严禁提交超出可审阅范围的未审差异）；全局 `APPLY_LOCK` 串行化提交，逐文件完整校验 `(b.size, b.mode, b.fnv64, b.crc32c)` 与基线实态——若宿主机基线发生任意内容、权限或文件长度漂移即刻拒绝返回 **`ECONFLICT (-117)`** 并写入 `WT_CONFLICT` 审计；校验通过后暂存前像，将 `ext4` JBD2 WAL 落盘与 `vfs::sync_all()` 共同纳入事务错误路径，任意 I/O 或刷盘失败立即执行完整 before-image 回滚并保留原 Checkout 不丢弃，成功则清空已提交 Upper/frozen 层并同步刷新基线快照；
-   - **`wt_discard(if_touched)` 与 `wt-trash-gc`**：支持乐观并发保护（若丢弃期间检测到并发写入，返回 `ECONFLICT` 阻止误丢新补丁）；合法丢弃仅在 `TRASH_QUEUE` 锁内 $O(1)$ 摘除（B1 实测 **`20,900 cyc`**），由低权重的后台 `AgentRole::IdleGc` 线程 `wt-trash-gc` 异步擦除并归还 Buddy 页帧，同时提供确定性 `gc_drain()` 供同步核验零泄漏。
-
----
-
-## 第 6 章 Ring 3 隔离、23 受控系统调用与 Capsicum 不可逆能力模式
-
-### 6.1 每进程隔离、23 受控系统调用与 Capsicum 血缘绑定
-
-<div class="diagram-box">
-<svg viewBox="0 0 920 330" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Ring 3 SYSCALL/SYSRET、23 受控系统调用与 Capsicum 不可逆能力模式安全架构图">
-  <rect x="0" y="0" width="920" height="330" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="460" y="25" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="Source Han Sans SC, Noto Sans, DejaVu Sans">Ring 3 特权边界 (23 Syscall)、Capsicum cap_enter() + CAP_NET 与安全审计架构</text>
-  <rect x="20" y="42" width="430" height="270" rx="7" fill="#1e293b" stroke="#38bdf8" stroke-width="1.3"/>
-  <text x="34" y="61" fill="#38bdf8" font-size="11.2" font-weight="700">1. SYSCALL/SYSRET 边界与 23 受控系统调用</text>
-  <rect x="34" y="70" width="402" height="44" rx="5" fill="#172554" stroke="#60a5fa"/>
-  <text x="46" y="88" fill="#e2e8f0" font-size="10.2" font-weight="600">Ring 3 用户态 (9 个静态页级 W^X no_std ELF64)</text>
-  <text x="46" y="103" fill="#94a3b8" font-size="9">独立 PML4 · 12-bit PCID · CR0.TS/EM 硬件封禁 x87/SSE</text>
-  <text x="235" y="128" text-anchor="middle" fill="#fbbf24" font-size="9.3" font-weight="700">▼ SYSCALL → swapgs → 切至 PER_CPU.kernel_rsp0 ▼</text>
-  <rect x="34" y="136" width="402" height="104" rx="5" fill="#0f172a" stroke="#f59e0b"/>
-  <text x="46" y="153" fill="#fde68a" font-size="10.2" font-weight="600">Ring 0 系统调用分派 (user/syscall.rs · 23 Syscall)</text>
-  <text x="46" y="168" fill="#cbd5e1" font-size="8.4">• 基础 I/O/内存/进程 (13): read/write/open(O_EXCL)/close/stat/unlink/</text>
-  <text x="46" y="180" fill="#cbd5e1" font-size="8.4">  mmap_anon/yield/sleep/getpid/fork/exit/waitpid</text>
-  <text x="46" y="194" fill="#a7f3d0" font-size="8.2">• Capsicum (4): cap_derive(200) · cap_revoke(201) · cap_rights(202) · cap_enter(203)</text>
-  <text x="46" y="208" fill="#bae6fd" font-size="8.3">• AI-Native (3): sandbox_ctl(204) · wt_create(210) · wt_ctl(211)</text>
-  <text x="46" y="222" fill="#7dd3fc" font-size="8.3">• 裸机网络 CAP_NET (3): net_connect(220) · net_resolve(221) · net_info(222)</text>
-  <text x="46" y="234" fill="#94a3b8" font-size="8.2">• uaccess 逐页持锁钉扎 + 4 KiB 栈分块拷贝，异常仅终止进程 (-11/-4/-12)</text>
-  <rect x="34" y="248" width="402" height="54" rx="5" fill="#14532d" stroke="#34d399"/>
-  <text x="46" y="265" fill="#d1fae5" font-size="10.2" font-weight="700">▲ 统一 sanitize_user_frame(rip, rsp, rflags) ▲</text>
-  <text x="46" y="281" fill="#a7f3d0" font-size="9">• 强验 RIP &lt; USER_LIMIT &amp;&amp; RSP &lt; USER_LIMIT (防 CVE-2012-0217)</text>
-  <text x="46" y="294" fill="#a7f3d0" font-size="9">• RFLAGS 白名单掩码清洗 (强置 bit1|IF，清零 IOPL/TF/NT/RF/VM/AC)</text>
-  <rect x="466" y="42" width="434" height="270" rx="7" fill="#1e293b" stroke="#a78bfa" stroke-width="1.3"/>
-  <text x="480" y="61" fill="#c4b5fd" font-size="11.2" font-weight="700">2. 不可逆 cap_mode、CAP_NET 单端点白名单与安全审计环</text>
-  <rect x="480" y="70" width="406" height="62" rx="5" fill="#0f172a" stroke="#34d399"/>
-  <text x="492" y="87" fill="#a7f3d0" font-size="10" font-weight="700">不可逆 SYS_CAP_ENTER (203) + fork() 强制继承</text>
-  <text x="492" y="102" fill="#cbd5e1" font-size="8.6">• 永久关闭全局环境权限：SYS_OPEN/UNLINK/WT_CREATE/DNS 返 ECAPMODE</text>
-  <text x="492" y="116" fill="#cbd5e1" font-size="8.6">• 仅可访问已绑定单一 Checkout、既有能力 FD 与先序登记的单一 (IP,Port)</text>
-  <rect x="480" y="142" width="198" height="68" rx="5" fill="#0f172a" stroke="#38bdf8"/>
-  <text x="579" y="158" text-anchor="middle" fill="#bae6fd" font-size="9.8" font-weight="700">CAP_DERIVE / CAP_REVOKE</text>
-  <text x="579" y="173" text-anchor="middle" fill="#cbd5e1" font-size="8.6">权限单调衰减 (parent &amp; mask)</text>
-  <text x="579" y="186" text-anchor="middle" fill="#cbd5e1" font-size="8.6">覆盖文件与 TcpSocket 能力句柄</text>
-  <text x="579" y="199" text-anchor="middle" fill="#fbbf24" font-size="8.4">跨 fork 级联吊销返 EREVOKED</text>
-  <rect x="688" y="142" width="198" height="68" rx="5" fill="#450a0a" stroke="#f87171"/>
-  <text x="787" y="158" text-anchor="middle" fill="#fecaca" font-size="9.8" font-weight="700">M7+M8 强安全拦截红线</text>
-  <text x="787" y="173" text-anchor="middle" fill="#fca5a5" font-size="8.6">• 改绑 WT / 篡改端点 → ECAPMODE</text>
-  <text x="787" y="186" text-anchor="middle" fill="#fca5a5" font-size="8.6">• 外连非法 IP / DNS → NET_DENY</text>
-  <text x="787" y="199" text-anchor="middle" fill="#fca5a5" font-size="8.6">• Secret / 提权 / 抬配额硬拦截</text>
-  <rect x="480" y="220" width="406" height="82" rx="5" fill="#0f172a" stroke="#64748b"/>
-  <text x="492" y="237" fill="#e2e8f0" font-size="10" font-weight="700">64 条零堆分配结构化安全审计环 (AUDIT_RING_CAP = 64)</text>
-  <text x="492" y="253" fill="#cbd5e1" font-size="8.7">• 完整事件覆盖: CAP_DERIVE · CAP_ENTER · CAPMODE_DENY · CAP_DENIED ·</text>
-  <text x="492" y="267" fill="#cbd5e1" font-size="8.7">  CAP_REVOKE · CAP_REVOKED · USER_FAULT · SECRET_DENY · ROLE_DENY ·</text>
-  <text x="492" y="281" fill="#fde68a" font-size="8.7">  MEM_QUOTA · WT_CONFLICT · NET_DENY（直通 Shell audit 与 F4 HUD）</text>
-  <text x="492" y="294" fill="#94a3b8" font-size="8.4">• 支持 #PF 非阻塞写入，零堆分配，绝不拖慢或死锁故障隔离路径</text>
-</svg>
-</div>
-
-### 6.2 完整 23 项受控系统调用清单（`kernel/src/user/syscall.rs`）
-
-| 分类 | 系统调用号与名称 | 核心语义与安全边界 |
-| :--- | :--- | :--- |
-| **基础 I/O 与文件 (6)** | `0 SYS_READ`、`1 SYS_WRITE`、`2 SYS_OPEN`、`3 SYS_CLOSE`、`4 SYS_STAT`、`87 SYS_UNLINK` | `SYS_OPEN` 支持 `O_CREAT \| O_EXCL`，`SYS_UNLINK` 绑定目录与 inode 防 TOCTOU；`cap_mode` 下 `OPEN`/`UNLINK` 恒返 `ECAPMODE (-94)`；`SYS_CLOSE` 先从锁内摘除 `CapFdEntry` 再于 `IF=1` 锁外析构 |
-| **内存与进程生命周期 (7)** | `9 SYS_MMAP_ANON`、`24 SYS_YIELD`、`35 SYS_SLEEP`、`39 SYS_GETPID`、`57 SYS_FORK`、`60 SYS_EXIT`、`61 SYS_WAITPID` | `MMAP_ANON` 受 `SandboxMemAccount` 硬限；`FORK` 强制继承 `cap_mode`、共享内存配额与能力 FD（但不继承每进程 Prompt） |
-| **Capsicum 能力模型 (4)** | `200 SYS_CAP_DERIVE`、`201 SYS_CAP_REVOKE`、`202 SYS_CAP_RIGHTS`、`203 SYS_CAP_ENTER` | 权限单调衰减；`CAP_REVOKE` 跨 `fork()` 迭代级联吊销文件及 `TcpSocket` 能力句柄；`CAP_ENTER` 不可逆锁死环境权限 |
-| **AI-Native 沙箱与 Checkout (3)** | `204 SYS_SANDBOX_CTL`、`210 SYS_WT_CREATE`、`211 SYS_WT_CTL` | `SANDBOX_CTL` 覆盖 `SET_ROLE` / `SET_MEM_QUOTA` / `BIND_WT` / `MAP_SHARED_2M` / `ENABLE_ZERO_ON_FREE` / **`ALLOW_NET_ENDPOINT (8)`** / **`GET_PROMPT (9)`**；`WT_CTL` 覆盖 `SNAP` / `FORK` / `APPLY` / `DISCARD` / `STAT` / `DIFF` / `OPEN` / `UNLINK` / `MKDIR` / **`LIST (12)`** |
-| **裸机网络 `CAP_NET` (3)** | `220 SYS_NET_CONNECT`、`221 SYS_NET_RESOLVE`、`222 SYS_NET_INFO` | `NET_CONNECT` 返回受 Capsicum 管控的 `TcpSocket` 能力 FD（`cap_mode` 下仅放行先序登记的单一 `(ip, port)`）；`NET_RESOLVE` 在 `cap_mode` 下无条件拒绝返 `ECAPMODE` 防 DNS 隧道外泄；`NET_INFO` 只读返回 IP/掩码/网关/DNS/链路态 |
-
-### 6.3 全部 9 个静态 `ET_EXEC` 页级 `W^X` Ring 3 ELF64 清单
-
-全部用户程序均通过 `scripts/verify-iso.sh` 自动化反汇编与 `PT_LOAD` 4 KiB 跨段页级 `W^X` 核验（`xmm=0 x87=0 crc32=0`，禁止任意页同时具备可写与可执行权限）：
-
-| 序号 | InitRD 路径 | 来源仓库 | 验证目标与作用 |
-| :---: | :--- | :--- | :--- |
-| 1–4 | `/bin/{hello,cow_demo,cap_demo,fault_demo}.elf` | `user/src/bin/` | 基础 `SYSCALL`、CoW `fork()` 隔离、Capsicum 衰减/`cap_enter`/跨进程吊销、`SIGSEGV (-11)` 故障隔离 |
-| 5–6 | `/bin/{bench_syscall,sandbox_pipeline}.elf` | `user/src/bin/` | Suite 4 `RDTSC` 微基准与 Suite 5 旗舰 `demo workload` 跨子系统闭环 |
-| 7 | `/bin/agent_demo.elf` | `user/src/bin/` | M7 6 步 AI-Native 闭环（`Fence`、`Secret`、`Role`、3-Way 冲突、`2M→4K`、硬配额熔断） |
-| 8 | `/bin/net_demo.elf` | `user/src/bin/` | M8a 裸机网络与 `CAP_NET` 综合验证（DNS/IP/白名单篡改拒绝、HTTP `200 OK`、`CAP_REVOKE`、`fork()`+`SIGSEGV`、`SYS_CLOSE`） |
-| 9 | `/bin/mini_pi.elf` | `third_party/mini-pi/` (`ycyc0421/mini-pi@1be4f3c`) | M8c 独立仓真实 Coding Agent（`no_std + alloc`、0 外部 Crate，在 `/wt/pi-agent` + 单端点 `CAP_NET` 下完成多轮 ReAct 改码） |
-
----
-
-## 第 7 章 M8 裸机网络协议栈、`CAP_NET` 能力化隔离与独立仓 `mini-pi` 实战闭环
-
-M8 将 VexelOS 从本地沙箱演示内核推进至**可真实联网运行独立 Coding Agent 的 AI-Native 执行内核**：在不引入任何第三方网络 Crate、不依赖任何 VirtIO 网卡的前提下，实现从 PCI Intel `e1000` 裸机驱动、原生 L2–L4 TCP/IP、Capsicum `CAP_NET` 单端点防外泄，到独立开源伴生仓 [`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi)（`/bin/mini_pi.elf` + 宿主机 `llm_bridge.py`）与协调者 `pi diff` → `pi apply` 原子落盘的完整闭环。
-
-![VexelOS M8 裸机网络、CAP_NET 边界与 mini-pi 端到端闭环架构](./images/m8-net-minipi-arch.svg)
-
-### 7.1 PCI 总线枚举与 Intel `e1000` 裸机网卡驱动加固（`drivers/{pci,e1000}.rs`）
-
-1. **零 VirtIO PCI Mechanism #1 (`0xCF8`/`0xCFC`) 枚举**：支持直接扫描与 PCI-to-PCI 桥接二级总线递归枚举，识别主流标准 Intel 网卡设备 ID——包括 **`82540EM` (`0x100E`，QEMU 默认 `e1000`)**、**`82545EM` (`0x100F`，VMware 默认 `e1000`)**、`82574L` (`0x10D3`) 与 `82543GC` (`0x1004`)；无网卡时静默安全降级，确保 5 种无网卡冒烟模式 100% 绿灯。
-2. **全量 Limine 物理内存图 BAR 重叠校验与 `memmap_truncated` 强拒绝**：
-   - `buddy::init` 完整登记 Limine 内存图中的全部非 PCI-MMIO 物理区间（`Usable`、`BootloaderReclaimable`、`ExecutableAndModules`、`AcpiReclaimable`、`AcpiNvs`、`Framebuffer`、`BadMemory`）；若启动阶段内存图项数超过上界触发截断，置位 `memmap_truncated = true` 并强制 `buddy::overlaps_ram_or_reserved()` **fail-closed 拒绝映射任何 BAR**，杜绝恶意/异常 BAR0 覆盖内核或可用 RAM；
-   - 配置 PCI Command 寄存器时使用精准 **16-bit 写操作**（绝不以 32-bit 写破坏高 16 位 Status W1C 清除位）；校验失败或 `CTRL.RST` 复位超时时，先经 `pci::disable_mem_and_bus_master()` 显式关闭 `MEM_SPACE | BUS_MASTER`，再释放全部已分配 DMA 帧，杜绝设备在帧释放后继续 DMA 踩踏内存。
-3. **`UC (Uncacheable)` MMIO 映射与 Buddy DMA 环**：BAR0 经 `vmm` 显式映射为不可缓存 `UC`（`PWT | PCD`）并在 `F2` HUD 的 VMA 表中直观展示为 **`pci.e1000.mmio (128 KiB)`**；收发各维护 `32 × 2048B` Buddy 物理连续 DMA 缓冲环（零栈中转多段 TX 发送、RX 帧长严格限幅 `14..=1518` 并通过 `dropping_frag` 排空超长分片、TX 环满先释放锁退避重试防死锁）。
-
-### 7.2 零第三方 Crate 原生 L2–L4 TCP/IP 协议栈与并发加固（`kernel/src/net/`）
-
-`kernel/src/net/`（9 个模块、2,845 行纯 `no_std` Rust）完整实现 Ethernet II、ARP、IPv4、ICMP Echo、UDP、DHCPv4、DNS A 记录查询与 RFC 9293 TCP 客户端，并历经 5 轮 Carbon + Astra 双审完成以下核心并发与安全加固：
-
-- **打破 `net::poll()` 16 KiB 栈递归重入**：引入 RAII 守卫 `IN_NET_POLL` 与非阻塞发送路径 `ipv4::try_send_parts()`；所有 RX 触发的 ICMP/TCP 回包、RTO 重传、窗口更新与 FIN 均走非阻塞发送，`arp::resolve()` 在 `IF=0`、持锁或 `IN_NET_POLL` 上下文下拒绝阻塞，根除协议栈重入爆栈。
-- **RFC 9293 16 槽静态缓冲 TCP 引擎（`net/tcp.rs`）**：
-  - 严格四元组匹配（源/目的 IP + 源/目的端口），落实 RFC 9293 `RST` 序列号窗口校验、对重复 `SYN+ACK` 与 Keepalive 探针回送 ACK、严格执行 `snd_wnd - in_flight` 发送流控，并跟踪 `last_adv_wnd` 在接收缓存腾空后主动发送窗口重开 ACK；
-  - **`IF=1` 锁外 `SYS_CLOSE`**：`CapTable::close()` 仅在 `IrqSpinLock` 内摘除 `CapFdEntry`，释放锁并恢复 `IF=1` 后再执行 `Drop` 触发 `tcp::close()`，配合 PIT 停滞安全 `NetDeadline`（有界 `<= 10 ticks` + RDTSC 停滞预算），彻底消除关中断死锁与静默对端挂死；
-  - **`fork()` 共享 TCP 套接字读互斥与零丢字节**：`TcpSocketFd` 引入 `read_busy: AtomicBool` 与 `IF=1` 礼让守卫 `lock_read()`，将 `peek_recv -> copy_to_user -> consume_recv` 串行化（且绝不在 `copy_to_user` 期间持有 `IrqSpinLock`），既消除多进程读竞态，又在非法用户指针触发 `EFAULT` 时完整保留未消费接收字节。
-- **DNS 逐 Wire Label 防欺骗与 DHCPv4 强制 Option 54**：
-  - `net/dns.rs` 将报文域名按 RFC 1035 逐 Wire Label 解码为 `Vec<Vec<u8>>` 进行忽略大小写精确比对（含字面 `'.'` 的畸形单标签永不匹配拆分域名），严格核验源 IP/53 端口、`TC=0` 未截断标志、Question 回显与最多 8 跳 CNAME 链；
-  - `net/dhcp.rs` 拒绝截断 TLV，强制核验源端口 `67`、`OFFER` Option 54（Server ID）非零，且 `ACK` Option 54 非零并与选定 Server ID 及 `yiaddr` 严格一致。
-
-### 7.3 Capsicum `CAP_NET` 单端点隔离与防外泄红线
-
-1. **先序单端点白名单（`SANDBOX_OP_ALLOW_NET_ENDPOINT = 8`）**：进程必须在调用 `SYS_CAP_ENTER (203)` 之前一次性登记唯一允许通信的 `(ipv4_be, port)`（例如宿主机网关 `10.0.2.2:18080`）。进入 `cap_mode` 后，任何试图再次调用 `ALLOW_NET_ENDPOINT`（无论是修改为其他端点、清零还是重复写入同端点）均无条件拒绝返回 `ECAPMODE (-94)` 并写入 `CAPMODE_ALLOW_NET`。
-2. **封禁 DNS 隧道外泄与任意外连**：进入 `cap_mode` 后，`SYS_NET_RESOLVE (221)` 永久返回 `ECAPMODE (-94)` 并写入 **`NET_DENY (CAPMODE_NET_RESOLVE)`**（彻底阻断通过编码子域名向外部 DNS 服务器外泄机密）；任何向非白名单地址发起的 `SYS_NET_CONNECT (220)`（如 `1.1.1.1:80`）均返回 `ECAPMODE (-94)` 并写入 **`NET_DENY (CAPMODE_NET_CONNECT)`**。
-3. **`CAP_REVOKE` 即时熔断与每进程 Prompt 隔离**：`SYS_NET_CONNECT` 返回标准 Capsicum 能力描述符，协调者或父进程调用 `SYS_CAP_REVOKE (201)` 可立即跨 `fork()` 级联吊销活跃 TCP 套接字（后续读写返 `EREVOKED (-128)`）；任务提示词经 `UserProcess` 私有存储（`fork()` 不继承，进程退出及 `Drop` 时以 `write_volatile` 确定性擦除），由 `SANDBOX_OP_GET_PROMPT (9)` 单次受控读取。
-
-### 7.4 独立伴生仓 [`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi) 实战闭环（`/bin/mini_pi.elf` + `llm_bridge.py`）
-
-- **架构解耦与离线复现**：`mini-pi` 作为独立开源项目发布于 `https://github.com/ycyc0421/mini-pi`（MIT License，零外部 Crate 依赖），其锁定源码快照（commit `1be4f3c3f7e9753dc45505cecf6de748b3eba6b2`）完整镜像至 `third_party/mini-pi/` 并登记于 [`docs/THIRD_PARTY.md`](./THIRD_PARTY.md)，在不改动 VexelOS 根 `Cargo.lock` 的前提下支持 100% 离线编译出第 9 个 Ring 3 ELF `/bin/mini_pi.elf`。
-- **`mini-pi-core`（20/20 单元测试）与 `mini-pi-vexel`（Fail-Closed 沙箱）**：
-  - 纯 `no_std + alloc` 手写 HTTP/1.1 客户端（含 `chunked` 解码 `end.checked_add(2)` 防整数回绕校验）、递归下降 JSON 解析器与 ReAct 工具调度循环（`list_dir` / `read_file` / `write_file` / `edit_file` / `diff`）；
-  - `/bin/mini_pi.elf` 启动后严格将 Checkout `pi-agent` 绑定于 `/mnt/ext4/.pi_workspace`（目录缺失或绑定失败立即 fail-closed 退出，绝不回退至根目录），登记 `gw:18080` 单端点后立刻 `SYS_CAP_ENTER()` 锁死沙箱；其全部修改仅写入 `/wt/pi-agent` 内存层，退出后由协调者通过 Shell 命令 **`pi diff`** 审查（512 项有界）、**`pi apply`**（经三路哈希 + `b.size` 检验写入 `ext4` JBD2 WAL + `IDLE_GC` 回收）或 **`pi discard`** 回滚（未处理会话受 `(wt_id, owner_pid)` 保护禁止静默覆盖，需显式 `pi --force`）。
-- **宿主机零依赖桥接器 `llm_bridge.py`（`--self-test` 全通）**：纯 Python 3 标准库实现，负责将客户机明文 HTTP/1.1 协议桥接至宿主机 `--mode mock`（确定性 4 轮测试，故意下发读 `.env` 与连 `1.1.1.1:80` 工具调用以现场演练双拦截）、`--mode ollama`（本地模型）或 `--mode proxy`（HTTPS TLS 真实 LLM，密钥仅留宿主机环境变量）；内置 **`NoRedirectHandler`** 严格禁用 3xx 重定向（且不读取重定向体即关闭连接，防 SSRF 与 `Authorization` 凭据外泄），并在创建处理线程之前以 **`MAX_CONCURRENT_REQUESTS = 16`** 信号量拦截过载请求防止线程耗尽。
-
----
-
-## 第 8 章 开中断 (`IF=1`) 四面板白盒遥测 HUD 设计与实测截图
-
-### 8.1 `IF=1` 按需双缓冲采样与 `640×480` 窄屏兼容
-
-VexelOS 的 4 面板 GOP HUD（`kernel/src/hud.rs`、`kernel/src/console.rs`）定位为内核内置白盒示波器：
-
-1. **无内部锁快照预采集**：持 `CONSOLE` `TaskMutex` 渲染前先分模块只读采样，渲染阶段零堆分配、不嵌套子系统锁、保持开中断（`IF=1`，右下角按提交前后真实 `RFLAGS.IF` 实报 `~5Hz | 2xBUF (IF=1)`）。
-2. **退出零泄漏与 PS/2 清队**：`HudController::exit_interactive()` 同步释放临时 `hud_backbuf` 与 2 MiB 演示页，调用 `ps2::drain_pending_events()` 排空残留键码防止退出键回流至 `vexel>` 命令行。
-3. **`640×480` 窄屏与 `1280×800` 宽屏双适配**：F1 紧凑行高 `buddy_row_h=16` 保障 8 档 SLUB 行与 AI-Native MM 摘要行完整可见；F3 采用零堆分配定宽 72 列任务表；F4 宽屏展示全部 5 个挂载点（确保 **`/wt`** 可见）并单行汇总 `Checkouts` 与全部 6 项 `Denials`（含 `net=`）。
-
-### 8.2 4 张最新 `1280×800` QEMU + OVMF/KVM + Intel `e1000` SLIRP 实测 HUD 截图
-
-以下 4 张截图由 `scripts/capture-screenshot.sh` 驱动冻结生产镜像 `build/vexel-os.iso`（`sha256=23aca531d005e43c6e16ad97c5bbc30a3cb2bbfe9b8eb2ce1e6c313ca1ea20a0`）在 **QEMU + UEFI/OVMF + KVM + Intel `e1000` SLIRP + `llm_bridge.py --mode mock` (`1280×800 @ 32bpp`)** 中依次执行 `test-hugepage`、`demo fault`、`demo workload`、`demo agent`、`net info`、`demo net` 与 **`pi`**（保持 `/wt/pi-agent` 处于待审活跃态）后自动采集：
-
-#### 面板一：`F1:Memory` — Buddy / SLUB 与活跃 `/wt/pi-agent` 配额/清零/裂变
-
-![F1 Memory HUD：Buddy Order 0..10、SLUB 与活跃 WT-MemTier=1p AI-Native MM 遥测 QEMU 实测截图](./images/hud-f1-memory.png)
-
-- 顶栏清晰呈现 `VexelOS v0.7.0 HUD | EEVDF | MEM 9/183M | UP 14.4s`，统一采用已用/总物理内存口径（`Used 9 / 183 MiB (4%)`，`free=174M (44726p) used=2209p`，`SLUB 108 active objs / 12 pages`）。
-- 中部 Buddy 柱状图底部绿字实时呈现 M7/M8 AI-Native MM 摘要：**`AI-Native MM: Quota(act=1 hits=1) | Zero-on-Free=42p | 2M->4K Splits=1 | WT-MemTier=1p`**，清晰印证挂起待审的 `/wt/pi-agent` 正通过统一配额占管 `1p` 易失性 `WT-MemTier` 内存页，且累计已完成 `42p` 释放前确定性清零与 `1` 次硬配额精准拦截。
-
-#### 面板二：`F2:VMM/PT` — 硬件多级页表遍历 (`walk_va`) 与 `pci.e1000.mmio` VMA
-
-![F2 VMM/PT HUD：3 级 2 MiB 大页 walk_va 流水图与 pci.e1000.mmio VMA 表 QEMU 实测截图](./images/hud-f2-vmm.png)
-
-- 顶栏实时反映 `Demand #PF: 22 | CoW #PF: 14 | 2M->4K Splits: 3 | CR3 PML4: 0x00000e533000 | NX:ON PCID:OFF SMEP:ON`；中部流水图呈现 `2M HugeDemo` 3 级遍历（`PML4[480] -> PDPT[0] -> PD[24] PS=1 (2 MiB LEAF) -> PT BYPASSED (HUGE)`）。
-- 底部 13 条 VMA 清晰标识 `gop.framebuffer`、`ist1.guard`、受保护任务栈，以及 M8 裸机网卡驱动映射的 **`0xfffff00020000000 .. 0xfffff00020020000 (128 KiB) mmio pci.e1000.mmio`**。
-
-#### 面板三：`F3:Sched/PIP` — 统一 TSC 甘特图、20t PIP 对照与 `wt-trash-gc`
-
-![F3 Sched/PIP HUD：统一单调 TSC 甘特图、20t PIP 11.0x 与 wt-trash-gc QEMU 实测截图](./images/hud-f3-sched-pip.png)
-
-- 右上卡片实测展示 `[P]` 有界 20-tick PIP 对照（`PIP OFF: 22 ticks / 220ms` vs `PIP ON: 2 ticks / 20ms | ~11.0x faster`），中部统一 TSC 甘特图以琥珀/翠绿竖线标出 `PipInherit` / `PipRestore`；底部实时任务表可见内核异步回收线程 **`TID 38 wt-trash-gc`** 以 `PRIO 8/8` 稳定钳位在 `MLFQ Q3`。
-
-#### 面板四：`F4:FS/Audit` — 活跃 `/wt/pi-agent` 与 `NET_DENY` / `SECRET_DENY` 审计环
-
-![F4 FS/Audit HUD：活跃 /wt/pi-agent、CAP_NET NET_DENY 与 mini-pi SECRET_DENY 安全审计环 QEMU 实测截图](./images/hud-f4-fs-audit.png)
-
-- 左上展示 Page Cache 命中率 `98.8%`（`Hits=2866 Misses=34, Occupancy=20/128 pages, Dirty=0`）；右上完整列出 5 大 VFS 挂载点（含 **`/wt checkout RW`**）及 3 个真实 Btrfs 子卷（`FS_TREE`、`subvol_rw [rw]`、`snap_ro [ro]`）。
-- 下半安全审计面板汇总 **`Checkouts: active=1 snaps=1 fence=1 trash=0 (mem=1p) | Denials: capmode=9 secret=2 quota=1 conflict=2 role=2 net=3`**；底部审计环（SEQ 26–44）按序实录 `demo agent`（`WT_CONFLICT`、`ROLE_DENY`、`MEM_QUOTA`）、`demo net`（**`NET_DENY (CAPMODE_NET_RESOLVE / CAPMODE_NET_CONNECT)`**、`CAPMODE_DENY (CAPMODE_ALLOW_NET)`、`CAP_REVOKE`、`CAP_REVOKED`、`USER_FAULT`）以及 `/bin/mini_pi.elf` 现场触发的 **`CAP_ENTER`** → **`SECRET_DENY (SECRET_PATH_BLOCKED)`**（拦截 `.env`）→ **`NET_DENY (CAPMODE_NET_CONNECT)`**（拦截 `1.1.1.1:80`）完整安全因果链。
-
----
-
-## 第 9 章 全栈测试验证、Suite 1–6 实证评测与客观工程收敛边界
-
-### 9.1 冻结镜像、页级 `W^X` 洁净门禁与六模式自动化冒烟验证
-
-- **冻结生产镜像**：`build/vexel-os.iso`（`31,377,408` 字节，SHA-256 `23aca531d005e43c6e16ad97c5bbc30a3cb2bbfe9b8eb2ce1e6c313ca1ea20a0`，冻结内核基线 `7c3f3e7`）。
-- **`make verify-iso` 只读门禁全绿**：AWK 反汇编解析器自测通过（清白负例 `0` 误报、正例全拦截）；BIOS + UEFI 双 El Torito 引导项与 `/notices/` 三份许可文件逐字节一致；生产内核 `xmm=0 x87=0 crc32=0 out_f4=0 in_f4=0 mov_f4=0 smoke=0`；全部 **9 个** Ring 3 静态 `ET_EXEC` ELF（含 `/bin/net_demo.elf` 与 `/bin/mini_pi.elf`）均通过跨 `PT_LOAD` 4 KiB 页级 `W^X` 审计且 `xmm=0 x87=0 crc32=0`。
-- **伴生独立仓单元测试全绿**：`mini-pi-core`（`cargo test --offline`）**`20/20 PASS`（0 warnings）**，`third_party/mini-pi/bridge/llm_bridge.py --self-test` 全绿（含 `NoRedirectHandler` 零 body 读取与并发限流自检）。
-- **`make test-smoke` 六模式自动化冒烟矩阵**：
-
-| 测试模式 | 固件 / 存储 / 网络后端 | 串口配置 | 验证结果 |
-| :--- | :--- | :--- | :--- |
-| **1. BIOS + ATA** | Legacy BIOS · 可写 `ata-pio` `ext4` + RO `btrfs` · `-net none` | `-serial stdio` | **78/78 串口标记**（含 M7a 回归、`WORKLOAD PASS`、`AGENT DEMO PASS`）+ 退出码 `33` + `e2fsck -fn == 0` + 0 临时残留 |
-| **2. UEFI + ATA** | UEFI OVMF · 可写 `ata-pio` `ext4` + RO `btrfs` · `-net none` | `-serial stdio` | **78/78 串口标记** + 退出码 `33` + `e2fsck -fn == 0` + 0 临时残留 |
-| **3. UEFI ISO-Only** | UEFI OVMF · 零外挂盘 -> `limine-ramdisk` 回退 · `-net none` | `-serial stdio` | **78/78 串口标记** + 退出码 `33` + `PAT WC` 核验 |
-| **4. BIOS `-serial none`** | Legacy BIOS · `limine-ramdisk` · `-net none` | `-serial none` | 退出码 `33` / 无卡死降级验证 |
-| **5. UEFI `-serial none`** | UEFI OVMF · `limine-ramdisk` · `-net none` | `-serial none` | 退出码 `33` / 无卡死降级验证 |
-| **6. UEFI + ATA + `e1000` SLIRP** | UEFI OVMF · `ata-pio` `ext4`/`btrfs` + **Intel `e1000` SLIRP + `llm_bridge.py --mode mock`** | `-serial stdio` | **DHCP (`10.0.2.15`) + `/bin/net_demo.elf` (CHECK1–6) + `/bin/mini_pi.elf` 4 轮 ReAct (`.env` `SECRET_DENY` + `1.1.1.1:80` `NET_DENY`) + `wt_apply` + 宿主机 `debugfs` 校验 `/.pi_workspace/src/app.rs` + `e2fsck -fn == 0` + `btrfs check == 0` + `active_tcp=0 buddy_leaked=0 slub_leaked=0`** |
-
-### 9.2 Suite 1–6 量化微基准与 AI-Native 评测分析（逐字对齐 `docs/BENCHMARKS.md`）
-
-> **评测环境**：由 `scripts/run-bench.sh` 直接驱动冻结生产 ISO（`sha256=23aca531...`，内核基线 `7c3f3e7`）于 **QEMU 8.2.2 (`q35`, `256 MiB`, `-vga std` `1280×800`, UEFI OVMF, KVM `-cpu host`)** 实测，CPU `AuthenticAMD`（PIT 标定 `est_mhz=2494 MHz`, `tsc_per_tick=24945646`, `tsc_hz=2494564600 Hz`），激活硬件位 `NXE=true`、`CPUID.PCID=false / CR4.PCIDE=false`（自动回退全刷 `CR3`）、`SMEP=true`，全程 `lfence; rdtsc; lfence` 硬件序列化，跑后变更 ATA `ext4` 盘 `e2fsck -fn == 0`、只读 `btrfs check --readonly == 0`。
-
-#### 一、Suite 6（M7 核心实证）：`demo agent` 闭环与 `bench-agent`（B1–B4）
-
-**1. 6 步 AI-Native 闭环（`demo agent` / `/bin/agent_demo.elf`）**
-
-| 验证环节 | 实测证据 | 判定 |
-| :--- | :--- | :---: |
-| **Checkout 隔离与 Change-Time Fence** | `fence_masks=+1`（旧 Checkout 屏蔽宿主机 `cache/app.o` 更新，新 Checkout 立即可见） | `PASS` |
-| **Capsicum + Secret + Role 审计** | `secret_deny=+1`, `capmode_deny=+4`, `role_deny=+2`（全量进入 `F4 AUDIT_RING`） | `PASS` |
-| **三路哈希冲突 + `if-touched` 乐观丢弃** | `conflict_deny=+2`（`ECONFLICT=-117`，`ext4` 主树经 JBD2 WAL 保持完整一致） | `PASS` |
-| **`2M→4K` CoW 裂变 + 统一硬配额围栏** | `cow_2m_splits=+1`, `quota_deny=+1`, `zero_on_free=+13p`（失控 Worker `-12`，兄弟 `0`） | `PASS` |
-| **零泄漏与干净磁盘收口** | `exit=0`, `wall=3,523,390,475 cyc`, `buddy_leaked=0`, `slub_leaked=0`, `scratch_clean=true` | **`AGENT DEMO PASS`** |
-
-**2. B1 — 工作树隔离效率（`Copy-All` vs `Source-Only` vs `VexelOS Checkout`，3 轮）**
-
-> **持久化边界声明**：测试基线包含 4 个 `Source`（共 8 KiB）+ 8 个 `Cache`（共 32 KiB，合计 40 KiB）。`Copy-All` 与 `Source-Only` 对每个复制文件均同步经 `ext4` JBD2 WAL + 硬件 `ATA CMD_CACHE_FLUSH` 落盘；`VexelOS Checkout` 将探索期暂态编辑存放于易失性 Buddy `MemTier`（零盘回写），仅在显式调用 `wt_apply` 采纳补丁时执行 `ext4` JBD2 WAL 持久化；后台垃圾回收 `gc_drain` 独立单列测报。
-
-| 模式 | Create (`med cyc` / `us`) | Single Edit (`med cyc`) | Snap + Fork (`med cyc`) | Discard (`med cyc`) | 额外 RAM (`pages`) | `ext4` 磁盘回写次数 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Traditional Copy-All (40 KiB, WAL)** | 23,315,319,524 (9,346,448 us) | 1,676,233,009 | 25,325,966,628 | 29,807,551,531 | — | 791 |
-| **Source-Only Copy (8 KiB, WAL 对照)** | 9,223,396,074 (3,697,397 us) | — | — | — | — | 152 |
-| **VexelOS Checkout (`MemTier` + `trash`)** | **552,925 (222 us)** | **227,550** | **4,750** | **20,900** | **1** | **0** |
-
-- **显式采纳提交（`wt_apply`，1 变更文件经 `ext4` JBD2 WAL + 回读校验）**：`1,963,891,228 cyc`（`787,268 us`），`ext4` 回写 `31` 次；
-- **后台 `IDLE_GC` 异步回收（`gc_drain`，2 个已丢弃 Checkout）**：`2,150 cyc`（彻底解耦于前台 `discard` 热路径）。
-
-**3. B2 — 2 MiB 共享模板扫描（奇偶 `(r & 1)` 严格交替，9 轮）、实测裂变增量与硬配额**
-
-| 评测指标 | 4 KiB 映射 / 整块 2 MiB 私有拷贝 | 2 MiB 共享模板 (`2M→4K` CoW) | 核验状态 |
+| 子系统目录 | `.rs` 文件数 | 代码行数 (LoC) | 核心职责 |
 | :--- | ---: | ---: | :--- |
-| **512 页只读指针追逐 (`med` / `p95` cyc)** | 66,200 / 74,975 | **26,650 / 44,950** | 严格奇偶 `(r & 1)` 交替，同块 2 MiB 物理内存 |
-| **单页写入物理内存增量** | 2048 KiB（Buddy Δ = 512p） | **4 KiB**（Account Δ = 1p，**512×** 节省） | 实时增量实测（`cow_2m_splits=+1`） |
-| **统一硬配额围栏（VM + MemTier）** | 无硬边界 | 强制触发硬墙（`quota_blocked=true`） | 兄弟沙箱零连坐 |
-
-**4. B3 — 多 Agent 混合负载四组严格单因子调度消融（16 次工具调用，2 CPU Workers + `Worker` Trash 负载）**
-
-> **消融严谨性设计**：相邻两组严格只翻转 **1 个变量**（`RR→EEVDF`、`PIP OFF→ON`、`SyncGC→IDLE_GC`）；全部 4 组中 `b3-worker-0`（持锁者）、`b3-worker-1`（CPU 竞争者）与 `b3-trash-load` 均以 `AgentRole::Worker` 运行（仅内核 `wt-trash-gc` 为 `AgentRole::IdleGc`），测量窗口完整覆盖从 `Semaphore::up()` 唤醒 `b3-coord`（`Coordinator`, `prio=12, w=9548`）到抢占获取竞争 `RtMutex` 并完成 `checkout::stat_checkout()` 的端到端周期：
-
-| 消融组（调度器 + PIP + 垃圾回收） | 端到端中位数 (`cyc`) | P95 尾延迟 (`cyc`) | 均值 (`cyc`) | 完成次数 | `PIP` 继承次数 | 因果归因（单一变量 Δ） |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **1. `RR + PIP OFF + SyncGC`**（基线） | 1,196,718,138 | 3,291,047,729 | 1,265,281,616 | 16 | 0 | 队头阻塞 + 锁反转 + 同步回收三重叠加 |
-| **2. `EEVDF + PIP OFF + SyncGC`**（+Δ1） | 48,800 | 24,979,425 | 4,721,173 | 16 | 0 | **纯 EEVDF 唤醒抢占**：中位数压平 24,523×，但锁反转仍残留 25.0M P95 尖峰 |
-| **3. `EEVDF + PIP ON + SyncGC`**（+Δ2） | 49,050 | **55,775** | 49,212 | 16 | **16** | **纯公平带 PIP 锁继承**：P95 较第 2 组再压平 **448×**，均值压平 95.9× |
-| **4. `EEVDF + PIP ON + IDLE_GC`**（+Δ3） | **48,125** | 58,925 | **48,443** | 16 | **16** | **纯低权重异步 `IDLE_GC`**：中位数与均值进一步收敛（`48.1K / 48.4K`），P95 保持 `58.9K`（较第 2 组仍压平 424×） |
-
-**5. B4 — 安全隔离诚实开销（32 轮，无修饰实测成本）**
-
-安全机制从不免费。VexelOS 明确实测并公开每一项内核安全原语的单次 CPU 周期代价：
-
-| 安全隔离原语 | 基线 (`med` / `p95` cyc) | 加固路径 (`med` / `p95` cyc) | 诚实实测增量 (`delta cyc/op`) |
-| :--- | ---: | ---: | ---: |
-| **Checkout Overlay + PathClass + Fence 查表** | 30,725 / 53,900 | 84,425 / 101,175 | **`+53,700 cyc`** |
-| **PathClass (`Secret`) + Capsicum 权限校验** | — | 725 | **`725 cyc`** |
-| **`Zero-on-Free` 4 KiB 物理页擦除** | 150（普通释放） | 550 / 575 | **`+400 cyc / 4 KiB 页`** |
-
-全套 M7 基准结束后严格通过 `buddy_leaked=0`、`slub_leaked=0`、`slub_large_leaked=0` 零泄漏硬断言。
-
-#### 二、基础内核全栈微基准与跨子系统闭环（Suite 1–5 摘要）
-
-| 套件 | 核心指标 | 实测结果（冻结 ISO `23aca531...`） | 核验状态与口径 |
-| :--- | :--- | :--- | :--- |
-| **Suite 1 · 内存** | 16 轮 4K vs 2M 冷 TLB 指针追逐；Buddy & SLUB | 4K `38,250` (`74 cyc/op`, IQR `25`) vs 2M `33,125` (`64 cyc/op`, IQR `25`, max `~36.4 us`) → **1.15×**；Buddy O0 `218` / O9 `108 cyc/op`；SLUB 64B `223` / 512B `221 cyc/op` | `buddy_leaked=0`（追逐计时不含前置 `CR3` 刷新，属宿主相关观测值） |
-| **Suite 2 · 调度与 PIP** | `RR` / `MLFQ` / `EEVDF` 切换、非 IRQ0 `SemWake2Dispatch` 与 20-tick PIP | 切换 `946` / `535` / `685 cyc/sw`；`SemWake2Dispatch` `RR 64,846,619 (13t)` vs **`MLFQ 1,510 (0t)`** vs **`EEVDF 4,990,465 (1t)`**；PIP `22t (548.78M cyc)` → **`2t (49.85M cyc)`**（**11.0×**） | `PipInherit=1 / PipRestore=1` |
-| **Suite 3 · 存储与页缓存** | 隔离 Page Cache (`cap=16, 160 ops`) & `ext4` 128 KiB I/O | **LRU `60.0%`** (`96/64`, 48 evict) vs **Clock `45.0%`** (`72/88`, 72 evict)；`ext4` WAL+介质刷盘写 **`12 KiB/s`**（`27.39B cyc`）；**warm-cache read+verify（100% 内存页缓存命中，非物理磁盘介质吞吐）** `722,939 KiB/s`（`441,675 cyc`） | `verified=true`, `cleaned=true`, `e2fsck -fn == 0`, `btrfs check == 0` |
-| **Suite 4 · Ring 3** | `/bin/bench_syscall.elf`（`CPUID.PCID=false` 回退全刷 `CR3`） | `SYS_GETPID` **`235 cyc/call`**（1000 次）；`fork()` `102,375 cyc`；4 页 CoW `#PF` **`2,406 cyc/page`**（`cow_pf_delta=+6`） | `exit=0`, `buddy_leaked=0`, `pc_delta=0`, `slub_leaked=0` |
-| **Suite 5 · 跨子系统闭环** | **`demo workload`** (`/bin/sandbox_pipeline.elf`) | `SemWake` `64.86M (13t) → 4.99M (1t)`；`PIP` `22t → 2t`；`cow_pf=+4`, `cap_enter=+1`, `ECAPMODE=+1`, `EACCES=+1`, `revokes=+2`, Btrfs `84B` → ext4 WAL 一致 | **`WORKLOAD PASS`**（`buddy_leaked=0`, `slub_leaked=0`, `scratch_clean=true`） |
-
-### 9.3 工程收敛边界与诚实声明
-
-经 M0–M8 多轮独立对抗审查，VexelOS 明确界定并客观披露以下工程边界，不作超范围宣称：
-
-1. **单核 BSP 与网络协议边界**：当前内核面向资源受限单核虚拟机设计（保留 `PerCpuScratch` 与 `TaskMutex` 以平滑演进 SMP），不包含多核 AP 启动；M8 网络栈实现了零第三方 Crate 的 PCI Intel `e1000` + IPv4 / ARP / ICMP / UDP / DHCPv4 / DNS A / 16 槽 RFC 9293 TCP 客户端，为保持内核零密码学外部依赖与最小 TCB，TLS 终结与 LLM API 密钥管理由宿主机 `llm_bridge.py`（`--mode proxy` / `ollama` / `mock`）承担，客户机沙箱永不接触上游凭据。
-2. **持久性与吞吐口径区分**：Suite 3 读吞吐（`722,939 KiB/s`）为 **warm-cache read+verify**（100% 内存页缓存命中，不代表物理介质吞吐），写吞吐（`12 KiB/s`）如实包含 `ata-pio` 逐字 VM-Exit 与 JBD2 多次硬件刷盘开销；B1 中 `VexelOS Checkout` 探索态驻留易失性 Buddy `MemTier`，仅显式 `wt_apply` 提供断电级 `ext4` JBD2 WAL 持久性。
-3. **跨平台实机验收状态**：全部 6 模式冒烟（含 Mode 6 `e1000` SLIRP + `llm_bridge.py --mode mock`）、Suite 1–6 基准与 4 张 HUD 截图均在 **QEMU + UEFI/OVMF + KVM** 虚拟机中实测采集；VMware 实机方面，**`35d529f` 修复版已由项目所有者实机确认**，**`7c3f3e7` 终版待项目所有者按 [`docs/VMWARE_CHECKLIST.md`](./VMWARE_CHECKLIST.md) 完成最终实机点验（含 M7 闭环与 M8 Intel `e1000` `82545EM` `0x100F` NAT 联网点验）**。
-4. **既有 M1 `KERNEL_VMAS` 容器与文件系统白名单边界**：内核全局 `KERNEL_VMAS` 沿用 `BTreeMap`（用户进程侧已实施强配额与 256 帧内核余量保护），极端堆 OOM 下内核 VMA 登记属既有不可恢复边界；`ext4` RW（含无 RTC 下的合成 `i_dtime = 1_765_200_000`）与 `Btrfs` RO 均严格执行受控特性白名单，超出白名单的外部盘 fail-closed 保护原盘不写入。
+| `kernel/src/arch/` | 12 | 5,255 | CPUID/PAT/NXE/SMEP/PCID、Per-CPU `GS_BASE`、ACPI MADT、xAPIC/IOAPIC/LAPIC Timer、IPI Shootdown、GDT/TSS/IST1-3、256 项 `naked_asm!` IDT、`SYSCALL`/`swapgs` |
+| `kernel/src/mm/` | 9 | 8,774 | Buddy (Order `0..10`) + `PG_ZERO_ON_FREE`、SLUB (`kmalloc-16..2048`)、4K/2M VMM + PAT WC + UC MMIO、VMA、`AddressSpace` + 层次配额 + 统一文件 `mmap` |
+| `kernel/src/sched/` | 11 | 6,019 | 4 核 SMP 两阶段切换、`IPI_RESCHED`、EEVDF / MLFQ / RR、三级 `AgentRole` QoS、传递性 PIP、1024 槽零堆调度轨迹环 |
+| `kernel/src/sync/` | 4 | 650 | 公平 Ticket `IrqSpinLock`（自旋期轮询 TLB Shootdown）、阻塞 `Semaphore`、传递性 `RtMutex` 与 `TaskMutex` |
+| `kernel/src/drivers/` | 8 | 5,285 | PCI 枚举、PCI AHCI SATA DMA（MSI/IOAPIC）、ATA PIO、统一块设备抽象、Intel `e1000` 硬件中断网卡、加固 `i8042` PS/2、交互式 TTY |
+| `kernel/src/fs/` | 20 | 12,953 | 统一 VFS、1024 桶零堆 `PageCache`、InitRD、`/proc`、`ext4/`（6 文件 5,166 行，含 JBD2 与 65 点掉电注入）、`layerfs/`（8 文件 3,877 行） |
+| `kernel/src/agent/` | 5 | 1,200 | `BranchContext` 透明路由、`AgentDomain` 4 核孤儿收割、层次配额桥接、72B `ExecutionReceipt`、`Concord` 版本代数 |
+| `kernel/src/user/` | 13 | 8,469 | 38 项受控系统调用（`syscall/` 7 文件）、静态 `W^X` ELF64 加载器、Capsicum + 64 条审计环、能力传递 IPC、`EventPoll(epoll)`、`uaccess` |
+| `kernel/src/net/` | 9 | 3,202 | 零依赖 L2–L4 TCP/IP（Eth/ARP/IPv4/ICMP/UDP/DHCP/DNS/16 槽 TCP）、`NET_POLL_LOCK` PIP 串行化与纯整数 ChaCha20 CSPRNG |
+| `kernel/src/hud/` | 5 | 2,812 | 开中断 (`IF=1`) 4 面板 GOP 实时教学遥测 HUD（`f1_mm`/`f2_pt`/`f3_sched`/`f4_agent`/`mod`） |
+| `kernel/src/verify/` | 25 | 18,364 | 内核全栈自检回归套件、序列化 `RDTSC` 核心微基准、5 组单因素消融评测与子系统演示驱动 |
+| `kernel/src/` 顶层 | 7 | 4,802 | `main.rs`、`boot.rs`、`serial.rs`、`font.rs`、`fb.rs`、`console.rs`、`shell.rs`（1,039 行精简内核运维命令台） |
+| `user/src/` | 12 | 6,132 | 零依赖 Ring 3 系统调用库 `lib.rs`（1,207 行）与 **8 个静态 `W^X` ELF**（其中 `sh/` 4 文件 2,269 行） |
+| `kernel/build.rs` & `user/build.rs` | 2 | 16 | 链接脚本变更重编声明 |
+| **全仓 Rust 合计** | **142** | **83,933** | **仅 1 直接外部 Crate (`limine 0.5.0`)，`--locked` 零编译警告** |
 
 ---
 
-## 第 10 章 构建复现、VMware 实机验收与 9 单元课程教学应用
+## 第 2 章 多核启动与零 VirtIO 硬件抽象层
 
-### 10.1 锁定工具链容器化复现
+### 2.1 Limine 双模混合 ISO 与 Per-CPU SMP 启动
 
-宿主机仅需 `docker` 与 `make`（容器锁定 `nightly-2026-12-08`、`Cargo.lock` 与 Limine `v9.6.7`，`third_party/mini-pi/` 支持 100% 离线构建）：
+`scripts/build-iso.sh` 使用锁定版本 Limine `v9.6.7-binary` 与 `xorriso` 生成同时内置 Legacy BIOS 与 UEFI El Torito 引导项的单一混合 ISO `build/vexel-os.iso`（`15,161,344` 字节），打包 `/boot/{vexel-os,initrd.tar,ext4.img}` 与 `/notices/{LICENSE,LICENSE-DOCS.md,THIRD_PARTY.md}`。内核引导阶段基于 Limine Base Revision 3 校验 HHDM（`0xffff_8000_0000_0000`）、高半核加载基址（`0xffff_ffff_8000_0000`）、256 项全量物理内存图与 GOP 帧缓冲描述符。
 
-```bash
-make docker-image               # 1. 构建容器化工具链与 QEMU/OVMF 环境
-make all                        # 2. 离线编译 9 个 Ring 3 ELF (含 mini_pi.elf) 与生产内核 -> build/vexel-os.iso
-make verify-iso                 # 3. 执行只读 El Torito /notices/ 与 9/9 ELF 页级 W^X 洁净门禁
-make test-smoke                 # 4. 执行 6 模式全栈冒烟（含 Mode 6 e1000+mini-pi 端到端 + debugfs/e2fsck/btrfs）
-make bench                      # 5. 驱动生产 ISO 运行 Suite 1–6 (含 B1–B4) -> docs/BENCHMARKS.md
-bash scripts/build-docs-pdf.sh  # 6. 离线生成全开源字体设计文档 PDF -> docs/VexelOS-系统设计文档.pdf
-make run                        # 7. UEFI/OVMF + Intel e1000 SLIRP 启动（NET=0 关闭网卡，make run-bios 走 BIOS）
-```
+在多核初始化阶段，BSP 解析 ACPI MADT 发现处理器本地 APIC ID 与 IOAPIC 拓扑，完成 Per-CPU `GS_BASE` 结构体初始化、独立 GDT/TSS/IST1-3 栈分配与 256 项 `naked_asm!` IDT 安装后，唤醒全部应用处理器（AP）至多 4 核在线（`online=4/4`）：
 
-### 10.2 VMware 实机点验与希冀 GitLab（`VexelOS`）交付规范
+- **无空窗 AP 启动握手**：AP 进入 `ap_rust_main` 时以 `SeqCst` 内存序完成在线标志登记与 TLB Shootdown 队列挂载，消除上线瞬间漏收页表失效 IPI 的竞态窗口。
+- **公平 Ticket `IrqSpinLock` 与防死锁 IPI TLB Shootdown**：每核关中断自旋等待锁期间主动调用 `poll_pending_tlb_shootdown()` 消费挂起的跨核刷页请求，彻底消除「A 核持锁等待 B 核响应 IPI、B 核关中断自旋等待 A 核释放锁」的经典多核活锁。
+- **独立 IST 保护栈与硬件防线**：每核为 `#DF`（IST1）、`#NMI`（IST2）、`#MC`（IST3）配置带 **4 KiB 未映射 Guard Page + 16 KiB `RW+NX` 栈** 的独立异常栈；全核开启 `IA32_EFER.NXE`、`CR0.WP`、`CR4.PGE`、`CR4.SMEP`（硬件支持时激活 `CR4.PCIDE`），并永久置位 `CR0.MP/EM/TS` 禁止内核与未授权用户态使用 x87/SSE/AVX 寄存器，根除浮点/向量侧信道。
 
-默认 `build/vexel-os.iso` 零 VirtIO 依赖、生产核零 `0xf4` 调试退出指令，推荐以 **Other 64-bit / 512 MB RAM / UEFI（关 Secure Boot）或 Legacy BIOS / CD-ROM 挂载 ISO + 默认 Intel `e1000` (`82545EM`, `0x100F`) NAT 网卡** 启动。`35d529f` 修复版已由项目所有者在 VMware 实机确认，针对当前冻结终版 `7c3f3e7`，请按 [**《VMware 实机验收与希冀 GitLab 交付手册》**](./VMWARE_CHECKLIST.md) 完成包含 M7 闭环与 M8 Intel `e1000` NAT 联网链路在内的最终实机点验；远端希冀 GitLab 仓库展示名统一写作 **`VexelOS`**（切勿修改系统生成的 URL slug）。
+### 2.2 零 VirtIO 硬件驱动与双缓冲 GOP 控制台
 
-### 10.3 9 单元操作系统原理课程实验体系
+为确保在标准 x86_64 PC、QEMU `-M q35` 与 VMware 虚拟机上的原生硬件兼容性，VexelOS 坚持零 VirtIO 策略：
 
-[**《VexelOS 操作系统原理教学实验指导书》**](./TEACHING_MANUAL.md) 提供 9 个循序渐进的实机实验：实验一（Buddy/SLUB 与大页拆分）、实验二（TLB 指针追逐与序列化 `RDTSC`）、实验三（EEVDF/MLFQ/RR 与 20-tick PIP）、实验四（Page Cache `LRU` vs `Clock`）、实验五（`ext4` JBD2 与 `Btrfs` 宿主机互操作）、实验六（Ring 3 `SYSCALL` / CoW `fork()` / Capsicum `cap_enter`）、实验七（`demo workload` 跨子系统综合闭环）、实验八（AI-Native 多 Agent 并发 Checkout、硬配额与四组单因子消融），以及 M8 全新推出的 **实验九：裸机 Intel `e1000` 网络、`CAP_NET` 单端点防外泄与 `mini-pi` 联网 Coding Agent 沙箱实验**。
+1. **PCI AHCI SATA DMA 与块设备分层（`drivers/ahci.rs`、`ata.rs`、`block.rs`）**：通过 PCI 配置空间枚举 AHCI HBA（`Class 0x01 / Subclass 0x06`），对 ABAR 寄存器执行全物理内存图防重叠校验并以 `UC` 强序映射；支持 32/64-bit MSI 中断优先绑定与 IOAPIC INTx 自动回退，通过 PRDT 物理散射/聚集列表完成零拷贝 DMA 读写；未检测到 AHCI 控制器时自动平滑回退至 ATA PIO 或 Limine 模块 Buddy RAMDisk。
+2. **Intel `e1000` 裸机硬件中断网卡（`drivers/e1000.rs`）**：原生兼容 QEMU `82540EM (0x100E)` 与 VMware `82545EM (0x100F)`，配置 32×2048 B DMA 收发描述符环与 IOAPIC 硬件中断；接收路径采用静态 1536 B `.bss` 租借缓冲将驱动栈帧压缩至 `< 200 B`，无网卡环境静默降级。
+3. **GOP PAT WC、最高 16 MiB 分片 `ScanlineBuffer` 与外设加固**：探测 `IA32_PAT` 并将 GOP 帧缓冲重映射为 `Write-Combining (WC)` 缓存属性；控制台与 HUD 均采用按扫描行分片（单片 `<= 1 MiB`、上限 `16 MiB`、8 字节对齐标量 64-bit MMIO 写入）的双缓冲引擎，突破连续物理内存上限以支持 `1280×800` 及 `1920×1080` 高分辨率零闪烁 `2xBUF`；`i8042` PS/2 驱动过滤辅口鼠标包并辅以 100 Hz 轮询兜底；COM1 (`0x3F8`) 具备浮空总线检测与连续 8 次 TX 超时自动熔断，确保无串口或阻塞串口环境下绝不卡死。
 
 ---
 
-## 第 11 章 AI 辅助开发合规披露专章、开源协议与参考文献
+## 第 3 章 内存管理与统一文件映射
 
-### 11.1 AI 辅助开发合规声明（严格对齐章程第八条与评审准则六字段）
+### 3.1 Linux Buddy、SLUB 与 `PG_ZERO_ON_FREE` 零残留擦除
 
-依据 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛** 章程第八条，本项目自 Day-1 起建立透明、可追溯、逐提交可审计的 AI 辅助开发披露体系（完整台账见 [docs/AI_USAGE.md](./AI_USAGE.md)）：
+- **物理页帧伙伴系统（`mm/buddy.rs`）**：管理 Order `0..=10`（`4 KiB ~ 4 MiB`）连续物理块，采用 `core::ptr::write` 显式初始化 `PageMeta` 数组追踪引用计数、页阶与标志位；支持全物理内存图 BAR 冲突核验，杜绝将 MMIO 区间误纳入可用物理帧池。
+- **Linux SLUB 内核堆（`mm/slub.rs`）**：提供 `kmalloc-16..2048` 8 档固定对象尺寸高速缓存（超 2 KiB 大块直通 Buddy），空 Slab 立即归还 Buddy，保持极低元数据开销与快速路径分配延迟（实测 `124 cyc/op`）。
+- **确定性释放清零（`PG_ZERO_ON_FREE`）**：面向沙箱安全需求，开启后覆盖用户私有页、`fork()` CoW 共享敏感页、只读 `/wt` `MAP_PRIVATE` 映射页与 LayerFS CAS 物理页；页引用归零归还 Buddy 前强制整页标量清零（实测仅增 `+325 cyc/page`），消除跨租户内存明文残留。
 
-| 披露字段 | 合规披露详情 |
+### 3.2 4K/2M 混合分页、`2M→4K` 写时裂变与层次硬配额
+
+- **4K/2M 混合分页与在线 CoW 裂变（`mm/vmm/`、`mm/address_space.rs`）**：支持 4 级（4 KiB）与 3 级（2 MiB, `PD.PS=1`）混合映射及 PCID 上下文隔离。多个并发 Agent Worker 可共享同一只读 `2 MiB` 运行时大页模板，享受大页 TLB 加速；当任意 Worker 首次写入该模板内某页触发 `#PF` 时，内核先向配额账本预扣 1 页，再将 `2 MiB` `PDE` 在线裂变为 512 个保留 `USER | NO_EXECUTE` 的只读 `4 KiB` `PTE`，仅私有化拷贝触发写入的 1 个 4 KiB 页（单页写扩展 `4 KiB` vs 整块拷贝 `2048 KiB`，节省 **512×** 物理页），任何失败路径立即释放预扣配额实现零泄漏回滚。
+- **`Session → ToolCall` 层次统一硬配额（`SandboxMemAccount`）**：将进程虚拟内存（匿名页、CoW 私有页、`2M→4K` 裂变页）与 LayerFS 工作区内存页统一挂接在同一层次原子账本下，支持 `Session` 父账本向 `ToolCall` 子域单调收紧上限（严禁用户态调大，越权返回 `EPERM`）；引入两级延迟退费队列维护 $I_{\text{pending}}$ 零断档不变量，超限时直接返回 `-12 ENOMEM` 并写入安全审计环，防止单个失控 Worker 拖垮协调者与兄弟沙箱。
+
+### 3.3 统一 `VMM↔PageCache` 文件映射 `mmap` 与可睡眠 `#PF`
+
+通过 `SYS_MMAP_FILE (206)`、`SYS_MUNMAP (11)` 与 `SYS_MSYNC (26)` 实现页级物理帧融合的文件映射：
+
+1. **零副本物理页共享**：`MAP_SHARED` 文件映射直接将 `PageCache` 中对应偏移的物理帧映射至进程页表，通过单锁预钉扎（`open_and_pin_mmap_info`）闭环 Inode 并发释放与 UAF 风险；`MAP_PRIVATE` 在写保护 `#PF` 时分离私有页并保持 `PG_ZERO_ON_FREE` 保护。
+2. **可睡眠 `#PF` 与同 Inode 跨 VMA `W^X` 反别名**：文件映射缺页需要触发 PCI AHCI DMA 磁盘读入时，异常处理路径先释放地址空间自旋锁，在开中断任务上下文完成阻塞 I/O 与页缓存填充后重试映射，杜绝持锁睡眠死锁；同时跨同一 Inode 的全部 VMA 强制校验 `W^X` 互斥，阻断经由双别名映射绕过不可执行防护。
+
+---
+
+## 第 4 章 多核并发调度与实时同步
+
+### 4.1 4 核 SMP 两阶段上下文切换与三种调度策略热切
+
+`kernel/src/sched/` 在 4 核 SMP 上实现抢占式多线程调度：
+
+- **两阶段跨核栈交接（`TaskState::Switching`）**：上下文切换时，先在 `SCHED` 锁保护下将离核任务标记为 `Switching` 并移出运行队列，待汇编层 `switch_context` 完成寄存器与内核栈切换、旧栈彻底脱离 CPU 后，由新核回调将旧任务安全放回就绪队列或阻塞队列，杜绝同一内核栈同时在两颗核心上并发执行的灾难性竞态；跨核唤醒通过 `IPI_RESCHED` 即时触发目标核重调度。
+- **EEVDF / MLFQ / RR 在线热切换**：系统运行时可通过 Shell 命令 `sched <rr|mlfq|eevdf>` 或 `F3` HUD 快捷键 `[1/2/3]` 实时切换三种经典调度策略——时间片轮转（RR）、4 级多级反馈队列（MLFQ，含周期防饿死 Boost）与 Linux 风格最早合格虚拟截止时间优先（EEVDF，含 `vlag` 维护与同步唤醒抢占）。
+- **只降不升三级 `AgentRole` QoS**：内置 **Coordinator**（`prio=12`, 权重 `9548`）、**Worker**（`prio=10`, 权重 `1024`）与 **IdleGc**（`prio=8`, 权重 `110`, MLFQ 锁定最低队列 Q3）三级角色；Ring 3 进程仅允许单调降级，任何自我提权请求均被拒绝（`ROLE_DENY`）并记入安全审计环。
+
+### 4.2 跨核传递性 `RtMutex` PIP 与 14 级无环锁序
+
+- **跨核传递性优先级继承（`sync/rt_mutex.rs`、`sched/pip.rs`）**：当高优先级协调者阻塞在已被持有的 `RtMutex` 上时，内核沿 `owner -> waiting_on -> owner` 锁链执行死锁环检测，并向整条链上的所有间接持锁者传递有效优先级（兼容实时优先级带与 EEVDF 权重/截止时间继承）；解锁时精确重算剩余持锁集合的最高等待者优先级，保证 `pip_inherits == pip_restores`。在 20-tick 火星探路者试验中，等待延迟由 `22 ticks` 压缩至 `2 ticks`（**11.0×**）；在 4 核 2×2 消融组 4 中，协调者唤醒中位数延迟从 `74.89M cyc` 降至 `36,700 cyc`。
+- **全内核 14 级无环单向锁序**：全系统严格约定从顶层 I/O 互斥锁（`TaskMutex`）到中间子系统锁（`PAGE_CACHE`、`DOMAIN_REGISTRY`、`SCHED`）再到叶级关中断自旋锁（`CAS_STORE`、`SLUB`、`BUDDY`、`TRACE`、`NET_POLL_LOCK`）的 14 级单向获取顺序；多核 `idle` 任务全部在 `SCHED` 锁外预先分配构造，任何叶级自旋锁内均禁止触发阻塞 I/O 或递归分配。
+
+---
+
+## 第 5 章 持久化存储底座与 4 层内核 LayerFS
+
+### 5.1 统一 VFS、零堆 Page Cache 与 `ext4` JBD2 WAL 掉电恢复
+
+VexelOS 统一 VFS 维护 **4 大挂载点**：`/`（只读 `initrd`）、`/proc`（实时内核统计伪文件系统）、`/mnt/ext4`（标准可读写 `ext4`）与 `/wt`（4 层内核 `LayerFS` 工作区）。
+
+1. **1024 桶开放寻址零堆 Page Cache（`fs/page_cache.rs`）**：使用定长静态索引结构管理 4 KiB 缓存页，消除热点查表路径堆分配；支持 `LRU` 与 `Clock` 替换算法在线热切换（隔离工作负载下实测命中率 `60.0%` vs `45.0%`），通过 `PAGE_CACHE -> DEFERRED_MMAP_UNPINS` 单向排空机制安全协同文件 `mmap` 回收。
+2. **`ext4` Extent + RAII `Ext4TxGuard` + JBD2 WAL（`fs/ext4/`）**：完整实现标准 Linux `ext4` 超级块、组描述符、Bitmap、目录项、Extent 树（支持满叶分裂）及 JBD2 日志子系统；所有元数据变更包裹在 `Ext4TxGuard` 事务中，写入前执行单锁原子刷脏，异常失败时通过堆中转安全回滚避免全零污染。
+3. **65 点块层掉电与 4K 跨扇区撕裂故障注入（`fs/ext4/crash_bench.rs`）**：内置 `FaultInjectBlockDevice` 跟踪真实写序列与刷盘屏障，在 **65 个掉电点**（41 个整块写掉电 + 24 个 4 KiB 跨 512B 扇区撕裂写）逐一截断磁盘并重启两趟 JBD2 恢复（校验描述符/提交块配对、`JBD2_REVOKE_BLOCK` 撤销支配与 `JBD2_FLAG_ESCAPE` 魔数还原），实测产生 26 次有效日志重放与 4 次撕裂回滚，**`corruptions=0`**，且突变磁盘在宿主机通过 `e2fsck -fn == 0` 检验。
+
+### 5.2 4 层内核原生 `LayerFS` 工作区引擎（`kernel/src/fs/layerfs/`）
+
+针对并发 AI Agent 高频分支、编辑、提交与回滚场景，VexelOS 在内核态独立实现严格向下单向依赖的 **4 层 `LayerFS`**（8 个源文件共 3,877 行，单文件均 `<= 695` 行）：
+
+![VexelOS 四层内核原生 LayerFS 与统一内存配额架构图](./images/ai-native-checkout-arch.svg)
+
+| 层次与模块 | 行数 | 核心数据结构与机制 |
+| :--- | ---: | :--- |
+| **Layer 0 · 策略与纯整型 CAS**（`policy.rs`、`cas.rs`） | 211 / 535 | 4 类 `PathClass`（`Source` / `Cache` / `Local(is_secret)` / `Hidden`）五级单调路径分量分类，硬拦截 `.env`/`.ssh`/`*.key`/`credentials*`；**100% 纯 32 位整型 FIPS 180-4 SHA-256**（零 FP/SSE）；全局 `CAS_STORE` 去重与 RAII `CasBlobRef`（锁外哈希计算、引用归零后锁外 `PG_ZERO_ON_FREE` 归还 Buddy） |
+| **Layer 1 · 扁平不可变历史**（`history.rs`） | 401 | **扁平不可变 `Manifest`** 与单层复合目录重定向（彻底消除深层 Delta 链式爬升）；支持原生时间线原语：`commit(trim_oldest)`、$O(1)$ `branch(from_commit_id)`、$O(1)$ `rewind(target_commit_id)` 与 `log` |
+| **Layer 2 · 叠加视图与围栏**（`fence.rs`、`overlay.rs`） | 437 / 695 | **单一配额总账 `WorkspaceQuotaLedger`** 统一记账 `DirtyOverlay` 与历史提交页；`SeqCst` `Change-Time Fence` 变更围栏；53-bit `Slot+Gen` `file_id`（过期句柄确定性返回 `ESTALE`）；`Whiteout`/`Opaque` 删除语义与 `Concord` 单调版本代数 |
+| **Layer 3 · 三路合并与 VFS 适配**（`merge.rs`、`vfs_adapter.rs`、`mod.rs`） | 662 / 351 / 585 | **SHA-256 三路合并**（支持 `Theirs == Ours` 幂等收敛）、冲突返回 `ECONFLICT (-117)`、文件 `mmap` 活跃时 `EBUSY` 预检、JBD2 WAL 4 MiB 有界前像回滚、`First-Commit-Wins` 兄弟分支自动作废、`/wt` VFS 挂载以及后台低优 `wt-trash-gc` (`IDLE_GC`) 异步回收 |
+
+> **持久化边界声明**：`LayerFS` 中的 CAS 内容库、分支 `DirtyOverlay` 与 `Commit` 历史均为**会话期内存态（Session-Volatile）**，由此换取探索期零磁盘写放大（消融组 1 实测 32 层提交 `ext4` 回写为 `0`、物理页压缩至 `26` 页）；当且仅当协调者审阅通过并执行显式三路 `merge`（`wt_apply`）时，接受的补丁才会经由 `ext4` JBD2 WAL 原子落盘至持久化存储介质。
+
+---
+
+## 第 6 章 AI Agent 内核执行契约与能力沙箱
+
+### 6.1 四大内核原生 AI Agent 执行契约（`kernel/src/agent/`）
+
+VexelOS 通过 `SYS_AGENT_DOMAIN (212)` 将并发 AI Agent 治理的四大核心不变式下沉为不可绕过的内核契约：
+
+![VexelOS 四大 AI-Native 内核执行契约与能力沙箱架构图](./images/layerfs-contracts-arch.svg)
+
+1. **契约一 · `BranchContext` 透明路径路由与 `First-Commit-Wins`（`agent/branch.rs`）**：进入绑定分支的 `AgentDomain` 后，`UserProcess` 获得不可脱离且跨 `fork()`/`execve()`/`fexecve()` 强制继承的 `BranchContext`；普通 POSIX 程序发起的 `open`/`unlink` 等相对路径与分支内路径自动透明路由至绑定 `/wt` 工作区，任何 `..` 越界、宿主机主树访问或其他分支探测均被拦截并计入 `sec_denies`；多个并发探索分支可加入同一兄弟组，首个成功提交者胜出，其余落败分支自动标记 `RECEIPT_FLAG_CONFLICT_LOST`。
+2. **契约二 · 层次配额防连坐与 4 核双层 `fork` 孤儿原子收割（`agent/domain.rs`、`quota.rs`）**：每个 `AgentDomain` 绑定可选的 `ToolCall` 紧子账本（严格不宽于父 `Session` 账本）并追踪全部成员进程（64 成员槽 + 256 收割槽，零堆分配）。当域关闭、显式中止（`DOMAIN_CLOSE_ABORT`）或启用 `DOMAIN_FLAG_AUTO_REAP` 且根进程退出时，内核原子封锁新成员入域，向所有存活子孙（含双层 `fork()` 脱管孤儿进程）下发不可忽略终止信号并广播 `IPI_RESCHED` 唤醒全部 4 核，等待所有成员安全离核后彻底回收地址空间、FD 与页帧（消融组 5 实测孤儿存活数从 `1` 归 `0`）。
+3. **契约三 · 72 字节不可伪造 `ExecutionReceipt`（`agent/receipt.rs`）**：内核直接维护固定 `#[repr(C)]` 72 字节回执结构（`domain_id`、`branch_id`、`exit_code`、`flags`、`files_created/modified/deleted`、`peak_pages`、`cpu_cycles`、`sec_denies`、`orphans_reaped`、`branch_gen`），由协调者经 `DOMAIN_OP_RECEIPT` 拉取，子域进程无法伪造或篡改自身副作用统计。
+4. **契约四 · `Concord` 单调文件版本代数**：为分支与宿主路径维护单调递增版本号，提供 `DOMAIN_OP_GET_GEN`、`DOMAIN_OP_WRITE_IF_GEN` 与 `DOMAIN_OP_APPLY_IF_GEN` 条件操作，一旦发现并发修改导致的版本偏移即返回 `ECONFLICT (-117)`，彻底消除多 Agent 并发盲写覆盖。
+
+### 6.2 精确 38 项受控系统调用、Capsicum 能力模式与裸机网络隔离
+
+VexelOS 通过 `SYSCALL`/`SYSRET` 暴露 **精确 38 项受控系统调用**（`kernel/src/user/syscall/`）：
+
+| 类别 | 系统调用号与名称 | 数量 | 核心职责 |
+| :--- | :--- | :---: | :--- |
+| **基础文件与 I/O** | `SYS_READ (0)`、`SYS_WRITE (1)`、`SYS_OPEN (2)`、`SYS_CLOSE (3)`、`SYS_STAT (4)`、`SYS_PIPE (22)`、`SYS_DUP2 (33)`、`SYS_UNLINK (87)` | 8 | 流式 4 KiB 栈中转读写、`O_CREAT`/`O_EXCL`/`O_TRUNC`/`O_EXEC`、管道与重定向 |
+| **内存与文件映射** | `SYS_MMAP_ANON (9)`、`SYS_MUNMAP (11)`、`SYS_MSYNC (26)`、`SYS_MMAP_FILE (206)` | 4 | 匿名映射、统一 `VMM↔PageCache` 文件映射、同步回写与解映射 |
+| **进程、调度与随机** | `SYS_YIELD (24)`、`SYS_SLEEP (35)`、`SYS_GETPID (39)`、`SYS_FORK (57)`、`SYS_EXECVE (59)`、`SYS_EXIT (60)`、`SYS_WAITPID (61)`、`SYS_FEXECVE (205)`、`SYS_GETRANDOM (223)` | 9 | 完整 POSIX 进程树生命周期、基于能力 FD 的 `fexecve`、纯整数 ChaCha20 CSPRNG |
+| **能力与沙箱控制** | `SYS_CAP_DERIVE (200)`、`SYS_CAP_REVOKE (201)`、`SYS_CAP_RIGHTS (202)`、`SYS_CAP_ENTER (203)`、`SYS_SANDBOX_CTL (204)` | 5 | Capsicum 权限子集派生、跨进程级联吊销、不可逆 `ECAPMODE (-94)`、QoS/配额/2M 模板/TTY 控制 |
+| **LayerFS 与 Agent 契约** | `SYS_WT_CREATE (210)`、`SYS_WT_CTL (211)`、`SYS_AGENT_DOMAIN (212)` | 3 | 14 项 `WT_OP_*`（`open`/`commit`/`fork`/`diff`/`apply`/`discard`/`rewind`/`log` 等）与 10 项 `DOMAIN_OP_*` |
+| **裸机网络与 `CAP_NET`** | `SYS_NET_CONNECT (220)`、`SYS_NET_RESOLVE (221)`、`SYS_NET_INFO (222)` | 3 | `e1000` L2–L4 TCP/IP 连接、DNS 解析与接口遥测，受 `CAP_NET` 单端点白名单约束 |
+| **能力 IPC 与事件驱动** | `SYS_IPC_PAIR (230)`、`SYS_IPC_SEND (231)`、`SYS_IPC_RECV (232)`、`SYS_EPOLL_CREATE (233)`、`SYS_EPOLL_CTL (234)`、`SYS_EPOLL_WAIT (235)` | 6 | 跨进程能力 FD 传递消息对与 `EventPoll(epoll)` 多路复用 |
+
+- **Capsicum 不可逆能力模式与安全审计环（`user/cap.rs`）**：一旦调用 `SYS_CAP_ENTER (203)`，进程及其全部后代永久失去全局路径命名空间访问权（返回 `ECAPMODE = -94`），进入能力模式或自治域时内核自动剥离其前台 TTY 控制权；所有能力派生、吊销与越权拦截实时写入 64 条零堆环形审计缓冲。
+- **裸机 L2–L4 TCP/IP 与 `CAP_NET` 单端点隔离（`net/`）**：自主实现 Ethernet / ARP / IPv4 / ICMP / UDP / DHCP / DNS / RFC 9293 16 槽 TCP 协议栈，结合纯整数 ChaCha20 CSPRNG 生成 RFC 6528 TCP 初始序列号，并采用叶级 `NET_POLL_LOCK (RtMutex PIP)` 消除 4 核网络竞态；在能力模式下永久封禁 DNS 外泄、仅放行授权单一 `IP:Port` 端点，且 `CAP_REVOKE` 可在 `< 20 ticks` 内强制熔断阻塞中的 TCP 连接。
+
+---
+
+## 第 7 章 Ring 3 用户态生态与 F1 到 F4 白盒 HUD
+
+### 7.1 精确 8 个静态 `W^X` Ring 3 ELF64 生态
+
+所有用户态程序均以 `no_std` Rust 静态编译为 `ET_EXEC` ELF64 并打包于 `/boot/initrd.tar` 的 `/bin/` 目录下，经 `make verify-iso` 严格校验 **4 KiB 页级 `W^X`** 与 **零 XMM/AVX/x87/CRC32 指令**：
+
+| ELF 二进制 | 职责与覆盖子系统 |
 | :--- | :--- |
-| **1. 工具与模型清单** | 主实现与文档协作：**`Antigravity Agent (Gemini)`**；独立只读对抗审查：**`Carbon`**（M6/M7/M8 架构定位、安全与基准严谨性多轮深度复审）与 **`Astra`**（M0–M8 全周期多轮独立只读代码、内存、并发、网络、文件系统与合规审计）。全仓 Markdown、SVG、PDF 与 commit trailer 严格使用干净名称，**零代理/网关前缀**。 |
-| **2. 使用场景** | 合规工程脚手架、Rust `no_std` 内核/用户态/网络栈/伴生 Agent 模块编码辅助、跨模型独立只读缺陷排查与边界对抗评审、自动化构建/冒烟/微基准脚本编写、以及系统设计与教学实验文档排版整理。 |
-| **3. 产出范围** | 覆盖 M0–M8 全周期核心源码、独立伴生仓 `mini-pi`、6 模式自动化回归、基准脚本与 `docs/` 体系文档；主要特性开发与审查提交均遵循仓库 [`.gitmessage`](../.gitmessage) 模板规范并携带 `AI-Assisted`、`AI-Tool`、`AI-Scope` 三项标准 Trailer，少量单行微修提交（`43e160d`、`a60935c`、`c710406`）为保留冻结提交历史未改写，均已在 [docs/AI_USAGE.md](./AI_USAGE.md) 完整交叉登记。 |
-| **4. 人工主导决策与实机验收** | 参赛团队全程主导核心命题演进（从白盒教学底座 → AI-Native 并发执行内核 → M8 裸机联网 `mini-pi` 闭环）、选型收敛边界、依赖红线（1 个直接 Crate、伴生仓 0 外部 Crate、零 FP/SIMD 门禁）、多轮交叉审查裁决，并亲自负责 **VMware 实机验证（已实机确认 `35d529f` 修复版，并负责 `7c3f3e7` 终版含 `e1000` NAT 在内的实机点验）** 与最终交付封板把关。 |
-| **5. 独立对抗审查缺陷闭环** | M0–M8 累计经 Carbon 与 Astra 独立对抗审查闭环数十项缺陷，**M8 五轮双审**代表性高危闭环：<br>• **`SYS_CLOSE` `IF=0` 死锁 / `net::poll()` 16 KiB 栈递归**：`CapTable::close` 锁外 `IF=1` 析构触发有界 `tcp::close`；`IN_NET_POLL` 守卫 + 非阻塞 `try_send_parts` 根除重入爆栈；<br>• **`mini-pi` `chunked` `end+2` 回绕 & `llm_bridge.py` 加固**：`http.rs` `checked_add(2)` 防溢出；零体读取 `NoRedirectHandler` 禁 3xx + 线程前 `MAX_CONCURRENT_REQUESTS=16` 限流；<br>• **PCI BAR 全图校验与 `memmap_truncated` 强拒绝**：登记 Limine 全部非 MMIO 区间，截断时 fail-closed 拒映 BAR，失败先 16-bit 写清零 `MEM\|BME`；<br>• **DNS 逐 Wire Label & `fork()` 共享套接字读互斥**：逐标签解码阻断 `'.'` 注入；`TcpSocketFd::read_busy` 串行化 `peek→copy_to_user→consume`；<br>• **`apply` 清层与 `b.size` 冲突校验**：补齐 `b.size != live_len` 冲突比对、512 项上限与 `sync_all` 失败回滚。 |
-| **6. 第三方来源与独立性核验** | 根仓仅 1 直接 Crate（`limine 0.5.0`）；独立仓 [`ycyc0421/mini-pi`](https://github.com/ycyc0421/mini-pi)（`@1be4f3c`，MIT，0 外部 Crate）镜像至 `third_party/mini-pi/` 并登记于 `docs/THIRD_PARTY.md`；`/wt` 理念致谢 `stencil-hq/ovnfs`（MIT），100% 原生 `no_std` Rust 原创。 |
+| `/bin/sh.elf` | 零堆交互式 POSIX Shell（4 文件 2,269 行）：前台 TTY 控制（`Ctrl-C`/`Ctrl-D`）、多级管道 `\|`、`<`/`>`/`>>` 重定向、12 个内建命令（`help`/`echo`/`cat`/`grep`/`wc`/`ls`/`pwd`/`rm`/`cp`/`mv`/`touch`/`exit`）、原生 `wt` 时间线命令集（`create`/`write`/`commit`/`log`/`rewind`/`diff`/`branch`/`merge`/`discard`）与 `domrun` 72B 回执隔离执行器 |
+| `/bin/contract_demo.elf` | 四大 AI Agent 内核执行契约端到端验证（透明 POSIX 路由、`First-Commit-Wins`、层次配额、4 核双层 `fork` 孤儿收割、72B `ExecutionReceipt`、`Concord` 版本冲突检测） |
+| `/bin/agent_demo.elf` | `LayerFS` + Capsicum `cap_enter` + `Secret` 防外泄 + `AgentRole` 禁提权 + `2M→4K` 裂变 + 统一硬配额综合沙箱演练 |
+| `/bin/swarm_demo.elf` | 多进程 `execve`/`fexecve` + 能力 FD 传递 IPC（`SYS_IPC_*`）+ `EventPoll`（`SYS_EPOLL_*`）协同验证 |
+| `/bin/mmap_demo.elf` | `SYS_MMAP_FILE (206)` 统一 `VMM↔PageCache` 共享/私有文件映射、可睡眠 `#PF`、`msync` 落盘与 `W^X` 隔离验证 |
+| `/bin/net_demo.elf` | Intel `e1000` + `CAP_NET` 单端点白名单、DNS 隧道拦截、非法外连拦截、授权 HTTP/1.1 通信与 `CAP_REVOKE` 即时熔断验证 |
+| `/bin/bench_syscall.elf` | Ring 3 序列化 `RDTSC` 微基准（1000× `SYS_GETPID`、`fork()` 地址空间克隆与 4 页 CoW 写保护 `#PF`） |
+| `/bin/hello.elf` | 最小静态 Ring 3 `W^X` ELF64 启动与退出基线程序 |
 
-### 11.2 开源协议与工程致谢
+### 7.2 开中断 (`IF=1`) 4 面板 GOP 白盒教学 HUD
 
-- **协议边界**：源代码与构建工程采用 [MIT License](../LICENSE)；文档与配图采用 [CC BY-SA 4.0](./LICENSE-DOCS.md)。离线 PDF 由 [`scripts/build-docs-pdf.sh`](../scripts/build-docs-pdf.sh) 仅嵌入开源字体（`Source Han Sans SC` / `Noto Sans` / `DejaVu Sans Mono`）生成，单次构建 SHA-256 仅作参考指纹。
-- **第三方台账**：见 [THIRD_PARTY.md](./THIRD_PARTY.md)（Limine `v9.6.7-binary`、Spleen 8×16、`limine 0.5.0`、`bitflags 2.13.2`、伴生仓 `ycyc0421/mini-pi@1be4f3c` 及 `stencil-hq/ovnfs` 理念致谢）。
+按下 `F1`–`F4`（或执行 `hud 1..4`）可随时切入白盒遥测 HUD（`~5 Hz` 刷新、`2xBUF` 零闪烁、按 `Esc`/`F5`/`q` 瞬时恢复 `vexel>` 且释放全部临时缓冲）。设计上遵循一条核心实时原则：**所有内核子系统快照均在获取 `CONSOLE` 锁之前采集完毕，帧缓冲渲染全程在开中断（`IF=1`）任务态执行**，保障 100 Hz 时钟与键盘中断零丢失。视图同时兼容 `1280×800` 标准模式与 `640×480` 窄屏紧凑模式（例如 `F4` 安全审计表随可用高度动态适配，`1280×800` 下最多显示 19–20 条审计记录，`640×480` 下自动切换紧凑摘要行并最多显示 5–6 条；`F3` 窄屏任务表采用严格 72 列定宽紧凑整数格式化确保零溢出）。
 
-### 11.3 主要参考资料
+以下 4 张 `1280×800` 实机截图均采集自当前冻结生产 ISO（4 核 SMP + PCI AHCI SATA DMA + Intel `e1000`）：
 
-1. Intel® 64 and IA-32 Architectures SDM, Vols. 1–3; Intel® PCI/PCI-X Gigabit Ethernet Controllers SDM (`82540EM`/`82545EM` `e1000`).
-2. IETF RFC 9293 (TCP), RFC 791 (IPv4), RFC 826 (ARP), RFC 2131 (DHCPv4), RFC 1035 (DNS).
-3. Limine Boot Protocol Specification (Base Revision 3), `v9.6.7-binary`.
-4. Linux Kernel Documentation: *EEVDF Scheduler (Linux 6.6+)*, *Buddy & SLUB Allocator*, *ext4 Disk Layout & JBD2 Journaling*, *Btrfs On-Disk Format*.
-5. R. N. M. Watson et al., *Capsicum: Practical Capabilities for UNIX*, USENIX Security Symposium, 2010.
-6. L. Sha, R. Rajkumar, J. P. Lehoczky, *Priority Inheritance Protocols: An Approach to Real-Time Synchronization*, IEEE Trans. Computers, 1990.
-7. `stencil-hq/ovnfs` (MIT License) — Conceptual inspiration for checkout path classification and change-time fencing (zero code copied; 100% independent `no_std` Rust).
-8. `ycyc0421/mini-pi` (`1be4f3c3f7e9753dc45505cecf6de748b3eba6b2`, MIT License) — Companion standalone zero-dependency `no_std` Coding Agent & Python 3 stdlib LLM bridge for VexelOS M8.
+#### F1：物理内存 Buddy、SLUB 与沙箱内存配额遥测
+
+![F1 Memory HUD](./images/hud-f1-memory.png)
+
+#### F2：4K/2M 混合页表遍历 (`2M HugeDemo PS=1`) 与内核 VMA 全览
+
+![F2 VMM/PT HUD](./images/hud-f2-vmm.png)
+
+#### F3：4 核 SMP 负载条、统一单调 TSC 甘特图与 11.0× Mars Pathfinder PIP 实测
+
+![F3 Sched/PIP HUD](./images/hud-f3-sched-pip.png)
+
+#### F4：Page Cache、4 大 VFS 挂载点、LayerFS CAS 去重与安全审计环
+
+![F4 FS/Audit HUD](./images/hud-f4-fs-audit.png)
+
+---
+
+## 第 8 章 定量性能评测与 5 组单因素消融分析
+
+本节全部数据由 `make bench`（`scripts/run-bench.sh`）自动驱动冻结生产镜像 `build/vexel-os.iso`（`sha256=d61429f3b6db497023cc5aa841e279f8987f8e9721c3c23817d4f75edc92edf1`），在 **QEMU 8.2.2 + UEFI/OVMF + KVM (`-M q35 -smp 4 -cpu host`, `AuthenticAMD 2494 MHz`, `256 MiB RAM`, `ext4=RW(ahci-dma)`)** 环境下通过全序列化 `lfence; rdtsc; lfence` 纯整型实测采集，与 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) 逐字一致，测试结束后突变磁盘经 `e2fsck -fn` 验证退出码为 `0`。
+
+### 8.1 核心内核子系统微基准实测
+
+| 子系统 | 测试项 | 4 核 AHCI DMA 实测结果 | 关键验证结论 |
+| :--- | :--- | :--- | :--- |
+| **内存管理** | 4 KiB vs 2 MiB 指针追逐（16 轮 × 512 页） | `17,937 cyc` (`35 cyc/op`, IQR 25) vs **`15,425 cyc`** (`30 cyc/op`, IQR 25) = **1.16×** | 大页显著压缩 TLB 缺失；Buddy O0/O9 `63`/`67 cyc/op`，SLUB 64B/512B `124`/`124 cyc/op`，`buddy_leaked=0` |
+| **调度器** | 上下文切换 & `SemWake2Dispatch`（200 次稳态切换） | `RR`: `446 cyc/sw` / `64.87M (13t)`；`MLFQ`: `355 cyc/sw` / **`2,620 (0t)`**；`EEVDF`: `403 cyc/sw` / **`4.99M (1t)`** | 同步唤醒抢占显著改善交互响应；20-tick 火星探路者 PIP `22t (548.54M)` → **`2t (49.52M)`**（**11.0×** 节拍 / **11.07×** 周期加速） |
+| **存储与掉电** | Page Cache / AHCI `ext4` 128 KiB / 65 点掉电注入 | `LRU 60.0%` vs `Clock 45.0%`；AHCI 写+`sync_all` `364 KiB/s`（`351,742 us`），热缓存读校验 `1,662,862 KiB/s`（`77 us`）；65 点掉电 `jbd2_replays=26`、`torn_rollbacks=4`、平均恢复 `3,340,515 cyc` | **`corruptions=0`**、`e2fsck -fn == 0`、`buddy_leaked=0`、`slub_leaked=0` |
+| **Ring 3 隔离** | `SYS_GETPID` (1000×) / `fork()` / 4 页 CoW `#PF` | `SYS_GETPID` **`118 cyc/call`**；`fork()` `146,275 cyc`；CoW `#PF` `51,118 cyc/page` | `isolated=ok`、`syscalls=+1086`、`buddy_leaked=0`、`slub_leaked=0` |
+
+### 8.2 五组单因素消融实验深度分析（`ABLATION_G1..G5`）
+
+#### 消融组 1：工作区存储 4 级递进对比（`N=9`, 32 层提交深度）
+
+| 存储层级 | 创建中位数 (`cyc`) | 32 层提交 (`med / p95 cyc`) | 回滚中位数 (`cyc`) | 物理 4K 页 | CAS 去重省页 | `ext4` 盘回写 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1. `ext4_full_copy`** | 625,082,712 | 593,158,566 (单快照) | 82,096,673 | — | 0 | 741 |
+| **2. `naive_file_cow`** | 144,850 | 199,775 / 273,275 | 10,350 | 546 | 0 | 0 |
+| **3. `ovnfs_class_memtier`** | 1,562,125 | 1,859,125 / 1,918,925 | 82,575 | 542 | 0 | 0 |
+| **4. `layerfs_cas_manifest`** | **1,560,875** | **4,314,550 / 4,376,225** | **30,275** (P95 32,525) | **26** | **36** | **0** |
+
+**分析**：相比全盘拷贝，4 层 `LayerFS` 将分支创建加速 **400×**、会话期磁盘回写清零；相比无去重的叠加层方案，纯整型 SHA-256 CAS 虽然在 32 层提交时引入合理哈希计算成本，却将常驻物理页数从 `542–546` 页锐减至 **`26` 页（节省 21×，CAS 去重省 36 页）**，并借助扁平 `Manifest` 将回滚延迟从 `82,575 cyc` 压低至 **`30,275 cyc`（2.7× 提速）**。
+
+#### 消融组 2：Ring 0 `PCB BranchContext` 直接路由 vs 跨任务 IPC 文件服务（`288` ops）
+
+| 路径路由方式 | 中位数 (`cyc/op`) | P95 (`cyc/op`) | 加速比 |
+| :--- | ---: | ---: | :--- |
+| 跨任务 IPC 文件服务守护进程 | 17,659 | 19,403 | 1.00×（基线） |
+| **Ring 0 `PCB BranchContext` 直接 VFS 路由** | **5,814** | **7,253** | **3.03×** |
+
+**分析**：将分支路径路由下沉至进程控制块 `BranchContext` 后，省去跨地址空间消息往返与上下文切换，在保持进程树不可逃逸安全性的同时带来 **3.03×** 稳定吞吐提升。
+
+#### 消融组 3：4 Worker 共享 `2 MiB` 模板 `2M→4K` 裂变与层次配额（`N=9`）
+
+| 内存配置（4 Workers） | 初始化 + 单页写 (`med / p95 cyc`) | 物理 4K 页 | 配额与零连坐验证 |
+| :--- | ---: | ---: | :--- |
+| 独立 4 KiB 私有拷贝 | 662,375 / 713,025 | 2,048 | 4 份全量副本 |
+| **共享 `2 MiB` 模板（`2M→4K` CoW 裂变）** | **452,550 / 455,775** | **516** | `unified_quota_ok=true`, `parent_alive=true`, `leaked_pages=0` |
+
+**分析**：4 个并发 Worker 共享 1 份 2 MiB 只读模板（512 页）且各自仅写 1 页时，仅新增 4 个私有 4 KiB 页（共 `516` 页 vs `2,048` 页，节省近 **4×** 物理内存，且准备+写入延迟快 **1.46×**），同时 `Session → ToolCall` 统一配额精准拦截失控子域且父进程零受影响。
+
+#### 消融组 4：4 核 SMP 协调者唤醒尾延迟 2×2 消融（`N=15`）
+
+| 调度与同步配置 | 中位数 (`cyc`) | P95 (`cyc`) | `PIP` 继承次数 |
+| :--- | ---: | ---: | ---: |
+| 1. `RR`（等权，PIP OFF） | 299,411,975 | 598,831,925 | 0 |
+| 2. `EEVDF`（等权，PIP OFF） | 74,876,275 | 149,705,800 | 0 |
+| 3. `EEVDF + AgentRole QoS`（PIP OFF） | 74,892,200 | 124,777,125 | 0 |
+| **4. `EEVDF + AgentRole QoS + 传递性 RtMutex PIP`** | **36,700** | **25,014,900** | **23** |
+
+**分析**：单靠提升 Coordinator 权重（配置 3）仍无法打破低优先级锁持有者被中优先级 Worker 抢占的反转僵局；开启跨核传递性 `RtMutex` PIP（配置 4）后，中位数唤醒延迟从 `74.89M cyc` 暴降至 **`36,700 cyc`（压缩 2,040×；较 `RR` 压缩 8,158×）**，P95 尾延迟较 `RR` 压缩 **23.9×**。
+
+#### 消融组 5：4 核 `AgentDomain` 孤儿收割与分层安全诚实开销（`N=9`）
+
+| 指标 / 安全叠加层 | 中位数 (`cyc`) | P95 (`cyc`) | 实测验证 |
+| :--- | ---: | ---: | :--- |
+| **4 核双层 `fork` 孤儿原子收割** | **242,400** | **20,606,409** | `naive_survivors=1` → **`domain_survivors=0`**，`receipt=72 B`，`orphans_reaped_total=9` |
+| Layer 0：`bare_lookup`（直查基线） | 14,249 | 14,408 | VFS 基础 `stat` |
+| Layer 1：`+capsicum_cap_mode` | 13,889 | 14,422 | Capsicum 能力位核验几乎零开销 |
+| Layer 2：`+ovnfs_class_fence` | 40,885 | 41,586 | `+BranchContext + PathClass + Fence` |
+| Layer 3：`+occ_epoch_check` | 43,143 | 44,588 | `+Concord` 单调版本号核验 |
+
+- **辅助端到端基准（`AGENT_B1..B4`）**：`wt_create` `139 us` vs 全量拷贝 `289,542 us`；`wt_apply`（显式 JBD2 落盘）`33,365 us`（34 盘回写）；后台 `wt_gc_drain` 仅 `4,900 cyc`；`Zero-on-Free` 释放清零诚实开销 `+325 cyc/page`（`125` → `450 cyc`）；全套测试结束满足 **`buddy_leaked=0`、`slub_leaked=0`、`slub_large_leaked=0`、`cas_leaked=0`、`domains_leaked=0`**。
+
+---
+
+## 第 9 章 零侵入四实验教学体系与自动判分
+
+为将多核操作系统的底层原理转化为可动手、可观测、可量化评分的课程实践，VexelOS 设计了 **4 套零核心侵入补丁实验**（每题 25 分，满分 100 分），全部配套详细实验手册 [`docs/TEACHING_MANUAL.md`](./TEACHING_MANUAL.md) 与离线自动化判分器 [`scripts/grade-labs.py`](../scripts/grade-labs.py)：
+
+| 实验模块 | 分值 | 源码锚点与学生填空目标 | 4 核无头判分核验点 |
+| :--- | :---: | :--- | :--- |
+| **Lab 1 · 大页 CoW 裂变**（`lab1_hugepage_cow`） | 25 | `kernel/src/mm/address_space.rs`：实现 `2M→4K` 写时在线裂变与 `SandboxMemAccount` 配额预扣/回滚 | `HugePage 2M->4K Split`、`cow_2m_splits >= 1`、`ABLATION_G3` 省页与零泄漏 |
+| **Lab 2 · 多核传递性 PIP**（`lab2_smp_pip`） | 25 | `kernel/src/sync/rt_mutex.rs`：实现 `pip_enabled()` / `set_pip_enabled()` 与多锁链优先级继承联动 | `Mars Pathfinder PIP`、`Dynamic PIP Rebuild`、4 核 `ABLATION_G4` `pip_inherits >= 1` |
+| **Lab 3 · `ext4` JBD2 恢复**（`lab3_ext4_jbd2_recovery`） | 25 | `kernel/src/fs/ext4/jbd2.rs`：实现 `replay_journal` Pass 2 重放、`REVOKE` 支配与 `ESCAPE` 还原 | `ext4 JBD2 Recovery`、`TxGuard`、65 点 `bench-crash` `corruptions=0` |
+| **Lab 4 · `LayerFS` CAS 与防外泄**（`lab4_layerfs_cas_sandbox`） | 25 | `kernel/src/fs/layerfs/{cas,policy}.rs`：实现锁外释放页的 SHA-256 CAS 去重与 `Secret` 路径拦截 | `LayerFS` `dedup_hits >= +1` 与零泄漏、`ABLATION_G1` `lfs_wb=0`、`secret_deny >= 1`、`CONTRACT_DEMO PASS` |
+
+学生通过 `python3 scripts/grade-labs.py --prepare labN` 下发题目补丁，阅读源码 `TODO(Lab N)` 并结合 `F1–F4` HUD 观测运行现象，执行 `make iso-smoke && make grade` 即可在 4 核无头 QEMU 中自动产出 `100` 分制成绩单与精准排障提示，完成后通过 `--restore labN` 一键还原，实现了「主干内核 0 教学侵入」与「课程实验 100% 可复现」的统一。
+
+---
+
+## 第 10 章 工程边界、VMware 兼容性与 AI 合规披露
+
+### 10.1 客观工程边界与 VMware 兼容性说明
+
+1. **存储与网络边界**：`LayerFS` 探索期工作树与提交历史为会话内存态，仅显式 `merge`（`wt_apply`）经 `ext4` JBD2 WAL 落盘持久化；裸机网络协议栈面向受控沙箱场景实现标准 L2–L4 明文 TCP/IP 与 `CAP_NET` 单端点隔离，不内建重型外部加密库，保持内核纯整型与零第三方依赖的洁净度。
+2. **SMP 与分页边界**：当前面向主流教学与桌面虚拟机场景支持最高 4 核 SMP（xAPIC/IOAPIC）与 4K/2M 混合分页；若宿主机虚拟 CPU 未暴露 `CPUID.PCID`（如部分 KVM/AMD 配置），内核自动优雅回落标准全刷 `CR3`，不损功能正确性。
+3. **VMware 实机兼容性状态**：默认生产混合 ISO `build/vexel-os.iso` 全程零 VirtIO 依赖、生产内核零 `0xf4` 调试退出指令，已针对 VMware Workstation / Intel x86_64 宿主 Fusion 硬件规范完成 PAT WC 分片双缓冲、4 核 APIC、PCI AHCI SATA DMA、Intel `e1000` (`82545EM`) 与无串口安全降级设计，并在 QEMU 全模式冒烟、4 核 KVM 评测与四实验自动判分中 100% 通过；详细 8 项 VMware 实机点验步骤归档于 [`docs/VMWARE_CHECKLIST.md`](./VMWARE_CHECKLIST.md)，供在 VMware 宿主环境实机复核。
+
+### 10.2 大赛章程第八条 AI 辅助开发合规披露摘要
+
+本项目严格遵守 **2026 全国大学生计算机系统能力大赛操作系统设计赛章程第八条**，全部协作记录、人工架构决策边界与自动化验证闭环均完整归档于 [`docs/AI_USAGE.md`](./AI_USAGE.md)：
+
+- **协作方式与干净模型披露**：参赛团队人工主导核心命题、4 层 `LayerFS` 架构、38 项系统调用契约、14 级无环锁序与四实验教学体系设计；使用 `Antigravity Agent (Gemini)` 辅助编码实现、测试脚本构建与文档编排，并引入独立跨模型视角（`Carbon`、`Astra`）开展只读对抗安全审查与缺陷闭环。
+- **全周期验证与提交规范**：全部 AI 辅助产出均经过人工审查、`make verify-iso` 静态与指令洁净门禁、`make test-smoke` 8 模式动态冒烟、`make bench` 4 核量化评测及 `make grade` 100/100 判分验证；Git 提交报文遵循 [`.gitmessage`](../.gitmessage) 规范携带 `AI-Assisted` / `AI-Tool` / `AI-Scope` 三行标准 Trailer。
+- **纯开源嵌入字体与离线 PDF 声明**：本设计文档对应的正式排版 PDF [`docs/VexelOS-系统设计文档.pdf`](./VexelOS-系统设计文档.pdf) 由 [`scripts/build-docs-pdf.sh`](../scripts/build-docs-pdf.sh) 通过 Pandoc 与沙箱化无头 Chromium（DNS sinkhole 断网隔离）全离线编译生成，脚本强制执行原始字节与全部 zlib 解压流 **0 本地文件协议（`file` scheme）URI** 扫描、Poppler **0 告警**校验及纯开源嵌入字体白名单审计（仅嵌入 `Source Han Sans SC`、`Noto Sans` / `Noto Sans Math` 与 `DejaVu Sans Mono` 三款开源字体，零专有字体）。因 Chromium/Skia PDF 渲染器包含构建时间戳与内部对象元数据，不同编译环境或重复编译产出的 PDF 文件不保证跨编译字节级完全一致。
+
+### 10.3 主要技术参考文献
+
+1. Intel Corporation. *Intel 64 and IA-32 Architectures Software Developer's Manual, Volumes 1–3*.
+2. Limine Bootloader Project. *Limine Boot Protocol Specification (Base Revision 3, v9.6.7)*.
+3. Intel Corporation. *Serial ATA Advanced Host Controller Interface (AHCI) 1.3.1 Specification* & *PCI/PCI-X Family of Gigabit Ethernet Controllers Software Developer's Manual (8254x)*.
+4. Linux Kernel Documentation. *Ext4 Disk Layout, Extent Tree & JBD2 Journaling Specification*; *EEVDF Scheduler Design*.
+5. NIST. *FIPS PUB 180-4: Secure Hash Standard (SHA-256)*; IETF. *RFC 9293 (TCP)*, *RFC 6528 (Defending Against Sequence Number Attacks)*, *RFC 8439 (ChaCha20)*.
+6. Watson, R. N. M. et al. *Capsicum: Practical Capabilities for UNIX*. USENIX Security Symposium, 2010.
+7. `stencil-hq/ovnfs` (MIT License) — *Workspace Path Classification & Change-Time Fence Architecture Concepts*.
+
+---
+
+*本文档依据 [CC BY-SA 4.0](./LICENSE-DOCS.md) 协议发布 · Copyright © 2026 VexelOS Team (`T2026102699913644`).*

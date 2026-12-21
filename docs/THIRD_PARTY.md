@@ -29,11 +29,12 @@
 ## 三、工程参考与构建环境工具说明
 
 - **链接脚本与 Limine 请求段布局**：参考了 Limine 官方模板 [limine-rust-template](https://github.com/limine-bootloader/limine-rust-template)（BSD-0-Clause / Public Domain 模板示例），并针对 VexelOS 独立定制了 Higher-Half 入口 `_start` 与 `.limine_requests` 独立段保留规则。
-- **AI-Native Checkout 引擎架构理念启发致谢**：VexelOS 内核原生 `/wt` Checkout 引擎（`kernel/src/fs/layerfs/`）在路径分类（`Source` / `Cache` / `Local` / `Hidden`）、`Change-Time Fence` 变更围栏及工作树隔离语义方面，受到开源项目 [**`stencil-hq/ovnfs`**](https://github.com/stencil-hq/ovnfs)（MIT License）架构理念的启发；本项目的全部实现均为 **100% 独立原生 `no_std` Rust 原创代码（零代码复制）**，并在内核态与 VexelOS 进程隔离（Capsicum `cap_enter` + 血缘绑定）、统一内存硬配额（`SandboxMemAccount`）及多级 QoS 调度（`AgentRole` + 公平带 `PIP` + `IDLE_GC`）深度融合。
-- **构建与测试环境工具**（仅存在于 `Dockerfile` 构建/测试镜像中，不静态链接或打包进内核镜像）：
+- **内核原生 `LayerFS` 工作区引擎架构理念启发致谢**：VexelOS 内核原生 4 层 `LayerFS` 工作区文件系统（`kernel/src/fs/layerfs/`）在路径分类（`Source` / `Cache` / `Local` / `Hidden`）、`Change-Time Fence` 变更围栏及工作树隔离语义方面，受到开源项目 [**`stencil-hq/ovnfs`**](https://github.com/stencil-hq/ovnfs)（MIT License）架构理念的启发；本项目的全部实现均为 **100% 独立原生 `no_std` Rust 原创代码（零代码复制）**，并在内核态重构为纯整型 SHA-256 CAS、不可变扁平 `Manifest`、单一 `WorkspaceQuotaLedger` 总账与 SHA-256 三路合并，同时与 VexelOS 进程隔离（Capsicum `cap_enter` + `AgentDomain` 自治域）、统一内存硬配额（`SandboxMemAccount`）及多级 QoS 调度（`AgentRole` + 传递性 `RtMutex` PIP + `IDLE_GC`）深度融合。
+- **构建、测试与离线排版环境工具**（仅用于容器化构建、验证与 PDF 编译，不静态链接或打包进内核镜像）：
   - Rust Nightly 工具链（`nightly-2026-12-08`，MIT / Apache-2.0）
   - GNU Make / NASM / `xorriso` / `mtools` / `dosfstools` / `e2fsprogs`（`mkfs.ext4`、`e2fsck`、`debugfs`）
-  - QEMU (`qemu-system-x86`) 与 EDK2 OVMF 固件（仅用于开发期自动化冒烟测试与截图验证）
+  - QEMU (`qemu-system-x86_64`) 与 EDK2 OVMF 固件（用于多核自动化冒烟测试、量化评测、HUD 截图与实验自动判分）
+  - Pandoc、无头 Chromium 与纯开源嵌入字体族（`Source Han Sans SC` [SIL OFL 1.1]、`Noto Sans` / `Noto Sans Math` [SIL OFL 1.1]、`DejaVu Sans Mono` [Bitstream Vera / Public Domain]，用于离线编译《VexelOS 系统设计文档》PDF）
 
 ---
 

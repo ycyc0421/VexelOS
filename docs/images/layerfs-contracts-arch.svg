@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 448" width="920" height="448" role="img" aria-label="VexelOS 四大 AI-Native 内核执行契约、Capsicum 能力沙箱与 /bin/sh.elf 协同架构图">
+  <defs>
+    <linearGradient id="ctrBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#111c33"/>
+    </linearGradient>
+    <marker id="aCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="aGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="aViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+    </marker>
+    <style>
+      text { font-family: "Source Han Sans SC", "Noto Sans"; }
+      .mono { font-family: "DejaVu Sans Mono", "Source Han Sans SC"; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="448" rx="10" fill="url(#ctrBg)" stroke="#334155" stroke-width="1.5"/>
+  <text x="460" y="26" text-anchor="middle" fill="#f8fafc" font-size="14.5" font-weight="700">VexelOS AI Agent 四大内核执行契约 × Capsicum 能力沙箱 × 4 核 SMP 协同闭环</text>
+  <text x="460" y="42" text-anchor="middle" fill="#94a3b8" font-size="9.3">SYS_AGENT_DOMAIN (212) · SYS_WT_CTL (211) · SYS_CAP_ENTER (203) · CAP_NET 单端点白名单 · Ring 3 /bin/sh.elf</text>
+
+  <!-- Row 1: Coordinator & Ring 3 Shell Entry -->
+  <rect x="20" y="54" width="880" height="72" rx="8" fill="#172554" stroke="#60a5fa" stroke-width="1.3"/>
+  <text x="34" y="72" fill="#93c5fd" font-size="10.8" font-weight="700">1. 控制面协调者与 Ring 3 交互入口 (/bin/sh.elf · /bin/contract_demo.elf · /bin/swarm_demo.elf)</text>
+
+  <rect x="34" y="80" width="272" height="37" rx="5" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="170" y="95" text-anchor="middle" fill="#bae6fd" font-size="9.6" font-weight="700">Coordinator (prio=12, w=9548)</text>
+  <text x="170" y="109" text-anchor="middle" fill="#94a3b8" font-size="8.4">派发分支探索 · 校验 72B 回执 · 决定合并/丢弃</text>
+
+  <rect x="320" y="80" width="280" height="37" rx="5" fill="#0f172a" stroke="#34d399"/>
+  <text x="460" y="95" text-anchor="middle" fill="#a7f3d0" font-size="9.6" font-weight="700">Ring 3 /bin/sh.elf 交互式 POSIX Shell</text>
+  <text x="460" y="109" text-anchor="middle" fill="#94a3b8" font-size="8.4">管道 | · 重定向 &lt; &gt; &gt;&gt; · wt 时间线 · domrun 沙箱</text>
+
+  <rect x="614" y="80" width="272" height="37" rx="5" fill="#0f172a" stroke="#a78bfa"/>
+  <text x="750" y="95" text-anchor="middle" fill="#ede9fe" font-size="9.6" font-weight="700">多进程 Swarm (execve · Cap-IPC · epoll)</text>
+  <text x="750" y="109" text-anchor="middle" fill="#94a3b8" font-size="8.4">能力描述符跨进程传递 · EventPoll 事件驱动</text>
+
+  <!-- Arrows down -->
+  <line x1="170" y1="126" x2="170" y2="144" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#aCyan)"/>
+  <line x1="460" y1="126" x2="460" y2="144" stroke="#34d399" stroke-width="1.5" marker-end="url(#aGreen)"/>
+  <line x1="750" y1="126" x2="750" y2="144" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#aViolet)"/>
+
+  <!-- Row 2: The Four AI-Native Kernel Contracts -->
+  <rect x="20" y="146" width="880" height="148" rx="8" fill="#1e293b" stroke="#34d399" stroke-width="1.4"/>
+  <text x="34" y="165" fill="#6ee7b7" font-size="11.0" font-weight="700">2. 四大内核原生 AI Agent 执行契约 (kernel/src/agent/{branch,domain,quota,receipt}.rs)</text>
+
+  <!-- Contract 1 -->
+  <rect x="34" y="175" width="206" height="108" rx="5" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="137" y="192" text-anchor="middle" fill="#bae6fd" font-size="9.6" font-weight="700">契约一 · BranchContext 路由</text>
+  <text x="44" y="208" fill="#cbd5e1" font-size="8.3">• 跨 fork/execve 强制继承</text>
+  <text x="44" y="222" fill="#cbd5e1" font-size="8.3">• 普通 POSIX 路径透明落入</text>
+  <text x="44" y="235" fill="#cbd5e1" font-size="8.3">  绑定 LayerFS /wt 分支</text>
+  <text x="44" y="249" fill="#fca5a5" font-size="8.3">• 拦截 .. 越界与跨分支逃逸</text>
+  <text x="44" y="263" fill="#86efac" font-size="8.3">• First-Commit-Wins 兄弟裁决</text>
+  <text x="44" y="276" fill="#94a3b8" font-size="8.1">  优胜提交，落败分支自动作废</text>
+
+  <!-- Contract 2 -->
+  <rect x="250" y="175" width="206" height="108" rx="5" fill="#0f172a" stroke="#fbbf24"/>
+  <text x="353" y="192" text-anchor="middle" fill="#fde68a" font-size="9.6" font-weight="700">契约二 · 层次配额与孤儿收割</text>
+  <text x="260" y="208" fill="#cbd5e1" font-size="8.3">• Session → ToolCall 紧子账本</text>
+  <text x="260" y="222" fill="#cbd5e1" font-size="8.3">• AgentDomain 追踪全进程树</text>
+  <text x="260" y="235" fill="#cbd5e1" font-size="8.3">  (64 成员槽 + 256 收割槽)</text>
+  <text x="260" y="249" fill="#fde68a" font-size="8.3">• 域关闭/中止时跨 4 核 IPI</text>
+  <text x="260" y="263" fill="#fde68a" font-size="8.3">  原子强杀双层 fork 孤儿进程</text>
+  <text x="260" y="276" fill="#86efac" font-size="8.1">• 零残余进程 · 零页帧泄漏</text>
+
+  <!-- Contract 3 -->
+  <rect x="466" y="175" width="206" height="108" rx="5" fill="#0f172a" stroke="#34d399"/>
+  <text x="569" y="192" text-anchor="middle" fill="#a7f3d0" font-size="9.6" font-weight="700">契约三 · 72B ExecutionReceipt</text>
+  <text x="476" y="208" fill="#cbd5e1" font-size="8.3">• 固定 #[repr(C)] 72 字节回执</text>
+  <text x="476" y="222" fill="#cbd5e1" font-size="8.3">• 内核直接出具，不可由子域伪造</text>
+  <text x="476" y="235" fill="#cbd5e1" font-size="8.3">• 精确记录 exit_code / flags /</text>
+  <text x="476" y="249" fill="#cbd5e1" font-size="8.3">  created/modified/deleted 数</text>
+  <text x="476" y="263" fill="#6ee7b7" font-size="8.3">• peak_pages / cpu_cycles /</text>
+  <text x="476" y="276" fill="#6ee7b7" font-size="8.1">  sec_denies / orphans_reaped</text>
+
+  <!-- Contract 4 -->
+  <rect x="682" y="175" width="204" height="108" rx="5" fill="#0f172a" stroke="#a78bfa"/>
+  <text x="784" y="192" text-anchor="middle" fill="#ede9fe" font-size="9.6" font-weight="700">契约四 · Concord 版本代数</text>
+  <text x="692" y="208" fill="#cbd5e1" font-size="8.3">• 单调递增文件与分支版本号</text>
+  <text x="692" y="222" fill="#cbd5e1" font-size="8.3">• DOMAIN_OP_GET_GEN 读取基线</text>
+  <text x="692" y="235" fill="#cbd5e1" font-size="8.3">• WRITE_IF_GEN / APPLY_IF_GEN</text>
+  <text x="692" y="249" fill="#c4b5fd" font-size="8.3">• 并发盲写即返 ECONFLICT(-117)</text>
+  <text x="692" y="263" fill="#cbd5e1" font-size="8.3">• 分支与宿主双路径统一语义</text>
+  <text x="692" y="276" fill="#94a3b8" font-size="8.1">• 彻底消除静默覆盖竞态</text>
+
+  <!-- Row 3: Capsicum + CAP_NET + Hardware Security Foundation -->
+  <line x1="250" y1="294" x2="250" y2="312" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#aViolet)"/>
+  <line x1="670" y1="294" x2="670" y2="312" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#aCyan)"/>
+
+  <rect x="20" y="314" width="434" height="120" rx="8" fill="#1e1b4b" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="34" y="333" fill="#ddd6fe" font-size="10.8" font-weight="700">3A. Capsicum 不可逆能力模式与安全审计环</text>
+  <text x="34" y="351" fill="#e2e8f0" font-size="8.8">• SYS_CAP_ENTER (203) 不可逆封锁全局路径命名空间 (ECAPMODE = -94)</text>
+  <text x="34" y="366" fill="#e2e8f0" font-size="8.8">• 能力令牌树仅允许子集派生 (SYS_CAP_DERIVE)，支持跨进程即时吊销</text>
+  <text x="34" y="381" fill="#e2e8f0" font-size="8.8">• 进入能力/自治域自动剥离前台 TTY 控制权，防止后台任务劫持输入</text>
+  <text x="34" y="396" fill="#fca5a5" font-size="8.8">• 64 条零堆审计环实时记录 SECRET/NET/CAPMODE/QUOTA/CONFLICT 拦截</text>
+  <text x="34" y="411" fill="#94a3b8" font-size="8.5">• 硬件防线：NXE + SMEP + WP + CR0.TS/EM 禁 FP/SSE 侧信道 + PCID 隔离</text>
+
+  <rect x="466" y="314" width="434" height="120" rx="8" fill="#0c2d48" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="480" y="333" fill="#bae6fd" font-size="10.8" font-weight="700">3B. 裸机 Intel e1000 + L2–L4 TCP/IP + CAP_NET 单端点隔离</text>
+  <text x="480" y="351" fill="#e2e8f0" font-size="8.8">• 零依赖协议栈：Eth / ARP / IPv4 / ICMP / UDP / DHCP / DNS / 16 槽 TCP</text>
+  <text x="480" y="366" fill="#e2e8f0" font-size="8.8">• CAP_NET 单端点白名单：能力模式下禁用 DNS 隧道，仅放行授权 IP:Port</text>
+  <text x="480" y="381" fill="#e2e8f0" font-size="8.8">• 阻塞 TCP 连接在 CAP_REVOKE 触发后 &lt; 20 ticks 即时熔断并清零资源</text>
+  <text x="480" y="396" fill="#7dd3fc" font-size="8.8">• 纯整数 ChaCha20 CSPRNG (SYS_GETRANDOM=223) 生成 RFC 6528 TCP ISN</text>
+  <text x="480" y="411" fill="#94a3b8" font-size="8.5">• 叶级 NET_POLL_LOCK (RtMutex PIP) + 1536B .bss 租借消除跨核网络竞态</text>
+</svg>

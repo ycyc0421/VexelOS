@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 432" width="920" height="432" role="img" aria-label="VexelOS AI-Native 并发执行闭环与 /wt 原生 Checkout 架构图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 462" width="920" height="462" role="img" aria-label="VexelOS 四层内核原生 LayerFS 工作区引擎与统一内存配额架构图">
   <defs>
-    <linearGradient id="aiBg" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="lfsBg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0b1220"/>
       <stop offset="100%" stop-color="#111c33"/>
     </linearGradient>
@@ -14,97 +14,95 @@
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
     </marker>
     <style>
-      text { font-family: "Source Han Sans SC", "Noto Sans", "DejaVu Sans"; }
-      .mono { font-family: "DejaVu Sans Mono", "Source Han Sans SC", "DejaVu Sans"; }
+      text { font-family: "Source Han Sans SC", "Noto Sans"; }
+      .mono { font-family: "DejaVu Sans Mono", "Source Han Sans SC"; }
     </style>
   </defs>
 
-  <rect x="0" y="0" width="920" height="432" rx="10" fill="url(#aiBg)" stroke="#334155" stroke-width="1.5"/>
-  <text x="460" y="26" text-anchor="middle" fill="#f8fafc" font-size="14.5" font-weight="700">VexelOS AI-Native 并发执行闭环：/wt 原生 Checkout × 统一硬配额 × Capsicum × QoS/PIP</text>
+  <rect x="0" y="0" width="920" height="462" rx="10" fill="url(#lfsBg)" stroke="#334155" stroke-width="1.5"/>
+  <text x="460" y="26" text-anchor="middle" fill="#f8fafc" font-size="14.5" font-weight="700">VexelOS 四层内核原生 LayerFS (kernel/src/fs/layerfs/) × 统一配额与 2M→4K 裂变架构</text>
+  <text x="460" y="42" text-anchor="middle" fill="#94a3b8" font-size="9.3">严格向下单向依赖（8 文件 / 3,877 行）· 会话期内存态 CAS/Manifest 零写放大 · 经 SHA-256 三路 Merge 原子落盘 ext4 JBD2 WAL</text>
 
-  <!-- Row 1: Concurrent Ring 3 AI Agent Sandboxes & QoS -->
-  <rect x="20" y="38" width="880" height="74" rx="7" fill="#172554" stroke="#60a5fa" stroke-width="1.3"/>
-  <text x="34" y="56" fill="#93c5fd" font-size="11" font-weight="700">1. Ring 3 多 Agent 并发沙箱 · 不可逆 Capsicum cap_enter() + 三级单调 AgentRole QoS + 公平带 PIP</text>
+  <!-- Left Column: 4-Layer LayerFS Strict Downward Stack -->
+  <rect x="20" y="54" width="474" height="332" rx="8" fill="#0f2922" stroke="#34d399" stroke-width="1.4"/>
+  <text x="34" y="73" fill="#6ee7b7" font-size="11.2" font-weight="700">内核原生 4 层 LayerFS 引擎（严格向下无环依赖）</text>
 
-  <rect x="34" y="64" width="204" height="39" rx="5" fill="#0f172a" stroke="#38bdf8"/>
-  <text x="136" y="80" text-anchor="middle" fill="#bae6fd" font-size="10" font-weight="700">Coordinator (prio=12, w=9548)</text>
-  <text x="136" y="94" text-anchor="middle" fill="#94a3b8" font-size="8.6">低尾延迟工具调用 · 锁竞争触发 PIP</text>
+  <!-- Layer 3 -->
+  <rect x="34" y="82" width="446" height="66" rx="5" fill="#0f172a" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="44" y="98" fill="#bae6fd" font-size="9.8" font-weight="700">Layer 3 · 合并落盘与 VFS 适配层 (merge.rs · vfs_adapter.rs · mod.rs)</text>
+  <text x="44" y="113" fill="#cbd5e1" font-size="8.6">• SHA-256 三路合并（支持 Theirs == Ours 幂等收敛）与文件 mmap EBUSY 预检</text>
+  <text x="44" y="126" fill="#cbd5e1" font-size="8.6">• JBD2 WAL 4 MiB 有界前像回滚 · First-Commit-Wins 兄弟裁决 · /wt 挂载</text>
+  <text x="44" y="139" fill="#86efac" font-size="8.5">• 异步低优 IDLE_GC (wt-trash-gc, prio=8, MLFQ Q3) 锁外回收废弃工作区</text>
 
-  <rect x="248" y="64" width="206" height="39" rx="5" fill="#0f172a" stroke="#34d399"/>
-  <text x="351" y="80" text-anchor="middle" fill="#a7f3d0" font-size="10" font-weight="700">Worker A / B (prio=10, w=1024)</text>
-  <text x="351" y="94" text-anchor="middle" fill="#94a3b8" font-size="8.6">cap_enter 绑定单一 Checkout · 禁提权</text>
+  <!-- Down arrow L3->L2 -->
+  <line x1="257" y1="148" x2="257" y2="160" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrGreen)"/>
 
-  <rect x="464" y="64" width="204" height="39" rx="5" fill="#450a0a" stroke="#f87171"/>
-  <text x="566" y="80" text-anchor="middle" fill="#fecaca" font-size="10" font-weight="700">Runaway Worker (内存失控)</text>
-  <text x="566" y="94" text-anchor="middle" fill="#fca5a5" font-size="8.6">越限即 -12 ENOMEM 熔断 · 零连坐</text>
+  <!-- Layer 2 -->
+  <rect x="34" y="162" width="446" height="66" rx="5" fill="#0f172a" stroke="#34d399"/>
+  <text x="44" y="178" fill="#a7f3d0" font-size="9.8" font-weight="700">Layer 2 · 叠加视图与一致性围栏层 (overlay.rs · fence.rs)</text>
+  <text x="44" y="193" fill="#cbd5e1" font-size="8.6">• 单一配额总账 WorkspaceQuotaLedger 统一管理 DirtyOverlay 与 Commit 内存页</text>
+  <text x="44" y="206" fill="#cbd5e1" font-size="8.6">• SeqCst Change-Time Fence 变更围栏 · 53-bit Slot+Gen file_id (防陈旧 ESTALE)</text>
+  <text x="44" y="219" fill="#cbd5e1" font-size="8.5">• Concord 单调文件版本代数 · Whiteout / Opaque 精确删除语义</text>
 
-  <rect x="678" y="64" width="208" height="39" rx="5" fill="#1e293b" stroke="#fbbf24"/>
-  <text x="782" y="80" text-anchor="middle" fill="#fde68a" font-size="10" font-weight="700">wt-trash-gc (IdleGc, prio=8, w=110)</text>
-  <text x="782" y="94" text-anchor="middle" fill="#cbd5e1" font-size="8.6">MLFQ 锁定 Q3 · 异步回收废置分支</text>
+  <!-- Down arrow L2->L1 -->
+  <line x1="257" y1="228" x2="257" y2="240" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrGreen)"/>
 
-  <!-- Vertical flow arrows -->
-  <line x1="230" y1="112" x2="230" y2="132" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrGreen)"/>
-  <line x1="690" y1="112" x2="690" y2="132" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#arrAmber)"/>
+  <!-- Layer 1 -->
+  <rect x="34" y="242" width="446" height="58" rx="5" fill="#0f172a" stroke="#10b981"/>
+  <text x="44" y="258" fill="#6ee7b7" font-size="9.8" font-weight="700">Layer 1 · 不可变扁平 Manifest 与时间线层 (history.rs)</text>
+  <text x="44" y="273" fill="#cbd5e1" font-size="8.6">• 扁平不可变 Manifest + 单层复合目录重定向（彻底消除深层 Delta 链式遍历）</text>
+  <text x="44" y="287" fill="#cbd5e1" font-size="8.6">• 原生时间线原语：commit (trim_oldest) · O(1) branch · O(1) rewind · log</text>
 
-  <!-- Row 2 Left: Kernel-Native /wt Checkout Engine -->
-  <rect x="20" y="134" width="446" height="196" rx="7" fill="#0f2922" stroke="#34d399" stroke-width="1.4"/>
-  <text x="34" y="153" fill="#6ee7b7" font-size="11.5" font-weight="700">2. 内核原生 /wt Checkout 文件系统引擎 (fs/checkout.rs)</text>
+  <!-- Down arrow L1->L0 -->
+  <line x1="257" y1="300" x2="257" y2="312" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrGreen)"/>
 
-  <rect x="34" y="162" width="204" height="72" rx="5" fill="#0f172a" stroke="#10b981"/>
-  <text x="44" y="177" fill="#a7f3d0" font-size="9.8" font-weight="700">四类 PathClass 语义分流</text>
-  <text x="44" y="191" fill="#e2e8f0" font-size="8.6">• Source: CoW + Hash + diff/apply</text>
-  <text x="44" y="204" fill="#e2e8f0" font-size="8.6">• Cache: 零拷贝 + Change-Time Fence</text>
-  <text x="44" y="217" fill="#fca5a5" font-size="8.6">• Local/Secret: Copy-Up / 禁外泄</text>
-  <text x="44" y="229" fill="#94a3b8" font-size="8.6">• Hidden: 恒返 ENOENT 不可见</text>
+  <!-- Layer 0 -->
+  <rect x="34" y="314" width="446" height="62" rx="5" fill="#0f172a" stroke="#059669"/>
+  <text x="44" y="330" fill="#a7f3d0" font-size="9.8" font-weight="700">Layer 0 · 纯整型 SHA-256 CAS 与路径策略层 (cas.rs · policy.rs)</text>
+  <text x="44" y="345" fill="#cbd5e1" font-size="8.6">• 100% 纯 32 位整数 FIPS 180-4 SHA-256（零 FP/SSE）· 页级 WriteBuffer 去重</text>
+  <text x="44" y="358" fill="#cbd5e1" font-size="8.6">• 全局 CAS_STORE + RAII CasBlobRef（锁外哈希 &amp; PG_ZERO_ON_FREE 归还 Buddy）</text>
+  <text x="44" y="370" fill="#fca5a5" font-size="8.4">• 四类 PathClass：Source / Cache / Local(Secret 硬拦截 EACCES) / Hidden(ENOENT)</text>
 
-  <rect x="248" y="162" width="204" height="72" rx="5" fill="#0f172a" stroke="#10b981"/>
-  <text x="258" y="177" fill="#a7f3d0" font-size="9.8" font-weight="700">核心元数据与一致性机制</text>
-  <text x="258" y="191" fill="#e2e8f0" font-size="8.6">• 53-bit Slot+Gen file_id (ESTALE)</text>
-  <text x="258" y="204" fill="#e2e8f0" font-size="8.6">• 祖先目录 Epoch 传播防陈旧缓存</text>
-  <text x="258" y="217" fill="#e2e8f0" font-size="8.6">• Whiteout + opaque + O(1) Redirect</text>
-  <text x="258" y="229" fill="#e2e8f0" font-size="8.6">• O(1) Snap/Fork (frozen_layers)</text>
+  <!-- Cross arrows between LayerFS and MM -->
+  <line x1="494" y1="196" x2="510" y2="196" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrCyan)"/>
+  <line x1="510" y1="214" x2="494" y2="214" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#arrAmber)"/>
 
-  <rect x="34" y="244" width="418" height="76" rx="5" fill="#0f172a" stroke="#38bdf8"/>
-  <text x="44" y="260" fill="#bae6fd" font-size="9.8" font-weight="700">三路并发合并、乐观丢弃与内存层生命周期</text>
-  <text x="44" y="275" fill="#cbd5e1" font-size="8.8">• wt_apply: APPLY_LOCK 串行校验 3-Way Hash → 冲突返 ECONFLICT (-117)</text>
-  <text x="44" y="289" fill="#cbd5e1" font-size="8.8">  → 失败 before-image 回滚 → 成功经 ext4 JBD2 WAL 原子落盘 + 刷新基线</text>
-  <text x="44" y="303" fill="#cbd5e1" font-size="8.8">• wt_discard(if_touched): 写入期间并发修改返 ECONFLICT；否则入 TRASH_QUEUE</text>
-  <text x="44" y="315" fill="#86efac" font-size="8.6">• Upper/frozen_layers 页直记 SandboxMemAccount 并在释放时 PG_ZERO_ON_FREE</text>
+  <!-- Right Column: Unified Memory Quota, 2M->4K CoW & VMM<->PageCache -->
+  <rect x="512" y="54" width="388" height="332" rx="8" fill="#1e1b2e" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="526" y="73" fill="#fde68a" font-size="11.2" font-weight="700">统一内存硬配额、2M→4K 裂变与零残留清零</text>
 
-  <!-- Cross-link arrow between Checkout and Memory Account -->
-  <line x1="466" y1="226" x2="482" y2="226" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrCyan)"/>
-  <line x1="482" y1="242" x2="466" y2="242" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#arrAmber)"/>
+  <rect x="526" y="84" width="360" height="74" rx="5" fill="#0f172a" stroke="#f59e0b"/>
+  <text x="536" y="100" fill="#fde68a" font-size="9.8" font-weight="700">SandboxMemAccount 层次硬墙 (防 OOM 连坐)</text>
+  <text x="536" y="115" fill="#cbd5e1" font-size="8.6">• 同一原子账本联动记账：用户态 VM + LayerFS MemTier</text>
+  <text x="536" y="129" fill="#cbd5e1" font-size="8.6">• Session → ToolCall 层次紧配额（单调只紧不松 EPERM）</text>
+  <text x="536" y="143" fill="#cbd5e1" font-size="8.5">• 两级延迟退费零断档不变量 · 越限 -12 ENOMEM 记审计环</text>
 
-  <!-- Row 2 Right: Unified Memory Quota, 2M->4K CoW & Zero-on-Free -->
-  <rect x="484" y="134" width="416" height="196" rx="7" fill="#1e1b2e" stroke="#fbbf24" stroke-width="1.4"/>
-  <text x="498" y="153" fill="#fde68a" font-size="11.5" font-weight="700">3. 统一硬配额、2M→4K 模板裂变与零残留清零 (mm/)</text>
+  <rect x="526" y="168" width="360" height="66" rx="5" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="536" y="184" fill="#bae6fd" font-size="9.8" font-weight="700">2 MiB 共享模板 + 写时 4 KiB 在线 CoW 裂变</text>
+  <text x="536" y="199" fill="#cbd5e1" font-size="8.6">• 多 Worker 共享只读 2M 大页享受 3 级 TLB 加速</text>
+  <text x="536" y="213" fill="#cbd5e1" font-size="8.6">• 首次写入仅裂变私有化 1 × 4 KiB 页（较私有拷贝省 512×）</text>
+  <text x="536" y="226" fill="#94a3b8" font-size="8.4">• 裂变前预扣配额，失败零泄漏回滚；属性 USER|NX 完整继承</text>
 
-  <rect x="498" y="162" width="388" height="52" rx="5" fill="#0f172a" stroke="#f59e0b"/>
-  <text x="508" y="177" fill="#fde68a" font-size="9.8" font-weight="700">SandboxMemAccount 统一硬配额围栏 (防 OOM 连坐)</text>
-  <text x="508" y="191" fill="#cbd5e1" font-size="8.8">• 同一原子账本同时记账：用户态 VM (Demand/CoW) + /wt MemTier + frozen_layers</text>
-  <text x="508" y="205" fill="#cbd5e1" font-size="8.8">• fork() 跨子进程共享、单调收紧禁调大 (EPERM)、超额即时拦截 (-12) + 记审计环</text>
+  <rect x="526" y="244" width="360" height="64" rx="5" fill="#0f172a" stroke="#10b981"/>
+  <text x="536" y="260" fill="#a7f3d0" font-size="9.8" font-weight="700">统一 VMM↔PageCache 文件 mmap 与可睡眠 #PF</text>
+  <text x="536" y="275" fill="#cbd5e1" font-size="8.6">• SYS_MMAP_FILE (206) 零副本直映 PageCache 物理帧</text>
+  <text x="536" y="289" fill="#cbd5e1" font-size="8.6">• 单锁预钉扎闭环 Inode 并发释放 · 同 Inode 跨 VMA W^X 校验</text>
+  <text x="536" y="301" fill="#94a3b8" font-size="8.4">• 缺页处理锁外触发 AHCI I/O 后重试，彻底杜绝持锁睡眠死锁</text>
 
-  <rect x="498" y="222" width="388" height="46" rx="5" fill="#0f172a" stroke="#38bdf8"/>
-  <text x="508" y="237" fill="#bae6fd" font-size="9.8" font-weight="700">2 MiB 共享只读模板 + 在线 2M→4K CoW 裂变</text>
-  <text x="508" y="251" fill="#cbd5e1" font-size="8.8">• 共享运行时/权重页享受大页 TLB 加速；单页写入仅裂变拷贝 4 KiB (省 512× 物理页)</text>
-  <text x="508" y="263" fill="#94a3b8" font-size="8.5">• B2 实测：4 KiB (1p) vs 整页拷贝 2048 KiB (512p)，Buddy 泄漏恒为 0</text>
+  <rect x="526" y="318" width="360" height="56" rx="5" fill="#0f172a" stroke="#a78bfa"/>
+  <text x="536" y="334" fill="#ddd6fe" font-size="9.8" font-weight="700">PG_ZERO_ON_FREE 确定性物理页释放清零</text>
+  <text x="536" y="349" fill="#cbd5e1" font-size="8.6">• 覆盖用户私有页、fork() CoW 共享敏感页与 LayerFS CAS 物理页</text>
+  <text x="536" y="363" fill="#cbd5e1" font-size="8.5">• 归还 Buddy 前整页标量清零，杜绝跨沙箱明文残留</text>
 
-  <rect x="498" y="276" width="388" height="44" rx="5" fill="#0f172a" stroke="#a78bfa"/>
-  <text x="508" y="291" fill="#ddd6fe" font-size="9.8" font-weight="700">PG_ZERO_ON_FREE 确定性物理页擦除 (+400 cyc / 4 KiB)</text>
-  <text x="508" y="305" fill="#cbd5e1" font-size="8.8">• 开启时回溯标记已有私有页及 refcount==1 就地晋升页，释放归还 Buddy 前整页清零</text>
+  <!-- Bottom persistence & telemetry bar -->
+  <line x1="257" y1="386" x2="257" y2="398" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrGreen)"/>
+  <line x1="706" y1="386" x2="706" y2="398" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrCyan)"/>
 
-  <!-- Vertical arrows to bottom foundation -->
-  <line x1="230" y1="330" x2="230" y2="350" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrGreen)"/>
-  <line x1="690" y1="330" x2="690" y2="350" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrCyan)"/>
+  <rect x="20" y="400" width="474" height="48" rx="7" fill="#1e293b" stroke="#10b981" stroke-width="1.3"/>
+  <text x="34" y="418" fill="#6ee7b7" font-size="10.2" font-weight="700">持久化底座：PCI AHCI SATA DMA + ext4 Extent + JBD2 WAL</text>
+  <text x="34" y="436" fill="#e2e8f0" font-size="8.8">仅经审阅 merge 落盘持久化 · 65 点整块/4K 撕裂掉电恢复 (corruptions=0) · 宿主机 e2fsck -fn == 0</text>
 
-  <!-- Row 3: Dual Standard Storage + F1-F4 Whitebox HUD -->
-  <rect x="20" y="352" width="446" height="66" rx="7" fill="#1e293b" stroke="#10b981" stroke-width="1.3"/>
-  <text x="34" y="370" fill="#6ee7b7" font-size="11" font-weight="700">4A. 双标准磁盘持久化底座 (宿主机工具 0 错互验)</text>
-  <text x="34" y="387" fill="#e2e8f0" font-size="9">• ext4 RW + JBD2 WAL + Ext4TxGuard (e2fsck -fn == 0)：仅 Accepted Patch 原子落盘</text>
-  <text x="34" y="403" fill="#e2e8f0" font-size="9">• Btrfs RO + 标量 CRC32C + ROOT_REF 子卷 (btrfs check == 0)：不可变校验基线快照</text>
-
-  <rect x="484" y="352" width="416" height="66" rx="7" fill="#1e293b" stroke="#38bdf8" stroke-width="1.3"/>
-  <text x="498" y="370" fill="#7dd3fc" font-size="11" font-weight="700">4B. F1–F4 开中断 (IF=1) 白盒遥测 HUD 现场观测</text>
-  <text x="498" y="387" fill="#e2e8f0" font-size="9">• F1 Quota/Zero-on-Free/2M→4K · F2 3/4 级页表 walk_va &amp; #PF</text>
-  <text x="498" y="403" fill="#e2e8f0" font-size="9">• F3 EEVDF/PIP 甘特图 + wt-trash-gc · F4 /wt 挂载 + Checkouts/Denials/审计环</text>
+  <rect x="512" y="400" width="388" height="48" rx="7" fill="#1e293b" stroke="#38bdf8" stroke-width="1.3"/>
+  <text x="526" y="418" fill="#7dd3fc" font-size="10.2" font-weight="700">白盒教学实时观测：GOP F1–F4 HUD (IF=1)</text>
+  <text x="526" y="436" fill="#e2e8f0" font-size="8.8">F1 配额/裂变/清零 · F2 3/4 级页表 · F3 4 核甘特/PIP · F4 LayerFS CAS/审计</text>
 </svg>
