@@ -29,10 +29,10 @@
 ## 三、工程参考与构建环境工具说明
 
 - **链接脚本与 Limine 请求段布局**：参考了 Limine 官方模板 [limine-rust-template](https://github.com/limine-bootloader/limine-rust-template)（BSD-0-Clause / Public Domain 模板示例），并针对 VexelOS 独立定制了 Higher-Half 入口 `_start` 与 `.limine_requests` 独立段保留规则。
-- **AI-Native Checkout 引擎架构理念启发致谢**：VexelOS 内核原生 `/wt` Checkout 引擎（`kernel/src/fs/checkout.rs`）在路径分类（`Source` / `Cache` / `Local` / `Hidden`）、`Change-Time Fence` 变更围栏及工作树隔离语义方面，受到开源项目 [**`stencil-hq/ovnfs`**](https://github.com/stencil-hq/ovnfs)（MIT License）架构理念的启发；本项目的全部实现均为 **100% 独立原生 `no_std` Rust 原创代码（零代码复制）**，并在内核态与 VexelOS 进程隔离（Capsicum `cap_enter` + 血缘绑定）、统一内存硬配额（`SandboxMemAccount`）及多级 QoS 调度（`AgentRole` + 公平带 `PIP` + `IDLE_GC`）深度融合。
+- **AI-Native Checkout 引擎架构理念启发致谢**：VexelOS 内核原生 `/wt` Checkout 引擎（`kernel/src/fs/layerfs/`）在路径分类（`Source` / `Cache` / `Local` / `Hidden`）、`Change-Time Fence` 变更围栏及工作树隔离语义方面，受到开源项目 [**`stencil-hq/ovnfs`**](https://github.com/stencil-hq/ovnfs)（MIT License）架构理念的启发；本项目的全部实现均为 **100% 独立原生 `no_std` Rust 原创代码（零代码复制）**，并在内核态与 VexelOS 进程隔离（Capsicum `cap_enter` + 血缘绑定）、统一内存硬配额（`SandboxMemAccount`）及多级 QoS 调度（`AgentRole` + 公平带 `PIP` + `IDLE_GC`）深度融合。
 - **构建与测试环境工具**（仅存在于 `Dockerfile` 构建/测试镜像中，不静态链接或打包进内核镜像）：
   - Rust Nightly 工具链（`nightly-2026-12-08`，MIT / Apache-2.0）
-  - GNU Make / NASM / `xorriso` / `mtools` / `dosfstools` / `e2fsprogs`（`mkfs.ext4`、`e2fsck`、`debugfs`）/ `btrfs-progs`（`mkfs.btrfs`、`btrfs check`）
+  - GNU Make / NASM / `xorriso` / `mtools` / `dosfstools` / `e2fsprogs`（`mkfs.ext4`、`e2fsck`、`debugfs`）
   - QEMU (`qemu-system-x86`) 与 EDK2 OVMF 固件（仅用于开发期自动化冒烟测试与截图验证）
 
 ---

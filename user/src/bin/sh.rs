@@ -224,16 +224,18 @@ fn parse_u64(s: &[u8]) -> Option<u64> {
     Some(val)
 }
 
+const MAX_WT_NAME: usize = 48;
+
 #[derive(Clone, Copy)]
 struct WtEntry {
-    name: [u8; 32],
+    name: [u8; MAX_WT_NAME],
     len: usize,
     wt_id: u64,
 }
 
 impl WtEntry {
     const fn empty() -> Self {
-        Self { name: [0; 32], len: 0, wt_id: 0 }
+        Self { name: [0; MAX_WT_NAME], len: 0, wt_id: 0 }
     }
 }
 
@@ -246,8 +248,20 @@ impl WtTable {
         Self { slots: [WtEntry::empty(); 8] }
     }
 
+    fn check_insertable(&self, name: &[u8]) -> Result<(), &'static [u8]> {
+        if name.is_empty() || name.len() > MAX_WT_NAME {
+            return Err(b"wt: workspace name must be 1..=48 bytes\n");
+        }
+        for s in &self.slots {
+            if s.wt_id == 0 || (s.len == name.len() && &s.name[..s.len] == name) {
+                return Ok(());
+            }
+        }
+        Err(b"wt: shell workspace table full (max 8)\n")
+    }
+
     fn insert(&mut self, name: &[u8], wt_id: u64) {
-        if name.is_empty() || name.len() > 32 {
+        if name.is_empty() || name.len() > MAX_WT_NAME {
             return;
         }
         for s in &mut self.slots {
@@ -310,6 +324,10 @@ fn builtin_wt(pipe: &Pipeline, st_idx: usize, wts: &mut WtTable) -> i32 {
                 write_all(2, b"Usage: wt create <name> <base_path>\n");
                 return 2;
             };
+            if let Err(msg) = wts.check_insertable(name) {
+                write_all(2, msg);
+                return 2;
+            }
             let (Some(n1), Some(n2)) = (make_nul_path(name, &mut p1), make_nul_path(base, &mut p2)) else {
                 return 1;
             };
@@ -457,9 +475,22 @@ fn builtin_wt(pipe: &Pipeline, st_idx: usize, wts: &mut WtTable) -> i32 {
                 write_all(2, b"Usage: wt branch <src> <new_name> [from_commit_id]\n");
                 return 2;
             };
+            let from_cid = match pipe.arg(st_idx, 4) {
+                None => 0,
+                Some(s) => match parse_u64(s) {
+                    Some(v) => v,
+                    None => {
+                        write_all(2, b"wt branch: invalid from_commit_id\n");
+                        return 2;
+                    }
+                },
+            };
+            if let Err(msg) = wts.check_insertable(dst) {
+                write_all(2, msg);
+                return 2;
+            }
             let Some(src_id) = wts.lookup(src) else { write_all(2, b"wt: unknown source workspace\n"); return 1; };
             let Some(nd) = make_nul_path(dst, &mut p1) else { return 1; };
-            let from_cid = pipe.arg(st_idx, 4).and_then(parse_u64).unwrap_or(0);
             let cid = sys_wt_fork_at(src_id, &p1[..nd], from_cid);
             if cid <= 0 {
                 write_all(2, b"wt branch failed rc=");

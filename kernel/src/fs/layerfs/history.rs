@@ -211,6 +211,8 @@ impl Manifest {
                     if let Some(tail) = lk.strip_prefix(&origin_prefix) {
                         let proj_k = alloc::format!("{}/{}", d_new, tail);
                         if !dirty_entries.contains_key(&proj_k)
+                            && find_longest_redirect(&proj_k, &dirty_redirects)
+                                .is_some_and(|(best, _)| best == d_new.as_str())
                             && !is_blocked_by_ancestor(&dirty_entries, &proj_k, Some(d_new.as_str()))
                         {
                             out_entries.insert(proj_k, lv.clone());
@@ -220,7 +222,8 @@ impl Manifest {
                 for (l_new, l_base) in &low.redirects {
                     if let Some(tail) = l_new.strip_prefix(&origin_prefix) {
                         let proj_new = alloc::format!("{}/{}", d_new, tail);
-                        if !dirty_redirects.contains_key(&proj_new)
+                        if find_longest_redirect(&proj_new, &dirty_redirects)
+                            .is_some_and(|(best, _)| best == d_new.as_str())
                             && !is_dir_blocked_in_layer(&dirty_entries, &proj_new, Some(d_new.as_str()))
                         {
                             out_redirects.insert(proj_new, l_base.clone());
@@ -329,7 +332,7 @@ impl CommitHistory {
     pub(super) fn commit(
         &mut self,
         next_commit_id: &mut u64,
-        dirty: DirtyOverlay,
+        dirty: &mut DirtyOverlay,
         tick: u64,
         branch_gen: u64,
         trim_oldest: bool,
@@ -338,8 +341,9 @@ impl CommitHistory {
             return Err(CheckoutError::LimitExceeded);
         }
         self.commits.try_reserve(1).map_err(|_| CheckoutError::QuotaExceeded)?;
-        let changed_entries = dirty.touched_entry_count();
-        let manifest = Manifest::compose_from_dirty(self.head_manifest(), dirty)?;
+        let taken = core::mem::replace(dirty, DirtyOverlay::new());
+        let changed_entries = taken.touched_entry_count();
+        let manifest = Manifest::compose_from_dirty(self.head_manifest(), taken)?;
         let manifest_hash = manifest.compute_hash();
         let blob_pages = manifest.unique_blob_pages();
         let parent_id = self.commits.last().map(|c| c.id);

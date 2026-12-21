@@ -336,12 +336,23 @@ impl WorkspaceQuotaLedger {
 
     pub(super) fn try_charge_delta(&mut self, delta: usize, wt_id: u64, reason: &'static str) -> Result<(), CheckoutError> {
         if delta == 0 { return Ok(()); }
-        let add = u32::try_from(delta).map_err(|_| CheckoutError::QuotaExceeded)?;
+        let add = u32::try_from(delta).map_err(|_| {
+            Self::audit_denied(wt_id, reason);
+            CheckoutError::QuotaExceeded
+        })?;
+        let next = self.charged_pages.checked_add(add).ok_or_else(|| {
+            Self::audit_denied(wt_id, reason);
+            CheckoutError::QuotaExceeded
+        })?;
+        if (next as usize) > super::policy::MEM_TIER_MAX_PAGES {
+            Self::audit_denied(wt_id, reason);
+            return Err(CheckoutError::QuotaExceeded);
+        }
         if let Some(ref acc) = self.account && acc.try_charge_wt(add).is_err() {
             Self::audit_denied(wt_id, reason);
             return Err(CheckoutError::QuotaExceeded);
         }
-        self.charged_pages = self.charged_pages.saturating_add(add);
+        self.charged_pages = next;
         Ok(())
     }
 

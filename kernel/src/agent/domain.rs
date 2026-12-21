@@ -504,7 +504,9 @@ pub fn on_branch_committed(
             && dom.branch_id == wt_id
         {
             dom.receipt_flags |= RECEIPT_FLAG_COMMITTED;
-            dom.frozen_diff = Some((files_created, files_modified, files_deleted, branch_gen));
+            if dom.state != DomainState::Closed || dom.frozen_diff.is_none() {
+                dom.frozen_diff = Some((files_created, files_modified, files_deleted, branch_gen));
+            }
         }
     }
 }

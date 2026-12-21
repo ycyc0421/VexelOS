@@ -281,9 +281,33 @@ impl Checkout {
             Plan::Base(abs, mode, stable_ino, size) => {
                 let needed = size.div_ceil(PAGE_SIZE_4K as usize);
                 self.ledger.try_charge_delta(needed, self.wt_id, "wt_copy_up quota exceeded")?;
+                let mut charged = needed;
                 let mut wb = WriteBuffer::new();
-                vfs_stream_4k(&abs, |off, slice| wb.write_at(off as usize, slice).map(|_| ()))
-                    .inspect_err(|_| self.ledger.release_delta(needed))?;
+                let ledger = &mut self.ledger;
+                let wt_id = self.wt_id;
+                let res = vfs_stream_4k(&abs, |off, slice| {
+                    let end = (off as usize)
+                        .checked_add(slice.len())
+                        .ok_or(CheckoutError::QuotaExceeded)?;
+                    let req_pages = if slice.is_empty() {
+                        charged
+                    } else {
+                        end.div_ceil(PAGE_SIZE_4K as usize)
+                    };
+                    if req_pages > charged {
+                        ledger.try_charge_delta(
+                            req_pages - charged,
+                            wt_id,
+                            "wt_copy_up quota exceeded",
+                        )?;
+                        charged = req_pages;
+                    }
+                    wb.write_at(off as usize, slice).map(|_| ())
+                });
+                if let Err(e) = res {
+                    ledger.release_delta(charged);
+                    return Err(e);
+                }
                 DirtyEntry::File { buf: wb, mode, stable_ino }
             }
         };
@@ -434,13 +458,13 @@ impl Checkout {
         }
         let old_class = self.check_rel_policy(old_rel, enforce_secret)?;
         let new_class = self.check_rel_policy(new_rel, enforce_secret)?;
+        if old_class != new_class {
+            return Err(CheckoutError::AccessDenied);
+        }
         let old_meta = self.lookup(old_rel, enforce_secret)?;
         self.ensure_parent_dir_exists(new_rel, enforce_secret)?;
 
         if old_meta.file_type == FileType::Dir {
-            if old_class != new_class {
-                return Err(CheckoutError::AccessDenied);
-            }
             if self.lookup(new_rel, enforce_secret).is_ok() {
                 return Err(CheckoutError::AlreadyExists);
             }
@@ -477,11 +501,6 @@ impl Checkout {
             return Ok(());
         }
 
-        if old_class != new_class
-            && (old_class.is_secret() || new_class.is_secret() || old_class.is_cache() || old_class.is_hidden() || new_class.is_hidden())
-        {
-            return Err(CheckoutError::AccessDenied);
-        }
         if self.lookup(new_rel, enforce_secret).is_ok_and(|m| m.file_type == FileType::Dir) {
             return Err(CheckoutError::InvalidPath);
         }

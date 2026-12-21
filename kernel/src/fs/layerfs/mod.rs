@@ -334,13 +334,9 @@ pub fn commit_checkout(wt_id: u64, trim_oldest: bool) -> Result<CommitLogEntry, 
             if wt.status == BranchStatus::ConflictLost || wt.status == BranchStatus::Aborted {
                 return Err(CheckoutError::Conflict);
             }
-            if wt.history.len() >= MAX_COMMITS_PER_BRANCH && !trim_oldest {
-                return Err(CheckoutError::LimitExceeded);
-            }
-            let dirty = core::mem::replace(&mut wt.dirty, DirtyOverlay::new());
-            let pair = wt.history.commit(&mut next_cid, dirty, tick, wt.branch_gen, trim_oldest)?;
+            let commit_res = wt.history.commit(&mut next_cid, &mut wt.dirty, tick, wt.branch_gen, trim_oldest);
             wt.reconcile_ledger();
-            pair
+            commit_res?
         };
         reg.next_commit_id = next_cid;
         res
@@ -428,9 +424,9 @@ pub fn branch_checkout_owned(
     let (base, child_history, fence_epoch, src_synth, src_group) = {
         let src = reg.get_by_id_mut(src_wt_id)?;
         if from_commit_id == 0 && !src.dirty.is_empty() {
-            let dirty = core::mem::replace(&mut src.dirty, DirtyOverlay::new());
-            let _ = src.history.commit(&mut next_cid, dirty, tick, src.branch_gen, false)?;
+            let commit_res = src.history.commit(&mut next_cid, &mut src.dirty, tick, src.branch_gen, false);
             src.reconcile_ledger();
+            let _ = commit_res?;
             STAT_TOTAL_SNAPS.fetch_add(1, Ordering::AcqRel);
         }
         (Arc::clone(&src.base), src.history.fork_prefix(from_commit_id)?, src.fence_epoch, src.next_synth_id, src.branch_group_id)
