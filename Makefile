@@ -7,7 +7,6 @@ DOCKER_KVM := $(shell if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then g=$$(stat -c '
 
 DOCKER_RUN = docker run --rm \
 	-u $(UID_GID) \
-	$(if $(MINI_PI_SRC),-e MINI_PI_SRC=$(MINI_PI_SRC)) \
 	-v "$(CURDIR):/workspace" \
 	-v "$(CARGO_CACHE_VOL):/cargo-cache" \
 	-w /workspace \
@@ -56,8 +55,7 @@ DEFAULT_ISO_DEPS := \
 	docs/LICENSE-DOCS.md \
 	docs/THIRD_PARTY.md \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker.ld kernel/src/*.rs kernel/src/*/*.rs kernel/src/*/*/*.rs) \
-	$(wildcard user/Cargo.toml user/build.rs user/linker.ld user/src/*.rs user/src/bin/*.rs) \
-	$(wildcard third_party/mini-pi/Cargo.toml third_party/mini-pi/crates/mini-pi-core/Cargo.toml third_party/mini-pi/crates/mini-pi-core/src/*.rs third_party/mini-pi/crates/mini-pi-core/src/*/*.rs third_party/mini-pi/crates/mini-pi-vexel/Cargo.toml third_party/mini-pi/crates/mini-pi-vexel/build.rs third_party/mini-pi/crates/mini-pi-vexel/linker.ld third_party/mini-pi/crates/mini-pi-vexel/src/*.rs)
+	$(wildcard user/Cargo.toml user/build.rs user/linker.ld user/src/*.rs user/src/bin/*.rs)
 
 .PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot clean
 

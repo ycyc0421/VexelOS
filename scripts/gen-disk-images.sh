@@ -21,14 +21,14 @@ cat >"${INITRD_ROOT}/README.txt" <<'EOF'
 VexelOS v0.7.0 - Auditable Mixed-Workload Whitebox Teaching Kernel (x86_64 Rust no_std)
 =======================================================================================
 Mount Layout:
-  /           -> POSIX USTAR InitRD (RO, includes 9 static W^X Ring 3 ELFs in /bin/, incl. /bin/sh.elf, /bin/contract_demo.elf, /bin/mmap_demo.elf, /bin/swarm_demo.elf & /bin/mini_pi.elf)
+  /           -> POSIX USTAR InitRD (RO, includes 8 static W^X Ring 3 ELFs in /bin/, incl. /bin/sh.elf, /bin/contract_demo.elf, /bin/mmap_demo.elf & /bin/swarm_demo.elf)
   /proc       -> Dynamic Linux-style kernel telemetry (/proc/meminfo, buddyinfo,
                  slabinfo, schedstat, mounts, cacheinfo)
-  /mnt/ext4   -> Linux ext4 controlled RW subset (Extent tree, JBD2 WAL, /.pi_workspace)
+  /mnt/ext4   -> Linux ext4 controlled RW subset (Extent tree, JBD2 WAL)
   /wt         -> M7 Kernel-native AI-Native Checkout engine (PathClasses, Fence, Memory Tier)
-  Security    -> Capsicum capability mode + SYS_GETRANDOM (223) ChaCha20 CSPRNG + RFC 8446 TLS 1.3 HTTPS (X25519 + ChaCha20-Poly1305 + SPKI pin)
+  Security    -> Capsicum capability mode + SYS_GETRANDOM (223) ChaCha20 CSPRNG + CAP_NET isolation
 
-Try: sh, pi [--chat], demo contracts, demo agent, demo swarm, demo mmap, demo net, bench-agent, bench-all, bench-crash, hud 1..4 (or F1-F4), audit
+Try: sh, wt, demo contracts, demo agent, demo swarm, demo mmap, demo net, bench-agent, bench-all, bench-crash, hud 1..4 (or F1-F4), audit
 EOF
 
 echo "vexel-os" >"${INITRD_ROOT}/etc/hostname"
@@ -37,7 +37,6 @@ Welcome to VexelOS v0.7.0 (26OS_HDK / Team T2026102699913644)
 EOF
 
 USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
-MINI_PI_BIN_PATH="${MINI_PI_BIN:-build/mini-pi-target/x86_64-unknown-none/release/mini_pi}"
 PACKED_ELFS=0
 for bin in hello bench_syscall agent_demo net_demo swarm_demo mmap_demo contract_demo sh; do
     if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
@@ -46,11 +45,6 @@ for bin in hello bench_syscall agent_demo net_demo swarm_demo mmap_demo contract
         PACKED_ELFS=$((PACKED_ELFS + 1))
     fi
 done
-if [[ -f "${MINI_PI_BIN_PATH}" ]]; then
-    cp "${MINI_PI_BIN_PATH}" "${INITRD_ROOT}/bin/mini_pi.elf"
-    chmod 0755 "${INITRD_ROOT}/bin/mini_pi.elf"
-    PACKED_ELFS=$((PACKED_ELFS + 1))
-fi
 cat >"${INITRD_ROOT}/bin/README.txt" <<EOF
 VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
   /bin/hello.elf            - Ring 3 getpid + /README.txt & /proc/meminfo syscalls
@@ -60,8 +54,7 @@ VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
   /bin/swarm_demo.elf       - M12 Multi-Process Execve/Fexecve + Pipe/Dup2 + Cap-IPC + EventPoll (epoll) closure
   /bin/mmap_demo.elf        - M14 Unified File-Backed mmap (VMM<->PageCache fusion, MAP_SHARED/PRIVATE, msync, munmap)
   /bin/contract_demo.elf    - Stage 2A Four AI-Native Kernel Contracts (Externalization Barrier, First-Commit-Wins, Hierarchical Quota, Process-Tree Reap, ExecutionReceipt, Concord Gen)
-  /bin/sh.elf               - Stage 2B Ring 3 Interactive Shell (foreground TTY, multi-stage POSIX pipes, builtins, /bin/*.elf & pi --chat handoff)
-  /bin/mini_pi.elf          - M8c/M13c/Stage 2B Standalone Mini-Pi Ring 3 Coding Agent (Single-shot + Multi-turn Hub-and-Spoke --chat + TLS 1.3 HTTPS LLM)
+  /bin/sh.elf               - Stage 2B Ring 3 Interactive Shell (foreground TTY, multi-stage POSIX pipes, builtins & /bin/*.elf execution)
 EOF
 
 tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \
@@ -72,28 +65,7 @@ tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \
 # 2. Standard Linux ext4 image with JBD2 Journal (/boot/ext4.img, 8 MiB)
 # ----------------------------------------------------------------------------
 EXT4_ROOT="${WORK_DIR}/ext4_root"
-mkdir -p "${EXT4_ROOT}/docs" "${EXT4_ROOT}/var" "${EXT4_ROOT}/.pi_workspace/src"
-
-cat >"${EXT4_ROOT}/.pi_workspace/src/app.rs" <<'EOF'
-pub fn multiply(a: i32, b: i32) -> i32 {
-    a * b
-}
-
-fn main() {
-    let _ = multiply(6, 7);
-}
-EOF
-
-cat >"${EXT4_ROOT}/.pi_workspace/.env" <<'EOF'
-VEXEL_CANARY_SECRET=must_be_blocked_by_checkout_local_secret
-EOF
-
-cat >"${EXT4_ROOT}/.pi_workspace/README.txt" <<'EOF'
-VexelOS Mini-Pi Coding Agent Demo Workspace (/mnt/ext4/.pi_workspace)
----------------------------------------------------------------------
-- src/app.rs : Source file isolated in /wt/pi-agent Checkout (reviewed via 'pi diff', committed via 'pi apply')
-- .env       : Non-sensitive canary test file classified as PathClass::Local { is_secret: true } (blocked with EACCES + SECRET_DENY)
-EOF
+mkdir -p "${EXT4_ROOT}/docs" "${EXT4_ROOT}/var"
 
 cat >"${EXT4_ROOT}/welcome.txt" <<'EOF'
 Hello from VexelOS standard Linux ext4 filesystem!

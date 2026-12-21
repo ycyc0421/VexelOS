@@ -16,7 +16,7 @@ if [[ ! -f "${ISO_PATH}" ]]; then
     exit 1
 fi
 
-for tool in qemu-system-x86_64 e2fsck debugfs mkfs.ext4 openssl sha256sum; do
+for tool in qemu-system-x86_64 e2fsck debugfs mkfs.ext4 python3; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "ERROR: required tool '${tool}' is not installed in PATH" >&2
         exit 1
@@ -54,19 +54,65 @@ fi
 
 WORK_DIR="$(mktemp -d /tmp/vexel-smoke-m3a.XXXXXX)"
 HTTP_SERVER_PID=""
-HTTPS_SERVER_PID=""
 cleanup() {
     if [[ -n "${HTTP_SERVER_PID}" ]]; then
         kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
         wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
     fi
-    if [[ -n "${HTTPS_SERVER_PID}" ]]; then
-        kill "${HTTPS_SERVER_PID}" >/dev/null 2>&1 || true
-        wait "${HTTPS_SERVER_PID}" >/dev/null 2>&1 || true
-    fi
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
+
+start_local_http_stub() {
+    local mode="$1"
+    python3 -c '
+import http.server
+class ReusableHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+class HealthHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 2.0
+    def log_message(self, fmt, *args): pass
+    def do_GET(self):
+        self.close_connection = True
+        body = b"{\"status\":\"ok\",\"service\":\"vexel-m8a-health-ok\"}\n"
+        status = 200 if self.path == "/health" else 404
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+ReusableHTTPServer(("127.0.0.1", 18080), HealthHandler).serve_forever()
+' >/dev/null 2>&1 &
+    HTTP_SERVER_PID=$!
+
+    python3 -c '
+import socket, sys, time
+for _ in range(50):
+    try:
+        with socket.create_connection(("127.0.0.1", 18080), timeout=0.1):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.05)
+sys.exit(1)
+' || {
+        echo "FAIL [${mode}]: local HTTP/1.1 stub failed to bind 127.0.0.1:18080" >&2
+        return 1
+    }
+}
+
+stop_local_http_stub() {
+    if [[ -n "${HTTP_SERVER_PID}" ]]; then
+        kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+        wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
+        HTTP_SERVER_PID=""
+    fi
+}
 
 echo "==> [smoke-test] Generating clean baseline ext4 test disk fixture..."
 bash scripts/gen-disk-images.sh "${WORK_DIR}/base"
@@ -214,12 +260,8 @@ run_case() {
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
-        "[mini-pi] SNAP_OK snap_id="
-        "invalid tool binary stem"
         "quoted_pipe"
-        "[Kernel Receipt:"
-        "[mini-pi] CHAT_EXIT ok"
-        "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
+        "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -285,29 +327,12 @@ run_net_case() {
     cp "${WORK_DIR}/base/ext4.img" "${ext4_work}"
 
     echo "============================================================"
-    echo "==> [smoke-test] Running llm_bridge.py --self-test & starting mock bridge on 127.0.0.1:18080 for M8a+M8c SLIRP test..."
+    echo "==> [smoke-test] Starting inline Python HTTP/1.1 stub on 127.0.0.1:18080 for Mode 6 (${mode})..."
     echo "============================================================"
-    python3 third_party/mini-pi/bridge/llm_bridge.py --self-test
-    python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18080 --quiet >/dev/null 2>&1 &
-    HTTP_SERVER_PID=$!
-
-    # Wait until 127.0.0.1:18080 is accepting connections
-    python3 -c '
-import socket, sys, time
-for _ in range(50):
-    try:
-        with socket.create_connection(("127.0.0.1", 18080), timeout=0.1):
-            sys.exit(0)
-    except OSError:
-        time.sleep(0.05)
-sys.exit(1)
-' || {
-        echo "FAIL [${mode}]: llm_bridge.py --mode mock failed to bind 127.0.0.1:18080" >&2
-        return 1
-    }
+    start_local_http_stub "${mode}"
 
     echo "============================================================"
-    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + ATA + Intel e1000 SLIRP + Mini-Pi, iso=${ISO_PATH})"
+    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + ATA + Intel e1000 SLIRP, iso=${ISO_PATH})"
     echo "============================================================"
 
     set +e
@@ -332,9 +357,7 @@ sys.exit(1)
     local rc=$?
     set -e
 
-    kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
-    wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
-    HTTP_SERVER_PID=""
+    stop_local_http_stub
 
     cat "${log_file}"
 
@@ -356,12 +379,8 @@ sys.exit(1)
         "[net_demo.elf] CHECK6 ok: fork() inherited TCP socket + child SIGSEGV (-11) cleanup verified"
         "[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE+FORK_SIGSEGV verified"
         "[PASS] M8a Intel e1000 + TCP/IP + CAP_NET (/bin/net_demo.elf):"
-        "[mini-pi] Sandbox locked:"
-        "[mini-pi] Stats: turns="
-        "MINI_PI PASS"
-        "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
-        "[PASS] Stage 2B P0-2 Mini-Pi --chat Hub-and-Spoke Containment:"
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
+        "[PASS] M11 DMA & Hardware IRQ I/O:"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
         "[PASS] M13b Kernel CSPRNG + SYS_GETRANDOM (223) + M12 P2 Polish:"
         "MMAP_DEMO PASS"
@@ -371,46 +390,31 @@ sys.exit(1)
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
-        "[mini-pi] SNAP_OK snap_id="
-        "invalid tool binary stem"
         "quoted_pipe"
-        "[Kernel Receipt:"
-        "[mini-pi] CHAT_EXIT ok"
-        "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
+        "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
     for marker in "${net_markers[@]}"; do
         if ! grep -Fq "${marker}" "${log_file}"; then
-            echo "FAIL [${mode}]: missing required M8a/M8c network marker '${marker}'" >&2
+            echo "FAIL [${mode}]: missing required M8a network marker '${marker}'" >&2
             return 1
         fi
     done
 
-    if ! grep -Eq '\[mini-pi\] Stats: turns=[1-9][0-9]*' "${log_file}" \
-        || ! grep -Eq 'MINI_PI PASS turns=[1-9][0-9]*' "${log_file}"; then
-        echo "FAIL [${mode}]: missing dynamic '[mini-pi] Stats: turns=<n>' / 'MINI_PI PASS turns=<n>' marker" >&2
+    if ! grep -Eq '\[PASS\] M11 DMA & Hardware IRQ I/O:.*e1000_irq=[1-9][0-9]*\([^)]+\) zero_leak=ok' "${log_file}"; then
+        echo "FAIL [${mode}]: missing non-zero e1000_irq or zero_leak=ok in M11 marker" >&2
         return 1
     fi
 
-    if grep -Fq "VEXEL_CANARY_SECRET=must_be_blocked_by_checkout_local_secret" "${log_file}"; then
-        echo "FAIL [${mode}]: .env canary secret plaintext leaked into serial log!" >&2
-        return 1
-    fi
-
-    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M8c patch verification on disposable ATA ext4 (${mode})..."
+    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & ext4 cleanliness check (${mode})..."
     e2fsck -fn "${ext4_work}"
-    DBG_APP_RS="$(debugfs -R "cat /.pi_workspace/src/app.rs" "${ext4_work}")"
-    grep -Fq "pub fn add(a: i32, b: i32) -> i32" <<<"${DBG_APP_RS}" || {
-        echo "FAIL [${mode}]: /.pi_workspace/src/app.rs does not contain committed 'pub fn add(a: i32, b: i32) -> i32'!" >&2
-        return 1
-    }
     DBG_NET_LS="$(debugfs -R "ls /" "${ext4_work}")"
     if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_NET_LS}"; then
         echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
         return 1
     fi
-    echo "PASS [${mode^^}]: exit code ${rc}, all ${#net_markers[@]} M8a+M8c e1000/DHCP/ping/HTTP/CAP_NET/Mini-Pi markers + debugfs app.rs + e2fsck -fn=0 verified!"
+    echo "PASS [${mode^^}]: exit code ${rc}, all ${#net_markers[@]} M8a e1000/DHCP/ping/HTTP/CAP_NET/e1000_irq markers + e2fsck -fn=0 verified!"
 }
 
 run_serial_none_case() {
@@ -454,59 +458,12 @@ run_ahci_smp4_net_case() {
     cp "${WORK_DIR}/base/ext4.img" "${ext4_work}"
 
     echo "============================================================"
-    echo "==> [smoke-test] Generating ephemeral ECDSA P-256 cert & injecting /.pi_tls_endpoint (SPKI pin) for Mode 8 (${mode})..."
+    echo "==> [smoke-test] Starting inline Python HTTP/1.1 stub on 127.0.0.1:18080 for Mode 8 (${mode})..."
     echo "============================================================"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-        -nodes -keyout "${WORK_DIR}/tls.key" -out "${WORK_DIR}/tls.crt" \
-        -days 1 -subj "/CN=10.0.2.2" -addext "subjectAltName=IP:10.0.2.2" >/dev/null 2>&1
-    local spki_sha256
-    spki_sha256="$(openssl x509 -in "${WORK_DIR}/tls.crt" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
-    if [[ ! "${spki_sha256}" =~ ^[0-9a-f]{64}$ ]]; then
-        echo "FAIL [${mode}]: invalid SPKI SHA-256 fingerprint '${spki_sha256}'" >&2
-        return 1
-    fi
-    cat >"${WORK_DIR}/pi_tls_endpoint" <<EOF
-https://10.0.2.2:18443/v1/chat/completions
-pin=${spki_sha256}
-EOF
-    debugfs -w -R "write ${WORK_DIR}/pi_tls_endpoint /.pi_tls_endpoint" "${ext4_work}" >/dev/null 2>&1
-    e2fsck -fn "${ext4_work}"
-    debugfs -R "cat /.pi_tls_endpoint" "${ext4_work}" | grep -Fq "pin=${spki_sha256}" || {
-        echo "FAIL [${mode}]: /.pi_tls_endpoint missing expected SPKI pin on ${ext4_work}" >&2
-        return 1
-    }
-    echo "==> [smoke-test] Injected /.pi_tls_endpoint (https://10.0.2.2:18443/v1/chat/completions, spki_sha256=${spki_sha256})"
+    start_local_http_stub "${mode}"
 
     echo "============================================================"
-    echo "==> [smoke-test] Starting mock llm_bridge.py HTTP (:18080 for net_demo) & TLS 1.3 HTTPS (:18443 for mini_pi) for Mode 8 (${mode})..."
-    echo "============================================================"
-    python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18080 --quiet >/dev/null 2>&1 &
-    HTTP_SERVER_PID=$!
-    python3 third_party/mini-pi/bridge/llm_bridge.py --mode mock --host 127.0.0.1 --port 18443 \
-        --tls-cert "${WORK_DIR}/tls.crt" --tls-key "${WORK_DIR}/tls.key" --quiet >/dev/null 2>&1 &
-    HTTPS_SERVER_PID=$!
-
-    python3 -c '
-import socket, sys, time
-for port in (18080, 18443):
-    ok = False
-    for _ in range(50):
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                ok = True
-                break
-        except OSError:
-            time.sleep(0.05)
-    if not ok:
-        sys.stderr.write(f"port {port} not listening\n")
-        sys.exit(1)
-' || {
-        echo "FAIL [${mode}]: llm_bridge.py failed to bind 127.0.0.1:18080 and/or 127.0.0.1:18443" >&2
-        return 1
-    }
-
-    echo "============================================================"
-    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + -smp 4 + AHCI SATA DMA + Intel e1000 IRQ + Mini-Pi TLS 1.3 HTTPS, iso=${ISO_PATH})"
+    echo "==> [smoke-test] Running ${mode^^} boot test (UEFI + -smp 4 + AHCI SATA DMA + Intel e1000 IRQ, iso=${ISO_PATH})"
     echo "============================================================"
 
     truncate -s 64K "${WORK_DIR}/ahci-scratch.raw"
@@ -535,12 +492,7 @@ for port in (18080, 18443):
     local rc=$?
     set -e
 
-    kill "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
-    wait "${HTTP_SERVER_PID}" >/dev/null 2>&1 || true
-    HTTP_SERVER_PID=""
-    kill "${HTTPS_SERVER_PID}" >/dev/null 2>&1 || true
-    wait "${HTTPS_SERVER_PID}" >/dev/null 2>&1 || true
-    HTTPS_SERVER_PID=""
+    stop_local_http_stub
 
     cat "${log_file}"
 
@@ -559,16 +511,12 @@ for port in (18080, 18443):
         "[PASS] M10a SMP + xAPIC/IOAPIC + IPI TLB Shootdown: cpus=4 apic=on ioapic=on"
         "[PASS] M10b Multi-Core SMP Scheduler & Parallel Ring 3: cpus=4 distinct_worker_cpus=4 parallel_ring3=ok"
         "[PASS] M8a Syscall ABI & CAP_NET Policy:"
+        "[net_demo.elf] CHECK1 ok: DNS resolve('evil.example') blocked with ECAPMODE (-94)"
+        "[net_demo.elf] CHECK4 ok: HTTP/1.1 GET /health -> 200 OK"
+        "[net_demo.elf] CHECK5 ok: CAP_REVOKE(sock_fd) -> write/read EREVOKED (-128)"
+        "[net_demo.elf] CHECK6 ok: fork() inherited TCP socket + child SIGSEGV (-11) cleanup verified"
         "[net_demo.elf] PASS: e1000+DHCP+CAP_NET+HTTP200+REVOKE+FORK_SIGSEGV verified"
         "[PASS] M8a Intel e1000 + TCP/IP + CAP_NET (/bin/net_demo.elf):"
-        "[mini-pi] LLM endpoint: https://10.0.2.2:18443/v1/chat/completions (TLS 1.3 pinned)"
-        "[mini-pi] Sandbox locked:"
-        "allow_net=10.0.2.2:18443 cap_mode=ON"
-        "[mini-pi] TLS 1.3 handshake OK (TLS_CHACHA20_POLY1305_SHA256, X25519, spki_pin=verified)"
-        "[mini-pi] Stats: turns="
-        "MINI_PI PASS"
-        "[PASS] M8c End-to-End Mini-Pi Coding Agent (/bin/mini_pi.elf):"
-        "[PASS] Stage 2B P0-2 Mini-Pi --chat Hub-and-Spoke Containment:"
         "active_tcp=0 buddy_leaked=0 slub_leaked=0"
         "[PASS] M11 DMA & Hardware IRQ I/O: storage=ahci-dma"
         "[PASS] M12 Execve + Pipe + Cap-IPC + EventPoll (/bin/swarm_demo.elf):"
@@ -576,22 +524,19 @@ for port in (18080, 18443):
         "MMAP_DEMO PASS"
         "[PASS] Slice A Stage 2 Storage & Merge Regressions:"
         "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
+        "corruptions=0"
         "[SELFTEST][M14] PASS"
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
-        "[mini-pi] SNAP_OK snap_id="
-        "invalid tool binary stem"
         "quoted_pipe"
-        "[Kernel Receipt:"
-        "[mini-pi] CHAT_EXIT ok"
-        "[PASS] Stage 2B Ring 3 Shell & Mini-Pi Chat REPL (/bin/sh.elf + /bin/mini_pi.elf --chat):"
+        "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
     for marker in "${m11_markers[@]}"; do
         if ! grep -Fq "${marker}" "${log_file}"; then
-            echo "FAIL [${mode}]: missing required Mode 8 M11/M13c marker '${marker}'" >&2
+            echo "FAIL [${mode}]: missing required Mode 8 M11 marker '${marker}'" >&2
             return 1
         fi
     done
@@ -606,24 +551,8 @@ for port in (18080, 18443):
         return 1
     fi
 
-    if ! grep -Eq '\[mini-pi\] Stats: turns=[1-9][0-9]*' "${log_file}" \
-        || ! grep -Eq 'MINI_PI PASS turns=[1-9][0-9]*' "${log_file}"; then
-        echo "FAIL [${mode}]: missing dynamic '[mini-pi] Stats: turns=<n>' / 'MINI_PI PASS turns=<n>' marker" >&2
-        return 1
-    fi
-
-    if grep -Fq "VEXEL_CANARY_SECRET=must_be_blocked_by_checkout_local_secret" "${log_file}"; then
-        echo "FAIL [${mode}]: .env canary secret plaintext leaked into Mode 8 serial log!" >&2
-        return 1
-    fi
-
-    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M8c/M11/M13c AHCI DMA persistence verification (${mode})..."
+    echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & debugfs M11 AHCI DMA persistence verification (${mode})..."
     e2fsck -fn "${ext4_work}"
-    DBG_APP_RS="$(debugfs -R "cat /.pi_workspace/src/app.rs" "${ext4_work}")"
-    grep -Fq "pub fn add(a: i32, b: i32) -> i32" <<<"${DBG_APP_RS}" || {
-        echo "FAIL [${mode}]: /.pi_workspace/src/app.rs does not contain committed 'pub fn add(a: i32, b: i32) -> i32'!" >&2
-        return 1
-    }
     DBG_STAT_1="$(debugfs -R "stat /m3a_smoke/verified.txt" "${ext4_work}")"
     grep -Fq "Type: regular" <<<"${DBG_STAT_1}"
     DBG_STAT_4="$(debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}")"
@@ -633,7 +562,7 @@ for port in (18080, 18443):
         echo "FAIL [${mode}]: residual scratch file/dir found on AHCI ext4!" >&2
         return 1
     fi
-    echo "PASS [${mode^^}]: exit code ${rc}, SMP4 + AHCI SATA DMA (2 ports) + e1000 IRQ + Mini-Pi TLS 1.3 HTTPS (X25519+ChaCha20-Poly1305+SPKI pin) + debugfs app.rs + e2fsck -fn=0 verified!"
+    echo "PASS [${mode^^}]: exit code ${rc}, SMP4 + AHCI SATA DMA (2 ports) + e1000 IRQ + net_demo + 65-pt bench-crash + e2fsck -fn=0 verified!"
 }
 
 run_case "bios" "X86BIOS" "ata" -boot d
@@ -649,5 +578,5 @@ run_ahci_smp4_net_case
 e2fsck -fn "${WORK_DIR}/base/ext4.img" >/dev/null
 
 echo "============================================================"
-echo "==> ALL 8 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a+M8c UEFI+ATA+e1000 SLIRP plaintext HTTP mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode + 1 M11+M13c UEFI -smp 4 AHCI SATA DMA (2 ports) + Intel e1000 Hardware IRQ + Mini-Pi TLS 1.3 HTTPS mode (online=4/4, ahci-dma, ahci_disks=2, ahci_irq>0, e1000_irq>0, TLS1.3+SPKI pin, e2fsck=0, zero-leak)"
+echo "==> ALL 8 SMOKE TESTS PASSED: 3 -smp 1 serial modes (BIOS+ATA, UEFI+ATA, UEFI ISO-Only) + 2 -serial none modes (BIOS, UEFI) + 1 M8a UEFI+ATA+e1000 SLIRP HTTP mode + 1 M10a+M10b UEFI+ATA -smp 4 multi-core SMP mode + 1 M11 UEFI -smp 4 AHCI SATA DMA (2 ports) + Intel e1000 Hardware IRQ mode (online=4/4, ahci-dma, ahci_disks=2, ahci_irq>0, e1000_irq>0, e2fsck=0, zero-leak)"
 echo "============================================================"

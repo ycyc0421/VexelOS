@@ -69,12 +69,33 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     KVM_ARGS=(-enable-kvm -cpu host)
 fi
 
-# Start local zero-dependency mock LLM bridge for live M8 `demo net` & `pi` telemetry
-if [[ -f "third_party/mini-pi/bridge/llm_bridge.py" ]]; then
-    PYTHONDONTWRITEBYTECODE=1 python3 third_party/mini-pi/bridge/llm_bridge.py \
-        --mode mock --host 127.0.0.1 --port 18080 --quiet >/dev/null 2>&1 &
-    BRIDGE_PID=$!
-    python3 -c '
+# Start local zero-dependency Python 3 HTTP/1.1 stub for live M8 `demo net` telemetry
+python3 -c '
+import http.server
+class ReusableHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+class HealthHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 2.0
+    def log_message(self, fmt, *args): pass
+    def do_GET(self):
+        self.close_connection = True
+        body = b"{\"status\":\"ok\",\"service\":\"vexel-m8a-health-ok\"}\n"
+        status = 200 if self.path == "/health" else 404
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+ReusableHTTPServer(("127.0.0.1", 18080), HealthHandler).serve_forever()
+' >/dev/null 2>&1 &
+BRIDGE_PID=$!
+python3 -c '
 import socket, sys, time
 for _ in range(50):
     try:
@@ -84,10 +105,9 @@ for _ in range(50):
         time.sleep(0.05)
 sys.exit(1)
 ' || {
-        echo "ERROR: llm_bridge.py --mode mock failed to bind 127.0.0.1:18080" >&2
-        exit 1
-    }
-fi
+    echo "ERROR: local HTTP/1.1 stub failed to bind 127.0.0.1:18080" >&2
+    exit 1
+}
 
 qemu-system-x86_64 \
     -M q35 \
@@ -204,8 +224,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         raise SystemExit("ERROR: Timed out waiting for 'demo agent' AGENT DEMO PASS before HUD screenshots!")
     time.sleep(0.5)
 
-    # 1c. Run live M8 network + CAP_NET + Mini-Pi Coding Agent commands so F1/F4 showcase
-    #     real e1000 SLIRP link/IP, NET_DENY, SECRET_DENY, and active /wt/pi-agent telemetry
+    # 1c. Run live M8 network + CAP_NET commands so F1/F4 showcase real e1000 SLIRP link/IP & NET_DENY telemetry
     send_text(s, "net info\n")
     ni_deadline = time.time() + 15.0
     ni_ok = False
@@ -232,21 +251,6 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         time.sleep(0.4)
     if not dn_ok:
         raise SystemExit("ERROR: Timed out waiting for 'demo net' completion before HUD screenshots!")
-    time.sleep(0.4)
-
-    send_text(s, "pi\n")
-    pi_deadline = time.time() + 30.0
-    pi_ok = False
-    while time.time() < pi_deadline:
-        if os.path.exists(serial_log):
-            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
-                content = sf.read()
-                if "[PI]" in content and "exit=0" in content and "MINI_PI PASS" in content:
-                    pi_ok = True
-                    break
-        time.sleep(0.4)
-    if not pi_ok:
-        raise SystemExit("ERROR: Timed out waiting for 'pi' MINI_PI PASS before HUD screenshots!")
     time.sleep(0.5)
 
     # 2. F1: Memory Panel (Buddy + SLUB + AI-Native MM Quota/Zero-on-Free/2M->4K/WT-MemTier)
@@ -267,10 +271,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     send_key(s, "f4", delay=0.9)
     capture(s, "fs-sec", os.path.join(out_dir, "m4-hud-fs-sec.png"), os.path.join(img_dir, "hud-f4-fs-audit.png"))
 
-    # 6. Press Esc to exit HUD back to vexel> shell and prove interactive responsiveness + staged pi diff
+    # 6. Press Esc to exit HUD back to vexel> shell and prove interactive responsiveness
     send_key(s, "esc", delay=0.8)
-    send_text(s, "pi diff\n")
-    time.sleep(0.6)
     send_text(s, "sysinfo\n")
     time.sleep(0.8)
 
@@ -282,9 +284,7 @@ with open(serial_log, "r", encoding="utf-8", errors="replace") as f:
 
 if "=== VexelOS" not in log_text or "Timer/Traps:" not in log_text:
     raise SystemExit("ERROR: Post-Esc interactive 'sysinfo' response missing in serial log!")
-if "=== Checkout Diff (/wt/pi-agent" not in log_text:
-    raise SystemExit("ERROR: Post-Esc 'pi diff' staged /wt/pi-agent output missing in serial log!")
-print("==> [screenshot] Verified live UEFI F1/F2/F3/F4/Esc HUD switching + M8 e1000/CAP_NET/Mini-Pi + interactive shell return!")
+print("==> [screenshot] Verified live UEFI F1/F2/F3/F4/Esc HUD switching + M8 e1000/CAP_NET + interactive shell return!")
 PY
 
 wait "${QEMU_PID}" 2>/dev/null || true
