@@ -128,30 +128,7 @@ pub fn test_m9a_audit_regressions() {
         assert_eq!(cap::active_node_count(), nodes_before, "CAP_TREE must leak 0 nodes");
     }
 
-    // 4. P2-4: enable_zero_on_free 幂等且仅遍历 PRESENT 页表子树
-    {
-        let (z_before, _) = buddy::zero_on_free_stats();
-        let mut user_as = AddressSpace::new_user().expect("M9a zof AddressSpace");
-        let sparse_va = user_as
-            .alloc_anon_vma(1024 * 1024, VmaFlags::READ | VmaFlags::WRITE, "m9a.sparse")
-            .expect("M9a sparse VMA");
-        let _ = user_as
-            .resolve_user_page_for_uaccess(sparse_va, true)
-            .expect("M9a touch 1 page in sparse VMA");
-        user_as.enable_zero_on_free();
-        assert!(user_as.zero_on_free_enabled());
-        user_as.enable_zero_on_free(); // 幂等早退
-        drop(user_as);
-        let (z_after, _) = buddy::zero_on_free_stats();
-        assert!(
-            z_after > z_before,
-            "ZERO_ON_FREE subtree walk must mark and scrub present private page ({} -> {})",
-            z_before,
-            z_after
-        );
-    }
-
-    // 5. P1-6: bind_account 禁止用无配额账本覆写有限配额 Checkout，且 fork_checkout_owned 对冻结层计费并校验上限
+    // 4. P1-6: bind_account 禁止用无配额账本覆写有限配额 Checkout，支持共享冻结层同/跨账本重绑，且 fork_checkout_owned 对冻结层计费并校验上限
     {
         let strict_acct = Arc::new(SandboxMemAccount::new_unlimited());
         assert_eq!(strict_acct.tighten_quota(4), Ok(4));
@@ -177,16 +154,26 @@ pub fn test_m9a_audit_regressions() {
             Err(checkout::CheckoutError::QuotaExceeded),
             "fork_checkout_owned must reject when inherited frozen layers exceed target quota"
         );
-        // 充足账本 fork_checkout_owned 应精确扣费并在销毁后归零
+        // 充足账本 fork_checkout_owned 精确扣费 + 共享冻结层同账本幂等重绑 + 跨账本迁移零漂移
         let ok_acct = Arc::new(SandboxMemAccount::new_unlimited());
         assert_eq!(ok_acct.tighten_quota(4), Ok(4));
         let fk_id = checkout::fork_checkout_owned(wt_id, "m9a_q_ok", Some(Arc::clone(&ok_acct)), 0)
             .expect("M9a fork_checkout_owned within quota");
         assert_eq!(ok_acct.wt_mem_pages(), 2);
+        checkout::bind_account(fk_id, Arc::clone(&ok_acct))
+            .expect("M9a idempotent re-bind shared frozen layers");
+        assert_eq!(ok_acct.wt_mem_pages(), 2);
+        let alt_acct = Arc::new(SandboxMemAccount::new_unlimited());
+        assert_eq!(alt_acct.tighten_quota(3), Ok(3));
+        checkout::bind_account(fk_id, Arc::clone(&alt_acct))
+            .expect("M9a cross-account re-bind shared frozen layers");
+        assert_eq!(ok_acct.wt_mem_pages(), 0);
+        assert_eq!(alt_acct.wt_mem_pages(), 2);
         checkout::discard_checkout(fk_id, None, true).expect("M9a discard fork");
         checkout::discard_checkout(wt_id, None, true).expect("M9a discard src");
         checkout::gc_drain();
         assert_eq!(ok_acct.wt_mem_pages(), 0);
+        assert_eq!(alt_acct.wt_mem_pages(), 0);
         assert_eq!(strict_acct.wt_mem_pages(), 0);
     }
 

@@ -181,113 +181,61 @@ pub fn test_m3b_capsicum_capabilities() {
     use crate::fs::{page_cache, vfs};
     use crate::user;
 
-    fn emit_exit(c: &mut alloc::vec::Vec<u8>, code: u8) {
-        c.extend_from_slice(&[0xBF, code, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
-    }
-    fn emit_expect_i8(c: &mut alloc::vec::Vec<u8>, expected: i8, fail_code: u8) {
-        c.extend_from_slice(&[0x48, 0x83, 0xF8, expected as u8, 0x74, 14]);
-        emit_exit(c, fail_code);
-    }
-    fn emit_expect_nonneg(c: &mut alloc::vec::Vec<u8>, fail_code: u8) {
-        c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x79, 14]);
-        emit_exit(c, fail_code);
-    }
-    fn emit_sys_imm(c: &mut alloc::vec::Vec<u8>, nr: u32, a1: u32, a2: u32, a3: u32) -> usize {
-        c.push(0xBF);
-        let p = c.len();
-        c.extend_from_slice(&a1.to_le_bytes());
-        c.push(0xBE);
-        c.extend_from_slice(&a2.to_le_bytes());
-        c.push(0xBA);
-        c.extend_from_slice(&a3.to_le_bytes());
-        c.push(0xB8);
-        c.extend_from_slice(&nr.to_le_bytes());
-        c.extend_from_slice(&[0x0F, 0x05]);
-        p
-    }
-
-    let mut code = alloc::vec::Vec::with_capacity(384);
-    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
-    // 1. O_RDWR | O_CREAT | O_EXCL (0xC2) -> fd0 in r12
-    let p_open1 = emit_sys_imm(&mut code, 2, 0, 0xC2, 0o644);
-    emit_expect_nonneg(&mut code, 1);
-    code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
-    // 2. Duplicate O_EXCL -> EEXIST (-17)
-    let p_open2 = emit_sys_imm(&mut code, 2, 0, 0xC2, 0o644);
-    emit_expect_i8(&mut code, -17, 2);
-    // 3. CAP_DERIVE(r12, CAP_READ|CAP_STAT=9) -> fd_ro in r13
-    code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 9, 0, 0, 0, 0xB8, 200, 0, 0, 0, 0x0F, 0x05]);
-    emit_expect_nonneg(&mut code, 3);
-    code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
-    // 4. SYS_WRITE(r13, rsp, 4) -> EACCES (-13)
-    code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x48, 0x89, 0xE6, 0xBA, 4, 0, 0, 0, 0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
-    emit_expect_i8(&mut code, -13, 4);
-    // 5. SYS_FORK() -> child enters cap_mode, tests ECAPMODE on open + unlink + grandchild fork() inheritance
-    code.extend_from_slice(&[0xB8, 57, 0, 0, 0, 0x0F, 0x05]);
-    emit_expect_nonneg(&mut code, 5);
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85]); // test rax, rax; jnz parent
-    let jnz_parent = code.len();
-    code.extend_from_slice(&0i32.to_le_bytes());
-
-    // Child: SYS_CAP_ENTER() == 0
-    code.extend_from_slice(&[0xB8, 203, 0, 0, 0, 0x0F, 0x05]);
-    emit_expect_i8(&mut code, 0, 10);
-    // Child: SYS_OPEN("/etc/hostname", 0, 0) == ECAPMODE (-94)
-    let p_host1 = emit_sys_imm(&mut code, 2, 0, 0, 0);
-    emit_expect_i8(&mut code, -94, 11);
-    // Child: SYS_UNLINK(tmp, 0) == ECAPMODE (-94)
-    let p_unlk_c = emit_sys_imm(&mut code, 87, 0, 0, 0);
-    emit_expect_i8(&mut code, -94, 12);
-    // Child: SYS_FORK() -> grandchild inherits cap_mode
-    code.extend_from_slice(&[0xB8, 57, 0, 0, 0, 0x0F, 0x05]);
-    emit_expect_nonneg(&mut code, 13);
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85]); // jnz child_wait
-    let jnz_cwait = code.len();
-    code.extend_from_slice(&0i32.to_le_bytes());
-    // Grandchild: SYS_OPEN("/etc/hostname", 0, 0) == ECAPMODE (-94), exit(0)
-    let p_host2 = emit_sys_imm(&mut code, 2, 0, 0, 0);
-    emit_expect_i8(&mut code, -94, 14);
-    emit_exit(&mut code, 0);
-
-    // Child wait grandchild: waitpid(rax, rsp)
-    let cwait_pos = code.len();
-    let rel_cw = (cwait_pos as i32) - ((jnz_cwait + 4) as i32);
-    code[jnz_cwait..jnz_cwait + 4].copy_from_slice(&rel_cw.to_le_bytes());
-    code.extend_from_slice(&[0x48, 0x89, 0xC7, 0x48, 0x89, 0xE6, 0xB8, 61, 0, 0, 0, 0x0F, 0x05]);
-    emit_expect_nonneg(&mut code, 15);
-    code.extend_from_slice(&[0x83, 0x3C, 0x24, 0x00, 0x74, 14]);
-    emit_exit(&mut code, 16);
-    emit_exit(&mut code, 0);
-
-    // Parent: waitpid(rax, rsp) -> status==0 -> CAP_REVOKE(r12) -> READ(r13)==EREVOKED(-128) -> close -> unlink -> exit(0)
-    let parent_pos = code.len();
-    let rel_p = (parent_pos as i32) - ((jnz_parent + 4) as i32);
-    code[jnz_parent..jnz_parent + 4].copy_from_slice(&rel_p.to_le_bytes());
-    code.extend_from_slice(&[0x48, 0x89, 0xC7, 0x48, 0x89, 0xE6, 0xB8, 61, 0, 0, 0, 0x0F, 0x05]);
-    emit_expect_nonneg(&mut code, 20);
-    code.extend_from_slice(&[0x83, 0x3C, 0x24, 0x00, 0x74, 14]);
-    emit_exit(&mut code, 21);
-    code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 201, 0, 0, 0, 0x0F, 0x05]); // CAP_REVOKE(r12)
-    emit_expect_i8(&mut code, 0, 22);
-    code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x48, 0x89, 0xE6, 0xBA, 1, 0, 0, 0, 0xB8, 0, 0, 0, 0, 0x0F, 0x05]); // READ(r13)
-    emit_expect_i8(&mut code, -128, 23);
-    code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close(r13)
-    code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close(r12)
-    let p_unlk_p = emit_sys_imm(&mut code, 87, 0, 0, 0);
-    emit_expect_i8(&mut code, 0, 24);
-    emit_exit(&mut code, 0);
-
-    let tmp_va = 0x0040_0000u32 + (code.len() as u32);
-    code.extend_from_slice(b"/mnt/ext4/.cap_demo_probe.tmp\0");
-    let host_va = 0x0040_0000u32 + (code.len() as u32);
-    code.extend_from_slice(b"/etc/hostname\0");
-    for off in [p_open1, p_open2, p_unlk_c, p_unlk_p] {
-        code[off..off + 4].copy_from_slice(&tmp_va.to_le_bytes());
-    }
-    for off in [p_host1, p_host2] {
-        code[off..off + 4].copy_from_slice(&host_va.to_le_bytes());
-    }
-    let cap_elf = build_synthetic_elf64(&code);
+    use super::{Arg, AsmProbeBuilder, Reg};
+    let mut b = AsmProbeBuilder::new();
+    let s_tmp = b.intern(b"/mnt/ext4/.cap_demo_probe.tmp\0");
+    let s_host = b.intern(b"/etc/hostname\0");
+    b.sub_rsp(16);
+    // 1-2. O_RDWR|O_CREAT|O_EXCL (0xC2) -> fd0(r12), duplicate -> EEXIST(-17)
+    b.syscall(2, &[Arg::Str(s_tmp), Arg::Imm(0xC2), Arg::Imm(0o644)]);
+    b.expect_nonneg(1);
+    b.save_rax(Reg::R12);
+    b.syscall(2, &[Arg::Str(s_tmp), Arg::Imm(0xC2), Arg::Imm(0o644)]);
+    b.expect_eq(-17, 2);
+    // 3-4. CAP_DERIVE(r12, CAP_READ|CAP_STAT=9) -> r13, write(r13) -> EACCES(-13)
+    b.syscall(200, &[Arg::Reg(Reg::R12), Arg::Imm(9)]);
+    b.expect_nonneg(3);
+    b.save_rax(Reg::R13);
+    b.syscall(1, &[Arg::Reg(Reg::R13), Arg::Reg(Reg::Rsp), Arg::Imm(4)]);
+    b.expect_eq(-13, 4);
+    // 5. fork() -> child enters cap_mode, tests ECAPMODE on open/unlink + grandchild fork inheritance
+    b.syscall(57, &[]);
+    b.expect_nonneg(5);
+    let jnz_parent = b.jnz_rax_placeholder();
+    b.syscall(203, &[]);
+    b.expect_eq(0, 10);
+    b.syscall(2, &[Arg::Str(s_host), Arg::Imm(0), Arg::Imm(0)]);
+    b.expect_eq(-94, 11);
+    b.syscall(87, &[Arg::Str(s_tmp), Arg::Imm(0)]);
+    b.expect_eq(-94, 12);
+    b.syscall(57, &[]);
+    b.expect_nonneg(13);
+    let jnz_cwait = b.jnz_rax_placeholder();
+    b.syscall(2, &[Arg::Str(s_host), Arg::Imm(0), Arg::Imm(0)]);
+    b.expect_eq(-94, 14);
+    b.exit(0);
+    b.patch_jnz(jnz_cwait);
+    b.syscall(61, &[Arg::Reg(Reg::Rax), Arg::Reg(Reg::Rsp)]);
+    b.expect_nonneg(15);
+    b.raw(&[0x83, 0x3C, 0x24, 0x00]);
+    b.fail_if_ne(16);
+    b.exit(0);
+    // Parent: waitpid -> CAP_REVOKE(r12) -> read(r13)==EREVOKED(-128) -> close -> unlink -> exit(0)
+    b.patch_jnz(jnz_parent);
+    b.syscall(61, &[Arg::Reg(Reg::Rax), Arg::Reg(Reg::Rsp)]);
+    b.expect_nonneg(20);
+    b.raw(&[0x83, 0x3C, 0x24, 0x00]);
+    b.fail_if_ne(21);
+    b.syscall(201, &[Arg::Reg(Reg::R12)]);
+    b.expect_eq(0, 22);
+    b.syscall(0, &[Arg::Reg(Reg::R13), Arg::Reg(Reg::Rsp), Arg::Imm(1)]);
+    b.expect_eq(-128, 23);
+    b.syscall(3, &[Arg::Reg(Reg::R13)]);
+    b.syscall(3, &[Arg::Reg(Reg::R12)]);
+    b.syscall(87, &[Arg::Str(s_tmp), Arg::Imm(0)]);
+    b.expect_eq(0, 24);
+    b.exit(0);
+    let cap_elf = b.finish_elf();
 
     // 预热 1 轮稳定懒初始化容器与 PageCache/SLUB 缓存，再对实测轮次严格核验 Buddy/SLUB/CapTree 三重零泄漏
     let (_, warm_rc) = user::run_elf_bytes_and_wait("cap-probe-warm", &cap_elf)
@@ -370,6 +318,7 @@ pub fn test_m3b_user_fault_containment() {
     let fault_elf = build_synthetic_elf64(&fault_code);
     let (pid, exit_code) = user::run_elf_bytes_and_wait("fault-probe", &fault_elf)
         .expect("failed to execute synthetic fault probe");
+    drop(fault_elf);
     assert_eq!(
         exit_code, -11,
         "synthetic fault probe must be terminated with -11 (SIGSEGV), got {}",
@@ -521,78 +470,36 @@ pub fn test_m3b_waitpid_and_syscall_hardening() {
     assert_eq!((second_pid, second_rc), (pid_a, 11));
     user::consume_zombie(my_pid, pid_a, None);
 
-    // 2. 端到端 Ring 3 探针：验证 mmap(PROT_NONE/unknown)->EINVAL、waitpid(non-child/trunc)->ECHILD、
-    //    以及 waitpid(child, 0x10)->EFAULT 保留僵尸后重试 waitpid(child, &status) 仍精确取得退出码 42！
-    let mut probe = Vec::new();
-    let emit_fail_if_ne = |buf: &mut Vec<u8>, err_code: u8| {
-        // je +12 (跳过 12 字节退出序列)
-        buf.extend_from_slice(&[0x74, 0x0C]);
-        buf.extend_from_slice(&[0xBF, err_code, 0, 0, 0]); // mov edi, err_code (5B)
-        buf.extend_from_slice(&[0xB8, 60, 0, 0, 0]);       // mov eax, 60       (5B)
-        buf.extend_from_slice(&[0x0F, 0x05]);              // syscall           (2B)
-    };
-    // (a) SYS_MMAP_ANON(0, 4096, 0) == EINVAL (-22 = 0xEA)
-    probe.extend_from_slice(&[0x31, 0xFF]);                // xor edi, edi
-    probe.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
-    probe.extend_from_slice(&[0x31, 0xD2]);                // xor edx, edx (PROT_NONE)
-    probe.extend_from_slice(&[0xB8, 9, 0, 0, 0, 0x0F, 0x05]); // SYS_MMAP_ANON
-    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xEA]);    // cmp rax, -22
-    emit_fail_if_ne(&mut probe, 1);
+    // 2. 端到端 Ring 3 探针（共享 AsmProbeBuilder）：验证 mmap(PROT_NONE/unknown)->EINVAL、
+    //    waitpid(non-child/trunc)->ECHILD 及 waitpid(child, 0x10)->EFAULT 保留僵尸后重试取得退出码 42
+    use super::{Arg, AsmProbeBuilder, Reg};
+    let mut b = AsmProbeBuilder::new();
+    b.syscall(9, &[Arg::Imm(0), Arg::Imm(4096), Arg::Imm(0)]);
+    b.expect_eq(-22, 1);
+    b.syscall(9, &[Arg::Imm(0), Arg::Imm(4096), Arg::Imm(0x80)]);
+    b.expect_eq(-22, 2);
+    b.syscall(61, &[Arg::Imm(1), Arg::Imm(0)]);
+    b.expect_eq(-10, 3);
+    b.syscall(57, &[]);
+    let jnz_p = b.jnz_rax_placeholder();
+    b.exit(42);
+    b.patch_jnz(jnz_p);
+    b.save_rax(Reg::R12);
+    b.raw(&[0x48, 0xBF, 0, 0, 0, 0, 1, 0, 0, 0, 0x4C, 0x09, 0xE7]); // rdi = (1<<32) | r12
+    b.syscall(61, &[Arg::Reg(Reg::Rdi), Arg::Imm(0)]);
+    b.expect_eq(-10, 4);
+    b.syscall(61, &[Arg::Reg(Reg::R12), Arg::Imm(0x10)]);
+    b.expect_eq(-14, 5);
+    b.sub_rsp(16);
+    b.raw(&[0xC7, 0x04, 0x24, 0, 0, 0, 0]);
+    b.syscall(61, &[Arg::Reg(Reg::R12), Arg::Reg(Reg::Rsp)]);
+    b.raw(&[0x4C, 0x39, 0xE0]);
+    b.fail_if_ne(6);
+    b.raw(&[0x83, 0x3C, 0x24, 42]);
+    b.fail_if_ne(7);
+    b.exit(0);
 
-    // (b) SYS_MMAP_ANON(0, 4096, 0x80) == EINVAL (-22)
-    probe.extend_from_slice(&[0x31, 0xFF]);
-    probe.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]);
-    probe.extend_from_slice(&[0xBA, 0x80, 0x00, 0x00, 0x00]); // mov edx, 0x80 (unknown prot)
-    probe.extend_from_slice(&[0xB8, 9, 0, 0, 0, 0x0F, 0x05]);
-    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xEA]);
-    emit_fail_if_ne(&mut probe, 2);
-
-    // (c) SYS_WAITPID(1, 0) == ECHILD (-10 = 0xF6)
-    probe.extend_from_slice(&[0xBF, 1, 0, 0, 0]);          // mov edi, 1
-    probe.extend_from_slice(&[0x31, 0xF6]);                // xor esi, esi
-    probe.extend_from_slice(&[0xB8, 61, 0, 0, 0, 0x0F, 0x05]); // SYS_WAITPID
-    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF6]);    // cmp rax, -10
-    emit_fail_if_ne(&mut probe, 3);
-
-    // (d) SYS_FORK(): child exits 42, parent stores child_pid in r12
-    probe.extend_from_slice(&[0xB8, 57, 0, 0, 0, 0x0F, 0x05]); // SYS_FORK
-    probe.extend_from_slice(&[0x48, 0x85, 0xC0]);          // test rax, rax
-    probe.extend_from_slice(&[0x75, 0x0C]);                // jnz +12 (parent)
-    probe.extend_from_slice(&[0xBF, 42, 0, 0, 0]);         // child: mov edi, 42 (5B)
-    probe.extend_from_slice(&[0xB8, 60, 0, 0, 0]);         // child: mov eax, 60 (5B)
-    probe.extend_from_slice(&[0x0F, 0x05]);                // child: syscall     (2B)
-    probe.extend_from_slice(&[0x49, 0x89, 0xC4]);          // mov r12, rax
-
-    // (e) SYS_WAITPID((1<<32) | child_pid, 0) == ECHILD (-10)
-    probe.extend_from_slice(&[0x48, 0xBF, 0, 0, 0, 0, 1, 0, 0, 0]); // movabs rdi, 1<<32
-    probe.extend_from_slice(&[0x4C, 0x09, 0xE7]);          // or rdi, r12
-    probe.extend_from_slice(&[0x31, 0xF6]);                // xor esi, esi
-    probe.extend_from_slice(&[0xB8, 61, 0, 0, 0, 0x0F, 0x05]);
-    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF6]);    // cmp rax, -10
-    emit_fail_if_ne(&mut probe, 4);
-
-    // (f) SYS_WAITPID(child_pid, 0x10) == EFAULT (-14 = 0xF2)，且不得丢弃僵尸退出码
-    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);          // mov rdi, r12
-    probe.extend_from_slice(&[0xBE, 0x10, 0, 0, 0]);       // mov esi, 0x10 (bad user ptr)
-    probe.extend_from_slice(&[0xB8, 61, 0, 0, 0, 0x0F, 0x05]);
-    probe.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF2]);    // cmp rax, -14
-    emit_fail_if_ne(&mut probe, 5);
-
-    // (g) 重试 SYS_WAITPID(child_pid, rsp) 必须返回 child_pid 且 [rsp] == 42
-    probe.extend_from_slice(&[0x48, 0x83, 0xEC, 0x10]);    // sub rsp, 16
-    probe.extend_from_slice(&[0xC7, 0x04, 0x24, 0, 0, 0, 0]); // mov dword ptr [rsp], 0
-    probe.extend_from_slice(&[0x4C, 0x89, 0xE7]);          // mov rdi, r12
-    probe.extend_from_slice(&[0x48, 0x89, 0xE6]);          // mov rsi, rsp
-    probe.extend_from_slice(&[0xB8, 61, 0, 0, 0, 0x0F, 0x05]);
-    probe.extend_from_slice(&[0x4C, 0x39, 0xE0]);          // cmp rax, r12
-    emit_fail_if_ne(&mut probe, 6);
-    probe.extend_from_slice(&[0x83, 0x3C, 0x24, 42]);      // cmp dword ptr [rsp], 42
-    emit_fail_if_ne(&mut probe, 7);
-
-    // exit(0)
-    probe.extend_from_slice(&[0xBF, 0, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
-
-    let probe_elf = build_synthetic_elf64(&probe);
+    let probe_elf = b.finish_elf();
     let (_, probe_rc) =
         user::run_elf_bytes_and_wait("wait-probe", &probe_elf).expect("run waitpid Ring 3 probe");
     assert_eq!(
@@ -601,7 +508,6 @@ pub fn test_m3b_waitpid_and_syscall_hardening() {
         probe_rc
     );
     drop(probe_elf);
-    drop(probe);
     drop(elf_b);
     drop(elf_a);
     drop(sleep_code);

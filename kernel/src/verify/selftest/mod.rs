@@ -81,3 +81,210 @@ pub(super) fn build_synthetic_elf64(code: &[u8]) -> Vec<u8> {
     img[0x1000..0x1000 + code.len()].copy_from_slice(code);
     img
 }
+
+/// Ring 3 合成 ELF64 探测程序轻量 x86_64 汇编构造器（供自检复用，消除手工十六进制样板）。
+#[cfg(feature = "qemu-test")]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(super) enum Reg {
+    Rax,
+    Rdx,
+    Rsp,
+    Rsi,
+    Rdi,
+    R12,
+    R13,
+    R14,
+    R15,
+}
+
+#[cfg(feature = "qemu-test")]
+impl Reg {
+    const fn enc(self) -> (u8, u8) {
+        match self {
+            Self::Rax => (0, 0),
+            Self::Rdx => (0, 2),
+            Self::Rsp => (0, 4),
+            Self::Rsi => (0, 6),
+            Self::Rdi => (0, 7),
+            Self::R12 => (1, 4),
+            Self::R13 => (1, 5),
+            Self::R14 => (1, 6),
+            Self::R15 => (1, 7),
+        }
+    }
+}
+
+#[cfg(feature = "qemu-test")]
+#[derive(Clone, Copy)]
+pub(super) enum Arg {
+    Imm(u32),
+    Imm64(u64),
+    Reg(Reg),
+    RspOff(u8),
+    Str(usize),
+}
+
+#[cfg(feature = "qemu-test")]
+pub(super) struct AsmProbeBuilder {
+    code: Vec<u8>,
+    strings: Vec<&'static [u8]>,
+    str_patches: Vec<(usize, usize)>,
+}
+
+#[cfg(feature = "qemu-test")]
+impl AsmProbeBuilder {
+    pub fn new() -> Self {
+        Self {
+            code: Vec::with_capacity(256),
+            strings: Vec::new(),
+            str_patches: Vec::new(),
+        }
+    }
+
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    pub fn sub_rsp(&mut self, bytes: u8) {
+        if bytes <= 127 {
+            self.raw(&[0x48, 0x83, 0xEC, bytes]);
+        } else {
+            self.raw(&[0x48, 0x81, 0xEC]);
+            self.raw(&(bytes as u32).to_le_bytes());
+        }
+    }
+
+    pub fn intern(&mut self, s: &'static [u8]) -> usize {
+        let idx = self.strings.len();
+        self.strings.push(s);
+        idx
+    }
+
+    fn load_arg(&mut self, slot: usize, arg: Arg) {
+        const DST: [(u8, u8); 5] = [(0, 7), (0, 6), (0, 2), (1, 2), (1, 0)];
+        match arg {
+            Arg::Imm(v) => {
+                match slot {
+                    0 => self.code.push(0xBF),
+                    1 => self.code.push(0xBE),
+                    2 => self.code.push(0xBA),
+                    3 => self.raw(&[0x41, 0xBA]),
+                    4 => self.raw(&[0x41, 0xB8]),
+                    _ => panic!("unsupported syscall arg slot"),
+                }
+                self.raw(&v.to_le_bytes());
+            }
+            Arg::Imm64(v) => {
+                match slot {
+                    0 => self.raw(&[0x48, 0xBF]),
+                    1 => self.raw(&[0x48, 0xBE]),
+                    2 => self.raw(&[0x48, 0xBA]),
+                    3 => self.raw(&[0x49, 0xBA]),
+                    4 => self.raw(&[0x49, 0xB8]),
+                    _ => panic!("unsupported syscall arg slot"),
+                }
+                self.raw(&v.to_le_bytes());
+            }
+            Arg::Str(idx) => {
+                match slot {
+                    0 => self.code.push(0xBF),
+                    1 => self.code.push(0xBE),
+                    2 => self.code.push(0xBA),
+                    3 => self.raw(&[0x41, 0xBA]),
+                    4 => self.raw(&[0x41, 0xB8]),
+                    _ => panic!("unsupported syscall arg slot"),
+                }
+                let patch_off = self.code.len();
+                self.raw(&[0, 0, 0, 0]);
+                self.str_patches.push((patch_off, idx));
+            }
+            Arg::RspOff(off) => {
+                match slot {
+                    0 => self.raw(&[0x48, 0x8D, 0x7C, 0x24, off]),
+                    1 => self.raw(&[0x48, 0x8D, 0x74, 0x24, off]),
+                    2 => self.raw(&[0x48, 0x8D, 0x54, 0x24, off]),
+                    3 => self.raw(&[0x4C, 0x8D, 0x54, 0x24, off]),
+                    4 => self.raw(&[0x4C, 0x8D, 0x44, 0x24, off]),
+                    _ => panic!("unsupported syscall arg slot"),
+                }
+            }
+            Arg::Reg(r) => {
+                let (sh, sl) = r.enc();
+                let (dh, dl) = DST[slot];
+                self.raw(&[0x48 | (sh << 2) | dh, 0x89, 0xC0 | (sl << 3) | dl]);
+            }
+        }
+    }
+
+    pub fn syscall(&mut self, nr: u32, args: &[Arg]) {
+        for (slot, &arg) in args.iter().enumerate() {
+            self.load_arg(slot, arg);
+        }
+        self.code.push(0xB8);
+        self.raw(&nr.to_le_bytes());
+        self.raw(&[0x0F, 0x05]);
+    }
+
+    pub fn save_rax(&mut self, dst: Reg) {
+        let (dh, dl) = dst.enc();
+        self.raw(&[0x48 | dh, 0x89, 0xC0 | dl]);
+    }
+
+    fn emit_cond_exit(&mut self, skip_jcc: u8, fail_code: u8) {
+        self.raw(&[skip_jcc, 12, 0xBF, fail_code, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05]);
+    }
+
+    pub fn expect_eq(&mut self, expected: i32, fail_code: u8) {
+        self.raw(&[0x48, 0x3D]);
+        self.raw(&expected.to_le_bytes());
+        self.emit_cond_exit(0x74, fail_code);
+    }
+
+    pub fn expect_nonneg(&mut self, fail_code: u8) {
+        self.raw(&[0x48, 0x85, 0xC0]);
+        self.emit_cond_exit(0x79, fail_code);
+    }
+
+    pub fn expect_pos(&mut self, fail_code: u8) {
+        self.raw(&[0x48, 0x85, 0xC0]);
+        self.emit_cond_exit(0x7F, fail_code);
+    }
+
+    pub fn fail_if_ne(&mut self, fail_code: u8) {
+        self.emit_cond_exit(0x74, fail_code);
+    }
+
+    pub fn fail_if_eq(&mut self, fail_code: u8) {
+        self.emit_cond_exit(0x75, fail_code);
+    }
+
+    pub fn jnz_rax_placeholder(&mut self) -> usize {
+        self.raw(&[0x48, 0x85, 0xC0, 0x0F, 0x85]);
+        let pos = self.code.len();
+        self.raw(&[0, 0, 0, 0]);
+        pos
+    }
+
+    pub fn patch_jnz(&mut self, placeholder: usize) {
+        let rel = (self.code.len() as i32) - ((placeholder + 4) as i32);
+        self.code[placeholder..placeholder + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    pub fn exit(&mut self, code: u8) {
+        self.raw(&[0xBF, code, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+    }
+
+    pub fn finish_elf(mut self) -> Vec<u8> {
+        let mut vas = Vec::with_capacity(self.strings.len());
+        for s in &self.strings {
+            let va = 0x0040_0000u32 + (self.code.len() as u32);
+            self.code.extend_from_slice(s);
+            vas.push(va);
+        }
+        for (off, idx) in self.str_patches {
+            self.code[off..off + 4].copy_from_slice(&vas[idx].to_le_bytes());
+        }
+        build_synthetic_elf64(&self.code)
+    }
+}

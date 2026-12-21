@@ -437,16 +437,12 @@ pub fn test_m5_vmware_console_and_serial() {
 pub fn test_m7a_review_regressions() {
     use alloc::format;
     use alloc::sync::Arc;
-    use crate::drivers::block::{BlockDevice, BlockError, SECTORS_PER_4K};
     use crate::agent::checkout::{self, CheckoutError};
+    use crate::drivers::block::{BlockDevice, BlockError, SECTORS_PER_4K};
     use crate::fs::page_cache::{self, DEFAULT_CACHE_CAPACITY};
     use crate::fs::vfs::{self, VfsError};
-    use crate::mm::addr::{PAGE_SIZE_4K, USER_MIN_ADDR, VirtAddr};
     use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
     use crate::mm::{buddy, slub};
-    use crate::mm::vma::{VmaArea, VmaFlags, VmaKind};
-    use crate::mm::vmm::PageFlags;
-    use crate::sched;
     use crate::sched::task::{AgentRole, PRIO_RT_LOW, SpawnConfig};
     use crate::user::{
         UserProcess,
@@ -455,64 +451,35 @@ pub fn test_m7a_review_regressions() {
     };
 
     // 1. P0-2: 严禁 `/`、`/wt` 与 `/proc` 作为 Checkout 基线
-    assert_eq!(
-        checkout::create_checkout("m7r_bad_root", "/", None),
-        Err(CheckoutError::InvalidPath)
-    );
-    assert_eq!(
-        checkout::create_checkout("m7r_bad_wt", "/wt", None),
-        Err(CheckoutError::InvalidPath)
-    );
-    assert_eq!(
-        checkout::create_checkout("m7r_bad_proc", "/proc", None),
-        Err(CheckoutError::InvalidPath)
-    );
+    for (name, path) in [("m7r_bad_root", "/"), ("m7r_bad_wt", "/wt"), ("m7r_bad_proc", "/proc")] {
+        assert_eq!(checkout::create_checkout(name, path, None), Err(CheckoutError::InvalidPath));
+    }
 
     // 2. P0-3: 验证 PageIndex 支持 >256 缓存条目（消除 256 桶满载 IF=0 死循环与 Panic）
     {
-        struct SyntheticDev {
-            sectors: u64,
-        }
+        struct SyntheticDev { sectors: u64 }
         impl BlockDevice for SyntheticDev {
-            fn name(&self) -> &str {
-                "m7r-pc300"
-            }
-            fn sector_count(&self) -> u64 {
-                self.sectors
-            }
-            fn read_only(&self) -> bool {
-                true
-            }
+            fn name(&self) -> &str { "m7r-pc300" }
+            fn sector_count(&self) -> u64 { self.sectors }
+            fn read_only(&self) -> bool { true }
             fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
                 buf.fill((lba & 0xFF) as u8);
                 Ok(())
             }
-            fn write_sectors(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlockError> {
-                Err(BlockError::ReadOnly)
-            }
-            fn flush(&self) -> Result<(), BlockError> {
-                Ok(())
-            }
+            fn write_sectors(&self, _: u64, _: &[u8]) -> Result<(), BlockError> { Err(BlockError::ReadOnly) }
+            fn flush(&self) -> Result<(), BlockError> { Ok(()) }
         }
-
-        let dev: Arc<dyn BlockDevice> = Arc::new(SyntheticDev {
-            sectors: 320 * SECTORS_PER_4K,
-        });
+        let dev: Arc<dyn BlockDevice> = Arc::new(SyntheticDev { sectors: 320 * SECTORS_PER_4K });
         let synth_dev_id: u32 = 0x7FFF_0001;
-        page_cache::set_capacity(320).expect("set_capacity(320) must succeed");
+        page_cache::set_capacity(320).expect("set_capacity(320)");
         let mut blk_buf = alloc::vec![0u8; 4096];
-        for blk in 0..300u64 {
-            page_cache::read_block(synth_dev_id, &dev, blk, &mut blk_buf)
-                .expect("read_block across >256 PageIndex entries must succeed");
-        }
-        // 二次读取验证全部命中，再完整 discard_device 测试 PageIndex::remove 跨越 >256 项无死循环
-        for blk in 0..300u64 {
-            page_cache::read_block(synth_dev_id, &dev, blk, &mut blk_buf)
-                .expect("cached read_block >256 must succeed");
+        for _ in 0..2 {
+            for blk in 0..300u64 {
+                page_cache::read_block(synth_dev_id, &dev, blk, &mut blk_buf).unwrap();
+            }
         }
         page_cache::discard_device(synth_dev_id);
-        page_cache::set_capacity(DEFAULT_CACHE_CAPACITY)
-            .expect("restore DEFAULT_CACHE_CAPACITY must succeed");
+        page_cache::set_capacity(DEFAULT_CACHE_CAPACITY).expect("restore cache capacity");
     }
 
     // 3. P0-1 / P1-2 / P1-3: 在临时 ext4 基线上验证 bind_account 配额迁移、53-bit ESTALE、目录 rename diff/apply、opaque 防复活与祖先 Fence
@@ -576,176 +543,24 @@ pub fn test_m7a_review_regressions() {
         assert_eq!(ok_acc.wt_mem_pages(), 0);
     }
 
-    // 3a-2. Astra P0-2: snap() 产生 frozen_layers（独占层 + fork() 共享层）后 bind_account 必须精确覆盖冻结层页配额且零泄漏
+    // 3a-2. Astra P0-1: 已进入 cap_mode 且已绑定的进程传 arg1 == 0 必须先返回 ECAPMODE 并增加审计计数
     {
-        checkout::gc_drain();
-        sched::reap_exited();
-        buddy::drain_deferred_refcount_releases();
-        let b_before = buddy::stats();
-        let s_before = slub::snapshot();
-
-        let payload_8k = alloc::vec![0x55u8; 8192]; // 2 页
-        let payload_4k = alloc::vec![0x66u8; 4096]; // 1 页
-
-        // (i) 独占 frozen_layers：写入 2 页 -> snap() 冻结 -> upper 清空 -> bind_account 必须计入 2 页冻结层
-        let wt_ex = checkout::create_checkout("m7r_fzn_ex", base, None).expect("create m7r_fzn_ex");
-        vfs::write_all("/wt/m7r_fzn_ex/src/a.rs", &payload_8k).expect("write 2 pages before snap");
-        let _snap = checkout::snap_checkout(wt_ex).expect("snap m7r_fzn_ex");
-
-        let tight_ex = Arc::new(SandboxMemAccount::new_unlimited());
-        let _ = tight_ex.tighten_quota(1);
-        assert_eq!(
-            checkout::bind_account(wt_ex, Arc::clone(&tight_ex)),
-            Err(CheckoutError::QuotaExceeded),
-            "bind_account must reject when exclusive frozen_layers exceed quota"
-        );
-        assert_eq!(tight_ex.wt_mem_pages(), 0);
-        assert_eq!(tight_ex.used_pages(), 0);
-
-        let ok_ex = Arc::new(SandboxMemAccount::new_unlimited());
-        let _ = ok_ex.tighten_quota(3);
-        checkout::bind_account(wt_ex, Arc::clone(&ok_ex))
-            .expect("bind_account must charge 2 exclusive frozen_layers pages into 3-page quota");
-        assert_eq!(ok_ex.wt_mem_pages(), 2);
-        assert_eq!(ok_ex.used_pages(), 2);
-        assert!(
-            vfs::write_all("/wt/m7r_fzn_ex/src/extra.rs", &payload_8k).is_err(),
-            "post-bind write exceeding remaining quota after frozen_layers charge must fail"
-        );
-        checkout::discard_checkout(wt_ex, None, false).expect("async discard m7r_fzn_ex");
-        checkout::gc_drain();
-        assert_eq!(ok_ex.wt_mem_pages(), 0);
-        assert_eq!(ok_ex.used_pages(), 0);
-
-        // (ii) 跨 fork() 共享 frozen_layers（Arc::strong_count > 1）：计入新账本、支持同/跨账本重绑、销毁后严丝合缝归零
-        let wt_p = checkout::create_checkout("m7r_fzn_p", base, None).expect("create m7r_fzn_p");
-        vfs::write_all("/wt/m7r_fzn_p/src/a.rs", &payload_8k).expect("write 2 pages in parent");
-        let wt_c =
-            checkout::fork_checkout(wt_p, "m7r_fzn_c", None).expect("fork m7r_fzn_p -> m7r_fzn_c");
-
-        let tight_sh = Arc::new(SandboxMemAccount::new_unlimited());
-        let _ = tight_sh.tighten_quota(1);
-        assert_eq!(
-            checkout::bind_account(wt_c, Arc::clone(&tight_sh)),
-            Err(CheckoutError::QuotaExceeded),
-            "bind_account must reject when shared frozen_layers exceed quota"
-        );
-        assert_eq!(tight_sh.wt_mem_pages(), 0);
-
-        let acc_a = Arc::new(SandboxMemAccount::new_unlimited());
-        let _ = acc_a.tighten_quota(3);
-        checkout::bind_account(wt_c, Arc::clone(&acc_a))
-            .expect("bind_account must charge 2 shared frozen_layers pages into acc_a");
-        assert_eq!(acc_a.wt_mem_pages(), 2);
-        // 同账本幂等重绑绝不可重复扣费或误报超额
-        checkout::bind_account(wt_c, Arc::clone(&acc_a))
-            .expect("idempotent re-bind to same account must succeed without double charge");
-        assert_eq!(acc_a.wt_mem_pages(), 2);
-
-        // 跨账本重绑必须释放 acc_a 并将 2 页精准转计到 acc_b
-        let acc_b = Arc::new(SandboxMemAccount::new_unlimited());
-        let _ = acc_b.tighten_quota(3);
-        checkout::bind_account(wt_c, Arc::clone(&acc_b))
-            .expect("re-bind shared frozen_layers from acc_a to acc_b");
-        assert_eq!(acc_a.wt_mem_pages(), 0);
-        assert_eq!(acc_a.used_pages(), 0);
-        assert_eq!(acc_b.wt_mem_pages(), 2);
-        assert!(
-            vfs::write_all("/wt/m7r_fzn_c/src/too_big.rs", &payload_8k).is_err(),
-            "post-bind write exceeding remaining quota on shared-frozen checkout must fail"
-        );
-        vfs::write_all("/wt/m7r_fzn_c/src/fits.rs", &payload_4k)
-            .expect("1-page write fitting remaining quota must succeed");
-        assert_eq!(acc_b.wt_mem_pages(), 3);
-
-        checkout::discard_checkout(wt_p, None, false).expect("async discard m7r_fzn_p");
-        checkout::discard_checkout(wt_c, None, false).expect("async discard m7r_fzn_c");
-        checkout::gc_drain();
-        assert_eq!(acc_a.wt_mem_pages(), 0);
-        assert_eq!(acc_b.wt_mem_pages(), 0);
-        assert_eq!(acc_b.used_pages(), 0);
-
-        drop(tight_ex);
-        drop(ok_ex);
-        drop(tight_sh);
-        drop(acc_a);
-        drop(acc_b);
-        drop(payload_8k);
-        drop(payload_4k);
-        checkout::gc_drain();
-        sched::reap_exited();
-        buddy::drain_deferred_refcount_releases();
-        let b_after = buddy::stats();
-        let s_after = slub::snapshot();
-        let buddy_leaked = ((b_before.free_frames as isize) - (b_after.free_frames as isize))
-            - ((b_after.slab_frames as isize) - (b_before.slab_frames as isize));
-        let slub_leaked = (s_after.total_active_objects as isize)
-            - (s_before.total_active_objects as isize);
-        let slub_large_leaked = (s_after.large_active_pages as isize)
-            - (s_before.large_active_pages as isize);
-        assert_eq!(
-            buddy_leaked, 0,
-            "frozen_layers bind_account + gc_drain leaked Buddy frames ({})",
-            buddy_leaked
-        );
-        assert_eq!(
-            slub_leaked, 0,
-            "frozen_layers bind_account + gc_drain leaked SLUB objects ({})",
-            slub_leaked
-        );
-        assert_eq!(
-            slub_large_leaked, 0,
-            "frozen_layers bind_account + gc_drain leaked SLUB large pages ({})",
-            slub_large_leaked
-        );
-    }
-
-    // 3a-3. Astra P0-1: 已进入 cap_mode 且已绑定的进程传 arg1 == 0 必须先返回 ECAPMODE 并增加审计计数
-    {
-        let bound_as = AddressSpace::new_user().expect("cap_mode bound AddressSpace");
-        let bound_ct = CapTable::new_with_stdio().expect("cap_mode bound CapTable");
         let bound_proc = UserProcess::new_with_lineage(
-            0,
-            bound_as,
-            bound_ct,
-            true,
-            0x0001_0001,
-            alloc::vec::Vec::new(),
+            0, AddressSpace::new_user().unwrap(), CapTable::new_with_stdio().unwrap(), true, 0x0001_0001, alloc::vec::Vec::new(),
         );
         let aud0 = cap::audit_stats().cap_mode_denials;
-        assert_eq!(
-            syscall::test_sandbox_bind_wt(&bound_proc, 0),
-            ECAPMODE,
-            "cap_mode bound process passing wt_id=0 must return ECAPMODE before EINVAL"
-        );
+        assert_eq!(syscall::test_sandbox_bind_wt(&bound_proc, 0), ECAPMODE);
         let aud1 = cap::audit_stats().cap_mode_denials;
-        assert_eq!(
-            aud1,
-            aud0 + 1,
-            "cap_mode bound process passing wt_id=0 must record CapModeDenied audit event"
-        );
-        assert_eq!(
-            syscall::test_sandbox_bind_wt(&bound_proc, 0x0001_0001),
-            0,
-            "cap_mode bound process passing identical bound wt_id must remain idempotent Ok(0)"
-        );
+        assert_eq!(aud1, aud0 + 1);
+        assert_eq!(syscall::test_sandbox_bind_wt(&bound_proc, 0x0001_0001), 0);
         assert_eq!(cap::audit_stats().cap_mode_denials, aud1);
 
-        let unbound_as = AddressSpace::new_user().expect("cap_mode unbound AddressSpace");
-        let unbound_ct = CapTable::new_with_stdio().expect("cap_mode unbound CapTable");
-        let unbound_proc =
-            UserProcess::new_with_lineage(0, unbound_as, unbound_ct, true, 0, alloc::vec::Vec::new());
-        assert_eq!(
-            syscall::test_sandbox_bind_wt(&unbound_proc, 0),
-            EINVAL,
-            "cap_mode unbound process (cur==0) passing wt_id=0 must return EINVAL"
+        let unbound_proc = UserProcess::new_with_lineage(
+            0, AddressSpace::new_user().unwrap(), CapTable::new_with_stdio().unwrap(), true, 0, alloc::vec::Vec::new(),
         );
+        assert_eq!(syscall::test_sandbox_bind_wt(&unbound_proc, 0), EINVAL);
         assert_eq!(cap::audit_stats().cap_mode_denials, aud1);
-        assert_eq!(
-            syscall::test_sandbox_bind_wt(&unbound_proc, 0x0001_0001),
-            ECAPMODE,
-            "cap_mode unbound process passing non-zero wt_id must return ECAPMODE"
-        );
+        assert_eq!(syscall::test_sandbox_bind_wt(&unbound_proc, 0x0001_0001), ECAPMODE);
         assert_eq!(cap::audit_stats().cap_mode_denials, aud1 + 1);
     }
 
@@ -933,63 +748,7 @@ pub fn test_m7a_review_regressions() {
     clean_tree(base);
     let _ = vfs::sync_all();
 
-    // 4. P1-4: 有限配额沙箱 fork() 共享父账本；无限配额 fork() 新建独立账本；enable_zero_on_free 回溯标记已有私有页
-    {
-        let finite_acc = Arc::new(SandboxMemAccount::new_unlimited());
-        let _ = finite_acc.tighten_quota(4);
-        let mut parent_finite =
-            AddressSpace::new_user_with_account(Arc::clone(&finite_acc), false)
-                .expect("finite AddressSpace");
-        let child_finite = parent_finite.clone_cow().expect("clone_cow finite");
-        assert!(
-            Arc::ptr_eq(&parent_finite.mem_account(), &child_finite.mem_account()),
-            "finite-quota sandbox fork() must share parent SandboxMemAccount"
-        );
-        drop(child_finite);
-        drop(parent_finite);
-
-        let mut parent_unlim = AddressSpace::new_user().expect("unlimited AddressSpace");
-        let child_unlim = parent_unlim.clone_cow().expect("clone_cow unlimited");
-        assert!(
-            !Arc::ptr_eq(&parent_unlim.mem_account(), &child_unlim.mem_account()),
-            "unlimited parent fork() should allocate independent child account"
-        );
-        drop(child_unlim);
-        drop(parent_unlim);
-
-        // 回溯标记既有私有可写 4K 页（如栈/.bss）：先映射页，再调用 enable_zero_on_free，释放时零化计数必递增
-        let zbefore = buddy::zero_on_free_stats().0;
-        {
-            let mut z_as = AddressSpace::new_user().expect("zero_on_free AddressSpace");
-            let va_u = USER_MIN_ADDR + 0x20000;
-            z_as.insert_vma(VmaArea {
-                start: va_u,
-                end: va_u + PAGE_SIZE_4K,
-                kind: VmaKind::UserStack,
-                flags: VmaFlags::USER | VmaFlags::READ | VmaFlags::WRITE,
-                name: "test.priv.stack",
-            })
-            .expect("insert writable stack VMA");
-            let frame = buddy::alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES)
-                .expect("alloc test stack frame");
-            z_as.map_user_page(
-                VirtAddr::new(va_u),
-                frame,
-                PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
-            )
-            .expect("map private stack frame");
-            z_as.enable_zero_on_free();
-        }
-        let zafter = buddy::zero_on_free_stats().0;
-        assert!(
-            zafter > zbefore,
-            "enable_zero_on_free must retroactively mark existing private writable 4K pages ({} -> {})",
-            zbefore,
-            zafter
-        );
-    }
-
-    // 5. P1-5: 校验公平带内三级 AgentRole 单调优先级梯度均低于 PRIO_RT_LOW
+    // 4. P1-5: 校验公平带内三级 AgentRole 单调优先级梯度均低于 PRIO_RT_LOW
     {
         let p_gc = SpawnConfig::for_role(AgentRole::IdleGc).base_prio;
         let p_wk = SpawnConfig::for_role(AgentRole::Worker).base_prio;

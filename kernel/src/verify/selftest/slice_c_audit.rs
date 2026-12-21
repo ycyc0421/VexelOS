@@ -464,108 +464,83 @@ fn slice_c_test_r2_p1_1_stage2_tail_window() {
         .alloc_anon_vma(PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "r2p11.s2")
         .expect("R2-P1-1 s2 alloc_anon_vma");
 
-    // Phase A: `try_drain_deferred_vm_refunds_nonblocking` 弹出最后一项后、执行 `acct.release_vm(1)` 前尾窗
-    let acct_nb = Arc::clone(&acct);
-    let nb_drainer = sched::spawn("sc-r2-s2nb", move || {
-        let my_tid = sched::current_tid_lockfree();
-        SandboxMemAccount::test_arm_stage2_inflight_pause(acct_nb.id(), my_tid, true);
-        loop {
-            if acct_nb.try_charge_vm(1).is_ok() {
-                assert!(SandboxMemAccount::try_reserve_deferred_vm_refund());
-                SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct_nb.id(), 1);
+    // 公共 Stage-2 尾窗触发辅助函数（同时覆盖 nonblocking 与 blocking 两条排空路径）
+    let mut run_stage2_phase = |name: &'static str,
+                                label: &'static str,
+                                blocking: bool,
+                                pf_checks: usize,
+                                on_wait: &mut dyn FnMut(&Arc<SandboxMemAccount>)| {
+        let acct_bg = Arc::clone(&acct);
+        let drainer = sched::spawn(name, move || {
+            let my_tid = sched::current_tid_lockfree();
+            SandboxMemAccount::test_arm_stage2_inflight_pause(acct_bg.id(), my_tid, true);
+            loop {
+                if acct_bg.try_charge_vm(1).is_ok() {
+                    assert!(SandboxMemAccount::try_reserve_deferred_vm_refund());
+                    SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct_bg.id(), 1);
+                }
+                if blocking {
+                    SandboxMemAccount::drain_deferred_vm_refunds();
+                } else {
+                    SandboxMemAccount::try_drain_deferred_vm_refunds_nonblocking();
+                }
+                if SandboxMemAccount::test_stage2_was_hit() {
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            SandboxMemAccount::try_drain_deferred_vm_refunds_nonblocking();
-            if SandboxMemAccount::test_stage2_was_hit() {
-                break;
-            }
-            core::hint::spin_loop();
+        })
+        .expect("R2-P1-1 spawn s2 drainer");
+
+        wait_for_tail_window_flag(SandboxMemAccount::test_stage2_in_tail_window, label);
+        assert!(!buddy::has_pending_deferred_ref_releases());
+        assert!(
+            SandboxMemAccount::has_pending_deferred_vm_refunds(),
+            "R2-P1-1 I_pending broken in {} before release_vm",
+            label
+        );
+        for _ in 0..pf_checks {
+            assert_eq!(
+                user_as.try_handle_user_page_fault(va, 0x6).expect("R2-P1-1 s2 tail-window #PF"),
+                UserPfOutcome::Retry
+            );
+            assert_eq!(acct.quota_hits(), 0);
         }
-    })
-    .expect("R2-P1-1 spawn s2nb drainer");
+        let rel = sched::spawn("sc-r2-s2-rel", || {
+            sched::sleep_ticks(1);
+            SandboxMemAccount::test_release_stage2_inflight_pause();
+        })
+        .expect("R2-P1-1 spawn s2 releaser");
 
-    wait_for_tail_window_flag(
-        SandboxMemAccount::test_stage2_in_tail_window,
-        "stage-2 try_drain_deferred_vm_refunds_nonblocking",
-    );
-
-    assert!(!buddy::has_pending_deferred_ref_releases());
-    assert!(
-        SandboxMemAccount::has_pending_deferred_vm_refunds(),
-        "R2-P1-1 I_pending broken: DEFERRED_VM_REFUND_RESERVED dropped to 0 in nonblocking drain before release_vm"
-    );
-    for _ in 0..4 {
-        let pf = user_as
-            .try_handle_user_page_fault(va, 0x6)
-            .expect("R2-P1-1 s2a tail-window #PF");
-        assert_eq!(pf, UserPfOutcome::Retry);
+        on_wait(&acct);
         assert_eq!(acct.quota_hits(), 0);
-    }
+        assert_eq!(acct.used_pages(), 1);
+        acct.release_wt(1);
 
-    let nb_rel = sched::spawn("sc-r2-s2nb-rel", || {
-        sched::sleep_ticks(1);
-        SandboxMemAccount::test_release_stage2_inflight_pause();
-    })
-    .expect("R2-P1-1 spawn s2nb releaser");
+        sched::join(rel);
+        sched::join(drainer);
+    };
 
-    acct.try_charge_wt(1)
-        .expect("R2-P1-1 try_charge_wt must wait for inflight stage-2 nonblocking refund");
-    assert_eq!(acct.quota_hits(), 0);
-    assert_eq!(acct.used_pages(), 1);
-    acct.release_wt(1);
-
-    sched::join(nb_rel);
-    sched::join(nb_drainer);
-
-    // Phase B: `drain_deferred_vm_refunds` 弹出最后一项后、执行 `acct.release_vm(1)` 前尾窗
-    let acct_blk = Arc::clone(&acct);
-    let blk_drainer = sched::spawn("sc-r2-s2blk", move || {
-        let my_tid = sched::current_tid_lockfree();
-        SandboxMemAccount::test_arm_stage2_inflight_pause(acct_blk.id(), my_tid, true);
-        loop {
-            if acct_blk.try_charge_vm(1).is_ok() {
-                assert!(SandboxMemAccount::try_reserve_deferred_vm_refund());
-                SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct_blk.id(), 1);
-            }
-            SandboxMemAccount::drain_deferred_vm_refunds();
-            if SandboxMemAccount::test_stage2_was_hit() {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-    })
-    .expect("R2-P1-1 spawn s2blk drainer");
-
-    wait_for_tail_window_flag(
-        SandboxMemAccount::test_stage2_in_tail_window,
+    run_stage2_phase(
+        "sc-r2-s2nb",
+        "stage-2 try_drain_deferred_vm_refunds_nonblocking",
+        false,
+        4,
+        &mut |a| {
+            a.try_charge_wt(1)
+                .expect("R2-P1-1 try_charge_wt must wait for inflight stage-2 nonblocking refund");
+        },
+    );
+    run_stage2_phase(
+        "sc-r2-s2blk",
         "stage-2 drain_deferred_vm_refunds",
+        true,
+        1,
+        &mut |a| {
+            a.try_tighten_quota_with_wt_charge(1, 1)
+                .expect("R2-P1-1 try_tighten_quota_with_wt_charge must wait for inflight stage-2 refund");
+        },
     );
-
-    assert!(
-        SandboxMemAccount::has_pending_deferred_vm_refunds(),
-        "R2-P1-1 I_pending broken: DEFERRED_VM_REFUND_RESERVED dropped to 0 in blocking drain before release_vm"
-    );
-    assert_eq!(
-        user_as
-            .try_handle_user_page_fault(va, 0x6)
-            .expect("R2-P1-1 s2b tail-window #PF"),
-        UserPfOutcome::Retry
-    );
-    assert_eq!(acct.quota_hits(), 0);
-
-    let blk_rel = sched::spawn("sc-r2-s2blk-rel", || {
-        sched::sleep_ticks(1);
-        SandboxMemAccount::test_release_stage2_inflight_pause();
-    })
-    .expect("R2-P1-1 spawn s2blk releaser");
-
-    acct.try_tighten_quota_with_wt_charge(1, 1)
-        .expect("R2-P1-1 try_tighten_quota_with_wt_charge must wait for inflight stage-2 refund");
-    assert_eq!(acct.quota_hits(), 0);
-    assert_eq!(acct.used_pages(), 1);
-    acct.release_wt(1);
-
-    sched::join(blk_rel);
-    sched::join(blk_drainer);
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
 
@@ -828,7 +803,9 @@ fn slice_c_test_p2_1_zero_on_free_cow_and_wt_priv() {
             "P2-1 CoW shared page must have refcount == 2 at enable_zero_on_free time"
         );
 
-        // 子沙箱在 refcount == 2 共享态下启用 Zero-on-Free（模拟 fork -> DOMAIN_OP_ENTER / SYS_CAP_ENTER）
+        // 子沙箱在 refcount == 2 共享态下启用 Zero-on-Free（同时校验二次调用幂等早退）
+        child_as.enable_zero_on_free();
+        assert!(child_as.zero_on_free_enabled());
         child_as.enable_zero_on_free();
 
         let (z_before, _) = buddy::zero_on_free_stats();
@@ -1000,137 +977,45 @@ fn slice_c_test_p2_3_wt_mmap_quota_audit_and_msync() {
 
     let quota_denials_before = cap::audit_stats().quota_denials;
 
-    // 构造 Ring 3 探测 ELF：
-    // 0. wt_create("sc_p23_wt", "/mnt/ext4/.slice_c_p23", 0) -> r14 (wt_id > 0，本进程为合法属主)
-    // 1. open("/wt/sc_p23_wt/data.rs", O_RDONLY=0, 0) -> r12 (fd)
-    // 2. mmap_file(r12, 0, 4096, PROT_READ=1, MAP_PRIVATE=2) -> r13 (va1 > 0，消耗 1 页账本配额)
-    // 3. msync(r13, 4096, MS_SYNC=4) == 0 且 msync(r13, 4096, MS_ASYNC=1) == 0
-    // 4. sandbox_ctl(SANDBOX_OP_SET_MEM_QUOTA=3, 2, 0) == 2（当前 used=1, quota=2）
-    // 5. mmap_file(r12, 0, 8192, PROT_READ|PROT_WRITE=3, MAP_PRIVATE=2) == ENOMEM (-12)（撞击第 2 页 populate_private_page 配额墙）
-    // 6. sandbox_ctl(SANDBOX_OP_SET_MEM_QUOTA=3, 1, 0) == 1（当前 used=1 == quota=1）
-    // 7. mmap_file(r12, 0, 4096, PROT_READ=1, MAP_PRIVATE=2) == ENOMEM (-12)（撞击 alloc_anon_vma 配额墙）
-    // 8. munmap(r13, 4096) == 0, close(r12) == 0, wt_ctl(r14, WT_OP_DISCARD=6, 0, 0, 0) == 0, exit(0)
-    let mut code = Vec::new();
-    let emit_fail_if_ne = |buf: &mut Vec<u8>, fail_code: u8| {
-        buf.extend_from_slice(&[0x74, 0x0C]); // je +12
-        buf.extend_from_slice(&[0xBF, fail_code, 0, 0, 0]);
-        buf.extend_from_slice(&[0xB8, 60, 0, 0, 0]);
-        buf.extend_from_slice(&[0x0F, 0x05]);
-    };
+    // 构造 Ring 3 探测 ELF（使用共享 AsmProbeBuilder）：
+    // 0. wt_create -> r14; 1. open(/wt/sc_p23_wt/data.rs) -> r12; 2. mmap_file(4K, PROT_READ, MAP_PRIVATE) -> r13
+    // 3. msync(MS_SYNC=4)==0 & msync(MS_ASYNC=1)==0; 4-5. quota=2 -> mmap(8K)==-12; 6-7. quota=1 -> mmap(4K)==-12
+    // 8. munmap + close + wt_discard + exit(0)
+    use super::{Arg, AsmProbeBuilder, Reg};
+    let mut b = AsmProbeBuilder::new();
+    let s_name = b.intern(b"sc_p23_wt\0");
+    let s_base = b.intern(b"/mnt/ext4/.slice_c_p23\0");
+    let s_path = b.intern(b"/wt/sc_p23_wt/data.rs\0");
 
-    // 0. wt_create("sc_p23_wt", "/mnt/ext4/.slice_c_p23", 0) -> r14
-    code.push(0xBF); // mov edi, name_va
-    let name_patch = code.len();
-    code.extend_from_slice(&[0, 0, 0, 0]);
-    code.push(0xBE); // mov esi, base_va
-    let base_patch = code.len();
-    code.extend_from_slice(&[0, 0, 0, 0]);
-    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
-    code.extend_from_slice(&[0xB8, 210, 0, 0, 0, 0x0F, 0x05]); // SYS_WT_CREATE
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x7F, 0x0C]); // test rax, rax; jg +12
-    code.extend_from_slice(&[0xBF, 10, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05]);
-    code.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax
+    b.syscall(210, &[Arg::Str(s_name), Arg::Str(s_base), Arg::Imm(0)]);
+    b.expect_pos(10);
+    b.save_rax(Reg::R14);
+    b.syscall(2, &[Arg::Str(s_path), Arg::Imm(0), Arg::Imm(0)]);
+    b.expect_nonneg(1);
+    b.save_rax(Reg::R12);
+    b.syscall(206, &[Arg::Reg(Reg::R12), Arg::Imm(0), Arg::Imm(4096), Arg::Imm(1), Arg::Imm(2)]);
+    b.expect_pos(2);
+    b.save_rax(Reg::R13);
+    b.syscall(26, &[Arg::Reg(Reg::R13), Arg::Imm(4096), Arg::Imm(4)]);
+    b.expect_eq(0, 3);
+    b.syscall(26, &[Arg::Reg(Reg::R13), Arg::Imm(4096), Arg::Imm(1)]);
+    b.expect_eq(0, 4);
+    b.syscall(204, &[Arg::Imm(3), Arg::Imm(2), Arg::Imm(0)]);
+    b.expect_eq(2, 5);
+    b.syscall(206, &[Arg::Reg(Reg::R12), Arg::Imm(0), Arg::Imm(8192), Arg::Imm(3), Arg::Imm(2)]);
+    b.expect_eq(-12, 6);
+    b.syscall(204, &[Arg::Imm(3), Arg::Imm(1), Arg::Imm(0)]);
+    b.expect_eq(1, 7);
+    b.syscall(206, &[Arg::Reg(Reg::R12), Arg::Imm(0), Arg::Imm(4096), Arg::Imm(1), Arg::Imm(2)]);
+    b.expect_eq(-12, 8);
+    b.syscall(11, &[Arg::Reg(Reg::R13), Arg::Imm(4096)]);
+    b.expect_eq(0, 9);
+    b.syscall(3, &[Arg::Reg(Reg::R12)]);
+    b.syscall(211, &[Arg::Reg(Reg::R14), Arg::Imm(6), Arg::Imm(0), Arg::Imm(0), Arg::Imm(0)]);
+    b.expect_eq(0, 11);
+    b.exit(0);
 
-    // 1. open("/wt/sc_p23_wt/data.rs", O_RDONLY, 0) -> r12
-    code.push(0xBF);
-    let path_patch = code.len();
-    code.extend_from_slice(&[0, 0, 0, 0]);
-    code.extend_from_slice(&[0x31, 0xF6, 0x31, 0xD2]); // esi=0, edx=0
-    code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]); // SYS_OPEN
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x79, 0x0C]); // test rax, rax; jns +12
-    code.extend_from_slice(&[0xBF, 1, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05]);
-    code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
-
-    // 2. mmap_file(r12, 0, 4096, PROT_READ=1, MAP_PRIVATE=2) -> r13
-    code.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
-    code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
-    code.extend_from_slice(&[0xBA, 0x00, 0x10, 0x00, 0x00]); // mov edx, 4096
-    code.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0]); // mov r10d, PROT_READ (1)
-    code.extend_from_slice(&[0x41, 0xB8, 2, 0, 0, 0]); // mov r8d, MAP_PRIVATE (2)
-    code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]); // SYS_MMAP_FILE
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x7F, 0x0C]); // test rax, rax; jg +12
-    code.extend_from_slice(&[0xBF, 2, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05]);
-    code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
-
-    // 3a. msync(r13, 4096, MS_SYNC=4) == 0
-    code.extend_from_slice(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
-    code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
-    code.extend_from_slice(&[0xBA, 4, 0, 0, 0]); // mov edx, MS_SYNC (4)
-    code.extend_from_slice(&[0xB8, 26, 0, 0, 0, 0x0F, 0x05]); // SYS_MSYNC
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]); // cmp rax, 0
-    emit_fail_if_ne(&mut code, 3);
-
-    // 3b. msync(r13, 4096, MS_ASYNC=1) == 0
-    code.extend_from_slice(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
-    code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
-    code.extend_from_slice(&[0xBA, 1, 0, 0, 0]); // mov edx, MS_ASYNC (1)
-    code.extend_from_slice(&[0xB8, 26, 0, 0, 0, 0x0F, 0x05]); // SYS_MSYNC
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]); // cmp rax, 0
-    emit_fail_if_ne(&mut code, 4);
-
-    // 4. sandbox_ctl(SANDBOX_OP_SET_MEM_QUOTA=3, 2, 0) == 2
-    code.extend_from_slice(&[0xBF, 3, 0, 0, 0]); // edi = 3
-    code.extend_from_slice(&[0xBE, 2, 0, 0, 0]); // esi = 2 pages
-    code.extend_from_slice(&[0x31, 0xD2]); // edx = 0
-    code.extend_from_slice(&[0xB8, 204, 0, 0, 0, 0x0F, 0x05]); // SYS_SANDBOX_CTL
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x02]); // cmp rax, 2
-    emit_fail_if_ne(&mut code, 5);
-
-    // 5. mmap_file(r12, 0, 8192, PROT_READ|PROT_WRITE=3, MAP_PRIVATE=2) == ENOMEM (-12 = 0xF4)
-    code.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
-    code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
-    code.extend_from_slice(&[0xBA, 0x00, 0x20, 0x00, 0x00]); // mov edx, 8192
-    code.extend_from_slice(&[0x41, 0xBA, 3, 0, 0, 0]); // mov r10d, 3
-    code.extend_from_slice(&[0x41, 0xB8, 2, 0, 0, 0]); // mov r8d, 2
-    code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]); // SYS_MMAP_FILE
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF4]); // cmp rax, -12
-    emit_fail_if_ne(&mut code, 6);
-
-    // 6. sandbox_ctl(SANDBOX_OP_SET_MEM_QUOTA=3, 1, 0) == 1
-    code.extend_from_slice(&[0xBF, 3, 0, 0, 0]);
-    code.extend_from_slice(&[0xBE, 1, 0, 0, 0]);
-    code.extend_from_slice(&[0x31, 0xD2]);
-    code.extend_from_slice(&[0xB8, 204, 0, 0, 0, 0x0F, 0x05]); // SYS_SANDBOX_CTL
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x01]); // cmp rax, 1
-    emit_fail_if_ne(&mut code, 7);
-
-    // 7. mmap_file(r12, 0, 4096, PROT_READ=1, MAP_PRIVATE=2) == ENOMEM (-12 = 0xF4)
-    code.extend_from_slice(&[0x4C, 0x89, 0xE7]);
-    code.extend_from_slice(&[0x31, 0xF6]);
-    code.extend_from_slice(&[0xBA, 0x00, 0x10, 0x00, 0x00]);
-    code.extend_from_slice(&[0x41, 0xBA, 1, 0, 0, 0]);
-    code.extend_from_slice(&[0x41, 0xB8, 2, 0, 0, 0]);
-    code.extend_from_slice(&[0xB8, 206, 0, 0, 0, 0x0F, 0x05]); // SYS_MMAP_FILE
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF4]); // cmp rax, -12
-    emit_fail_if_ne(&mut code, 8);
-
-    // 8. munmap(r13, 4096) == 0, close(r12) == 0, wt_ctl(r14, WT_OP_DISCARD=6) == 0, exit(0)
-    code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xBE, 0x00, 0x10, 0x00, 0x00]);
-    code.extend_from_slice(&[0xB8, 11, 0, 0, 0, 0x0F, 0x05]); // SYS_MUNMAP
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);
-    emit_fail_if_ne(&mut code, 9);
-
-    code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // SYS_CLOSE
-    code.extend_from_slice(&[0x4C, 0x89, 0xF7]); // mov rdi, r14 (wt_id)
-    code.extend_from_slice(&[0xBE, 6, 0, 0, 0]); // mov esi, WT_OP_DISCARD (6)
-    code.extend_from_slice(&[0x31, 0xD2, 0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0]); // rdx=0, r10=0, r8=0
-    code.extend_from_slice(&[0xB8, 211, 0, 0, 0, 0x0F, 0x05]); // SYS_WT_CTL
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x00]);
-    emit_fail_if_ne(&mut code, 11);
-
-    code.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05]); // SYS_EXIT(0)
-
-    let name_va = 0x0040_0000u32 + (code.len() as u32);
-    code.extend_from_slice(b"sc_p23_wt\0");
-    let base_va = 0x0040_0000u32 + (code.len() as u32);
-    code.extend_from_slice(b"/mnt/ext4/.slice_c_p23\0");
-    let path_va = 0x0040_0000u32 + (code.len() as u32);
-    code.extend_from_slice(b"/wt/sc_p23_wt/data.rs\0");
-    code[name_patch..name_patch + 4].copy_from_slice(&name_va.to_le_bytes());
-    code[base_patch..base_patch + 4].copy_from_slice(&base_va.to_le_bytes());
-    code[path_patch..path_patch + 4].copy_from_slice(&path_va.to_le_bytes());
-
-    let elf = build_synthetic_elf64(&code);
+    let elf = b.finish_elf();
     let (_, rc) = user::run_elf_bytes_and_wait("sc-p23-wt-mmap", &elf)
         .expect("P2-3 run sc-p23-wt-mmap");
     assert_eq!(
