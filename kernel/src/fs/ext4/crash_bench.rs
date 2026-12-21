@@ -21,6 +21,7 @@ use super::layout::{
 
 impl Ext4Fs {
     /// M14 基准事务 1 (`S0 -> S1`)：单笔原子 JBD2 事务内写时分配新数据块覆写 `/tx_alpha.txt` 并创建 `/tx_beta.txt`。
+    #[inline(never)]
     fn apply_bench_txn1_inner(g: &mut Ext4Inner) -> Result<(), VfsError> {
         const ALPHA_V1: &[u8] = b"ALPHA-V1-COMMITTED-TXN-111111111";
         const BETA_V1: &[u8] = b"BETA-V1-NEW-FILE-111111111111111";
@@ -78,6 +79,7 @@ impl Ext4Fs {
     }
 
     /// M14 基准事务 2 (`S1 -> S2`)：单笔原子 JBD2 事务内写时分配覆写 `/tx_alpha.txt`、删除 `/tx_beta.txt` 并创建 `/tx_gamma.txt`。
+    #[inline(never)]
     fn apply_bench_txn2_inner(g: &mut Ext4Inner) -> Result<(), VfsError> {
         const ALPHA_V2: &[u8] = b"ALPHA-V2-FINAL-STATE-22222222222";
         const GAMMA_V2: &[u8] = b"GAMMA-V2-RENAMED-222222222222222";
@@ -164,6 +166,7 @@ impl Ext4Fs {
     /// 流水线 JBD2 撕裂写试验：先将 `T1` 完整提交至日志（置位 `RECOVER` 与 `s_start`，不 checkpoint 主页），
     /// 再将 `T2` 叠加写入日志时触发 `FaultInjectBlockDevice` 4K 跨扇区撕裂掉电，验证重挂载精确重放 `T1` 并回滚撕裂 `T2`。
     /// `target_stage`: `0` = 撕裂 `T2` 描述符块 (`cut_after_writes = t2_staged.len()`), `1` = 撕裂 `T2` 首载荷块 (`cut_after_writes = 0`)。
+    #[inline(never)]
     fn run_pipelined_torn_jbd2_trial(
         &self,
         fault_dev: &crate::fs::crash_inject::FaultInjectBlockDevice,
@@ -241,6 +244,7 @@ impl Ext4Fs {
     /// 1) `jinfo.start == 0` 且磁盘超级块 `EXT4_INCOMPAT_RECOVER == 0`；
     /// 2) 根目录可读、Extent Tree 完整合法、空闲块/Inode 统计自洽；
     /// 3) 三个文件 (`tx_alpha.txt`/`tx_beta.txt`/`tx_gamma.txt`) 逐字节匹配 `{S0, S1, S2}` 之一。
+    #[inline(never)]
     fn verify_crash_bench_state(fs: &Ext4Fs, dev: &dyn BlockDevice) -> Result<u8, VfsError> {
         const ALPHA_V0: &[u8] = b"ALPHA-V0-BASELINE-STATE-00000000";
         const ALPHA_V1: &[u8] = b"ALPHA-V1-COMMITTED-TXN-111111111";
@@ -252,7 +256,7 @@ impl Ext4Fs {
         if jinfo.start != 0 {
             return Err(VfsError::Corrupt("JBD2 s_start not cleared after recovery"));
         }
-        let mut sb_sec = [0u8; 512];
+        let mut sb_sec = vec![0u8; 512];
         dev.read_sectors(2, &mut sb_sec).map_err(VfsError::from)?;
         if (le32(&sb_sec, 0x60) & EXT4_INCOMPAT_RECOVER) != 0 {
             return Err(VfsError::Corrupt(
@@ -314,7 +318,132 @@ impl Ext4Fs {
         }
     }
 
+    #[inline(never)]
+    fn run_single_crash_cut(
+        base_s0_ov: &Arc<dyn BlockDevice>,
+        cut_k: usize,
+        tear_secs: usize,
+        is_torn: bool,
+        report: &mut CrashBenchReport,
+        total_recovery_cycles: &mut u64,
+    ) {
+        use crate::fs::crash_inject::FaultInjectBlockDevice;
+        let trial_ov: Arc<dyn BlockDevice> = Arc::new(OverlayBlockDevice::new(
+            "ext4-crash-trial",
+            Arc::clone(base_s0_ov),
+        ));
+        let fdev = Arc::new(FaultInjectBlockDevice::new_inject(
+            "crash-inj",
+            trial_ov,
+            cut_k,
+            tear_secs,
+        ));
+        let fdev_dyn: Arc<dyn BlockDevice> = fdev.clone();
+        let tid = register_device(Arc::clone(&fdev_dyn), "fault-inject", "ext4");
+
+        if let Ok(fs) = Ext4Fs::mount(tid, Arc::clone(&fdev_dyn)) {
+            let _ = fs.run_bench_txn1().and_then(|()| fs.run_bench_txn2());
+            drop(fs);
+        }
+        page_cache::discard_device(tid);
+        fdev.power_restore();
+
+        let t0 = crate::arch::cpu::rdtsc_ordered();
+        let rec_res = Ext4Fs::mount(tid, Arc::clone(&fdev_dyn));
+        let t1 = crate::arch::cpu::rdtsc_ordered();
+        *total_recovery_cycles = total_recovery_cycles.saturating_add(t1.saturating_sub(t0));
+
+        report.crash_points += 1;
+        if is_torn {
+            report.torn_4k_sector_cuts += 1;
+        } else {
+            report.whole_block_cuts += 1;
+        }
+
+        match rec_res {
+            Ok(rec_fs) => {
+                let (_, _, _, _, jinfo) = rec_fs.summary();
+                report.jbd2_replays += jinfo.replayed_txns as usize;
+                report.torn_rollbacks += jinfo.ignored_uncommitted as usize;
+                match Self::verify_crash_bench_state(&rec_fs, fdev_dyn.as_ref()) {
+                    Ok(0) => report.state_s0 += 1,
+                    Ok(1) => report.state_s1 += 1,
+                    Ok(2) => report.state_s2 += 1,
+                    _ => report.corruptions += 1,
+                }
+                drop(rec_fs);
+            }
+            Err(_) => {
+                report.corruptions += 1;
+            }
+        }
+
+        page_cache::discard_device(tid);
+        unregister_device(tid);
+    }
+
+    #[inline(never)]
+    fn run_pipelined_crash_cut(
+        base_s0_ov: &Arc<dyn BlockDevice>,
+        target_stage: usize,
+        tear_secs: usize,
+        report: &mut CrashBenchReport,
+        total_recovery_cycles: &mut u64,
+    ) {
+        use crate::fs::crash_inject::FaultInjectBlockDevice;
+        let trial_ov: Arc<dyn BlockDevice> = Arc::new(OverlayBlockDevice::new(
+            "ext4-crash-pipe",
+            Arc::clone(base_s0_ov),
+        ));
+        let fdev = Arc::new(FaultInjectBlockDevice::new_passthrough(
+            "crash-pipe",
+            trial_ov,
+        ));
+        let fdev_dyn: Arc<dyn BlockDevice> = fdev.clone();
+        let tid = register_device(Arc::clone(&fdev_dyn), "fault-inject", "ext4");
+
+        if let Ok(fs) = Ext4Fs::mount(tid, Arc::clone(&fdev_dyn)) {
+            let _ = fs.run_pipelined_torn_jbd2_trial(&fdev, target_stage, tear_secs);
+            drop(fs);
+        }
+        page_cache::discard_device(tid);
+        fdev.power_restore();
+
+        let t0 = crate::arch::cpu::rdtsc_ordered();
+        let rec_res = Ext4Fs::mount(tid, Arc::clone(&fdev_dyn));
+        let t1 = crate::arch::cpu::rdtsc_ordered();
+        *total_recovery_cycles = total_recovery_cycles.saturating_add(t1.saturating_sub(t0));
+
+        report.crash_points += 1;
+        report.torn_4k_sector_cuts += 1;
+
+        match rec_res {
+            Ok(rec_fs) => {
+                let (_, _, _, _, jinfo) = rec_fs.summary();
+                report.jbd2_replays += jinfo.replayed_txns as usize;
+                report.torn_rollbacks += jinfo.ignored_uncommitted as usize;
+                let expect_ignored = target_stage == 0;
+                let jbd2_ok = jinfo.replayed_txns >= 1
+                    && (!expect_ignored || jinfo.ignored_uncommitted >= 1);
+                match Self::verify_crash_bench_state(&rec_fs, fdev_dyn.as_ref()) {
+                    Ok(1) if jbd2_ok => {
+                        report.state_s1 += 1;
+                    }
+                    _ => report.corruptions += 1,
+                }
+                drop(rec_fs);
+            }
+            Err(_) => {
+                report.corruptions += 1;
+            }
+        }
+
+        page_cache::discard_device(tid);
+        unregister_device(tid);
+    }
+
     /// 执行 M14 确定性块层掉电与 4 KiB 跨扇区撕裂写故障注入遍历基准（全程运行在隔离叠加层，零污染实盘，零内存泄漏）。
+    #[inline(never)]
     pub fn run_crash_consistency_bench(&self) -> Result<CrashBenchReport, VfsError> {
         use crate::fs::crash_inject::FaultInjectBlockDevice;
         const ALPHA_V0: &[u8] = b"ALPHA-V0-BASELINE-STATE-00000000";
@@ -381,64 +510,9 @@ impl Ext4Fs {
         };
         let mut total_recovery_cycles: u64 = 0;
 
-        let mut run_single_cut = |cut_k: usize, tear_secs: usize, is_torn: bool| {
-            let trial_ov: Arc<dyn BlockDevice> = Arc::new(OverlayBlockDevice::new(
-                "ext4-crash-trial",
-                Arc::clone(&base_s0_ov),
-            ));
-            let fdev = Arc::new(FaultInjectBlockDevice::new_inject(
-                "crash-inj",
-                trial_ov,
-                cut_k,
-                tear_secs,
-            ));
-            let fdev_dyn: Arc<dyn BlockDevice> = fdev.clone();
-            let tid = register_device(Arc::clone(&fdev_dyn), "fault-inject", "ext4");
-
-            if let Ok(fs) = Ext4Fs::mount(tid, Arc::clone(&fdev_dyn)) {
-                let _ = fs.run_bench_txn1().and_then(|()| fs.run_bench_txn2());
-                drop(fs);
-            }
-            page_cache::discard_device(tid);
-            fdev.power_restore();
-
-            let t0 = crate::arch::cpu::rdtsc_ordered();
-            let rec_res = Ext4Fs::mount(tid, Arc::clone(&fdev_dyn));
-            let t1 = crate::arch::cpu::rdtsc_ordered();
-            total_recovery_cycles = total_recovery_cycles.saturating_add(t1.saturating_sub(t0));
-
-            report.crash_points += 1;
-            if is_torn {
-                report.torn_4k_sector_cuts += 1;
-            } else {
-                report.whole_block_cuts += 1;
-            }
-
-            match rec_res {
-                Ok(rec_fs) => {
-                    let (_, _, _, _, jinfo) = rec_fs.summary();
-                    report.jbd2_replays += jinfo.replayed_txns as usize;
-                    report.torn_rollbacks += jinfo.ignored_uncommitted as usize;
-                    match Self::verify_crash_bench_state(&rec_fs, fdev_dyn.as_ref()) {
-                        Ok(0) => report.state_s0 += 1,
-                        Ok(1) => report.state_s1 += 1,
-                        Ok(2) => report.state_s2 += 1,
-                        _ => report.corruptions += 1,
-                    }
-                    drop(rec_fs);
-                }
-                Err(_) => {
-                    report.corruptions += 1;
-                }
-            }
-
-            page_cache::discard_device(tid);
-            unregister_device(tid);
-        };
-
         // Phase B1: 穷举全部整块写边界 0..=total_traced_writes
         for k in 0..=total_traced_writes {
-            run_single_cut(k, 0, false);
+            Self::run_single_crash_cut(&base_s0_ov, k, 0, false, &mut report, &mut total_recovery_cycles);
         }
 
         // Phase B2: 基于录制轨迹精准定位 JBD2 日志写与 Checkpoint 主页写，注入 4K 跨扇区撕裂写 (1/3/5/7 扇区)
@@ -467,62 +541,20 @@ impl Ext4Fs {
         }
         for &k in &key_cuts {
             for tear_secs in [1usize, 3, 5, 7] {
-                run_single_cut(k, tear_secs, true);
+                Self::run_single_crash_cut(&base_s0_ov, k, tear_secs, true, &mut report, &mut total_recovery_cycles);
             }
         }
 
         // Phase B3: 流水线 JBD2 跨扇区撕裂写（T1 已提交驻留日志，T2 描述符/载荷写一半断电 -> 精确重放 T1 并回滚撕裂 T2）
         for target_stage in [0usize, 1] {
             for tear_secs in [1usize, 3, 5, 7] {
-                let trial_ov: Arc<dyn BlockDevice> = Arc::new(OverlayBlockDevice::new(
-                    "ext4-crash-pipe",
-                    Arc::clone(&base_s0_ov),
-                ));
-                let fdev = Arc::new(FaultInjectBlockDevice::new_passthrough(
-                    "crash-pipe",
-                    trial_ov,
-                ));
-                let fdev_dyn: Arc<dyn BlockDevice> = fdev.clone();
-                let tid = register_device(Arc::clone(&fdev_dyn), "fault-inject", "ext4");
-
-                if let Ok(fs) = Ext4Fs::mount(tid, Arc::clone(&fdev_dyn)) {
-                    let _ = fs.run_pipelined_torn_jbd2_trial(&fdev, target_stage, tear_secs);
-                    drop(fs);
-                }
-                page_cache::discard_device(tid);
-                fdev.power_restore();
-
-                let t0 = crate::arch::cpu::rdtsc_ordered();
-                let rec_res = Ext4Fs::mount(tid, Arc::clone(&fdev_dyn));
-                let t1 = crate::arch::cpu::rdtsc_ordered();
-                total_recovery_cycles = total_recovery_cycles.saturating_add(t1.saturating_sub(t0));
-
-                report.crash_points += 1;
-                report.torn_4k_sector_cuts += 1;
-
-                match rec_res {
-                    Ok(rec_fs) => {
-                        let (_, _, _, _, jinfo) = rec_fs.summary();
-                        report.jbd2_replays += jinfo.replayed_txns as usize;
-                        report.torn_rollbacks += jinfo.ignored_uncommitted as usize;
-                        let expect_ignored = target_stage == 0;
-                        let jbd2_ok = jinfo.replayed_txns >= 1
-                            && (!expect_ignored || jinfo.ignored_uncommitted >= 1);
-                        match Self::verify_crash_bench_state(&rec_fs, fdev_dyn.as_ref()) {
-                            Ok(1) if jbd2_ok => {
-                                report.state_s1 += 1;
-                            }
-                            _ => report.corruptions += 1,
-                        }
-                        drop(rec_fs);
-                    }
-                    Err(_) => {
-                        report.corruptions += 1;
-                    }
-                }
-
-                page_cache::discard_device(tid);
-                unregister_device(tid);
+                Self::run_pipelined_crash_cut(
+                    &base_s0_ov,
+                    target_stage,
+                    tear_secs,
+                    &mut report,
+                    &mut total_recovery_cycles,
+                );
             }
         }
 
@@ -535,6 +567,7 @@ impl Ext4Fs {
     /// 仅限 `qemu-test`：验证 M9b `EXT4_INCOMPAT_RECOVER` 生命周期（重放后自动清零）与
     /// Pass 1 容忍未提交撕裂 `JBD2_DESCRIPTOR_BLOCK` 尾部（无 `LAST_TAG` / 无 `COMMIT_BLOCK`）且完整恢复先前已提交事务。
     #[cfg(feature = "qemu-test")]
+    #[inline(never)]
     pub fn run_m9b_jbd2_regression_test(&self) -> Result<(), VfsError> {
         self.sync()?;
         let lower_dev = {

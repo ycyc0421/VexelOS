@@ -5,6 +5,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::agent::checkout;
 use crate::agent::domain;
@@ -25,6 +26,8 @@ use crate::{kprint, kprintln, serial};
 const MAX_LINE_LEN: usize = 256;
 const MAX_HISTORY: usize = 16;
 const STATUS_REFRESH_TICKS: u64 = 25;
+
+static CRASH_BENCH_WARMED: AtomicBool = AtomicBool::new(false);
 
 struct SysMeta<'a> {
     bootloader_name: &'a str,
@@ -150,6 +153,7 @@ fn restore_shell_after_hud(line: &str, prompt_after_hud_exit: &mut bool, console
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn dispatch_key_event(
     ev: KeyEvent,
     is_repeat: bool,
@@ -244,6 +248,7 @@ fn dispatch_key_event(
     }
 }
 
+#[inline(never)]
 fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
     let mut parts = cmdline.split_whitespace();
     let Some(cmd) = parts.next() else { return };
@@ -268,14 +273,8 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "exec" => cmd_exec(parts.next()),
         "demo" => cmd_demo(parts.next()),
         "wt" | "layer" => cmd_wt(parts.next(), parts.next(), parts.next()),
-        "bench-all" | "bench" => {
-            let _ = bench::run_all_benchmarks();
-        }
-        "bench-agent" => {
-            if let Err(e) = bench_agent::run_bench_agent() {
-                kprintln!("\x1b[31m[BENCH-AGENT] Failed:\x1b[0m {}", e);
-            }
-        }
+        "bench-all" | "bench" => cmd_bench_all(),
+        "bench-agent" => cmd_bench_agent(),
         "bench-crash" | "crash" => cmd_bench_crash(),
         "net" => cmd_net(parts.next()),
         "hud" => cmd_hud(parts.next(), hud),
@@ -284,6 +283,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
     }
 }
 
+#[inline(never)]
 fn cmd_help() {
     console::with_batch(|| {
         kprintln!("\x1b[1;36mVexelOS v0.7.0 Kernel Commands:\x1b[0m");
@@ -315,6 +315,7 @@ fn cmd_reboot() {
     crate::hlt_loop();
 }
 
+#[inline(never)]
 fn cmd_sysinfo(ctx: &SysMeta<'_>) {
     console::with_batch(|| {
         let f = cpu::features();
@@ -356,6 +357,7 @@ fn cmd_sysinfo(ctx: &SysMeta<'_>) {
     });
 }
 
+#[inline(never)]
 fn cmd_mem(section: Option<&str>) {
     console::with_batch(|| {
         let (show_buddy, show_slab) = match section {
@@ -407,6 +409,7 @@ fn cmd_mem(section: Option<&str>) {
     });
 }
 
+#[inline(never)]
 fn cmd_ps() {
     console::with_batch(|| {
         let snaps = sched::task_snapshots();
@@ -435,6 +438,7 @@ fn cmd_ps() {
     });
 }
 
+#[inline(never)]
 fn cmd_sched(arg: Option<&str>) {
     match arg.unwrap_or("status") {
         "status" => console::with_batch(|| {
@@ -464,6 +468,7 @@ fn cmd_sched(arg: Option<&str>) {
     }
 }
 
+#[inline(never)]
 fn cmd_smp() {
     let cpus = sched::cpu_snapshots();
     console::with_batch(|| {
@@ -486,6 +491,7 @@ fn cmd_smp() {
     });
 }
 
+#[inline(never)]
 fn cmd_irq() {
     let cpus = sched::cpu_snapshots();
     let lapic: u64 = cpus.iter().map(|c| c.lapic_ticks).sum();
@@ -512,6 +518,7 @@ fn cmd_irq() {
     });
 }
 
+#[inline(never)]
 fn cmd_disk() {
     let st = ahci::stats();
     console::with_batch(|| {
@@ -540,6 +547,7 @@ fn cmd_disk() {
     });
 }
 
+#[inline(never)]
 fn cmd_ls(path: Option<&str>) {
     console::with_batch(|| {
         let target = path.unwrap_or("/");
@@ -563,6 +571,7 @@ fn cmd_ls(path: Option<&str>) {
     });
 }
 
+#[inline(never)]
 fn cmd_cat(path: Option<&str>) {
     console::with_batch(|| {
         let Some(target) = path else {
@@ -605,6 +614,7 @@ fn cmd_cat(path: Option<&str>) {
     });
 }
 
+#[inline(never)]
 fn cmd_stat(path: Option<&str>) {
     console::with_batch(|| {
         let Some(target) = path else { kprintln!("\x1b[33mUsage:\x1b[0m stat <path>"); return; };
@@ -618,6 +628,7 @@ fn cmd_stat(path: Option<&str>) {
     });
 }
 
+#[inline(never)]
 fn cmd_sh() {
     let argv = alloc::vec![String::from("/bin/sh.elf")];
     let res = user::run_elf_with_args_and_prompt_and_wait("/bin/sh.elf", &argv, "");
@@ -631,6 +642,7 @@ fn cmd_sh() {
     }
 }
 
+#[inline(never)]
 fn cmd_exec(path: Option<&str>) {
     let Some(target) = path else { kprintln!("\x1b[33mUsage:\x1b[0m exec <path>"); return; };
     kprintln!("\x1b[1;36m[EXEC]\x1b[0m Launching Ring 3 ELF64 '{}'...", target);
@@ -645,6 +657,7 @@ fn cmd_exec(path: Option<&str>) {
     }
 }
 
+#[inline(never)]
 fn run_ring3_demo(tag: &str, banner: &str, elf_path: &str, cleanup_path: Option<&str>) {
     console::with_batch(|| {
         kprintln!("\x1b[1;36m=== {} ===\x1b[0m", banner);
@@ -667,6 +680,7 @@ fn run_ring3_demo(tag: &str, banner: &str, elf_path: &str, cleanup_path: Option<
     });
 }
 
+#[inline(never)]
 fn cmd_demo(which: Option<&str>) {
     match which {
         Some("agent") => {
@@ -682,26 +696,60 @@ fn cmd_demo(which: Option<&str>) {
     }
 }
 
+#[inline(never)]
+fn cmd_bench_all() {
+    let _ = bench::run_all_benchmarks();
+}
+
+#[inline(never)]
+fn cmd_bench_agent() {
+    if let Err(e) = bench_agent::run_bench_agent() {
+        kprintln!("\x1b[31m[BENCH-AGENT] Failed:\x1b[0m {}", e);
+    }
+}
+
+#[inline(never)]
+fn sample_crash_bench_mem_baseline() -> (usize, usize, usize, usize, usize) {
+    sched::reap_exited();
+    checkout::gc_drain();
+    buddy::drain_deferred_refcount_releases();
+    crate::mm::address_space::SandboxMemAccount::drain_deferred_vm_refunds();
+    let b = buddy::stats();
+    let s_objs = crate::mm::slub::snapshot().total_active_objects;
+    let pc = page_cache::stats().cached_pages;
+    let rd = block::ramdisk_overlay_frames();
+    (b.free_frames, b.slab_frames, s_objs, pc, rd)
+}
+
+#[inline(never)]
 fn cmd_bench_crash() {
     console::with_batch(|| {
         let Some(ext4) = fs::mounted_ext4() else {
             kprintln!("\x1b[31mbench-crash:\x1b[0m /mnt/ext4 is not mounted");
             return;
         };
-        let (b0, s0, pc0, rd0) = (buddy::stats(), slub::snapshot(), page_cache::stats().cached_pages, block::ramdisk_overlay_frames());
+        if !CRASH_BENCH_WARMED.swap(true, Ordering::AcqRel) {
+            if let Err(e) = ext4.run_crash_consistency_bench() {
+                CRASH_BENCH_WARMED.store(false, Ordering::Release);
+                kprintln!("\x1b[31mbench-crash failed:\x1b[0m {}", e);
+                return;
+            }
+        }
+        let (b0_free, b0_slab, s0_objs, pc0, rd0) = sample_crash_bench_mem_baseline();
         match ext4.run_crash_consistency_bench() {
             Ok(r) => {
-                let (b1, s1, pc1, rd1) = (buddy::stats(), slub::snapshot(), page_cache::stats().cached_pages, block::ramdisk_overlay_frames());
-                let buddy_leaked = ((b0.free_frames as isize) - (b1.free_frames as isize))
-                    - ((b1.slab_frames as isize) - (b0.slab_frames as isize))
+                let (b1_free, b1_slab, s1_objs, pc1, rd1) = sample_crash_bench_mem_baseline();
+                let buddy_leaked = ((b0_free as isize) - (b1_free as isize))
+                    - ((b1_slab as isize) - (b0_slab as isize))
                     - ((pc1 as isize) - (pc0 as isize))
                     - ((rd1 as isize) - (rd0 as isize));
-                let slub_leaked = (s1.total_active_objects as isize) - (s0.total_active_objects as isize);
+                let slub_leaked = (s1_objs as isize) - (s0_objs as isize);
                 kprintln!(
-                    "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection: crash_points={} (whole_block={}, torn_4k_sector={}, traced_writes={}, traced_flushes={}) | state_S0={} state_S1={} state_S2={} | jbd2_replays={} torn_rollbacks={} | corruptions={} | avg_recovery={} cyc | zero_leak={}",
+                    "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection: crash_points={} (whole_block={}, torn_4k_sector={}, traced_writes={}, traced_flushes={}) | state_S0={} state_S1={} state_S2={} | jbd2_replays={} torn_rollbacks={} | corruptions={} | avg_recovery={} cyc | buddy_leaked={} slub_leaked={} zero_leak={}",
                     r.crash_points, r.whole_block_cuts, r.torn_4k_sector_cuts, r.total_traced_writes,
                     r.total_traced_flushes, r.state_s0, r.state_s1, r.state_s2, r.jbd2_replays,
                     r.torn_rollbacks, r.corruptions, r.avg_recovery_cycles,
+                    buddy_leaked, slub_leaked,
                     if buddy_leaked == 0 && slub_leaked == 0 { "ok" } else { "LEAK" }
                 );
             }
@@ -710,6 +758,7 @@ fn cmd_bench_crash() {
     });
 }
 
+#[inline(never)]
 fn cmd_net(subcmd: Option<&str>) {
     match subcmd {
         Some("info") | None => console::with_batch(|| {
@@ -742,6 +791,7 @@ fn cmd_net(subcmd: Option<&str>) {
     }
 }
 
+#[inline(never)]
 fn cmd_wt(subcmd: Option<&str>, arg1: Option<&str>, arg2: Option<&str>) {
     fn resolve<'a>(name_opt: Option<&'a str>, usage: &str) -> Option<(&'a str, u64)> {
         let Some(name) = name_opt else {
@@ -856,6 +906,7 @@ fn cmd_wt(subcmd: Option<&str>, arg1: Option<&str>, arg2: Option<&str>) {
     }
 }
 
+#[inline(never)]
 fn cmd_audit() {
     console::with_batch(|| {
         let (st, events) = (user::cap::audit_stats(), user::cap::audit_snapshot());
@@ -881,6 +932,7 @@ fn cmd_audit() {
     });
 }
 
+#[inline(never)]
 fn cmd_hud(arg: Option<&str>, hud: &mut HudController) {
     let panel = match arg {
         Some("1") | Some("mem") => HudPanel::Memory,

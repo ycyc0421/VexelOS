@@ -814,13 +814,14 @@ impl ActiveMmapInodeTable {
 
 /// 线程安全 `ext4` 文件系统句柄（任务上下文开中断 `TaskMutex`，绝不阻塞 PIT/PS2 中断）。
 pub struct Ext4Fs {
-    inner: TaskMutex<Ext4Inner>,
-    /// 活跃文件映射（`SYS_MMAP_FILE`）钉扎的 Inode 引用计数表（独立叶级自旋锁，零堆分配，避免与 `AddressSpace` / `Ext4Inner` 死锁）。
-    mmap_active_inodes: IrqSpinLock<ActiveMmapInodeTable>,
+    inner: alloc::boxed::Box<TaskMutex<Ext4Inner>>,
+    /// 活跃文件映射（`SYS_MMAP_FILE`）钉扎的 Inode 引用计数表（挂载期锁外堆装箱，独立叶级自旋锁内原地读写零堆分配，避免与 `AddressSpace` / `Ext4Inner` 死锁，并将 `sizeof(Ext4Fs)` 收敛至 `24 B <= 256 B`）。
+    mmap_active_inodes: IrqSpinLock<alloc::boxed::Box<ActiveMmapInodeTable>>,
 }
 
 impl Ext4Fs {
     /// 挂载标准 Linux `ext4` 块设备：严格校验特性白名单与几何边界后，再决定 RW/RO 与 JBD2 恢复。
+    #[inline(never)]
     pub fn mount(dev_id: u32, dev: Arc<dyn BlockDevice>) -> Result<Self, VfsError> {
         let sb = Ext4Inner::parse_superblock(dev_id, &dev)?;
         let groups = Ext4Inner::load_groups(dev_id, &dev, &sb)?;
@@ -867,8 +868,10 @@ impl Ext4Fs {
         }
 
         Ok(Self {
-            inner: TaskMutex::new(inner),
-            mmap_active_inodes: IrqSpinLock::new(ActiveMmapInodeTable::new()),
+            inner: alloc::boxed::Box::new(TaskMutex::new(inner)),
+            mmap_active_inodes: IrqSpinLock::new(alloc::boxed::Box::new(
+                ActiveMmapInodeTable::new(),
+            )),
         })
     }
 
