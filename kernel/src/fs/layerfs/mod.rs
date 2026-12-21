@@ -382,6 +382,7 @@ pub fn log_commits(wt_id: u64, max_entries: usize) -> Result<Vec<CommitLogEntry>
 pub fn fork_checkout(src_wt_id: u64, new_name: &str, owner_account: Option<Arc<SandboxMemAccount>>) -> Result<u64, CheckoutError> {
     branch_checkout_owned(src_wt_id, new_name, 0, owner_account, 0)
 }
+#[allow(dead_code)]
 pub fn fork_checkout_owned(src_wt_id: u64, new_name: &str, owner_account: Option<Arc<SandboxMemAccount>>, owner_pid: u32) -> Result<u64, CheckoutError> {
     branch_checkout_owned(src_wt_id, new_name, 0, owner_account, owner_pid)
 }

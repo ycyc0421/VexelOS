@@ -1103,6 +1103,11 @@ pub fn run_slice_c_audit_regressions() {
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
     SandboxMemAccount::drain_deferred_vm_refunds();
+    sched::sleep_ticks(1);
+    sched::reap_exited();
+    checkout::gc_drain();
+    buddy::drain_deferred_refcount_releases();
+    SandboxMemAccount::drain_deferred_vm_refunds();
 
     let after = sample_leak_baseline();
 

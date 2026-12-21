@@ -18,10 +18,25 @@ use super::{
     SANDBOX_OP_BIND_WT, SANDBOX_OP_ENABLE_ZERO_ON_FREE, SANDBOX_OP_GET_MEM_STAT,
     SANDBOX_OP_GET_PROMPT, SANDBOX_OP_GET_ROLE, SANDBOX_OP_MAP_TEMPLATE_2M,
     SANDBOX_OP_SET_MEM_QUOTA, SANDBOX_OP_SET_ROLE, SANDBOX_OP_TTY_FG, UserSandboxMemStat,
-    UserWtStat, WT_OP_APPLY, WT_OP_DIFF, WT_OP_DISCARD, WT_OP_FENCE_BUMP, WT_OP_FORK,
-    WT_OP_GC_DRAIN, WT_OP_LIST, WT_OP_OPEN, WT_OP_RENAME, WT_OP_SNAP, WT_OP_STAT, WT_OP_UNLINK,
-    cap_err_to_errno, checkout_err_to_errno,
+    UserWtStat, WT_COMMIT_TRIM_OLDEST, WT_OP_APPLY, WT_OP_COMMIT, WT_OP_DIFF, WT_OP_DISCARD,
+    WT_OP_FENCE_BUMP, WT_OP_FORK, WT_OP_GC_DRAIN, WT_OP_LIST, WT_OP_LOG, WT_OP_OPEN, WT_OP_RENAME,
+    WT_OP_REWIND, WT_OP_STAT, WT_OP_UNLINK, cap_err_to_errno, checkout_err_to_errno,
 };
+
+/// 将 `CommitLogEntry` 按显式小端字节序序列化为精确 64 字节切片（零对齐 UB、零栈填充泄漏）。
+fn encode_wt_log_entry(e: &checkout::CommitLogEntry) -> [u8; 64] {
+    let mut raw = [0u8; 64];
+    raw[0..8].copy_from_slice(&e.commit_id.to_le_bytes());
+    raw[8..16].copy_from_slice(&e.parent_id.to_le_bytes());
+    raw[16..24].copy_from_slice(&e.tick.to_le_bytes());
+    raw[24..32].copy_from_slice(&e.branch_gen.to_le_bytes());
+    raw[32..48].copy_from_slice(&e.manifest_hash);
+    raw[48..52].copy_from_slice(&e.changed_entries.to_le_bytes());
+    raw[52..56].copy_from_slice(&e.entry_count.to_le_bytes());
+    raw[56..60].copy_from_slice(&e.blob_pages.to_le_bytes());
+    raw[60..64].copy_from_slice(&e.flags.to_le_bytes());
+    raw
+}
 
 /// 校验并规范化 Checkout 相对路径安全边界（折叠 `.` 与 `//`，拒绝绝对路径、空串、NUL、尾斜杠与 `..` 路径穿越）。
 fn validate_wt_rel_path(rel: &str) -> Result<alloc::string::String, i64> {
@@ -368,11 +383,17 @@ pub(super) fn sys_wt_create(proc: &UserProcess, name_ptr: u64, base_path_ptr: u6
 /// M7 Checkout 统一控制入口（复用单系统调用实现 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`）。
 #[inline(never)]
 pub(super) fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
-    // 能力模式严格权限边界：仅允许对绑定到本沙箱的 `wt_id` 执行受限文件操作与只读 Source 差异自省，禁止跨沙箱越权与全局写回
+    // 能力模式严格权限边界：仅允许对绑定到本沙箱的 `wt_id` 执行受限文件操作与只读 Source/历史自省，禁止跨沙箱越权、提交/回滚与全局写回
     if proc.in_cap_mode() || proc.has_branch_ctx() {
         let allowed_in_cap = matches!(
             op,
-            WT_OP_OPEN | WT_OP_DIFF | WT_OP_STAT | WT_OP_RENAME | WT_OP_UNLINK | WT_OP_LIST
+            WT_OP_OPEN
+                | WT_OP_DIFF
+                | WT_OP_STAT
+                | WT_OP_RENAME
+                | WT_OP_UNLINK
+                | WT_OP_LIST
+                | WT_OP_LOG
         );
         if !allowed_in_cap {
             cap::record_cap_event(
@@ -429,18 +450,37 @@ pub(super) fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg
             };
             sys_wt_open(proc, wt_id, arg1, flags, mode)
         }
-        WT_OP_SNAP => match checkout::snap_checkout(wt_id) {
-            Ok(snap_id) => snap_id as i64,
-            Err(e) => checkout_err_to_errno(e),
-        },
+        WT_OP_COMMIT => {
+            if (arg1 & !WT_COMMIT_TRIM_OLDEST) != 0 {
+                return EINVAL;
+            }
+            if arg2 != 0
+                && let Err(e) = uaccess::validate_user_range(arg2, 64)
+            {
+                return e;
+            }
+            let trim_oldest = (arg1 & WT_COMMIT_TRIM_OLDEST) != 0;
+            let entry = match checkout::commit_checkout(wt_id, trim_oldest) {
+                Ok(e) => e,
+                Err(e) => return checkout_err_to_errno(e),
+            };
+            if arg2 != 0 {
+                let raw = encode_wt_log_entry(&entry);
+                if let Err(e) = uaccess::copy_to_user(&proc.address_space, arg2, &raw) {
+                    return e;
+                }
+            }
+            entry.commit_id as i64
+        }
         WT_OP_FORK => {
             let new_name = match uaccess::copy_user_str(&proc.address_space, arg1, 64) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            match checkout::fork_checkout_owned(
+            match checkout::branch_checkout_owned(
                 wt_id,
                 &new_name,
+                arg2,
                 Some(proc.mem_account()),
                 proc.pid(),
             ) {
@@ -690,6 +730,42 @@ pub(super) fn sys_wt_ctl(proc: &UserProcess, wt_id: u64, op: u64, arg1: u64, arg
                 }
             }
             text.len() as i64
+        }
+        WT_OP_REWIND => match checkout::rewind_checkout(wt_id, arg1) {
+            Ok(_) => 0,
+            Err(e) => checkout_err_to_errno(e),
+        },
+        WT_OP_LOG => {
+            if arg1 == 0 && arg2 > 0 {
+                return EFAULT;
+            }
+            let max_entries = if arg2 == 0 {
+                checkout::MAX_COMMITS_PER_BRANCH
+            } else {
+                (arg2 as usize).min(checkout::MAX_COMMITS_PER_BRANCH)
+            };
+            if arg1 != 0 && arg2 > 0 {
+                let Some(byte_len) = max_entries.checked_mul(64) else {
+                    return EINVAL;
+                };
+                if let Err(e) = uaccess::validate_user_range(arg1, byte_len) {
+                    return e;
+                }
+            }
+            let entries = match checkout::log_commits(wt_id, max_entries) {
+                Ok(v) => v,
+                Err(e) => return checkout_err_to_errno(e),
+            };
+            if arg1 != 0 && arg2 > 0 {
+                for (i, entry) in entries.iter().enumerate() {
+                    let raw = encode_wt_log_entry(entry);
+                    let dst = arg1.wrapping_add((i * 64) as u64);
+                    if let Err(e) = uaccess::copy_to_user(&proc.address_space, dst, &raw) {
+                        return e;
+                    }
+                }
+            }
+            entries.len() as i64
         }
         _ => EINVAL,
     }

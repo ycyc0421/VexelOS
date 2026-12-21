@@ -10,6 +10,7 @@ use alloc::string::String;
 
 use crate::agent::{checkout, domain};
 use crate::drivers::tty;
+use crate::fs::layerfs::cas;
 use crate::fs::vfs;
 use crate::kprintln;
 use crate::mm::address_space::SandboxMemAccount;
@@ -127,9 +128,12 @@ pub fn test_stage2b_shell_repl() {
         "/bin/sh.elf -c must not hold foreground TTY"
     );
 
-    // 3. 连续二次交互启动 `/bin/sh.elf` 校验重复退出清理与前台 TTY 归零
+    // 3. 连续二次交互启动 `/bin/sh.elf` 校验内置 LayerFS `wt` 命令闭环（create -> write -> commit -> log -> rewind -> discard）与零泄漏
     tty::reset_for_test();
-    let rerun_inj = spawn_tty_injector("s2b-sh-rerun", b"echo sh_rerun_ok | wc\nexit\n");
+    let rerun_inj = spawn_tty_injector(
+        "s2b-sh-rerun",
+        b"echo sh_rerun_ok | wc\nwt create sh_wt /mnt/ext4/docs\nwt write sh_wt note.txt layerfs_sh_v1\nwt commit sh_wt\nwt log sh_wt\nwt rewind sh_wt 0\nwt diff sh_wt\nwt discard sh_wt\nexit\n",
+    );
     let (rerun_pid, rerun_exit) = user::run_elf_with_args_and_prompt_and_wait(
         "/bin/sh.elf",
         &[String::from("/bin/sh.elf")],
@@ -171,6 +175,16 @@ pub fn test_stage2b_shell_repl() {
     let slub_leaked = (s1.total_active_objects as isize) - (s0.total_active_objects as isize);
 
     assert_eq!(
+        cas::active_blob_count(),
+        0,
+        "Stage 2B /bin/sh.elf wt builtin leaked CAS blobs"
+    );
+    assert_eq!(
+        cas::active_blob_pages(),
+        0,
+        "Stage 2B /bin/sh.elf wt builtin leaked CAS pages"
+    );
+    assert_eq!(
         buddy_leaked, 0,
         "Stage 2B /bin/sh.elf REPL leaked {} Buddy frames",
         buddy_leaked
@@ -182,7 +196,7 @@ pub fn test_stage2b_shell_repl() {
     );
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m Stage 2B Ring 3 Shell REPL (/bin/sh.elf): sh_pid={} sh_exit=0 nested_sh_3x=ok cmd_c=ok rerun_pid={} rerun_exit=0 tty_fg=0 domains=0 buddy_leaked=0 slub_leaked=0",
+        "\x1b[32m[PASS]\x1b[0m Stage 2B Ring 3 Shell REPL (/bin/sh.elf): sh_pid={} sh_exit=0 nested_sh_3x=ok cmd_c=ok wt_cli=ok rerun_pid={} rerun_exit=0 tty_fg=0 domains=0 cas=0 buddy_leaked=0 slub_leaked=0",
         sh_pid,
         rerun_pid
     );

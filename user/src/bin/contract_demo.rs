@@ -22,17 +22,18 @@
 #![no_main]
 
 use vexel_user::{
-    EACCES, ECAPMODE, ECONFLICT, EPERM, ExecutionReceipt, MAP_PRIVATE, MAP_SHARED, O_CREAT,
+    EACCES, ECAPMODE, ECONFLICT, EFAULT, EPERM, ExecutionReceipt, MAP_PRIVATE, MAP_SHARED, O_CREAT,
     O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, RECEIPT_FLAG_COMMITTED,
     RECEIPT_FLAG_CONFLICT_LOST, RECEIPT_FLAG_OOM_HIT, RECEIPT_FLAG_ORPHANS_REAPED,
-    UserSandboxMemStat, WT_DISCARD_SYNC_FREE, print, print_i64, print_u64,
+    UserSandboxMemStat, UserWtLogEntry, WT_DISCARD_SYNC_FREE, print, print_i64, print_u64,
     sys_branch_group_create, sys_branch_join_group, sys_close, sys_concord_apply_if_gen,
     sys_concord_get_gen, sys_concord_write_if_gen, sys_domain_close, sys_domain_create,
     sys_domain_destroy, sys_domain_enter, sys_domain_receipt, sys_exit, sys_fork, sys_mmap_anon,
     sys_mmap_file, sys_munmap, sys_open, sys_pipe, sys_read, sys_sandbox_get_mem_stat,
     sys_sandbox_set_mem_quota, sys_sandbox_tty_fg, sys_unlink, sys_waitpid, sys_write,
-    sys_wt_apply, sys_wt_create, sys_wt_discard, sys_wt_gc_drain, sys_wt_list, sys_wt_open,
-    sys_wt_rename, sys_wt_unlink, sys_yield,
+    sys_wt_apply, sys_wt_commit, sys_wt_create, sys_wt_discard, sys_wt_fork_at, sys_wt_gc_drain,
+    sys_wt_list, sys_wt_log, sys_wt_log_raw, sys_wt_open, sys_wt_rename, sys_wt_rewind,
+    sys_wt_unlink, sys_yield,
 };
 
 const BASE_ROOT: &[u8] = b"/mnt/ext4/var\0";
@@ -787,6 +788,86 @@ extern "C" fn rust_main() -> ! {
     }
 
     let _ = sys_wt_discard(wt_c as u64, WT_DISCARD_SYNC_FREE, 0);
+
+    // =========================================================================
+    // CHECK5: Ring 3 LayerFS 时间线 ABI 闭环（WT_OP_COMMIT / WT_OP_LOG / WT_OP_FORK_AT / WT_OP_REWIND）
+    // =========================================================================
+    let wt_t = sys_wt_create(b"ct_layerfs\0", BASE_ROOT);
+    if wt_t <= 0 {
+        fail("layerfs wt_create", wt_t);
+    }
+    let f1 = sys_wt_open(wt_t as u64, b"timeline.rs\0", O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if f1 < 0 {
+        fail("layerfs open c1", f1);
+    }
+    let _ = sys_write(f1 as u64, b"TL_V1");
+    let _ = sys_close(f1 as u64);
+    let mut ent1 = UserWtLogEntry::default();
+    let cid1 = sys_wt_commit(wt_t as u64, 0, Some(&mut ent1));
+    if cid1 <= 0 || ent1.commit_id != cid1 as u64 || ent1.parent_id != 0 {
+        fail("layerfs commit c1", cid1);
+    }
+
+    let f2 = sys_wt_open(wt_t as u64, b"timeline.rs\0", O_RDWR | O_TRUNC, 0o644);
+    if f2 < 0 {
+        fail("layerfs open c2", f2);
+    }
+    let _ = sys_write(f2 as u64, b"TL_V2_MUT");
+    let _ = sys_close(f2 as u64);
+    let mut ent2 = UserWtLogEntry::default();
+    let cid2 = sys_wt_commit(wt_t as u64, 0, Some(&mut ent2));
+    if cid2 <= cid1 || ent2.parent_id != cid1 as u64 {
+        fail("layerfs commit c2", cid2);
+    }
+
+    // WT_OP_LOG 边界：NULL 指针 + 非零数量必返 EFAULT；正常拉取按最新优先返回 [c2, c1]
+    if sys_wt_log_raw(wt_t as u64, 0, 4) != EFAULT {
+        fail("layerfs log null EFAULT", -1);
+    }
+    let mut log_buf = [UserWtLogEntry::default(); 4];
+    let log_n = sys_wt_log(wt_t as u64, &mut log_buf);
+    if log_n != 2 || log_buf[0].commit_id != cid2 as u64 || log_buf[1].commit_id != cid1 as u64 {
+        fail("layerfs log entries mismatch", log_n);
+    }
+
+    // 从历史提交 cid1 分叉：必须读回 "TL_V1"
+    let wt_br = sys_wt_fork_at(wt_t as u64, b"ct_layerfs_c1\0", cid1 as u64);
+    if wt_br <= 0 {
+        fail("layerfs fork_at c1", wt_br);
+    }
+    let bfd = sys_wt_open(wt_br as u64, b"timeline.rs\0", O_RDONLY, 0);
+    if bfd < 0 {
+        fail("layerfs open fork_at readback", bfd);
+    }
+    let mut tbuf = [0u8; 32];
+    let bn = sys_read(bfd as u64, &mut tbuf);
+    let _ = sys_close(bfd as u64);
+    if bn != 5 || !bytes_eq(&tbuf[..5], b"TL_V1") {
+        fail("layerfs fork_at content mismatch", bn);
+    }
+
+    // WT_OP_REWIND 回滚 wt_t 到 cid1 读回 "TL_V1"，再回滚到 0 回到基线 C_0
+    if sys_wt_rewind(wt_t as u64, cid1 as u64) != 0 {
+        fail("layerfs rewind c1", -1);
+    }
+    let rfd = sys_wt_open(wt_t as u64, b"timeline.rs\0", O_RDONLY, 0);
+    if rfd < 0 {
+        fail("layerfs open rewind readback", rfd);
+    }
+    let rn = sys_read(rfd as u64, &mut tbuf);
+    let _ = sys_close(rfd as u64);
+    if rn != 5 || !bytes_eq(&tbuf[..5], b"TL_V1") {
+        fail("layerfs rewind content mismatch", rn);
+    }
+    if sys_wt_rewind(wt_t as u64, 0) != 0 {
+        fail("layerfs rewind 0", -1);
+    }
+    if sys_wt_log(wt_t as u64, &mut log_buf) != 0 {
+        fail("layerfs log expected 0 after rewind(0)", -1);
+    }
+
+    let _ = sys_wt_discard(wt_br as u64, WT_DISCARD_SYNC_FREE, 0);
+    let _ = sys_wt_discard(wt_t as u64, WT_DISCARD_SYNC_FREE, 0);
     let _ = sys_wt_gc_drain();
     cleanup_host_files();
 
@@ -795,6 +876,7 @@ extern "C" fn rust_main() -> ! {
     print(" -> gen1=");
     print_u64(gen1 as u64);
     print(" stale ECONFLICT + fresh write ok\n");
+    print("[contract_demo.elf] CHECK5 ok: LayerFS commit/log/fork_at/rewind/efault verified\n");
     print("[contract_demo.elf] CONTRACT_DEMO PASS\n");
     sys_exit(0);
 }

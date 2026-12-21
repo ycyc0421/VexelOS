@@ -267,7 +267,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "sh" => cmd_sh(),
         "exec" => cmd_exec(parts.next()),
         "demo" => cmd_demo(parts.next()),
-        "wt" => cmd_wt(parts.next(), parts.next()),
+        "wt" | "layer" => cmd_wt(parts.next(), parts.next(), parts.next()),
         "bench-all" | "bench" => {
             let _ = bench::run_all_benchmarks();
         }
@@ -295,7 +295,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mls [path]\x1b[0m / \x1b[33mcat <path>\x1b[0m / \x1b[33mstat <path>\x1b[0m VFS browse, streaming read & metadata");
         kprintln!("  \x1b[33msh\x1b[0m / \x1b[33mexec <path>\x1b[0m                     Launch Ring 3 /bin/sh.elf or static ELF64");
         kprintln!("  \x1b[33mdemo <agent|contracts|mmap|swarm|net>\x1b[0m Ring 3 subsystem & AI-Native contract demos");
-        kprintln!("  \x1b[33mwt [status|ls|diff <name>]\x1b[0m           Inspect /wt Checkouts & LayerFS telemetry");
+        kprintln!("  \x1b[33mwt|layer [status|ls|diff|log|commit|rewind|apply|discard]\x1b[0m LayerFS /wt timeline & CAS");
         kprintln!("  \x1b[33mbench-all\x1b[0m / \x1b[33mbench-agent\x1b[0m / \x1b[33mbench-crash\x1b[0m RDTSC benchmarks & 65-pt crash sweep");
         kprintln!("  \x1b[33mnet [info|dhcp]\x1b[0m / \x1b[33maudit\x1b[0m              Intel e1000 TCP/IP & Capsicum audit ring");
     });
@@ -742,58 +742,117 @@ fn cmd_net(subcmd: Option<&str>) {
     }
 }
 
-fn cmd_wt(subcmd: Option<&str>, arg: Option<&str>) {
+fn cmd_wt(subcmd: Option<&str>, arg1: Option<&str>, arg2: Option<&str>) {
+    fn resolve<'a>(name_opt: Option<&'a str>, usage: &str) -> Option<(&'a str, u64)> {
+        let Some(name) = name_opt else {
+            kprintln!("\x1b[33mUsage:\x1b[0m {}", usage);
+            return None;
+        };
+        let Some(wt_id) = checkout::find_id_by_name(name) else {
+            kprintln!("\x1b[33m[WT]\x1b[0m No active LayerFS branch '/wt/{}'.", name);
+            return None;
+        };
+        Some((name, wt_id))
+    }
     match subcmd {
         None | Some("status") | Some("ls") => console::with_batch(|| {
             let t = checkout::telemetry();
-            kprintln!("\x1b[1;36m=== /wt Checkouts & LayerFS Telemetry ===\x1b[0m");
+            kprintln!("\x1b[1;36m=== /wt LayerFS Branches & CAS Telemetry ===\x1b[0m");
             kprintln!(
-                "  Active={} Created={} Snaps={} Forks={} Applies={} Epoch={}",
+                "  Branches={} Created={} Commits={} Forks={} Rewinds={} Applies={} Epoch={}",
                 t.active_checkouts, t.total_created, t.total_snaps,
-                t.total_forks, t.total_applies, t.change_epoch
+                t.total_forks, t.total_rewinds, t.total_applies, t.change_epoch
             );
             kprintln!(
-                "  MemTier={}p TrashPending={} Reclaimed={}({}p) Conflicts={} Secrets={}",
-                t.mem_tier_pages, t.trash_pending, t.trash_reclaimed_items,
-                t.trash_reclaimed_pages, t.conflict_denials, t.secret_denials
+                "  CAS={}b/{}p dedup_hits={} saved={}p | MemTier={}p Trash={} Conflicts={} Secrets={}",
+                t.cas_blobs, t.cas_pages, t.cas_dedup_hits, t.cas_dedup_saved_pages,
+                t.mem_tier_pages, t.trash_pending, t.conflict_denials, t.secret_denials
             );
             match vfs::readdir("/wt") {
                 Ok(entries) if entries.is_empty() => kprintln!("  /wt: (empty)"),
                 Ok(entries) => {
-                    for e in entries {
-                        kprintln!("  /wt/{} (ino={})", e.name, e.ino);
-                    }
+                    for e in entries { kprintln!("  /wt/{} (ino={})", e.name, e.ino); }
                 }
                 Err(e) => kprintln!("  /wt: unavailable ({})", e),
             }
         }),
         Some("diff") => console::with_batch(|| {
-            let Some(name) = arg else {
-                kprintln!("\x1b[33mUsage:\x1b[0m wt diff <name>");
-                return;
-            };
-            let Some(wt_id) = checkout::find_id_by_name(name) else {
-                kprintln!("\x1b[33m[WT DIFF]\x1b[0m No active Checkout '/wt/{}'.", name);
-                return;
-            };
+            let Some((name, wt_id)) = resolve(arg1, "wt diff <name>") else { return };
             match checkout::diff_checkout(wt_id) {
                 Ok((entries, truncated)) => {
                     kprintln!(
-                        "\x1b[1;36m=== Checkout Diff (/wt/{}, {} Source changes{}) ===\x1b[0m",
+                        "\x1b[1;36m=== LayerFS Diff (/wt/{}, {} Source changes{}) ===\x1b[0m",
                         name, entries.len(), if truncated { " (truncated)" } else { "" }
                     );
                     if entries.is_empty() {
                         kprintln!("  (no staged Source changes)");
                     } else {
-                        for (tag, rel) in &entries {
-                            kprintln!("  {} {}", tag, rel);
-                        }
+                        for (tag, rel) in &entries { kprintln!("  {} {}", tag, rel); }
                     }
                 }
                 Err(e) => kprintln!("\x1b[31m[WT DIFF] Failed:\x1b[0m {:?}", e),
             }
         }),
-        Some(other) => kprintln!("\x1b[33mUsage:\x1b[0m wt [status|ls|diff <name>] (got '{}')", other),
+        Some("log") => console::with_batch(|| {
+            let Some((name, wt_id)) = resolve(arg1, "wt log <name>") else { return };
+            match checkout::log_commits(wt_id, 16) {
+                Ok(entries) => {
+                    kprintln!("\x1b[1;36m=== LayerFS Commit Log (/wt/{}, {} commits) ===\x1b[0m", name, entries.len());
+                    if entries.is_empty() {
+                        kprintln!("  (at baseline C_0; no commits yet)");
+                    } else {
+                        for e in &entries {
+                            let h = &e.manifest_hash;
+                            kprintln!(
+                                "  #{} parent=#{} tick={} gen={} changed={} entries={} pages={} hash={:02x}{:02x}{:02x}{:02x}",
+                                e.commit_id, e.parent_id, e.tick, e.branch_gen,
+                                e.changed_entries, e.entry_count, e.blob_pages, h[0], h[1], h[2], h[3]
+                            );
+                        }
+                    }
+                }
+                Err(e) => kprintln!("\x1b[31m[WT LOG] Failed:\x1b[0m {:?}", e),
+            }
+        }),
+        Some("commit") => {
+            let Some((name, wt_id)) = resolve(arg1, "wt commit <name>") else { return };
+            match checkout::commit_checkout(wt_id, false) {
+                Ok(e) => kprintln!(
+                    "\x1b[32m[WT COMMIT]\x1b[0m /wt/{} -> commit #{} (parent=#{}, changed={}, pages={})",
+                    name, e.commit_id, e.parent_id, e.changed_entries, e.blob_pages
+                ),
+                Err(e) => kprintln!("\x1b[31m[WT COMMIT] Failed:\x1b[0m {:?}", e),
+            }
+        }
+        Some("rewind") => {
+            let Some((name, wt_id)) = resolve(arg1, "wt rewind <name> <commit_id>") else { return };
+            let Some(cid) = arg2.and_then(|s| s.parse::<u64>().ok()) else {
+                kprintln!("\x1b[33mUsage:\x1b[0m wt rewind <name> <commit_id> (0 = baseline C_0)");
+                return;
+            };
+            match checkout::rewind_checkout(wt_id, cid) {
+                Ok(new_gen) => kprintln!("\x1b[32m[WT REWIND]\x1b[0m /wt/{} -> #{} (gen={})", name, cid, new_gen),
+                Err(e) => kprintln!("\x1b[31m[WT REWIND] Failed:\x1b[0m {:?}", e),
+            }
+        }
+        Some("apply") => {
+            let Some((name, wt_id)) = resolve(arg1, "wt apply <name>") else { return };
+            match checkout::apply_checkout(wt_id) {
+                Ok(n) => kprintln!("\x1b[32m[WT APPLY]\x1b[0m /wt/{} merged {} Source changes via JBD2 WAL.", name, n),
+                Err(e) => kprintln!("\x1b[31m[WT APPLY] Failed:\x1b[0m {:?}", e),
+            }
+        }
+        Some("discard") => {
+            let Some((name, wt_id)) = resolve(arg1, "wt discard <name>") else { return };
+            match checkout::discard_checkout(wt_id, None, true) {
+                Ok(()) => kprintln!("\x1b[32m[WT DISCARD]\x1b[0m Destroyed /wt/{}.", name),
+                Err(e) => kprintln!("\x1b[31m[WT DISCARD] Failed:\x1b[0m {:?}", e),
+            }
+        }
+        Some(other) => kprintln!(
+            "\x1b[33mUsage:\x1b[0m wt [status|ls|diff <name>|log <name>|commit <name>|rewind <name> <id>|apply <name>|discard <name>] (got '{}')",
+            other
+        ),
     }
 }
 

@@ -88,6 +88,7 @@ pub const AGENT_ROLE_IDLE_GC: u64 = 2;
 // `SYS_WT_CTL` 子操作码
 pub const WT_OP_OPEN: u64 = 1;
 pub const WT_OP_SNAP: u64 = 2;
+pub const WT_OP_COMMIT: u64 = 2;
 pub const WT_OP_FORK: u64 = 3;
 pub const WT_OP_DIFF: u64 = 4;
 pub const WT_OP_APPLY: u64 = 5;
@@ -98,6 +99,11 @@ pub const WT_OP_RENAME: u64 = 9;
 pub const WT_OP_UNLINK: u64 = 10;
 pub const WT_OP_GC_DRAIN: u64 = 11;
 pub const WT_OP_LIST: u64 = 12;
+pub const WT_OP_REWIND: u64 = 13;
+pub const WT_OP_LOG: u64 = 14;
+
+// `WT_OP_COMMIT` 标志位
+pub const WT_COMMIT_TRIM_OLDEST: u64 = 1 << 0;
 
 // `WT_OP_DISCARD` 标志位
 pub const WT_DISCARD_IF_TOUCHED: u64 = 1 << 0;
@@ -205,6 +211,23 @@ pub struct UserWtStat {
     pub source_dirty: u32,
     pub _pad: u32,
 }
+
+/// 与内核 `UserWtLogEntry` 严格对齐的 64 字节 LayerFS 提交日志摘要。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UserWtLogEntry {
+    pub commit_id: u64,
+    pub parent_id: u64,
+    pub tick: u64,
+    pub branch_gen: u64,
+    pub manifest_hash: [u8; 16],
+    pub changed_entries: u32,
+    pub entry_count: u32,
+    pub blob_pages: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<UserWtLogEntry>() == 64);
 
 /// 与内核 `UserNetInfo` 严格对齐的 48 字节网络接口与统计快照。
 #[repr(C)]
@@ -592,7 +615,18 @@ pub fn sys_wt_snap(wt_id: u64) -> i64 {
 }
 
 #[inline]
+pub fn sys_wt_commit(wt_id: u64, flags: u64, out_entry: Option<&mut UserWtLogEntry>) -> i64 {
+    let out_ptr = out_entry.map_or(0u64, |e| (e as *mut UserWtLogEntry) as u64);
+    unsafe { syscall5(SYS_WT_CTL, wt_id, WT_OP_COMMIT, flags, out_ptr, 0) }
+}
+
+#[inline]
 pub fn sys_wt_fork(wt_id: u64, new_name_nul: &[u8]) -> i64 {
+    sys_wt_fork_at(wt_id, new_name_nul, 0)
+}
+
+#[inline]
+pub fn sys_wt_fork_at(wt_id: u64, new_name_nul: &[u8], from_commit_id: u64) -> i64 {
     if !is_nul_terminated(new_name_nul) {
         return EINVAL;
     }
@@ -602,10 +636,34 @@ pub fn sys_wt_fork(wt_id: u64, new_name_nul: &[u8]) -> i64 {
             wt_id,
             WT_OP_FORK,
             new_name_nul.as_ptr() as u64,
-            0,
+            from_commit_id,
             0,
         )
     }
+}
+
+#[inline]
+pub fn sys_wt_rewind(wt_id: u64, target_commit_id: u64) -> i64 {
+    unsafe { syscall5(SYS_WT_CTL, wt_id, WT_OP_REWIND, target_commit_id, 0, 0) }
+}
+
+#[inline]
+pub fn sys_wt_log(wt_id: u64, out_entries: &mut [UserWtLogEntry]) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_WT_CTL,
+            wt_id,
+            WT_OP_LOG,
+            out_entries.as_mut_ptr() as u64,
+            out_entries.len() as u64,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_wt_log_raw(wt_id: u64, entries_out_ptr: u64, max_entries: u64) -> i64 {
+    unsafe { syscall5(SYS_WT_CTL, wt_id, WT_OP_LOG, entries_out_ptr, max_entries, 0) }
 }
 
 #[inline]

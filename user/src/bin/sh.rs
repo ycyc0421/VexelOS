@@ -13,9 +13,11 @@
 use core::arch::naked_asm;
 
 use vexel_user::{
-    EINTR, O_RDONLY, UserStat, get_arg, print, print_i64, sys_close, sys_dup2, sys_execve,
-    sys_exit, sys_fork, sys_open, sys_pipe, sys_read, sys_sandbox_tty_fg, sys_stat, sys_waitpid,
-    sys_write,
+    EINTR, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, UserStat, UserWtLogEntry, WT_DISCARD_SYNC_FREE,
+    get_arg, print, print_i64, sys_close, sys_dup2, sys_execve, sys_exit, sys_fork, sys_open,
+    sys_pipe, sys_read, sys_sandbox_tty_fg, sys_stat, sys_waitpid, sys_write, sys_wt_apply,
+    sys_wt_commit, sys_wt_create, sys_wt_diff, sys_wt_discard, sys_wt_fork_at, sys_wt_gc_drain,
+    sys_wt_log, sys_wt_open, sys_wt_rewind,
 };
 
 const MAX_LINE: usize = 512;
@@ -208,6 +210,312 @@ fn parse_i32(s: &[u8]) -> Option<i32> {
     if neg { val.checked_neg() } else { Some(val) }
 }
 
+fn parse_u64(s: &[u8]) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut val: u64 = 0;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(val)
+}
+
+#[derive(Clone, Copy)]
+struct WtEntry {
+    name: [u8; 32],
+    len: usize,
+    wt_id: u64,
+}
+
+impl WtEntry {
+    const fn empty() -> Self {
+        Self { name: [0; 32], len: 0, wt_id: 0 }
+    }
+}
+
+struct WtTable {
+    slots: [WtEntry; 8],
+}
+
+impl WtTable {
+    const fn new() -> Self {
+        Self { slots: [WtEntry::empty(); 8] }
+    }
+
+    fn insert(&mut self, name: &[u8], wt_id: u64) {
+        if name.is_empty() || name.len() > 32 {
+            return;
+        }
+        for s in &mut self.slots {
+            if s.wt_id != 0 && s.len == name.len() && &s.name[..s.len] == name {
+                s.wt_id = wt_id;
+                return;
+            }
+        }
+        for s in &mut self.slots {
+            if s.wt_id == 0 {
+                s.name[..name.len()].copy_from_slice(name);
+                s.len = name.len();
+                s.wt_id = wt_id;
+                return;
+            }
+        }
+    }
+
+    fn lookup(&self, key: &[u8]) -> Option<u64> {
+        for s in &self.slots {
+            if s.wt_id != 0 && s.len == key.len() && &s.name[..s.len] == key {
+                return Some(s.wt_id);
+            }
+        }
+        parse_u64(key).filter(|&id| id > 0)
+    }
+
+    fn remove(&mut self, key: &[u8], wt_id: u64) {
+        for s in &mut self.slots {
+            if s.wt_id == wt_id || (s.wt_id != 0 && s.len == key.len() && &s.name[..s.len] == key) {
+                s.wt_id = 0;
+                s.len = 0;
+            }
+        }
+    }
+}
+
+fn write_hex4(fd: u64, bytes: &[u8; 16]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 8];
+    let mut i = 0usize;
+    while i < 4 {
+        out[i * 2] = HEX[(bytes[i] >> 4) as usize];
+        out[i * 2 + 1] = HEX[(bytes[i] & 0xF) as usize];
+        i += 1;
+    }
+    write_all(fd, &out);
+}
+
+fn builtin_wt(pipe: &Pipeline, st_idx: usize, wts: &mut WtTable) -> i32 {
+    let Some(sub) = pipe.arg(st_idx, 1) else {
+        write_all(2, b"Usage: wt <create|write|commit|log|rewind|diff|branch|merge|discard> ...\n");
+        return 2;
+    };
+    let mut p1 = [0u8; MAX_PATH];
+    let mut p2 = [0u8; MAX_PATH];
+    match sub {
+        b"create" => {
+            let (Some(name), Some(base)) = (pipe.arg(st_idx, 2), pipe.arg(st_idx, 3)) else {
+                write_all(2, b"Usage: wt create <name> <base_path>\n");
+                return 2;
+            };
+            let (Some(n1), Some(n2)) = (make_nul_path(name, &mut p1), make_nul_path(base, &mut p2)) else {
+                return 1;
+            };
+            let id = sys_wt_create(&p1[..n1], &p2[..n2]);
+            if id <= 0 {
+                write_all(2, b"wt create failed rc=");
+                print_i64(id);
+                write_all(2, b"\n");
+                return 1;
+            }
+            wts.insert(name, id as u64);
+            write_all(1, b"[wt] created ");
+            write_all(1, name);
+            write_all(1, b" id=");
+            write_u64(1, id as u64);
+            write_all(1, b"\n");
+            0
+        }
+        b"write" => {
+            let (Some(name), Some(rel), Some(text)) =
+                (pipe.arg(st_idx, 2), pipe.arg(st_idx, 3), pipe.arg(st_idx, 4))
+            else {
+                write_all(2, b"Usage: wt write <name> <rel_path> <text>\n");
+                return 2;
+            };
+            let Some(wt_id) = wts.lookup(name) else { write_all(2, b"wt: unknown workspace\n"); return 1; };
+            let Some(nr) = make_nul_path(rel, &mut p1) else { return 1; };
+            let fd = sys_wt_open(wt_id, &p1[..nr], O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            if fd < 0 {
+                write_all(2, b"wt write open failed rc=");
+                print_i64(fd);
+                write_all(2, b"\n");
+                return 1;
+            }
+            let wn = sys_write(fd as u64, text);
+            let _ = sys_close(fd as u64);
+            if wn < 0 { return 1; }
+            write_all(1, b"[wt] wrote ");
+            write_u64(1, wn as u64);
+            write_all(1, b"B to ");
+            write_all(1, rel);
+            write_all(1, b"\n");
+            0
+        }
+        b"commit" => {
+            let Some(name) = pipe.arg(st_idx, 2) else { write_all(2, b"Usage: wt commit <name>\n"); return 2; };
+            let Some(wt_id) = wts.lookup(name) else { write_all(2, b"wt: unknown workspace\n"); return 1; };
+            let mut ent = UserWtLogEntry::default();
+            let cid = sys_wt_commit(wt_id, 0, Some(&mut ent));
+            if cid <= 0 {
+                write_all(2, b"wt commit failed rc=");
+                print_i64(cid);
+                write_all(2, b"\n");
+                return 1;
+            }
+            write_all(1, b"[wt] commit #");
+            write_u64(1, ent.commit_id);
+            write_all(1, b" parent=#");
+            write_u64(1, ent.parent_id);
+            write_all(1, b" changed=");
+            write_u64(1, ent.changed_entries as u64);
+            write_all(1, b" pages=");
+            write_u64(1, ent.blob_pages as u64);
+            write_all(1, b" hash=");
+            write_hex4(1, &ent.manifest_hash);
+            write_all(1, b"\n");
+            0
+        }
+        b"log" => {
+            let Some(name) = pipe.arg(st_idx, 2) else { write_all(2, b"Usage: wt log <name>\n"); return 2; };
+            let Some(wt_id) = wts.lookup(name) else { write_all(2, b"wt: unknown workspace\n"); return 1; };
+            let mut entries = [UserWtLogEntry::default(); 16];
+            let cnt = sys_wt_log(wt_id, &mut entries);
+            if cnt < 0 {
+                write_all(2, b"wt log failed rc=");
+                print_i64(cnt);
+                write_all(2, b"\n");
+                return 1;
+            }
+            if cnt == 0 {
+                write_all(1, b"[wt] log: (baseline C_0)\n");
+                return 0;
+            }
+            let mut i = 0usize;
+            while i < cnt as usize {
+                let e = &entries[i];
+                write_all(1, b"  #");
+                write_u64(1, e.commit_id);
+                write_all(1, b" parent=#");
+                write_u64(1, e.parent_id);
+                write_all(1, b" changed=");
+                write_u64(1, e.changed_entries as u64);
+                write_all(1, b" pages=");
+                write_u64(1, e.blob_pages as u64);
+                write_all(1, b" hash=");
+                write_hex4(1, &e.manifest_hash);
+                write_all(1, b"\n");
+                i += 1;
+            }
+            0
+        }
+        b"rewind" => {
+            let (Some(name), Some(cid_s)) = (pipe.arg(st_idx, 2), pipe.arg(st_idx, 3)) else {
+                write_all(2, b"Usage: wt rewind <name> <commit_id>\n");
+                return 2;
+            };
+            let Some(wt_id) = wts.lookup(name) else { write_all(2, b"wt: unknown workspace\n"); return 1; };
+            let Some(cid) = parse_u64(cid_s) else { write_all(2, b"wt rewind: invalid commit_id\n"); return 2; };
+            let rc = sys_wt_rewind(wt_id, cid);
+            if rc != 0 {
+                write_all(2, b"wt rewind failed rc=");
+                print_i64(rc);
+                write_all(2, b"\n");
+                return 1;
+            }
+            write_all(1, b"[wt] rewound ");
+            write_all(1, name);
+            write_all(1, b" to #");
+            write_u64(1, cid);
+            write_all(1, b"\n");
+            0
+        }
+        b"diff" => {
+            let Some(name) = pipe.arg(st_idx, 2) else { write_all(2, b"Usage: wt diff <name>\n"); return 2; };
+            let Some(wt_id) = wts.lookup(name) else { write_all(2, b"wt: unknown workspace\n"); return 1; };
+            let mut dbuf = [0u8; 512];
+            let cnt = sys_wt_diff(wt_id, &mut dbuf);
+            if cnt < 0 {
+                write_all(2, b"wt diff failed rc=");
+                print_i64(cnt);
+                write_all(2, b"\n");
+                return 1;
+            }
+            if cnt == 0 {
+                write_all(1, b"[wt] diff: (clean)\n");
+            } else {
+                let mut len = 0usize;
+                while len < dbuf.len() && dbuf[len] != 0 { len += 1; }
+                write_all(1, &dbuf[..len]);
+            }
+            0
+        }
+        b"branch" => {
+            let (Some(src), Some(dst)) = (pipe.arg(st_idx, 2), pipe.arg(st_idx, 3)) else {
+                write_all(2, b"Usage: wt branch <src> <new_name> [from_commit_id]\n");
+                return 2;
+            };
+            let Some(src_id) = wts.lookup(src) else { write_all(2, b"wt: unknown source workspace\n"); return 1; };
+            let Some(nd) = make_nul_path(dst, &mut p1) else { return 1; };
+            let from_cid = pipe.arg(st_idx, 4).and_then(parse_u64).unwrap_or(0);
+            let cid = sys_wt_fork_at(src_id, &p1[..nd], from_cid);
+            if cid <= 0 {
+                write_all(2, b"wt branch failed rc=");
+                print_i64(cid);
+                write_all(2, b"\n");
+                return 1;
+            }
+            wts.insert(dst, cid as u64);
+            write_all(1, b"[wt] branched ");
+            write_all(1, dst);
+            write_all(1, b" id=");
+            write_u64(1, cid as u64);
+            write_all(1, b"\n");
+            0
+        }
+        b"merge" => {
+            let Some(name) = pipe.arg(st_idx, 2) else { write_all(2, b"Usage: wt merge <name>\n"); return 2; };
+            let Some(wt_id) = wts.lookup(name) else { write_all(2, b"wt: unknown workspace\n"); return 1; };
+            let n = sys_wt_apply(wt_id);
+            if n < 0 {
+                write_all(2, b"wt merge failed rc=");
+                print_i64(n);
+                write_all(2, b"\n");
+                return 1;
+            }
+            write_all(1, b"[wt] merged ");
+            write_all(1, name);
+            write_all(1, b" applied=");
+            write_u64(1, n as u64);
+            write_all(1, b"\n");
+            0
+        }
+        b"discard" => {
+            let Some(name) = pipe.arg(st_idx, 2) else { write_all(2, b"Usage: wt discard <name>\n"); return 2; };
+            let Some(wt_id) = wts.lookup(name) else { write_all(2, b"wt: unknown workspace\n"); return 1; };
+            let rc = sys_wt_discard(wt_id, WT_DISCARD_SYNC_FREE, 0);
+            let _ = sys_wt_gc_drain();
+            if rc != 0 {
+                write_all(2, b"wt discard failed rc=");
+                print_i64(rc);
+                write_all(2, b"\n");
+                return 1;
+            }
+            wts.remove(name, wt_id);
+            write_all(1, b"[wt] discarded ");
+            write_all(1, name);
+            write_all(1, b"\n");
+            0
+        }
+        _ => {
+            write_all(2, b"Usage: wt <create|write|commit|log|rewind|diff|branch|merge|discard> ...\n");
+            2
+        }
+    }
+}
+
 fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -314,6 +622,7 @@ fn builtin_help() -> i32 {
   wc [path]           Count lines, words, and bytes from file or stdin\n\
   ls [path]           List standard VexelOS directories or stat a path\n\
   pwd                 Print current working directory (/)\n\
+  wt <subcmd> ...     LayerFS workspace CLI (create|write|commit|log|rewind|diff|branch|merge|discard)\n\
   exit [code]         Release foreground TTY and exit shell\n\
 Ring 3 /bin/*.elf programs (run by name or full path, supports 'a | b | c'):\n\
   hello, bench_syscall, agent_demo, net_demo, swarm_demo,\n\
@@ -689,7 +998,13 @@ fn exec_stage_in_child(pipe: &Pipeline, st_idx: usize) -> ! {
     sys_exit(127);
 }
 
-fn execute_pipeline(pipe: &Pipeline, acquired_fg: bool, last_status: &mut i32, should_exit: &mut bool) {
+fn execute_pipeline(
+    pipe: &Pipeline,
+    acquired_fg: bool,
+    wts: &mut WtTable,
+    last_status: &mut i32,
+    should_exit: &mut bool,
+) {
     let n = pipe.stage_count;
     if n == 0 {
         return;
@@ -708,6 +1023,10 @@ fn execute_pipeline(pipe: &Pipeline, acquired_fg: bool, last_status: &mut i32, s
                 *last_status = 0;
             }
             *should_exit = true;
+            return;
+        }
+        if cmd == b"wt" {
+            *last_status = builtin_wt(pipe, 0, wts);
             return;
         }
         if is_stream_builtin(cmd) {
@@ -811,11 +1130,17 @@ fn execute_pipeline(pipe: &Pipeline, acquired_fg: bool, last_status: &mut i32, s
     *last_status = final_st;
 }
 
-fn run_command_line(line: &[u8], acquired_fg: bool, last_status: &mut i32, should_exit: &mut bool) {
+fn run_command_line(
+    line: &[u8],
+    acquired_fg: bool,
+    wts: &mut WtTable,
+    last_status: &mut i32,
+    should_exit: &mut bool,
+) {
     let mut pipe = Pipeline::new();
     match pipe.parse(line) {
         Ok(0) => {}
-        Ok(_) => execute_pipeline(&pipe, acquired_fg, last_status, should_exit),
+        Ok(_) => execute_pipeline(&pipe, acquired_fg, wts, last_status, should_exit),
         Err(msg) => {
             write_all(2, b"vexel-sh: ");
             write_all(2, msg.as_bytes());
@@ -848,7 +1173,8 @@ extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *cons
         {
             let mut last_status = 0i32;
             let mut should_exit = false;
-            run_command_line(cmd_bytes, false, &mut last_status, &mut should_exit);
+            let mut wts = WtTable::new();
+            run_command_line(cmd_bytes, false, &mut wts, &mut last_status, &mut should_exit);
             sys_exit(last_status);
         }
     }
@@ -859,6 +1185,7 @@ extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *cons
     }
 
     let mut line = [0u8; MAX_LINE];
+    let mut wts = WtTable::new();
     let mut last_status = 0i32;
     let mut should_exit = false;
 
@@ -903,7 +1230,7 @@ extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *cons
         }
 
         if len > 0 {
-            run_command_line(&line[..len], acquired_fg, &mut last_status, &mut should_exit);
+            run_command_line(&line[..len], acquired_fg, &mut wts, &mut last_status, &mut should_exit);
         }
 
         if should_exit || got_eof {

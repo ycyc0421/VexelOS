@@ -257,10 +257,13 @@ run_case() {
         "[PASS] Slice A Stage 2 Storage & Merge Regressions:"
         "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
         "[SELFTEST][M14] PASS"
+        "[PASS] LayerFS 4-Layer Engine (CAS dedup + Timeline commit/branch/rewind/log + SHA-256 3-Way Idempotent Merge + ECAPMODE/EFAULT):"
+        "[contract_demo.elf] CHECK5 ok: LayerFS commit/log/fork_at/rewind/efault verified"
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
         "quoted_pipe"
+        "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
@@ -285,7 +288,7 @@ run_case() {
         DBG_STAT_4="$(debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}")"
         grep -Fq "Size: 2777096" <<<"${DBG_STAT_4}"
         DBG_ROOT_LS="$(debugfs -R "ls /" "${ext4_work}")"
-        if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_ROOT_LS}"; then
+        if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe|lfs_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_ROOT_LS}"; then
             echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
             return 1
         fi
@@ -387,10 +390,13 @@ run_net_case() {
         "[PASS] Slice A Stage 2 Storage & Merge Regressions:"
         "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
         "[SELFTEST][M14] PASS"
+        "[PASS] LayerFS 4-Layer Engine (CAS dedup + Timeline commit/branch/rewind/log + SHA-256 3-Way Idempotent Merge + ECAPMODE/EFAULT):"
+        "[contract_demo.elf] CHECK5 ok: LayerFS commit/log/fork_at/rewind/efault verified"
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
         "quoted_pipe"
+        "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
@@ -410,7 +416,7 @@ run_net_case() {
     echo "==> [smoke-test] Running post-QEMU 'e2fsck -fn' & ext4 cleanliness check (${mode})..."
     e2fsck -fn "${ext4_work}"
     DBG_NET_LS="$(debugfs -R "ls /" "${ext4_work}")"
-    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_NET_LS}"; then
+    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe|lfs_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_NET_LS}"; then
         echo "FAIL [${mode}]: residual scratch file/dir found on ext4!" >&2
         return 1
     fi
@@ -526,10 +532,13 @@ run_ahci_smp4_net_case() {
         "[BENCH-CRASH] ext4 JBD2 WAL Power-Loss Fault Injection:"
         "corruptions=0"
         "[SELFTEST][M14] PASS"
+        "[PASS] LayerFS 4-Layer Engine (CAS dedup + Timeline commit/branch/rewind/log + SHA-256 3-Way Idempotent Merge + ECAPMODE/EFAULT):"
+        "[contract_demo.elf] CHECK5 ok: LayerFS commit/log/fork_at/rewind/efault verified"
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2A AI-Native Contracts & Interactive TTY (/bin/contract_demo.elf):"
         "vexel_pipe_ok"
         "quoted_pipe"
+        "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[SMOKE] PASS: M4 assertions verified"
     )
@@ -558,7 +567,7 @@ run_ahci_smp4_net_case() {
     DBG_STAT_4="$(debugfs -R "stat /m3a_smoke/interior_split.bin" "${ext4_work}")"
     grep -Fq "Size: 2777096" <<<"${DBG_STAT_4}"
     DBG_AHCI_LS="$(debugfs -R "ls /" "${ext4_work}")"
-    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_AHCI_LS}"; then
+    if grep -Eq '\.(cap_demo|wl|agent_demo_base|b1_base|b1_copy|b1_fork|b1_srccopy|b4_base|m7a_reg_base|m8a_list_base|m9b_reg_base|m14_probe|lfs_reg_base)|m4b_[^[:space:]]*\.tmp|m4_bench\.tmp|mmap_test\.bin' <<<"${DBG_AHCI_LS}"; then
         echo "FAIL [${mode}]: residual scratch file/dir found on AHCI ext4!" >&2
         return 1
     fi

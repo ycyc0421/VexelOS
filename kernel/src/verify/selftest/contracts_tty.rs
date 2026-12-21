@@ -12,6 +12,7 @@ use alloc::sync::Arc;
 
 use crate::agent::{checkout, domain, quota};
 use crate::drivers::tty;
+use crate::fs::layerfs::cas;
 use crate::fs::vfs;
 use crate::kprintln;
 use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
@@ -23,8 +24,8 @@ use crate::user::cap::{self, CapRights, CapTable, FdTarget, TcpSocketFd};
 use crate::user::epoll::{self, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, EventPoll};
 use crate::user::ipc::{IpcChannelEnd, TransferredCap};
 use crate::user::syscall::{
-    self, ECAPMODE, EINTR, test_epoll_ctl_in_domain, test_sandbox_allow_net,
-    test_tcp_read_write_in_domain,
+    self, ECAPMODE, EFAULT, EINTR, WT_OP_COMMIT, WT_OP_LOG, WT_OP_REWIND,
+    test_epoll_ctl_in_domain, test_sandbox_allow_net, test_tcp_read_write_in_domain, test_wt_ctl,
 };
 use crate::user::{self, UserProcess, uaccess};
 
@@ -440,7 +441,165 @@ fn test_domain_zero_net_tcp_containment() {
     let _ = syscall::ECAPMODE;
 }
 
-/// 阶段 2A 综合自检入口：验证四大 AI-Native 内核契约 + 内核交互式 TTY 行规则，零资源泄漏。
+/// LayerFS 4 层核心引擎端到端回归自检：
+/// 1. CAS 全局去重证明（跨双分支 + 多次提交写入相同 8 KiB，`active_blob_pages` 严格仅增 2 页且 `dedup_hits > 0`）；
+/// 2. 完整时间线闭环（`branch -> write -> commit(c1) -> mutate -> commit(c2) -> branch(from c1) -> rewind(c1) ->
+///    stale expected_gen rejected -> rewind(0) -> merge/discard + gc_drain`，`Session -> ToolCall` 与 CAS/Buddy/SLUB 全归零）；
+/// 3. SHA-256 3-Way 同内容幂等收敛（`Theirs == Ours` 含同写与同删）及真正分歧冲突（`Conflict`）；
+/// 4. 安全与边界门禁：`cap_mode` / `has_branch_ctx()` 下 `WT_OP_REWIND`/`WT_OP_COMMIT` 返 `ECAPMODE`，`WT_OP_LOG(0,4)` 返 `EFAULT`。
+#[inline(never)]
+fn test_layerfs_engine_regressions() {
+    checkout::gc_drain();
+    assert_eq!(cas::active_blob_count(), 0);
+    assert_eq!(cas::active_blob_pages(), 0);
+
+    let base = "/mnt/ext4/.lfs_reg_base";
+    let _ = vfs::mkdir(base, 0o755);
+    let seed_a = alloc::format!("{}/a.rs", base);
+    let seed_b = alloc::format!("{}/b.rs", base);
+    vfs::write_all(&seed_a, b"v0-seed-a\n").expect("lfs seed a.rs");
+    vfs::write_all(&seed_b, b"v0-seed-b\n").expect("lfs seed b.rs");
+    let _ = vfs::sync_all();
+
+    // 1. CAS 全局去重证明 + Session -> ToolCall 两级配额零漂移闭环
+    let session = Arc::new(SandboxMemAccount::new_unlimited());
+    SandboxMemAccount::register(&session);
+    assert_eq!(session.tighten_quota(32), Ok(32));
+    let tool = quota::derive_tool_account(&session, 16).expect("lfs derive tool quota");
+
+    let hits0 = cas::dedup_hits();
+    let saved0 = cas::dedup_saved_pages();
+    let wt1 = checkout::create_checkout("lfs_cas_1", base, Some(Arc::clone(&tool))).expect("lfs wt1");
+    let wt2 = checkout::create_checkout("lfs_cas_2", base, Some(Arc::clone(&tool))).expect("lfs wt2");
+    let payload_8k = alloc::vec![0xABu8; 8192]; // 2 页
+    vfs::write_all("/wt/lfs_cas_1/dup.bin", &payload_8k).expect("wt1 write 8k");
+    let c1 = checkout::commit_checkout(wt1, false).expect("wt1 commit c1");
+    assert_eq!(cas::active_blob_pages(), 2, "first 8 KiB commit must hold exactly 2 CAS pages");
+    vfs::write_all("/wt/lfs_cas_2/dup.bin", &payload_8k).expect("wt2 write same 8k");
+    let _c2_other = checkout::commit_checkout(wt2, false).expect("wt2 commit same 8k");
+    assert_eq!(cas::active_blob_pages(), 2, "cross-branch duplicate 8 KiB must still occupy only 2 CAS pages");
+    // 同一分支再次写入完全相同内容并二次提交，也必须命中 CAS 去重
+    vfs::write_all("/wt/lfs_cas_1/dup_copy.bin", &payload_8k).expect("wt1 write 2nd identical 8k");
+    let _c1_dup = checkout::commit_checkout(wt1, false).expect("wt1 commit 2nd identical 8k");
+    assert_eq!(cas::active_blob_pages(), 2, "multi-commit duplicate 8 KiB must remain 2 CAS pages");
+    assert!(cas::dedup_hits() >= hits0 + 2, "CAS dedup_hits must increment on duplicate commits");
+    assert!(cas::dedup_saved_pages() >= saved0 + 4, "CAS dedup_saved_pages must save >= 4 pages");
+    let dedup_delta = cas::dedup_hits() - hits0;
+
+    // 2. 完整时间线闭环：mutate -> commit(c2) -> branch(from c1) -> rewind(c1) -> Concord 拒陈旧写 -> rewind(0)
+    let payload_mut = b"mutated-v2-content\n";
+    vfs::write_all("/wt/lfs_cas_1/a.rs", payload_mut).expect("wt1 mutate a.rs");
+    let c2 = checkout::commit_checkout(wt1, false).expect("wt1 commit c2");
+    assert!(c2.commit_id > c1.commit_id);
+
+    // 从历史提交 c1 直接分叉：必须看到 c1 的 dup.bin 与基线 a.rs（而非 c2 的 mutated-v2）
+    let wt_from_c1 = checkout::branch_checkout_owned(wt1, "lfs_from_c1", c1.commit_id, Some(Arc::clone(&tool)), 0)
+        .expect("branch from historical c1");
+    assert_eq!(vfs::read_to_vec("/wt/lfs_from_c1/a.rs").expect("read c1 a.rs"), b"v0-seed-a\n");
+    assert_eq!(vfs::read_to_vec("/wt/lfs_from_c1/dup.bin").expect("read c1 dup.bin"), payload_8k);
+
+    // 在 rewind 前采样 Concord 代数，rewind(c1) 后推进单调代数必须拦截持旧 gen 的盲写
+    let gen_before_rewind = checkout::effective_file_gen(wt1, "a.rs").expect("gen before rewind");
+    let new_gen = checkout::rewind_checkout(wt1, c1.commit_id).expect("rewind wt1 to c1");
+    assert!(new_gen > gen_before_rewind, "rewind must advance branch/file generation");
+    assert_eq!(vfs::read_to_vec("/wt/lfs_cas_1/a.rs").expect("read a.rs after rewind(c1)"), b"v0-seed-a\n");
+    assert!(vfs::stat("/wt/lfs_cas_1/dup_copy.bin").is_err(), "rewind(c1) must drop future dup_copy.bin");
+    let (diffs_c1, _) = checkout::diff_checkout(wt1).expect("diff after rewind(c1)");
+    assert!(diffs_c1.iter().any(|(t, p)| *t == 'A' && p == "dup.bin") && !diffs_c1.iter().any(|(_, p)| p == "a.rs"));
+    assert_eq!(
+        checkout::write_file_if_gen(wt1, "a.rs", gen_before_rewind, b"STALE", false),
+        Err(checkout::CheckoutError::Conflict),
+        "stale expected_gen after rewind must be rejected with Conflict"
+    );
+
+    // rewind(0) 回到干净基线 C_0：所有脏层与提交清空、diff 为空、log 为空
+    let _ = checkout::rewind_checkout(wt1, 0).expect("rewind wt1 to baseline C_0");
+    assert!(checkout::log_commits(wt1, 16).expect("log after rewind(0)").is_empty());
+    assert!(checkout::diff_checkout(wt1).expect("diff after rewind(0)").0.is_empty());
+
+    checkout::discard_checkout(wt_from_c1, None, true).expect("discard wt_from_c1");
+    checkout::discard_checkout(wt2, None, true).expect("discard wt2");
+    checkout::discard_checkout(wt1, None, true).expect("discard wt1");
+    checkout::gc_drain();
+
+    assert_eq!(cas::active_blob_count(), 0, "CAS active_blob_count must return to 0");
+    assert_eq!(cas::active_blob_pages(), 0, "CAS active_blob_pages must return to 0");
+    assert_eq!(checkout::telemetry().mem_tier_pages, 0, "MEM_TIER_USED_PAGES must return to 0");
+    assert_eq!(tool.used_pages(), 0, "ToolCall quota used_pages must return to 0");
+    assert_eq!(session.used_pages(), 0, "Session quota used_pages must return to 0");
+    drop(tool);
+    drop(session);
+
+    // 3. SHA-256 3-Way 同内容幂等收敛（Theirs == Ours）vs 真正分歧冲突（Conflict）
+    {
+        let wt_conv = checkout::create_checkout("lfs_conv", base, None).expect("create lfs_conv");
+        let wt_div = checkout::create_checkout("lfs_div", base, None).expect("create lfs_div");
+        // 同内容修改收敛 + 同删除收敛（先在工作区白出删除，再由宿主并发删除同一文件）
+        vfs::write_all(&seed_a, b"converged-identical-v2\n").expect("host write a.rs");
+        vfs::write_all("/wt/lfs_conv/a.rs", b"converged-identical-v2\n").expect("wt write identical a.rs");
+        checkout::unlink_in_checkout(wt_conv, "b.rs", false).expect("wt unlink b.rs");
+        vfs::unlink(&seed_b).expect("host unlink b.rs");
+        assert_eq!(
+            checkout::apply_checkout(wt_conv),
+            Ok(2),
+            "SHA-256 3-way Theirs == Ours (same modify + same delete) must converge cleanly"
+        );
+        // 真正分歧必须中止并返回 Conflict
+        vfs::write_all("/wt/lfs_div/a.rs", b"divergent-patch\n").expect("wt_div write divergent a.rs");
+        assert_eq!(
+            checkout::apply_checkout(wt_div),
+            Err(checkout::CheckoutError::Conflict),
+            "SHA-256 3-way genuine divergence must return CheckoutError::Conflict"
+        );
+        checkout::discard_checkout(wt_conv, None, true).expect("discard wt_conv");
+        checkout::discard_checkout(wt_div, None, true).expect("discard wt_div");
+        checkout::gc_drain();
+    }
+
+    // 4. 安全与边界门禁：cap_mode / BranchContext 下 WT_OP_REWIND & WT_OP_COMMIT 返 ECAPMODE；WT_OP_LOG(0,4) 返 EFAULT
+    {
+        let me = sched::current_tid();
+        let wt_sec = checkout::create_checkout_owned("lfs_sec", base, None, me).expect("create lfs_sec");
+        let cap_proc = UserProcess::new_with_lineage(
+            0, AddressSpace::new_user().unwrap(), CapTable::new_with_stdio().unwrap(),
+            true, wt_sec, alloc::vec::Vec::new(),
+        );
+        cap_proc.bind_pid(me);
+        assert_eq!(test_wt_ctl(&cap_proc, wt_sec, WT_OP_REWIND, 0, 0, 0), ECAPMODE);
+        assert_eq!(test_wt_ctl(&cap_proc, wt_sec, WT_OP_COMMIT, 0, 0, 0), ECAPMODE);
+        assert_eq!(test_wt_ctl(&cap_proc, wt_sec, WT_OP_LOG, 0, 4, 0), EFAULT);
+        assert_eq!(test_wt_ctl(&cap_proc, wt_sec, WT_OP_LOG, 0, 0, 0), 0);
+
+        let br_proc = UserProcess::new_with_lineage(
+            0, AddressSpace::new_user().unwrap(), CapTable::new_with_stdio().unwrap(),
+            false, wt_sec, alloc::vec::Vec::new(),
+        );
+        br_proc.bind_pid(me);
+        let br_ctx = crate::agent::branch::BranchContext::from_wt_id(wt_sec).expect("BranchContext from wt_sec");
+        assert!(br_proc.bind_branch_ctx_once(br_ctx));
+        assert_eq!(test_wt_ctl(&br_proc, wt_sec, WT_OP_REWIND, 0, 0, 0), ECAPMODE);
+        assert_eq!(test_wt_ctl(&br_proc, wt_sec, WT_OP_COMMIT, 0, 0, 0), ECAPMODE);
+        assert_eq!(test_wt_ctl(&br_proc, wt_sec, WT_OP_LOG, 0, 4, 0), EFAULT);
+
+        drop(cap_proc);
+        drop(br_proc);
+        checkout::discard_checkout(wt_sec, None, true).expect("discard wt_sec");
+        checkout::gc_drain();
+    }
+
+    let _ = vfs::unlink(&seed_a);
+    let _ = vfs::unlink(&seed_b);
+    let _ = vfs::unlink(base);
+    checkout::clear_host_change_log_prefix(base);
+    let _ = vfs::sync_all();
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m LayerFS 4-Layer Engine (CAS dedup + Timeline commit/branch/rewind/log + SHA-256 3-Way Idempotent Merge + ECAPMODE/EFAULT): dedup_hits=+{} cas_blobs=0 cas_pages=0 mem_tier=0",
+        dedup_delta
+    );
+}
+
+/// 阶段 2A 综合自检入口：验证四大 AI-Native 内核契约 + 内核交互式 TTY 行规则 + LayerFS 引擎回归，零资源泄漏。
 pub fn test_stage2a_contracts_and_tty() {
     sched::reap_exited();
     checkout::gc_drain();
@@ -458,6 +617,7 @@ pub fn test_stage2a_contracts_and_tty() {
     test_hierarchical_quota_unit();
     test_kernel_tty_and_epoll();
     test_domain_zero_net_tcp_containment();
+    test_layerfs_engine_regressions();
 
     let (pid, exit_code) =
         user::run_elf_and_wait("/bin/contract_demo.elf").expect("run /bin/contract_demo.elf");

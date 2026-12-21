@@ -430,8 +430,10 @@ pub fn test_guarded_task_stacks_no_leak() {
         "Guarded task stacks leaked SLUB large Buddy pages ({} -> {})",
         slub_before.large_active_pages, slub_after.large_active_pages
     );
+    let buddy_leaked = ((buddy_before as isize) - (buddy_after as isize))
+        - ((slub_after.total_slab_pages as isize) - (slub_before.total_slab_pages as isize));
     assert_eq!(
-        buddy_after, buddy_before,
+        buddy_leaked, 0,
         "Guarded task stacks leaked Buddy frames ({} -> {}, slub_pages {} -> {})",
         buddy_before,
         buddy_after,

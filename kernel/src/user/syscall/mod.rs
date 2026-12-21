@@ -27,7 +27,7 @@
 //! - `205` `SYS_FEXECVE(fd, argv_ptr, envp_ptr)`（能力安全 FD 执行，支持 `cap_mode`）
 //! - `206` `SYS_MMAP_FILE(fd, offset, len, prot, flags)`（受 Capsicum 与 W^X 约束的文件映射，同帧融合 PageCache）
 //! - `210` `SYS_WT_CREATE(name_ptr, base_path_ptr, flags)`（创建内核原生 AI-Native Checkout，返回 `wt_id`）
-//! - `211` `SYS_WT_CTL(wt_id, op, arg1, arg2, arg3)`（单入口复用 `OPEN`/`SNAP`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`/`LIST`）
+//! - `211` `SYS_WT_CTL(wt_id, op, arg1, arg2, arg3)`（单入口复用 `OPEN`/`COMMIT(SNAP)`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`/`LIST`/`REWIND`/`LOG`）
 //! - `212` `SYS_AGENT_DOMAIN(op, arg1, arg2, arg3, arg4)`（四大 AI-Native 内核契约：子域生命周期、两级层级配额、原子进程树收割、`ExecutionReceipt` 回执、`First-Commit-Wins` 兄弟组与 `Concord` 代数护栏）
 //! - `220` `SYS_NET_CONNECT(ipv4_be, port, timeout_ms)`（受 Capsicum 白名单约束的原生 TCP 外连，返回能力 FD）
 //! - `221` `SYS_NET_RESOLVE(hostname_ptr, out_ipv4_ptr, timeout_ms)`（DNS A 记录解析；`cap_mode` 下无条件 `ECAPMODE` + `NET_DENY` 防外泄）
@@ -136,7 +136,9 @@ pub const DOMAIN_OP_APPLY_IF_GEN: u64 = 10;
 
 // `SYS_WT_CTL` 子操作码
 pub const WT_OP_OPEN: u64 = 1;
+#[allow(dead_code)]
 pub const WT_OP_SNAP: u64 = 2;
+pub const WT_OP_COMMIT: u64 = 2;
 pub const WT_OP_FORK: u64 = 3;
 pub const WT_OP_DIFF: u64 = 4;
 pub const WT_OP_APPLY: u64 = 5;
@@ -147,6 +149,11 @@ pub const WT_OP_RENAME: u64 = 9;
 pub const WT_OP_UNLINK: u64 = 10;
 pub const WT_OP_GC_DRAIN: u64 = 11;
 pub const WT_OP_LIST: u64 = 12;
+pub const WT_OP_REWIND: u64 = 13;
+pub const WT_OP_LOG: u64 = 14;
+
+/// `WT_OP_COMMIT` 标志位：历史达上限时自动裁剪最早非根提交。
+pub const WT_COMMIT_TRIM_OLDEST: u64 = 1 << 0;
 
 // 统一负值错误码（与 user/src/lib.rs 逐字节严格对齐）
 pub const EPERM: i64 = -1;
@@ -262,6 +269,24 @@ pub struct UserWtStat {
     pub source_dirty: u32,
     pub _pad: u32,
 }
+
+/// 暴露给用户态 `SYS_WT_CTL(WT_OP_COMMIT / WT_OP_LOG)` 的 64 字节 LayerFS 提交日志条目（零填充、与 `user/src/lib.rs` 逐字节对齐）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
+pub struct UserWtLogEntry {
+    pub commit_id: u64,
+    pub parent_id: u64,
+    pub tick: u64,
+    pub branch_gen: u64,
+    pub manifest_hash: [u8; 16],
+    pub changed_entries: u32,
+    pub entry_count: u32,
+    pub blob_pages: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<UserWtLogEntry>() == 64);
 
 /// 暴露给用户态 `SYS_NET_INFO` 的网络接口与统计快照（严格 48 字节，与 `user/src/lib.rs` 逐字节对齐）。
 #[repr(C)]
