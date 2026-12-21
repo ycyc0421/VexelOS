@@ -843,3 +843,28 @@ where
     }
     count
 }
+
+/// 仅限 `qemu-test`：`.bss` RX 暂存槽与堆回退白盒租约句柄。
+#[cfg(feature = "qemu-test")]
+pub struct DebugRxScratchLease(RxScratchBuf);
+
+#[cfg(feature = "qemu-test")]
+impl DebugRxScratchLease {
+    pub fn is_static(&self) -> bool {
+        matches!(self.0, RxScratchBuf::Static)
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_acquire_rx_scratch() -> Option<DebugRxScratchLease> {
+    RxScratchBuf::acquire().map(DebugRxScratchLease)
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_rx_scratch_is_busy() -> bool {
+    RX_SCRATCH_BUSY.load(Ordering::Acquire)
+}

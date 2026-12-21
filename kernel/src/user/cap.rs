@@ -584,6 +584,13 @@ impl CapTable {
         Ok(Self { entries })
     }
 
+    #[cfg(feature = "qemu-test")]
+    pub const fn new_empty_for_test() -> Self {
+        Self {
+            entries: [const { CapSlot::Empty }; MAX_FDS],
+        }
+    }
+
     /// 为 `fork()` 克隆整个能力 FD 表：共享同一 `CapTokenId`（递增 `open_refs`）与同一 `OpenFile` 描述，
     /// 使父进程吊销可实时级联至子进程且共享偏移经 `RtMutex` 串行化安全推进。
     pub fn clone_for_fork(&self) -> Self {

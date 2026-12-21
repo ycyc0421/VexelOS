@@ -356,6 +356,12 @@ pub fn test_sandbox_allow_net(proc: &UserProcess, ipv4_be: u64, port: u64) -> i6
     sys_sandbox_ctl(proc, SANDBOX_OP_ALLOW_NET_ENDPOINT, ipv4_be, port)
 }
 
+/// 仅限 `qemu-test`：直接验证 `SANDBOX_OP_TTY_FG` 前台交互 TTY 申请/释放/查询与沙箱/孤儿边界。
+#[cfg(feature = "qemu-test")]
+pub fn test_sandbox_tty_fg(proc: &UserProcess, arg1: u64) -> i64 {
+    sys_sandbox_ctl(proc, SANDBOX_OP_TTY_FG, arg1, 0)
+}
+
 /// 仅限 `qemu-test`：直接验证 `SYS_WT_CTL` 在 `cap_mode` 跨 Checkout 隔离与指针预校验逻辑。
 #[cfg(feature = "qemu-test")]
 pub fn test_wt_ctl(

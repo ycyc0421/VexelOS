@@ -501,6 +501,13 @@ pub fn test_m12_exec_ipc_epoll() {
 #[cfg(feature = "qemu-test")]
 #[inline(never)]
 pub fn test_m13b_getrandom_and_m12_p2() {
+    test_m13b_getrandom_and_m12_p2_inner();
+    super::slice_e_audit::run_slice_e_audit_regressions();
+}
+
+#[cfg(feature = "qemu-test")]
+#[inline(never)]
+fn test_m13b_getrandom_and_m12_p2_inner() {
     use crate::arch::random;
     use crate::user;
     use crate::user::cap::{self, CapRights, FdTarget};

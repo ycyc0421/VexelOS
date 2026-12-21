@@ -173,6 +173,8 @@ static NET_POLL_LOCK: RtMutex<()> = RtMutex::new(());
 static NET_POLL_OWNER_TID: AtomicU32 = AtomicU32::new(sched::IO_WAITER_NONE);
 /// 非睡眠上下文（如 `IF=0` 或 `idle` 核）并发偶遇轮询占线时的有界补扫标志。
 static NET_POLL_RERUN: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "qemu-test")]
+static TEST_FORCE_POLL_READY: AtomicBool = AtomicBool::new(false);
 
 /// 返回当前任务自身是否正处于 `net::poll()` 执行栈内部（仅同任务递归重入返回 `true`，绝不跨核/跨任务误判）。
 #[inline]
@@ -286,11 +288,22 @@ impl NetDeadline {
     }
 }
 
-/// 驱动网卡收包队列并运行 TCP RTO 重传定时器（带每任务重入识别、FIFO 单轮询者串行化与有界补扫）。
-pub fn poll() {
-    if !e1000::is_present() {
-        return;
+#[inline]
+fn is_poll_ready() -> bool {
+    if e1000::is_present() {
+        return true;
     }
+    #[cfg(feature = "qemu-test")]
+    {
+        TEST_FORCE_POLL_READY.load(Ordering::Acquire)
+    }
+    #[cfg(not(feature = "qemu-test"))]
+    {
+        false
+    }
+}
+
+fn poll_core<F: FnOnce()>(hook: Option<F>) {
     let me = sched::current_tid_lockfree();
     // 1. 同任务执行栈递归重入：必须在获取 RtMutex 前无锁早退，防止自锁与递归栈溢出
     if me != sched::IO_WAITER_NONE && NET_POLL_OWNER_TID.load(Ordering::Acquire) == me {
@@ -338,6 +351,15 @@ pub fn poll() {
     }
     let _owner_guard = NetPollOwnerGuard;
 
+    if let Some(f) = hook {
+        f();
+    }
+
+    if !e1000::is_present() {
+        NET_POLL_RERUN.store(false, Ordering::SeqCst);
+        return;
+    }
+
     for _pass in 0..2usize {
         NET_POLL_RERUN.store(false, Ordering::SeqCst);
         let rx_cnt = e1000::poll_rx(|raw| {
@@ -365,12 +387,32 @@ pub fn poll() {
     }
 }
 
+/// 驱动网卡收包队列并运行 TCP RTO 重传定时器（带每任务重入识别、FIFO 单轮询者串行化与有界补扫）。
+pub fn poll() {
+    if !is_poll_ready() {
+        return;
+    }
+    poll_core::<fn()>(None);
+}
+
 /// 若网卡就绪则非阻塞轮询一轮（供 Shell 主循环后台响应 ARP/ICMP 使用）。
 #[inline]
 pub fn poll_if_ready() {
-    if e1000::is_present() {
+    if is_poll_ready() {
         poll();
     }
+}
+
+/// 仅限 `qemu-test`：在真实 `net::poll()` 持有 `NET_POLL_LOCK` 与 `NET_POLL_OWNER_TID` 临界区内执行白盒钩子。
+#[cfg(feature = "qemu-test")]
+pub fn debug_poll_with_hook<F: FnOnce()>(hook: F) {
+    poll_core(Some(hook));
+}
+
+/// 仅限 `qemu-test`：在 `-net none` 冒烟模式下临时启用 `poll_if_ready()` 进入轮询序列化路径。
+#[cfg(feature = "qemu-test")]
+pub fn debug_set_force_poll_ready(enable: bool) {
+    TEST_FORCE_POLL_READY.store(enable, Ordering::Release);
 }
 
 /// 启动期初始化网络子系统：探测 Intel `e1000`，若链路 UP 且 PIT 健康则尝试一次轻量 DHCP（总超时 <= 2.2s，失败不阻断）。

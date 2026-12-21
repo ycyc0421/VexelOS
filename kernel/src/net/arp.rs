@@ -101,6 +101,17 @@ pub fn insert(ip_be: u32, mac: [u8; 6]) {
     ARP_CACHE.lock().insert(ip_be, mac, pit::ticks());
 }
 
+/// 仅限 `qemu-test`：移除测试用合成 ARP 条目以恢复基线缓存状态。
+#[cfg(feature = "qemu-test")]
+pub fn debug_remove(ip_be: u32) {
+    let mut g = ARP_CACHE.lock();
+    for e in &mut g.entries {
+        if e.valid && e.ip_be == ip_be {
+            *e = ArpEntry::empty();
+        }
+    }
+}
+
 fn build_arp_packet(
     op: u16,
     sha: [u8; 6],

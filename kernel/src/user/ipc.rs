@@ -551,6 +551,28 @@ impl IpcChannelEnd {
         self.core.queued_count(self.side)
     }
 
+    /// 仅限 `qemu-test`：读取当前通道 `event_seq` 代际计数。
+    #[cfg(feature = "qemu-test")]
+    #[inline]
+    pub fn event_seq(&self) -> u64 {
+        self.core.event_seq.load(Ordering::SeqCst)
+    }
+
+    /// 仅限 `qemu-test`：模拟接收路径弹出首条消息进入空队列窗口后触发 `push_front_rollback`。
+    #[cfg(feature = "qemu-test")]
+    pub fn debug_pop_and_rollback_after<F: FnOnce()>(&self, while_empty: F) -> bool {
+        let popped = {
+            let mut g = self.core.state.lock();
+            g.queues[self.side].pop_front()
+        };
+        let Some(msg) = popped else {
+            return false;
+        };
+        while_empty();
+        self.push_front_rollback(msg);
+        true
+    }
+
     /// 向对端发送一条带可选单调衰减能力的 IPC 消息（队列满返回 `EAGAIN`，对端已关闭返回 `EPIPE`）。
     pub fn send_msg(
         &self,

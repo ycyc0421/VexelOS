@@ -1006,3 +1006,8 @@ pub fn test_sys_cap_derive(proc: &UserProcess, fd: u64, mask_bits: u32) -> i64 {
 pub fn test_sys_cap_revoke(proc: &UserProcess, fd: u64) -> i64 {
     sys_cap_revoke(proc, fd)
 }
+
+#[cfg(feature = "qemu-test")]
+pub fn test_sys_cap_enter(proc: &UserProcess) -> i64 {
+    sys_cap_enter(proc)
+}

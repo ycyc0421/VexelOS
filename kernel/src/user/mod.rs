@@ -487,6 +487,97 @@ impl UserProcess {
         }
     }
 
+    /// 仅限 `qemu-test`：在堆上就地构造 `Arc<UserProcess>`（可选映射 1 页匿名测试缓冲），零大结构体栈上中转。
+    #[cfg(feature = "qemu-test")]
+    #[inline(never)]
+    pub fn new_arc_for_test(
+        parent_pid: Tid,
+        pid: Tid,
+        lineage_pids: Vec<Tid>,
+        map_scratch_page: bool,
+    ) -> Option<(Arc<Self>, u64)> {
+        use crate::user::cap::{CapRights, FdTarget};
+
+        let mut address_space = AddressSpace::new_user().ok()?;
+        let scratch_va = if map_scratch_page {
+            address_space
+                .alloc_anon_vma(
+                    4096,
+                    crate::mm::vma::VmaFlags::READ | crate::mm::vma::VmaFlags::WRITE,
+                    "selftest.scratch",
+                )
+                .ok()?
+        } else {
+            0
+        };
+        let t0 = cap::create_root_token(CapRights::READ | CapRights::STAT | CapRights::DERIVE).ok()?;
+        let t1 = match cap::create_root_token(CapRights::WRITE | CapRights::STAT | CapRights::DERIVE) {
+            Ok(id) => id,
+            Err(_) => {
+                cap::release_token(t0);
+                return None;
+            }
+        };
+        let t2 = match cap::create_root_token(CapRights::WRITE | CapRights::STAT | CapRights::DERIVE) {
+            Ok(id) => id,
+            Err(_) => {
+                cap::release_token(t1);
+                cap::release_token(t0);
+                return None;
+            }
+        };
+        let mem_account = address_space.mem_account();
+        let mut uninit = Arc::<Self>::new_uninit();
+        let Some(uninit_ref) = Arc::get_mut(&mut uninit) else {
+            cap::release_token(t2);
+            cap::release_token(t1);
+            cap::release_token(t0);
+            return None;
+        };
+        let ptr = uninit_ref.as_mut_ptr();
+        let proc = unsafe {
+            core::ptr::addr_of_mut!((*ptr).pid).write(AtomicU32::new(pid));
+            core::ptr::addr_of_mut!((*ptr).parent_pid).write(AtomicU32::new(parent_pid));
+            core::ptr::addr_of_mut!((*ptr).cap_mode).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).bound_wt_id).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).domain_id).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).branch_ctx).write(IrqSpinLock::new(None));
+            core::ptr::addr_of_mut!((*ptr).killed).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).kill_exit_code).write(AtomicI32::new(-9));
+            core::ptr::addr_of_mut!((*ptr).allowed_net_endpoint).write(IrqSpinLock::new(None));
+            core::ptr::addr_of_mut!((*ptr).prompt).write(IrqSpinLock::new(ProcessPrompt::empty()));
+            core::ptr::addr_of_mut!((*ptr).lineage_pids).write(lineage_pids);
+            core::ptr::addr_of_mut!((*ptr).mem_account).write(IrqSpinLock::new(mem_account));
+            core::ptr::addr_of_mut!((*ptr).address_space).write(IrqSpinLock::new(address_space));
+            core::ptr::addr_of_mut!((*ptr).cap_table)
+                .write(IrqSpinLock::new(CapTable::new_empty_for_test()));
+            core::ptr::addr_of_mut!((*ptr).children).write(IrqSpinLock::new(ChildSlots::new()));
+            let guard = DomainProcDropGuard::new(0);
+            guard.pid.store(pid, Ordering::Release);
+            core::ptr::addr_of_mut!((*ptr).domain_drop_guard).write(guard);
+            uninit.assume_init()
+        };
+        {
+            let mut tbl = proc.cap_table.lock();
+            if let Ok(fd0) = tbl.reserve_fd() {
+                tbl.commit_reserved_fd(fd0, t0, FdTarget::ConsoleStdin);
+            } else {
+                cap::release_token(t0);
+            }
+            if let Ok(fd1) = tbl.reserve_fd() {
+                tbl.commit_reserved_fd(fd1, t1, FdTarget::ConsoleStdout);
+            } else {
+                cap::release_token(t1);
+            }
+            if let Ok(fd2) = tbl.reserve_fd() {
+                tbl.commit_reserved_fd(fd2, t2, FdTarget::ConsoleStderr);
+            } else {
+                cap::release_token(t2);
+            }
+        }
+        Some((proc, scratch_va))
+    }
+
     /// 读取当前进程绑定的统一沙箱内存配额账本句柄。
     #[inline]
     pub fn mem_account(&self) -> Arc<SandboxMemAccount> {
