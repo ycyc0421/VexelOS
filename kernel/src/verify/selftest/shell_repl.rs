@@ -171,6 +171,170 @@ exit 0\n",
     }
 }
 
+#[inline(never)]
+fn test_stage2b_r2_cross_prefix_same_file() {
+    let run_c = |cmd: &str| -> i32 {
+        let (_, rc) = user::run_elf_with_args_and_prompt_and_wait(
+            "/bin/sh.elf",
+            &[
+                String::from("/bin/sh.elf"),
+                String::from("-c"),
+                String::from(cmd),
+            ],
+            "",
+        )
+        .expect("run /bin/sh.elf -c R2-P1-1 check");
+        rc
+    };
+
+    // Case 1-3: host ext4 cross-prefix relative paths & missing intermediate dir `..`
+    let p1_cp = "/mnt/ext4/p1_cp.txt";
+    let p1_mv = "/mnt/ext4/p1_mv.txt";
+    let _ = vfs::unlink(p1_cp);
+    let _ = vfs::unlink(p1_mv);
+    vfs::write_all(p1_cp, b"keep_p1_cp\n").expect("seed p1_cp.txt");
+    vfs::write_all(p1_mv, b"keep_p1_mv\n").expect("seed p1_mv.txt");
+
+    assert_ne!(
+        run_c("cp /mnt/ext4/p1_cp.txt mnt/ext4/p1_cp.txt"),
+        0,
+        "R2-P1-1(1): cp /mnt/ext4/p1_cp.txt mnt/ext4/p1_cp.txt must fail"
+    );
+    assert_eq!(
+        vfs::read_to_vec(p1_cp).expect("read p1_cp.txt").as_slice(),
+        b"keep_p1_cp\n",
+        "R2-P1-1(1): cp cross-prefix must preserve original bytes"
+    );
+
+    assert_eq!(
+        run_c("mv /mnt/ext4/p1_mv.txt ./mnt/ext4/p1_mv.txt"),
+        0,
+        "R2-P1-1(2): mv /mnt/ext4/p1_mv.txt ./mnt/ext4/p1_mv.txt must succeed"
+    );
+    assert_eq!(
+        vfs::read_to_vec(p1_mv).expect("read p1_mv.txt after ./").as_slice(),
+        b"keep_p1_mv\n",
+        "R2-P1-1(2): mv cross-prefix must preserve original bytes"
+    );
+
+    assert_ne!(
+        run_c("mv /mnt/ext4/p1_mv.txt /mnt/ext4/no_such_dir/../p1_mv.txt"),
+        0,
+        "R2-P1-1(3): mv through missing_dir/.. must fail with ENOENT"
+    );
+    assert_eq!(
+        vfs::read_to_vec(p1_mv).expect("read p1_mv.txt after missing_dir").as_slice(),
+        b"keep_p1_mv\n",
+        "R2-P1-1(3): failed mv through missing_dir/.. must preserve source"
+    );
+
+    vfs::unlink(p1_cp).expect("unlink p1_cp.txt");
+    vfs::unlink(p1_mv).expect("unlink p1_mv.txt");
+    checkout::clear_host_change_log_prefix(p1_cp);
+    checkout::clear_host_change_log_prefix(p1_mv);
+
+    // Case 4-6: domrun cross-alias same-file (overlay + unmodified base pass-through) & mixed /wt mv
+    let p1_base = "/mnt/ext4/var/p1_base.txt";
+    let _ = vfs::unlink(p1_base);
+    vfs::write_all(p1_base, b"keep_base_pass\n").expect("seed /mnt/ext4/var/p1_base.txt");
+
+    tty::reset_for_test();
+    let r2_inj = spawn_tty_injector(
+        "s2b-sh-r2",
+        b"wt create sh_r2 /mnt/ext4/var\n\
+wt create sh_r2log /mnt/ext4/var\n\
+echo dom_ov1 > /wt/sh_r2/dom.txt\n\
+echo dom_ov2 > /wt/sh_r2/dom2.txt\n\
+echo wt_rel > /wt/sh_r2/rel_a.txt\n\
+domrun sh_r2 256 cp dom.txt /wt/sh_r2/dom.txt > /wt/sh_r2log/c4.txt\n\
+domrun sh_r2 256 mv dom2.txt /mnt/ext4/var/dom2.txt > /wt/sh_r2log/c5m.txt\n\
+domrun sh_r2 256 cp p1_base.txt /mnt/ext4/var/p1_base.txt > /wt/sh_r2log/c5bc.txt\n\
+domrun sh_r2 256 mv p1_base.txt /wt/sh_r2/p1_base.txt > /wt/sh_r2log/c5bm.txt\n\
+mv /wt/sh_r2/rel_a.txt wt/sh_r2/rel_b.txt\n\
+exit 0\n",
+    );
+    let (_, r2_exit) = user::run_elf_with_args_and_prompt_and_wait(
+        "/bin/sh.elf",
+        &[String::from("/bin/sh.elf")],
+        "",
+    )
+    .expect("run /bin/sh.elf R2-P1-1 domrun/wt session");
+    sched::join(r2_inj);
+    assert_eq!(r2_exit, 0, "R2-P1-1 domrun/wt session exited {}", r2_exit);
+
+    {
+        let c4_raw = vfs::read_to_vec("/wt/sh_r2log/c4.txt").expect("read c4.txt");
+        let c4 = core::str::from_utf8(&c4_raw).expect("c4 utf8");
+        assert!(
+            c4.contains("[receipt] branch=sh_r2") && c4.contains("exit=1"),
+            "R2-P1-1(4): domrun cp dom.txt /wt/sh_r2/dom.txt must fail, got: {}",
+            c4
+        );
+        assert_eq!(
+            vfs::read_to_vec("/wt/sh_r2/dom.txt").expect("read dom.txt").as_slice(),
+            b"dom_ov1\n",
+            "R2-P1-1(4): dom.txt must not be truncated"
+        );
+
+        let c5m_raw = vfs::read_to_vec("/wt/sh_r2log/c5m.txt").expect("read c5m.txt");
+        let c5m = core::str::from_utf8(&c5m_raw).expect("c5m utf8");
+        assert!(
+            c5m.contains("[receipt] branch=sh_r2") && c5m.contains("exit=0"),
+            "R2-P1-1(5): domrun mv dom2.txt /mnt/ext4/var/dom2.txt must succeed, got: {}",
+            c5m
+        );
+        assert_eq!(
+            vfs::read_to_vec("/wt/sh_r2/dom2.txt").expect("read dom2.txt").as_slice(),
+            b"dom_ov2\n",
+            "R2-P1-1(5): dom2.txt must be preserved"
+        );
+
+        let c5bc_raw = vfs::read_to_vec("/wt/sh_r2log/c5bc.txt").expect("read c5bc.txt");
+        let c5bc = core::str::from_utf8(&c5bc_raw).expect("c5bc utf8");
+        assert!(
+            c5bc.contains("[receipt] branch=sh_r2") && c5bc.contains("exit=1"),
+            "R2-P1-1(5b): domrun cp base pass-through must fail, got: {}",
+            c5bc
+        );
+        let c5bm_raw = vfs::read_to_vec("/wt/sh_r2log/c5bm.txt").expect("read c5bm.txt");
+        let c5bm = core::str::from_utf8(&c5bm_raw).expect("c5bm utf8");
+        assert!(
+            c5bm.contains("[receipt] branch=sh_r2") && c5bm.contains("exit=0"),
+            "R2-P1-1(5b): domrun mv base pass-through must succeed, got: {}",
+            c5bm
+        );
+        assert_eq!(
+            vfs::read_to_vec("/wt/sh_r2/p1_base.txt").expect("read branch p1_base.txt").as_slice(),
+            b"keep_base_pass\n",
+            "R2-P1-1(5b): branch base pass-through file must remain intact"
+        );
+        assert_eq!(
+            vfs::read_to_vec(p1_base).expect("read host p1_base.txt").as_slice(),
+            b"keep_base_pass\n",
+            "R2-P1-1(5b): host base file must remain intact"
+        );
+
+        assert_eq!(
+            vfs::read_to_vec("/wt/sh_r2/rel_b.txt").expect("read rel_b.txt").as_slice(),
+            b"wt_rel\n",
+            "R2-P1-1(6): mixed abs/rel /wt mv must move rel_a.txt to rel_b.txt"
+        );
+        assert!(
+            vfs::stat("/wt/sh_r2/rel_a.txt").is_err(),
+            "R2-P1-1(6): rel_a.txt must be removed after mixed abs/rel /wt rename"
+        );
+    }
+
+    if let Some(id) = checkout::find_id_by_name("sh_r2") {
+        let _ = checkout::discard_checkout(id, None, true);
+    }
+    if let Some(id) = checkout::find_id_by_name("sh_r2log") {
+        let _ = checkout::discard_checkout(id, None, true);
+    }
+    vfs::unlink(p1_base).expect("unlink /mnt/ext4/var/p1_base.txt");
+    checkout::clear_host_change_log_prefix(p1_base);
+}
+
 /// 阶段 2B 端到端自检入口：验证 `/bin/sh.elf` 管道、`hello.elf` 执行、3 连嵌套 TTY 移交回收与零泄漏。
 pub fn test_stage2b_shell_repl() {
     sched::reap_exited();
@@ -426,6 +590,7 @@ exit 0\n",
     );
 
     test_stage2b_same_file_cp_mv_and_domrun_args();
+    test_stage2b_r2_cross_prefix_same_file();
 
     let _ = vfs::sync_all();
     sched::reap_exited();

@@ -6,8 +6,9 @@ use vexel_user::{
 };
 
 use crate::parse::{
-    MAX_PATH, Pipeline, RedirOutMode, contains_subslice, is_space, make_nul_path, normalize_path,
-    same_mount_namespace, write_all, write_i64, write_u64,
+    MAX_LINE, MAX_PATH, Pipeline, RedirOutMode, contains_subslice, is_space, make_nul_path,
+    normalize_root_path, same_host_mount_domain, same_normalized_root_path, write_all, write_i64,
+    write_u64,
 };
 use crate::wt_dom::WtTable;
 
@@ -511,28 +512,13 @@ fn builtin_rm(pipe: &Pipeline, st_idx: usize) -> i32 {
     rc
 }
 
-/// Double-defense same-file detector:
-/// 1. Lexical path normalization byte equality (collapsing `//`, `.`, `..`, trailing `/`); OR
-/// 2. Same mount/worktree namespace prefix + read-only `sys_stat` non-zero `ino` equality.
+/// Same-file detector via real `open(O_RDONLY)` + `stat` inode comparison:
+/// LayerFS 53-bit `FileId` (`> u32::MAX`) is globally unique across all `/wt` and `domrun` aliases;
+/// host VFS inodes (`<= u32::MAX`) additionally require matching root-anchored mount domains.
 #[inline(never)]
 fn is_same_file(src: &[u8], dst: &[u8], sfd: u64, dst_nul: &[u8]) -> bool {
-    let mut ns = [0u8; MAX_PATH];
-    let mut nd = [0u8; MAX_PATH];
-    let same_ns = if let (Some(sl), Some(dl)) =
-        (normalize_path(src, &mut ns), normalize_path(dst, &mut nd))
-    {
-        if &ns[..sl] == &nd[..dl] {
-            return true;
-        }
-        same_mount_namespace(&ns[..sl], &nd[..dl])
-    } else {
-        false
-    };
-    if !same_ns {
-        return false;
-    }
     let mut s_st = UserStat::default();
-    if sys_stat(sfd, &mut s_st) != 0 || s_st.ino == 0 {
+    if sys_stat(sfd, &mut s_st) != 0 {
         return false;
     }
     let dfd = sys_open(dst_nul, O_RDONLY, 0);
@@ -540,9 +526,18 @@ fn is_same_file(src: &[u8], dst: &[u8], sfd: u64, dst_nul: &[u8]) -> bool {
         return false;
     }
     let mut d_st = UserStat::default();
-    let ok = sys_stat(dfd as u64, &mut d_st) == 0;
+    let dr = sys_stat(dfd as u64, &mut d_st);
     let _ = sys_close(dfd as u64);
-    ok && d_st.ino == s_st.ino
+    if dr != 0 {
+        return false;
+    }
+    if s_st.ino != 0 && d_st.ino == s_st.ino {
+        if s_st.ino > (u32::MAX as u64) {
+            return true;
+        }
+        return same_host_mount_domain(src, dst);
+    }
+    s_st.ino == 0 && d_st.ino == 0 && same_normalized_root_path(src, dst)
 }
 
 #[inline(never)]
@@ -669,9 +664,10 @@ fn split_wt_abs(path: &[u8]) -> Option<(&[u8], &[u8])> {
 
 #[inline(never)]
 fn try_wt_same_branch_rename(src: &[u8], dst: &[u8], wts: &WtTable) -> Option<i32> {
-    let mut ns = [0u8; MAX_PATH];
-    let mut nd = [0u8; MAX_PATH];
-    let (sl, dl) = (normalize_path(src, &mut ns)?, normalize_path(dst, &mut nd)?);
+    let mut ns = [0u8; MAX_LINE];
+    let mut nd = [0u8; MAX_LINE];
+    let sl = normalize_root_path(src, &mut ns);
+    let dl = normalize_root_path(dst, &mut nd);
     let (b1, r1) = split_wt_abs(&ns[..sl])?;
     let (b2, r2) = split_wt_abs(&nd[..dl])?;
     if b1 != b2 {

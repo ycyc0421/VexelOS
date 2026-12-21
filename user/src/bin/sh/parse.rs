@@ -348,33 +348,28 @@ pub fn make_nul_path(src: &[u8], dst: &mut [u8; MAX_PATH]) -> Option<usize> {
     Some(src.len() + 1)
 }
 
-/// Lexically normalizes `raw` on the stack, collapsing repeated `/`, `.`, `..`, and trailing `/`.
-///
-/// Absolute paths normalize to `/...` (root `/`); relative paths (e.g., inside `domrun` sandboxes)
-/// normalize relative to a consistent implicit prefix without leading `/`.
+pub const DOMAIN_ROOT: u8 = 0;
+pub const DOMAIN_EXT4: u8 = 1;
+pub const DOMAIN_PROC: u8 = 2;
+pub const DOMAIN_WT: u8 = 3;
+
+/// Lexically normalizes `raw` anchored at host root `"/"`, collapsing repeated `/`, `.`, and `..`
+/// (clamped at `"/"`). Uses a 256-entry segment stack so any `<= 512 B` command-line path fits.
 #[inline(never)]
-pub fn normalize_path(raw: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
-    if raw.is_empty() || raw.len() >= MAX_PATH {
-        return None;
-    }
-    for &b in raw {
-        if b == 0 {
-            return None;
-        }
-    }
-    let is_abs = raw[0] == b'/';
-    let mut segs = [(0u16, 0u16); 32];
+pub fn normalize_root_path(raw: &[u8], out: &mut [u8; MAX_LINE]) -> usize {
+    let mut segs = [(0u16, 0u16); 256];
     let mut seg_cnt = 0usize;
     let mut i = 0usize;
-    while i < raw.len() {
-        while i < raw.len() && raw[i] == b'/' {
+    let limit = raw.len().min(u16::MAX as usize);
+    while i < limit {
+        while i < limit && raw[i] == b'/' {
             i += 1;
         }
-        if i >= raw.len() {
+        if i >= limit {
             break;
         }
         let start = i;
-        while i < raw.len() && raw[i] != b'/' {
+        while i < limit && raw[i] != b'/' {
             i += 1;
         }
         let seg = &raw[start..i];
@@ -383,95 +378,70 @@ pub fn normalize_path(raw: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
         }
         if seg == b".." {
             if seg_cnt > 0 {
-                let (poff, plen) = segs[seg_cnt - 1];
-                let prev = &raw[poff as usize..(poff + plen) as usize];
-                if prev != b".." {
-                    seg_cnt -= 1;
-                    continue;
-                }
+                seg_cnt -= 1;
             }
-            if is_abs {
-                continue;
-            }
+            continue;
         }
-        if seg_cnt >= segs.len() {
-            return None;
+        if seg_cnt < segs.len() {
+            segs[seg_cnt] = (start as u16, seg.len() as u16);
+            seg_cnt += 1;
         }
-        segs[seg_cnt] = (start as u16, seg.len() as u16);
-        seg_cnt += 1;
     }
 
-    let mut pos = 0usize;
-    if is_abs {
-        out[0] = b'/';
-        pos = 1;
-    }
+    out[0] = b'/';
+    let mut pos = 1usize;
     let mut k = 0usize;
     while k < seg_cnt {
         if k > 0 {
-            if pos >= MAX_PATH {
-                return None;
+            if pos >= out.len() {
+                break;
             }
             out[pos] = b'/';
             pos += 1;
         }
         let (off, len) = segs[k];
         let seg = &raw[off as usize..(off + len) as usize];
-        if pos + seg.len() > MAX_PATH {
-            return None;
-        }
-        out[pos..pos + seg.len()].copy_from_slice(seg);
-        pos += seg.len();
+        let copy_len = seg.len().min(out.len() - pos);
+        out[pos..pos + copy_len].copy_from_slice(&seg[..copy_len]);
+        pos += copy_len;
         k += 1;
     }
-    if pos == 0 {
-        out[0] = b'.';
-        pos = 1;
-    }
-    Some(pos)
+    pos
 }
 
-/// Returns `true` when two normalized paths reside in the same mount/worktree namespace,
-/// ensuring inode equality checks never confuse distinct files across `/wt/<a>`, `/wt/<b>`,
-/// `/mnt/ext4`, or relative `domrun` sandboxes.
-pub fn same_mount_namespace(norm_a: &[u8], norm_b: &[u8]) -> bool {
-    let a_abs = norm_a.first() == Some(&b'/');
-    let b_abs = norm_b.first() == Some(&b'/');
-    if !a_abs && !b_abs {
-        return true;
+/// Classifies a root-anchored normalized path into its host VFS mount domain by exact component
+/// boundaries (`/mnt/ext4`, `/proc`, `/wt`, or root InitRD).
+#[inline(never)]
+pub fn host_mount_domain(norm_abs_path: &[u8]) -> u8 {
+    if norm_abs_path == b"/mnt/ext4" || norm_abs_path.starts_with(b"/mnt/ext4/") {
+        DOMAIN_EXT4
+    } else if norm_abs_path == b"/proc" || norm_abs_path.starts_with(b"/proc/") {
+        DOMAIN_PROC
+    } else if norm_abs_path == b"/wt" || norm_abs_path.starts_with(b"/wt/") {
+        DOMAIN_WT
+    } else {
+        DOMAIN_ROOT
     }
-    if a_abs != b_abs {
-        return false;
-    }
-    if let (Some(wa), Some(wb)) = (wt_branch_prefix(norm_a), wt_branch_prefix(norm_b)) {
-        return wa == wb;
-    }
-    if wt_branch_prefix(norm_a).is_some() || wt_branch_prefix(norm_b).is_some() {
-        return false;
-    }
-    let a_ext4 = norm_a == b"/mnt/ext4" || norm_a.starts_with(b"/mnt/ext4/");
-    let b_ext4 = norm_b == b"/mnt/ext4" || norm_b.starts_with(b"/mnt/ext4/");
-    if a_ext4 || b_ext4 {
-        return a_ext4 && b_ext4;
-    }
-    let a_proc = norm_a == b"/proc" || norm_a.starts_with(b"/proc/");
-    let b_proc = norm_b == b"/proc" || norm_b.starts_with(b"/proc/");
-    if a_proc || b_proc {
-        return a_proc && b_proc;
-    }
-    true
 }
 
-fn wt_branch_prefix(norm: &[u8]) -> Option<&[u8]> {
-    if !norm.starts_with(b"/wt/") {
-        return None;
-    }
-    let rest = &norm[4..];
-    let mut end = 0usize;
-    while end < rest.len() && rest[end] != b'/' {
-        end += 1;
-    }
-    if end == 0 { None } else { Some(&rest[..end]) }
+/// Returns `true` when `src` and `dst` belong to the same host mount domain after root anchoring.
+#[inline(never)]
+pub fn same_host_mount_domain(src: &[u8], dst: &[u8]) -> bool {
+    let mut buf = [0u8; MAX_LINE];
+    let sl = normalize_root_path(src, &mut buf);
+    let ds = host_mount_domain(&buf[..sl]);
+    let dl = normalize_root_path(dst, &mut buf);
+    ds == host_mount_domain(&buf[..dl])
+}
+
+/// Returns `true` when `src` and `dst` normalize to the exact same root-anchored path.
+#[inline(never)]
+pub fn same_normalized_root_path(src: &[u8], dst: &[u8]) -> bool {
+    let mut ns = [0u8; MAX_LINE];
+    let mut nd = [0u8; MAX_LINE];
+    let sl = normalize_root_path(src, &mut ns);
+    let dl = normalize_root_path(dst, &mut nd);
+    &ns[..sl] == &nd[..dl]
 }
 
 pub fn resolve_bin_path(cmd: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
