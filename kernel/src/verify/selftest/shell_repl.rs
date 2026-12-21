@@ -189,6 +189,112 @@ pub fn test_stage2b_shell_repl() {
         "rerun /bin/sh.elf must leave 0 active AgentDomains"
     );
 
+    // 4. POSIX redirections (<, >, >>, tightly attached & quoted), file built-ins (touch, cp, mv, rm),
+    //    and isolated `domrun` ExecutionReceipt end-to-end verification.
+    tty::reset_for_test();
+    let posix_inj = spawn_tty_injector(
+        "s2b-sh-posix",
+        b"wt create sh_io /mnt/ext4/var\n\
+wt create sh_log /mnt/ext4/var\n\
+echo alpha > /wt/sh_io/a.txt\n\
+echo beta>>/wt/sh_io/a.txt\n\
+echo 'quoted>literal' >> /wt/sh_io/a.txt\n\
+cat</wt/sh_io/a.txt | grep beta > /wt/sh_log/pipe_out.txt\n\
+cat < /wt/sh_io/a.txt > /wt/sh_log/all_out.txt\n\
+touch /wt/sh_io/empty.txt\n\
+cp /wt/sh_io/a.txt /wt/sh_io/b.txt\n\
+mv /wt/sh_io/b.txt /wt/sh_io/c.txt\n\
+cat /wt/sh_io/c.txt > /wt/sh_log/mv_out.txt\n\
+rm /wt/sh_io/c.txt /wt/sh_io/empty.txt\n\
+rm -f /wt/sh_io/nonexistent_ok.txt\n\
+domrun sh_dom 256 sh -c \"echo sandbox_ok > work.txt\" > /wt/sh_log/rcpt1.txt\n\
+cat /wt/sh_dom/work.txt > /wt/sh_log/dom_work.txt\n\
+domrun sh_dom 256 cat .env > /wt/sh_log/rcpt2.txt\n\
+wt discard sh_dom\n\
+wt discard sh_io\n\
+exit 0\n",
+    );
+    let (_posix_pid, posix_exit) = user::run_elf_with_args_and_prompt_and_wait(
+        "/bin/sh.elf",
+        &[String::from("/bin/sh.elf")],
+        "",
+    )
+    .expect("run /bin/sh.elf POSIX/domrun");
+    sched::join(posix_inj);
+    assert_eq!(
+        posix_exit, 0,
+        "POSIX/domrun /bin/sh.elf session exited with non-zero status {}",
+        posix_exit
+    );
+    assert_eq!(
+        tty::foreground_pid(),
+        0,
+        "POSIX/domrun /bin/sh.elf must release foreground TTY on exit"
+    );
+    assert_eq!(
+        domain::active_domain_count(),
+        0,
+        "POSIX/domrun /bin/sh.elf must leave 0 active AgentDomains"
+    );
+
+    {
+        let all_out = vfs::read_to_vec("/wt/sh_log/all_out.txt").expect("read all_out.txt");
+        assert_eq!(
+            all_out.as_slice(),
+            b"alpha\nbeta\nquoted>literal\n",
+            "redirection > / >> / quoted '>' / < content mismatch"
+        );
+        let pipe_out = vfs::read_to_vec("/wt/sh_log/pipe_out.txt").expect("read pipe_out.txt");
+        assert_eq!(
+            pipe_out.as_slice(),
+            b"beta\n",
+            "combined < | grep > pipeline redirection mismatch"
+        );
+        let mv_out = vfs::read_to_vec("/wt/sh_log/mv_out.txt").expect("read mv_out.txt");
+        assert_eq!(
+            mv_out.as_slice(),
+            b"alpha\nbeta\nquoted>literal\n",
+            "cp + mv content mismatch"
+        );
+        let dom_work = vfs::read_to_vec("/wt/sh_log/dom_work.txt").expect("read dom_work.txt");
+        assert_eq!(
+            dom_work.as_slice(),
+            b"sandbox_ok\n",
+            "domrun sandbox file write mismatch"
+        );
+        let rcpt1_raw = vfs::read_to_vec("/wt/sh_log/rcpt1.txt").expect("read rcpt1.txt");
+        let rcpt1 = core::str::from_utf8(&rcpt1_raw).expect("rcpt1 utf8");
+        assert!(
+            rcpt1.contains("[receipt] branch=sh_dom")
+                && rcpt1.contains("exit=0")
+                && rcpt1.contains("oom=0")
+                && rcpt1.contains("created=1")
+                && rcpt1.contains("diff_entries=1")
+                && rcpt1.contains("sec_denies=0")
+                && !rcpt1.contains("peak_pages=0 "),
+            "domrun rcpt1 missing expected fields: {}",
+            rcpt1
+        );
+        let rcpt2_raw = vfs::read_to_vec("/wt/sh_log/rcpt2.txt").expect("read rcpt2.txt");
+        let rcpt2 = core::str::from_utf8(&rcpt2_raw).expect("rcpt2 utf8");
+        assert!(
+            rcpt2.contains("[receipt] branch=sh_dom")
+                && rcpt2.contains("exit=1")
+                && rcpt2.contains("sec_denies=1"),
+            "domrun rcpt2 missing secret deny receipt fields: {}",
+            rcpt2
+        );
+    }
+    if let Some(log_id) = checkout::find_id_by_name("sh_log") {
+        let _ = checkout::discard_checkout(log_id, None, true);
+    }
+    assert!(
+        checkout::find_id_by_name("sh_dom").is_none()
+            && checkout::find_id_by_name("sh_io").is_none()
+            && checkout::find_id_by_name("sh_log").is_none(),
+        "shell_repl POSIX/domrun branches must all be discarded"
+    );
+
     let _ = vfs::sync_all();
     sched::reap_exited();
     checkout::gc_drain();
