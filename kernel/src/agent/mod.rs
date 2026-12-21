@@ -10,10 +10,12 @@
 //! - [`receipt`]：契约三（72 字节 `#[repr(C)]` 不可伪造内核副作用自省回执 `ExecutionReceipt`）。
 
 pub mod branch;
-pub mod checkout;
 pub mod domain;
 pub mod quota;
 pub mod receipt;
+
+/// 兼容重导出：底层引擎已迁入 `crate::fs::layerfs`（严格向下 4 层内核 LayerFS）。
+pub use crate::fs::layerfs as checkout;
 
 #[allow(unused_imports)]
 pub use crate::mm::address_space::SandboxMemAccount;

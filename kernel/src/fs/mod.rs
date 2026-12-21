@@ -4,12 +4,12 @@
 //! - `/`           : POSIX USTAR InitRD（只读，来自 Limine `/boot/initrd.tar`）
 //! - `/proc`       : 动态 Linux `/proc` 实时遥测文件系统
 //! - `/mnt/ext4`   : 标准 Linux `ext4` 读写文件系统（Extent Tree + JBD2 日志）
-//! - `/wt`         : M7 内核原生 AI-Native Checkout 隔离文件系统（四类路径 + Fence + Memory Tier）
+//! - `/wt`         : 4 层内核原生 LayerFS 工作区引擎（CAS 去重 + 时间线 + 四类路径 + Fence）
 
 pub mod crash_inject;
-pub mod crc32c;
 pub mod ext4;
 pub mod initrd;
+pub mod layerfs;
 pub mod page_cache;
 pub mod procfs;
 pub mod vfs;
@@ -168,11 +168,11 @@ pub fn init() -> FsInitSummary {
         }
     }
 
-    // 4. 挂载 M7 内核原生 AI-Native Checkout 隔离引擎于 /wt
-    let wt_fs = Arc::new(crate::agent::checkout::WorktreeFs);
-    crate::agent::checkout::register_mounted_fs(Arc::clone(&wt_fs));
-    let _ = vfs::mount("/wt", "checkout", wt_fs);
-    serial_println!("[VexelOS] VFS: mounted AI-Native Checkout engine at /wt");
+    // 4. 挂载 4 层内核原生 LayerFS 工作区引擎于 /wt
+    let wt_fs = Arc::new(layerfs::WorktreeFs);
+    layerfs::register_mounted_fs(Arc::clone(&wt_fs));
+    let _ = vfs::mount("/wt", "layerfs", wt_fs);
+    serial_println!("[VexelOS] VFS: mounted 4-layer kernel LayerFS at /wt");
 
     EXT4_SOURCE_CODE.store(encode_source_kind(ext4_source_kind), Ordering::Release);
 

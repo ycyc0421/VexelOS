@@ -127,17 +127,17 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         ),
     );
 
-    // 右卡：VFS Mounts & /wt Workspace Engine
+    // 右卡：VFS Mounts & /wt LayerFS Engine
     draw_card(
         fb,
         right_x,
         top,
         right_w,
         top_h,
-        "VFS Mounts & /wt Workspace Engine",
+        "VFS Mounts & /wt LayerFS Engine",
         Some(format_args!(
-            "active={} epoch={}",
-            f.wt.active_checkouts, f.wt.change_epoch
+            "branches={} cas={}b/{}p",
+            f.wt.active_checkouts, f.wt.cas_blobs, f.wt.cas_pages
         )),
     );
 
@@ -199,8 +199,12 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             ACCENT_AMBER,
             Some(BG_CARD),
             format_args!(
-                "Workspace /wt: created={} snaps={} forks={} applies={}",
-                f.wt.total_created, f.wt.total_snaps, f.wt.total_forks, f.wt.total_applies
+                "LayerFS: branches={} commits={} forks={} rewinds={} applies={}",
+                f.wt.active_checkouts,
+                f.wt.total_snaps,
+                f.wt.total_forks,
+                f.wt.total_rewinds,
+                f.wt.total_applies
             ),
         );
         my += if narrow { 18 } else { 20 };
@@ -212,12 +216,13 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
                 ACCENT_CYAN,
                 Some(BG_CARD),
                 format_args!(
-                    "MemTier={}p ({} KiB) | Trash={} (reclaimed={} items / {}p)",
+                    "CAS={}b/{}p dedup={} ({}p saved) | Mem={}p Trash={}",
+                    f.wt.cas_blobs,
+                    f.wt.cas_pages,
+                    f.wt.cas_dedup_hits,
+                    f.wt.cas_dedup_saved_pages,
                     f.wt.mem_tier_pages,
-                    f.wt.mem_tier_pages * 4,
                     f.wt.trash_pending,
-                    f.wt.trash_reclaimed_items,
-                    f.wt.trash_reclaimed_pages,
                 ),
             );
         }
