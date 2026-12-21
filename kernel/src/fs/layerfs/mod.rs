@@ -576,3 +576,10 @@ pub fn diff_counts_and_gen(wt_id: u64) -> Result<(u32, u32, u32, u64), CheckoutE
     let (c, m, d) = Checkout::tally_diff_tags(&summary);
     Ok((c, m, d, wt.branch_gen))
 }
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_ledger_and_logical_pages(wt_id: u64) -> Result<(u32, usize), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    Ok((wt.ledger.charged_pages, wt.logical_pages()))
+}

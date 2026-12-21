@@ -128,11 +128,43 @@ pub fn test_stage2b_shell_repl() {
         "/bin/sh.elf -c must not hold foreground TTY"
     );
 
-    // 3. 连续二次交互启动 `/bin/sh.elf` 校验内置 LayerFS `wt` 命令闭环（create -> write -> commit -> log -> rewind -> discard）与零泄漏
+    // 2B. [P2-4] 校验 `wt branch <src> <dst> badid` 与超 48B 名称均返回状态码 2（绝不静默回退或丢映射）
+    let (_bad_br_pid, bad_br_exit) = user::run_elf_with_args_and_prompt_and_wait(
+        "/bin/sh.elf",
+        &[
+            String::from("/bin/sh.elf"),
+            String::from("-c"),
+            String::from("wt branch sh_src sh_dst badid"),
+        ],
+        "",
+    )
+    .expect("run /bin/sh.elf -c wt branch badid");
+    assert_eq!(
+        bad_br_exit, 2,
+        "P2-4: wt branch with invalid from_commit_id must exit with status 2, got {}",
+        bad_br_exit
+    );
+    let (_over_len_pid, over_len_exit) = user::run_elf_with_args_and_prompt_and_wait(
+        "/bin/sh.elf",
+        &[
+            String::from("/bin/sh.elf"),
+            String::from("-c"),
+            String::from("wt create sh_workspace_name_intentionally_exceeding_48_bytes_xx /mnt/ext4/docs"),
+        ],
+        "",
+    )
+    .expect("run /bin/sh.elf -c wt create >48B");
+    assert_eq!(
+        over_len_exit, 2,
+        "P2-4: wt create with >48B name must fail before kernel creation with status 2, got {}",
+        over_len_exit
+    );
+
+    // 3. 连续二次交互启动 `/bin/sh.elf` 校验内置 LayerFS `wt` 命令闭环（含 P2-4 40B 长名 create/write/commit/discard 与非法 branch 参数拒收）与零泄漏
     tty::reset_for_test();
     let rerun_inj = spawn_tty_injector(
         "s2b-sh-rerun",
-        b"echo sh_rerun_ok | wc\nwt create sh_wt /mnt/ext4/docs\nwt write sh_wt note.txt layerfs_sh_v1\nwt commit sh_wt\nwt log sh_wt\nwt rewind sh_wt 0\nwt diff sh_wt\nwt discard sh_wt\nexit\n",
+        b"echo sh_rerun_ok | wc\nwt create sh_wt /mnt/ext4/docs\nwt write sh_wt note.txt layerfs_sh_v1\nwt commit sh_wt\nwt log sh_wt\nwt rewind sh_wt 0\nwt diff sh_wt\nwt discard sh_wt\nwt create sh_long_workspace_name_0123456789abcdef0 /mnt/ext4/docs\nwt write sh_long_workspace_name_0123456789abcdef0 long.txt ok\nwt commit sh_long_workspace_name_0123456789abcdef0\nwt branch sh_long_workspace_name_0123456789abcdef0 sh_bad_br badid\nwt discard sh_long_workspace_name_0123456789abcdef0\nexit\n",
     );
     let (rerun_pid, rerun_exit) = user::run_elf_with_args_and_prompt_and_wait(
         "/bin/sh.elf",

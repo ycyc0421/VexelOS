@@ -599,6 +599,317 @@ fn test_layerfs_engine_regressions() {
     );
 }
 
+/// Phase 3B Carbon 审计 8 项缺陷定向内核回归（P1-1..P1-3 + P2-1..P2-3）。
+#[inline(never)]
+fn test_layerfs_carbon_audit_regressions() {
+    checkout::gc_drain();
+    assert_eq!(cas::active_blob_count(), 0);
+    assert_eq!(cas::active_blob_pages(), 0);
+
+    let base = "/mnt/ext4/.lfs_audit_reg";
+    let _ = vfs::mkdir(base, 0o755);
+
+    // 1. [P1-1] 嵌套目录重定向防僵尸复活（a -> b, unlink b/y/fy.rs & b/y, b/x -> b/y, commit & apply）
+    {
+        let wt = checkout::create_checkout("lfs_p1_1", base, None).expect("create lfs_p1_1");
+        vfs::mkdir("/wt/lfs_p1_1/a", 0o755).expect("mkdir a");
+        vfs::mkdir("/wt/lfs_p1_1/a/x", 0o755).expect("mkdir a/x");
+        vfs::mkdir("/wt/lfs_p1_1/a/y", 0o755).expect("mkdir a/y");
+        vfs::write_all("/wt/lfs_p1_1/a/x/fx.rs", b"fx-alive\n").expect("write fx.rs");
+        vfs::write_all("/wt/lfs_p1_1/a/y/fy.rs", b"fy-deleted\n").expect("write fy.rs");
+        let _c1 = checkout::commit_checkout(wt, false).expect("p1_1 commit c1");
+
+        checkout::rename_in_checkout(wt, "a", "b", false).expect("rename a -> b");
+        checkout::unlink_in_checkout(wt, "b/y/fy.rs", false).expect("unlink b/y/fy.rs");
+        checkout::unlink_in_checkout(wt, "b/y", false).expect("unlink b/y");
+        checkout::rename_in_checkout(wt, "b/x", "b/y", false).expect("rename b/x -> b/y");
+
+        assert_eq!(
+            vfs::stat("/wt/lfs_p1_1/b/y/fy.rs").err(),
+            Some(vfs::VfsError::NotFound),
+            "P1-1: b/y/fy.rs must be NotFound before c2"
+        );
+        let _c2 = checkout::commit_checkout(wt, false).expect("p1_1 commit c2");
+        assert_eq!(
+            vfs::stat("/wt/lfs_p1_1/b/y/fy.rs").err(),
+            Some(vfs::VfsError::NotFound),
+            "P1-1: deleted b/y/fy.rs must NOT resurrect after commit(c2)"
+        );
+        assert_eq!(
+            vfs::read_to_vec("/wt/lfs_p1_1/b/y/fx.rs").expect("read b/y/fx.rs after c2"),
+            b"fx-alive\n"
+        );
+        let _ = checkout::apply_checkout(wt).expect("p1_1 apply");
+
+        let host_fx = alloc::format!("{}/b/y/fx.rs", base);
+        let host_fy = alloc::format!("{}/b/y/fy.rs", base);
+        let host_by = alloc::format!("{}/b/y", base);
+        let host_b = alloc::format!("{}/b", base);
+        assert_eq!(
+            vfs::stat(&host_fy).err(),
+            Some(vfs::VfsError::NotFound),
+            "P1-1: deleted b/y/fy.rs must NOT appear on host ext4 after apply"
+        );
+        assert_eq!(vfs::read_to_vec(&host_fx).expect("read host b/y/fx.rs"), b"fx-alive\n");
+
+        checkout::discard_checkout(wt, None, true).expect("discard lfs_p1_1");
+        checkout::gc_drain();
+        let _ = vfs::unlink(&host_fx);
+        let _ = vfs::unlink(&host_by);
+        let _ = vfs::unlink(&host_b);
+    }
+
+    // 2. [P1-2 & P2-1] 超限 truncate 保护未绑定账本与无限账本 peak_pages；紧配额基线 Copy-Up 严格受限且零漂移
+    {
+        // P2-1A: 未绑定账本超限 truncate 不得破坏 charged_pages
+        let wt_unb = checkout::create_checkout("lfs_p2_1_unb", base, None).expect("create lfs_p2_1_unb");
+        let one_page = alloc::vec![0x11u8; 4096];
+        vfs::write_all("/wt/lfs_p2_1_unb/keep.bin", &one_page).expect("write keep.bin");
+        assert_eq!(checkout::debug_ledger_and_logical_pages(wt_unb), Ok((1, 1)));
+        assert_eq!(
+            vfs::truncate("/wt/lfs_p2_1_unb/keep.bin", (u32::MAX as u64) * 4096),
+            Err(vfs::VfsError::QuotaExceeded),
+            "P2-1: u32::MAX-page truncate must fail with QuotaExceeded"
+        );
+        assert_eq!(
+            vfs::truncate(
+                "/wt/lfs_p2_1_unb/keep.bin",
+                ((checkout::MEM_TIER_MAX_PAGES as u64) + 16) * 4096
+            ),
+            Err(vfs::VfsError::QuotaExceeded),
+            "P2-1: >MEM_TIER_MAX_PAGES truncate must fail with QuotaExceeded"
+        );
+        assert_eq!(
+            checkout::debug_ledger_and_logical_pages(wt_unb),
+            Ok((1, 1)),
+            "P2-1: unbound ledger charged_pages must stay 1 after failed truncate"
+        );
+        checkout::discard_checkout(wt_unb, None, true).expect("discard lfs_p2_1_unb");
+        checkout::gc_drain();
+
+        // P2-1B: 无限配额账本超限 truncate 不得虚假抬高 peak_pages
+        let unlim = Arc::new(SandboxMemAccount::new_unlimited());
+        SandboxMemAccount::register(&unlim);
+        let wt_unl = checkout::create_checkout("lfs_p2_1_unl", base, Some(Arc::clone(&unlim)))
+            .expect("create lfs_p2_1_unl");
+        vfs::write_all("/wt/lfs_p2_1_unl/one.bin", &one_page).expect("write one.bin");
+        let peak0 = unlim.peak_pages();
+        assert_eq!(peak0, 1);
+        assert_eq!(
+            vfs::truncate(
+                "/wt/lfs_p2_1_unl/one.bin",
+                ((checkout::MEM_TIER_MAX_PAGES as u64) + 64) * 4096
+            ),
+            Err(vfs::VfsError::QuotaExceeded)
+        );
+        assert_eq!(
+            unlim.peak_pages(),
+            peak0,
+            "P2-1: failed oversized truncate must not inflate unlimited account peak_pages"
+        );
+        assert_eq!(unlim.used_pages(), 1);
+        assert_eq!(checkout::debug_ledger_and_logical_pages(wt_unl), Ok((1, 1)));
+        checkout::discard_checkout(wt_unl, None, true).expect("discard lfs_p2_1_unl");
+        checkout::gc_drain();
+        assert_eq!(unlim.used_pages(), 0);
+        drop(unlim);
+
+        // P1-2: 紧配额基线 Copy-Up 严格受 SandboxMemAccount 硬拦截且 charged_pages == logical_pages
+        let host_3p = alloc::format!("{}/cu_3p.bin", base);
+        let host_2p = alloc::format!("{}/cu_2p.bin", base);
+        let buf_3p = alloc::vec![0x33u8; 3 * 4096];
+        let buf_2p = alloc::vec![0x22u8; 2 * 4096];
+        vfs::write_all(&host_3p, &buf_3p).expect("seed cu_3p.bin");
+        vfs::write_all(&host_2p, &buf_2p).expect("seed cu_2p.bin");
+        let _ = vfs::sync_all();
+
+        let tight = Arc::new(SandboxMemAccount::new_unlimited());
+        SandboxMemAccount::register(&tight);
+        assert_eq!(tight.tighten_quota(2), Ok(2));
+        let wt_cu = checkout::create_checkout("lfs_p1_2_cu", base, Some(Arc::clone(&tight)))
+            .expect("create lfs_p1_2_cu");
+        assert_eq!(
+            vfs::write_at("/wt/lfs_p1_2_cu/cu_3p.bin", 0, b"X"),
+            Err(vfs::VfsError::QuotaExceeded),
+            "P1-2: 3-page baseline Copy-Up must be denied under 2-page quota"
+        );
+        assert_eq!(checkout::debug_ledger_and_logical_pages(wt_cu), Ok((0, 0)));
+        assert_eq!(tight.used_pages(), 0);
+
+        assert_eq!(vfs::write_at("/wt/lfs_p1_2_cu/cu_2p.bin", 0, b"OK"), Ok(2));
+        assert_eq!(checkout::debug_ledger_and_logical_pages(wt_cu), Ok((2, 2)));
+        assert_eq!(tight.used_pages(), 2);
+        assert_eq!(
+            vfs::write_at("/wt/lfs_p1_2_cu/cu_2p.bin", 8192, b"OVER"),
+            Err(vfs::VfsError::QuotaExceeded),
+            "P1-2: write past 2-page quota must fail cleanly"
+        );
+        assert_eq!(checkout::debug_ledger_and_logical_pages(wt_cu), Ok((2, 2)));
+        assert_eq!(tight.used_pages(), 2);
+
+        checkout::discard_checkout(wt_cu, None, true).expect("discard lfs_p1_2_cu");
+        checkout::gc_drain();
+        assert_eq!(tight.used_pages(), 0);
+        drop(tight);
+        let _ = vfs::unlink(&host_3p);
+        let _ = vfs::unlink(&host_2p);
+    }
+
+    // 3. [P1-3] 推满 64 个 Commit 后写入脏文件，commit(trim_oldest=false) 返 LimitExceeded 且脏内容与配额零损
+    {
+        let acct = Arc::new(SandboxMemAccount::new_unlimited());
+        SandboxMemAccount::register(&acct);
+        let wt_full = checkout::create_checkout("lfs_p1_3", base, Some(Arc::clone(&acct)))
+            .expect("create lfs_p1_3");
+        for _ in 0..checkout::MAX_COMMITS_PER_BRANCH {
+            vfs::write_all("/wt/lfs_p1_3/seed.txt", b"dedup-commit-seed").expect("write seed.txt");
+            let _ = checkout::commit_checkout(wt_full, false).expect("commit within 64 cap");
+        }
+        vfs::write_all("/wt/lfs_p1_3/dirty_keep.txt", b"must-survive-limit-exceeded")
+            .expect("write dirty_keep.txt");
+        let (chg0, log0) = checkout::debug_ledger_and_logical_pages(wt_full)
+            .expect("ledger before limit-exceeded commit");
+        assert_eq!(chg0 as usize, log0);
+        assert_eq!(acct.used_pages(), chg0);
+        assert!(log0 >= 2);
+
+        assert_eq!(
+            checkout::commit_checkout(wt_full, false).err(),
+            Some(checkout::CheckoutError::LimitExceeded),
+            "P1-3: 65th commit with trim_oldest=false must fail with LimitExceeded"
+        );
+        assert_eq!(
+            vfs::read_to_vec("/wt/lfs_p1_3/dirty_keep.txt")
+                .expect("P1-3: dirty file must remain intact after failed commit"),
+            b"must-survive-limit-exceeded"
+        );
+        assert_eq!(
+            checkout::debug_ledger_and_logical_pages(wt_full),
+            Ok((chg0, log0)),
+            "P1-3: failed commit must leave zero ledger drift"
+        );
+        assert_eq!(acct.used_pages(), chg0);
+
+        assert_eq!(
+            checkout::branch_checkout_owned(wt_full, "lfs_p1_3_fork", 0, None, 0),
+            Err(checkout::CheckoutError::LimitExceeded),
+            "P1-3: branch auto-commit on full history must fail with LimitExceeded"
+        );
+        assert_eq!(
+            vfs::read_to_vec("/wt/lfs_p1_3/dirty_keep.txt")
+                .expect("P1-3: dirty file must remain intact after failed branch"),
+            b"must-survive-limit-exceeded"
+        );
+        assert_eq!(checkout::debug_ledger_and_logical_pages(wt_full), Ok((chg0, log0)));
+
+        checkout::discard_checkout(wt_full, None, true).expect("discard lfs_p1_3");
+        checkout::gc_drain();
+        assert_eq!(acct.used_pages(), 0);
+        drop(acct);
+    }
+
+    // 4. [P2-2] 常规文件跨 PathClass 重命名全对称拦截（Source -> Cache, Source <-> Local(false), Local(false) -> Cache）
+    {
+        let wt_ren = checkout::create_checkout("lfs_p2_2", base, None).expect("create lfs_p2_2");
+        vfs::mkdir("/wt/lfs_p2_2/src", 0o755).expect("mkdir src");
+        vfs::mkdir("/wt/lfs_p2_2/build", 0o755).expect("mkdir build");
+        vfs::write_all("/wt/lfs_p2_2/src/lib.rs", b"pub fn ok() {}\n").expect("write src/lib.rs");
+        vfs::write_all("/wt/lfs_p2_2/dev.local", b"local=1\n").expect("write dev.local");
+
+        assert_eq!(
+            checkout::rename_in_checkout(wt_ren, "src/lib.rs", "build/lib.rs", false),
+            Err(checkout::CheckoutError::AccessDenied),
+            "P2-2: Source -> Cache regular file rename must be denied"
+        );
+        assert_eq!(
+            checkout::rename_in_checkout(wt_ren, "src/lib.rs", "src/lib.local", false),
+            Err(checkout::CheckoutError::AccessDenied),
+            "P2-2: Source -> Local(false) regular file rename must be denied"
+        );
+        assert_eq!(
+            checkout::rename_in_checkout(wt_ren, "dev.local", "src/dev.rs", false),
+            Err(checkout::CheckoutError::AccessDenied),
+            "P2-2: Local(false) -> Source regular file rename must be denied"
+        );
+        assert_eq!(
+            checkout::rename_in_checkout(wt_ren, "dev.local", "build/dev.o", false),
+            Err(checkout::CheckoutError::AccessDenied),
+            "P2-2: Local(false) -> Cache regular file rename must be denied"
+        );
+        assert_eq!(
+            checkout::rename_in_checkout(wt_ren, "src/lib.rs", "src/mod.rs", false),
+            Ok(()),
+            "P2-2: same-class Source -> Source rename must remain allowed"
+        );
+
+        checkout::discard_checkout(wt_ren, None, true).expect("discard lfs_p2_2");
+        checkout::gc_drain();
+    }
+
+    // 5. [P2-3] DOMAIN_OP_CLOSE 固化 frozen_diff 后，继续改写同一 wt_id 并 apply 不得篡改历史回执计数
+    {
+        let me = sched::current_tid();
+        let sess = Arc::new(SandboxMemAccount::new_unlimited());
+        SandboxMemAccount::register(&sess);
+        let wt_dom = checkout::create_checkout("lfs_p2_3_dom", base, None).expect("create lfs_p2_3_dom");
+        let dom_id = domain::create_domain(me, &sess, wt_dom, 16, 0).expect("create domain p2_3");
+
+        vfs::write_all("/wt/lfs_p2_3_dom/from_dom.rs", b"dom-v1\n").expect("write from_dom.rs");
+        let close_rec = domain::close_and_reap_domain(dom_id, me, false).expect("close domain p2_3");
+        assert_eq!(close_rec.files_created, 1);
+        assert_eq!(close_rec.files_modified, 0);
+        assert_eq!(close_rec.files_deleted, 0);
+        assert_eq!(close_rec.flags & crate::agent::receipt::RECEIPT_FLAG_COMMITTED, 0);
+
+        // 子域已关闭后，协调器额外写入第二文件再 apply
+        vfs::write_all("/wt/lfs_p2_3_dom/after_close.rs", b"coord-extra\n")
+            .expect("write after_close.rs");
+        assert_eq!(checkout::apply_checkout(wt_dom), Ok(2));
+
+        let final_rec = domain::get_receipt(dom_id, me).expect("get receipt after apply");
+        assert_ne!(
+            final_rec.flags & crate::agent::receipt::RECEIPT_FLAG_COMMITTED,
+            0,
+            "P2-3: RECEIPT_FLAG_COMMITTED must be set after apply"
+        );
+        assert_eq!(
+            (
+                final_rec.files_created,
+                final_rec.files_modified,
+                final_rec.files_deleted,
+                final_rec.branch_gen
+            ),
+            (
+                close_rec.files_created,
+                close_rec.files_modified,
+                close_rec.files_deleted,
+                close_rec.branch_gen
+            ),
+            "P2-3: closed domain frozen_diff must not be overwritten by post-close apply"
+        );
+
+        domain::destroy_domain(dom_id, me).expect("destroy domain p2_3");
+        checkout::discard_checkout(wt_dom, None, true).expect("discard lfs_p2_3_dom");
+        checkout::gc_drain();
+        assert_eq!(sess.used_pages(), 0);
+        drop(sess);
+        let _ = vfs::unlink(&alloc::format!("{}/from_dom.rs", base));
+        let _ = vfs::unlink(&alloc::format!("{}/after_close.rs", base));
+    }
+
+    let _ = vfs::unlink(base);
+    checkout::clear_host_change_log_prefix(base);
+    let _ = vfs::sync_all();
+
+    assert_eq!(cas::active_blob_count(), 0);
+    assert_eq!(cas::active_blob_pages(), 0);
+    assert_eq!(checkout::telemetry().mem_tier_pages, 0);
+
+    kprintln!(
+        "\x1b[32m[PASS]\x1b[0m LayerFS Carbon Audit Regressions (P1-1 nested redirect + P1-2/P2-1 quota/peak_pages + P1-3 full-commit preserve + P2-2 cross-class rename + P2-3 closed-domain receipt): cas=0 mem_tier=0"
+    );
+}
+
 /// 阶段 2A 综合自检入口：验证四大 AI-Native 内核契约 + 内核交互式 TTY 行规则 + LayerFS 引擎回归，零资源泄漏。
 pub fn test_stage2a_contracts_and_tty() {
     sched::reap_exited();
@@ -618,6 +929,7 @@ pub fn test_stage2a_contracts_and_tty() {
     test_kernel_tty_and_epoll();
     test_domain_zero_net_tcp_containment();
     test_layerfs_engine_regressions();
+    test_layerfs_carbon_audit_regressions();
 
     let (pid, exit_code) =
         user::run_elf_and_wait("/bin/contract_demo.elf").expect("run /bin/contract_demo.elf");
