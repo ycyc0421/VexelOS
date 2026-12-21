@@ -14,7 +14,7 @@
    AI-Tool: Antigravity Agent (Gemini)
    AI-Scope: <具体子系统实现 / 独立代码审查 / 文档排版与门禁核验>
    ```
-   （极少量早期单行配置微修提交 `43e160d`、`a60935c`、`c710406` 为保留原始只读提交历史未做 rebase 改写，特在此统一补充登记，均属人工核验后的辅助微调。）
+   （历史提交中，43e160d、a60935c、c710406 三笔早期审查修复提交未附带 Trailer，另有 0f92dae、80e4bc2、d62fbc1、cba1536、b2b3311 五笔提交采用 Co-authored-by: Antigravity Agent (Gemini) 标记；为保留原始只读提交历史未做 rebase 改写，特在此统一补充登记，上述提交均由 Antigravity Agent (Gemini) 辅助实现并经团队人工审查与门禁验证。）
 
 ---
 

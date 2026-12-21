@@ -178,7 +178,7 @@ AI Agent 在并行探索代码方案时会产生大量重复文件内容，且�
    wt commit lab_ws
    wt log lab_ws
    wt branch lab_ws lab_alt
-   domrun /bin/hello.elf
+   domrun lab_ws 256 /bin/hello.elf
    exit
    ```
    随后在 `vexel>` 运行 `demo contracts` 与 `demo agent`，观察 `CONTRACT_DEMO PASS` 与 `secret_deny=1`。
