@@ -57,7 +57,7 @@ DEFAULT_ISO_DEPS := \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker.ld kernel/src/*.rs kernel/src/*/*.rs kernel/src/*/*/*.rs) \
 	$(wildcard user/Cargo.toml user/build.rs user/linker.ld user/src/*.rs user/src/bin/*.rs user/src/bin/*/*.rs)
 
-.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot clean
+.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot grade check-labs clean
 
 help:
 	@echo "VexelOS v0.7.0 Makefile targets:"
@@ -71,8 +71,10 @@ help:
 	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
 	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
 	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests + e2fsck checks"
-	@echo "  make bench         Run automated M4 RDTSC benchmark suite -> docs/BENCHMARKS.md"
-	@echo "  make screenshot    Capture all 4 1280x800 HUD screenshots -> docs/assets/m4-hud-*.png"
+	@echo "  make bench         Run automated quantitative + 5-group ablation suite -> docs/BENCHMARKS.md"
+	@echo "  make screenshot    Capture all 4 1280x800 4-core HUD screenshots -> docs/assets/*.png"
+	@echo "  make grade         Run headless 4-core QEMU auto-grader for Labs 1-4 (100 points)"
+	@echo "  make check-labs    Alias for 'make grade'"
 	@echo "  make clean         Remove build/ and target/ artifacts"
 
 docker-image:
@@ -124,6 +126,12 @@ bench: $(DEFAULT_ISO)
 
 screenshot: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets
+
+grade:
+	@if [ ! -f "$(SMOKE_ISO)" ]; then $(MAKE) iso-smoke; fi
+	$(DOCKER_RUN_KVM) python3 scripts/grade-labs.py --iso $(SMOKE_ISO)
+
+check-labs: grade
 
 clean:
 	rm -rf build target

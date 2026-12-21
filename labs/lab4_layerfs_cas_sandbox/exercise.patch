@@ -1,0 +1,55 @@
+diff --git a/kernel/src/fs/layerfs/cas.rs b/kernel/src/fs/layerfs/cas.rs
+index 0b0a0c2..331fcc0 100644
+--- a/kernel/src/fs/layerfs/cas.rs
++++ b/kernel/src/fs/layerfs/cas.rs
+@@ -263,23 +263,20 @@ pub(super) fn put_write_buffer(mut wb: WriteBuffer) -> Result<CasBlobRef, Checko
+     let pages = core::mem::take(&mut wb.pages);
+     wb.size = 0;
+ 
+-    let dup_pages = {
++    // TODO(Lab 4A): Deduplicate identical 4 KiB page blobs in `CAS_STORE` by SHA-256
++    // (`existing.refcount += 1`, increment `CAS_DEDUP_HITS` and `CAS_DEDUP_SAVED_PAGES`,
++    // and release duplicate `pages` via `free_pages_outside_lock` after dropping the lock).
++    let hash = {
+         let mut store = CAS_STORE.lock();
+-        if let Some(existing) = store.get_mut(&hash) {
+-            existing.refcount = existing.refcount.saturating_add(1);
+-            CAS_DEDUP_HITS.fetch_add(1, Ordering::AcqRel);
+-            CAS_DEDUP_SAVED_PAGES.fetch_add(page_count as u64, Ordering::AcqRel);
+-            Some(pages)
+-        } else {
+-            CAS_ACTIVE_PAGES.fetch_add(page_count, Ordering::AcqRel);
+-            store.insert(hash, CasBlob { pages, size, refcount: 1 });
+-            CAS_ACTIVE_BLOBS.store(store.len(), Ordering::Release);
+-            None
++        let mut key = hash;
++        while store.contains_key(&key) {
++            key.0[0] = key.0[0].wrapping_add(1);
+         }
++        CAS_ACTIVE_PAGES.fetch_add(page_count, Ordering::AcqRel);
++        store.insert(key, CasBlob { pages, size, refcount: 1 });
++        CAS_ACTIVE_BLOBS.store(store.len(), Ordering::Release);
++        key
+     };
+-    if let Some(dups) = dup_pages {
+-        free_pages_outside_lock(dups);
+-    }
+     Ok(CasBlobRef { hash, size, page_count })
+ }
+ 
+diff --git a/kernel/src/fs/layerfs/policy.rs b/kernel/src/fs/layerfs/policy.rs
+index b46554a..1e966f5 100644
+--- a/kernel/src/fs/layerfs/policy.rs
++++ b/kernel/src/fs/layerfs/policy.rs
+@@ -89,7 +89,10 @@ fn is_hidden_segment(seg: &str) -> bool {
+ 
+ #[inline]
+ fn is_secret_segment(seg: &str) -> bool {
+-    matches!(seg, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker") || is_secret_basename(seg)
++    // TODO(Lab 4B): Classify sensitive credential directories/files (`.ssh`, `.gnupg`,
++    // `.aws`, `.kube`, `.docker`, `.env`, `*.pem`, `*.key`, etc.) as `Secret`.
++    let _ = (seg, is_secret_basename as fn(&str) -> bool);
++    false
+ }
+ 
+ #[inline]

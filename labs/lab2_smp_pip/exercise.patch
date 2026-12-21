@@ -1,0 +1,28 @@
+diff --git a/kernel/src/sync/rt_mutex.rs b/kernel/src/sync/rt_mutex.rs
+index 054c3d8..1119446 100644
+--- a/kernel/src/sync/rt_mutex.rs
++++ b/kernel/src/sync/rt_mutex.rs
+@@ -45,7 +45,10 @@ impl fmt::Display for RtMutexError {
+ /// 查询当前全局 PIP 开关状态。
+ #[inline]
+ pub fn pip_enabled() -> bool {
+-    PIP_ENABLED.load(Ordering::Acquire)
++    // TODO(Lab 2): Return `PIP_ENABLED.load(Ordering::Acquire)` so blocked waiters
++    // transitively donate their priority along the `RtMutex` ownership chain.
++    let _ = PIP_ENABLED.load(Ordering::Acquire);
++    false
+ }
+ 
+ /// 调度器内部受控更新全局 PIP 原子标志（由 `sched::set_pip_enabled` 在持 `SCHED` 锁时调用）。
+@@ -57,7 +60,10 @@ pub(crate) fn store_pip_enabled_raw(enabled: bool) {
+ /// 运行时切换全局 PIP 开关，并在调度器锁内即时重建全部活跃互斥锁的 PI 优先级捐赠与就绪队列位置。
+ #[inline]
+ pub fn set_pip_enabled(enabled: bool) {
+-    sched::set_pip_enabled(enabled);
++    // TODO(Lab 2): Forward `enabled` to `sched::set_pip_enabled(enabled)` to rebuild
++    // priority-inheritance chains dynamically across all active locks.
++    let _ = enabled;
++    sched::set_pip_enabled(false);
+ }
+ 
+ /// `RtMutex` 运行时统计快照。

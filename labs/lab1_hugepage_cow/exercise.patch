@@ -1,0 +1,60 @@
+diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
+index 72012b7..1dc2e60 100644
+--- a/kernel/src/mm/address_space.rs
++++ b/kernel/src/mm/address_space.rs
+@@ -2495,45 +2495,17 @@ impl AddressSpace {
+             let template_vma = is_template_vma(&area);
+             let mut precharged = false;
+ 
+-            // 若命中 2 MiB 共享只读模板大页：严格先校验常驻页上限与沙箱配额预扣，再在线裂变为 512×4K 只读页
++            // TODO(Lab 1): Pre-charge 1 VM page on `self.mem_account`, split the shared 2 MiB
++            // PDE into 512 x 4 KiB read-only PTEs via `vmm::try_split_user_2m_in_from_pf`,
++            // roll back the quota charge on error, and re-walk `page_va` into `walk`.
+             if walk.page_size == Some(PageSize::Size2M) {
+-                if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+-                    return Ok(UserPfOutcome::Denied(
+-                        "user resident page quota exceeded on 2M->4K CoW",
+-                    ));
+-                }
+-                match self.mem_account.try_charge_vm_from_pf(1) {
+-                    Ok(()) => {}
+-                    Err(PfQuotaChargeError::RetryDeferredDrain) => {
+-                        return Ok(UserPfOutcome::Retry);
+-                    }
+-                    Err(PfQuotaChargeError::QuotaExceeded) => {
+-                        return Ok(UserPfOutcome::QuotaExceeded(
+-                            "mem_quota_pages exceeded on 2M->4K CoW",
+-                        ));
+-                    }
+-                }
+-                precharged = true;
+-                match vmm::try_split_user_2m_in_from_pf(self.pml4_phys, page_va) {
+-                    Ok(_) => {}
+-                    Err(VmmError::LockContended) => {
+-                        self.mem_account.release_vm(1);
+-                        return Ok(UserPfOutcome::Retry);
+-                    }
+-                    Err(VmmError::OutOfMemory) => {
+-                        self.mem_account.release_vm(1);
+-                        return Err("OOM allocating PT during 2M->4K CoW split");
+-                    }
+-                    Err(_) => {
+-                        self.mem_account.release_vm(1);
+-                        return Ok(UserPfOutcome::Denied("2M->4K CoW split failed"));
+-                    }
+-                }
+-                let Some(w2) = vmm::try_walk_va_in(self.pml4_phys, page_va) else {
+-                    self.mem_account.release_vm(1);
+-                    return Ok(UserPfOutcome::Retry);
+-                };
+-                walk = w2;
++                let _ = (
++                    template_vma,
++                    &mut precharged,
++                    &mut walk,
++                    vmm::try_split_user_2m_in_from_pf as fn(PhysAddr, VirtAddr) -> Result<PhysAddr, VmmError>,
++                );
++                return Ok(UserPfOutcome::Denied("TODO(Lab 1): implement 2M->4K CoW split"));
+             }
+ 
+             if walk.page_size != Some(PageSize::Size4K) {
