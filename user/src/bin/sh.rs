@@ -3,9 +3,9 @@
 //! 特性：
 //! - 前台 TTY 生命周期管理（`SANDBOX_OP_TTY_FG(1/0)`、`Ctrl-C` `-EINTR` 优雅恢复、`Ctrl-D` EOF 退出）；
 //! - 支持多段 POSIX 管道（`cmd1 | cmd2 | ...`，基于 `SYS_PIPE` + `SYS_DUP2` + `SYS_FORK` + `SYS_EXECVE` + `SYS_WAITPID`）；
-//! - 内置轻量命令（可独立运行亦可参与任意管道段）：`help`、`echo`、`cat`、`grep`、`wc`、`ls`、`pwd`、`pi`、`exit`；
+//! - 内置轻量命令（可独立运行亦可参与任意管道段）：`help`、`echo`、`cat`、`grep`、`wc`、`ls`、`pwd`、`exit`；
 //! - 支持按名或绝对路径执行 InitRD `/bin/*.elf` 并传递 System V `argv`；
-//! - 支持 `-c <command>` 非交互单条执行模式（供 Hub-and-Spoke `run_sandbox_tool` 复用）。
+//! - 支持 `-c <command>` 非交互单条执行模式。
 
 #![no_std]
 #![no_main]
@@ -240,9 +240,6 @@ fn make_nul_path(src: &[u8], dst: &mut [u8; MAX_PATH]) -> Option<usize> {
 }
 
 fn resolve_bin_path(cmd: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
-    if cmd == b"pi" {
-        return make_nul_path(b"/bin/mini_pi.elf", out);
-    }
     if cmd.is_empty() {
         return None;
     }
@@ -296,7 +293,7 @@ fn is_interactive_child(cmd: &[u8]) -> bool {
         return false;
     };
     let path = &norm[..n - 1];
-    path == b"/bin/mini_pi.elf" || path == b"/bin/sh.elf"
+    path == b"/bin/sh.elf"
 }
 
 fn is_stream_builtin(cmd: &[u8]) -> bool {
@@ -317,11 +314,10 @@ fn builtin_help() -> i32 {
   wc [path]           Count lines, words, and bytes from file or stdin\n\
   ls [path]           List standard VexelOS directories or stat a path\n\
   pwd                 Print current working directory (/)\n\
-  pi [args...]        Launch /bin/mini_pi.elf with foreground TTY handoff\n\
   exit [code]         Release foreground TTY and exit shell\n\
 Ring 3 /bin/*.elf programs (run by name or full path, supports 'a | b | c'):\n\
   hello, bench_syscall, agent_demo, net_demo, swarm_demo,\n\
-  mmap_demo, contract_demo, mini_pi, sh\n",
+  mmap_demo, contract_demo, sh\n",
     );
     0
 }
@@ -558,7 +554,6 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
                 (b"swarm_demo.elf", b"/bin/swarm_demo.elf\0"),
                 (b"mmap_demo.elf", b"/bin/mmap_demo.elf\0"),
                 (b"contract_demo.elf", b"/bin/contract_demo.elf\0"),
-                (b"mini_pi.elf", b"/bin/mini_pi.elf\0"),
                 (b"sh.elf", b"/bin/sh.elf\0"),
                 (b"README.txt", b"/bin/README.txt\0"),
             ];
@@ -568,8 +563,6 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
             const ETC_ENTRIES: &[(&[u8], &[u8])] = &[
                 (b"hostname", b"/etc/hostname\0"),
                 (b"motd", b"/etc/motd\0"),
-                (b"llm_endpoint", b"/etc/llm_endpoint\0"),
-                (b"llm_model", b"/etc/llm_model\0"),
             ];
             ls_probe_entries(ETC_ENTRIES)
         }
@@ -588,8 +581,6 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
             const EXT4_ENTRIES: &[(&[u8], &[u8])] = &[
                 (b"welcome.txt", b"/mnt/ext4/welcome.txt\0"),
                 (b"docs/m3a-ext4.txt", b"/mnt/ext4/docs/m3a-ext4.txt\0"),
-                (b".pi_workspace/README.txt", b"/mnt/ext4/.pi_workspace/README.txt\0"),
-                (b".pi_workspace/src/app.rs", b"/mnt/ext4/.pi_workspace/src/app.rs\0"),
             ];
             ls_probe_entries(EXT4_ENTRIES)
         }
@@ -864,7 +855,7 @@ extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *cons
 
     let acquired_fg = sys_sandbox_tty_fg(1) == 0;
     if acquired_fg {
-        print("[vexel-sh] VexelOS Ring 3 Interactive Shell (/bin/sh.elf) — type 'help', 'pi --chat', or 'exit'\n");
+        print("[vexel-sh] VexelOS Ring 3 Interactive Shell (/bin/sh.elf) — type 'help' or 'exit'\n");
     }
 
     let mut line = [0u8; MAX_LINE];

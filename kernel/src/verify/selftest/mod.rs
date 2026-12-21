@@ -32,7 +32,7 @@ pub use boot_mm::run_all_boot_selftests;
 #[cfg(feature = "qemu-test")]
 pub use contracts_tty::test_stage2a_contracts_and_tty;
 #[cfg(feature = "qemu-test")]
-pub use shell_repl::test_stage2b_shell_and_chat;
+pub use shell_repl::test_stage2b_shell_repl;
 #[cfg(feature = "qemu-test")]
 pub use fs_crash::{
     run_all_m3a_selftests, test_m11_ahci_dma_and_e1000_irq, test_m14_file_mmap_and_crash_inject,

@@ -148,7 +148,7 @@ pub const WT_OP_UNLINK: u64 = 10;
 pub const WT_OP_GC_DRAIN: u64 = 11;
 pub const WT_OP_LIST: u64 = 12;
 
-// 统一负值错误码（与 user/src/lib.rs 及 mini-pi 逐字节严格对齐）
+// 统一负值错误码（与 user/src/lib.rs 逐字节严格对齐）
 pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
 pub const EINTR: i64 = -4;
@@ -263,7 +263,7 @@ pub struct UserWtStat {
     pub _pad: u32,
 }
 
-/// 暴露给用户态 `SYS_NET_INFO` 的网络接口与统计快照（严格 48 字节，与 `mini-pi` 逐字节对齐）。
+/// 暴露给用户态 `SYS_NET_INFO` 的网络接口与统计快照（严格 48 字节，与 `user/src/lib.rs` 逐字节对齐）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UserNetInfo {

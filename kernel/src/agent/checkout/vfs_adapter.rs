@@ -101,28 +101,6 @@ pub fn find_id_by_name(name: &str) -> Option<u64> {
         .map(|wt| wt.wt_id)
 }
 
-/// 按名称与精确属主 PID 查找活跃 Checkout 句柄 `wt_id`（防止 Shell 误匹配无关进程的同名 Checkout）。
-pub fn find_id_by_name_and_owner(name: &str, expected_owner_pid: u32) -> Option<u64> {
-    let mut reg = REGISTRY.lock();
-    reg.ensure_init();
-    let &slot = reg.by_name.get(name)?;
-    reg.slots
-        .get(slot as usize)
-        .and_then(|s| s.checkout.as_ref())
-        .filter(|wt| wt.owner_pid == expected_owner_pid)
-        .map(|wt| wt.wt_id)
-}
-
-/// 校验 `wt_id` 的 `(slot, generation)` 仍活跃且属主 PID 严格匹配。
-pub fn verify_id_and_owner(wt_id: u64, expected_owner_pid: u32) -> Result<(), CheckoutError> {
-    let mut reg = REGISTRY.lock();
-    let wt = reg.get_by_id_mut(wt_id)?;
-    if wt.owner_pid != expected_owner_pid {
-        return Err(CheckoutError::Stale);
-    }
-    Ok(())
-}
-
 /// 仅限 `qemu-test` 自检：使用 `WorktreeFs` 同款鉴权逻辑校验给定 Ring 3 进程对目标 Checkout 的访问权限。
 #[cfg(feature = "qemu-test")]
 pub fn debug_verify_worktree_auth(

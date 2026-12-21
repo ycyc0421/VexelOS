@@ -6,7 +6,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::agent::checkout::{self, CheckoutError};
+use crate::agent::checkout;
 use crate::agent::domain;
 use crate::arch::{apic, cpu, gdt, idt, pit, smp};
 use crate::console;
@@ -25,7 +25,6 @@ use crate::{kprint, kprintln, serial};
 const MAX_LINE_LEN: usize = 256;
 const MAX_HISTORY: usize = 16;
 const STATUS_REFRESH_TICKS: u64 = 25;
-const PI_CHECKOUT_NAME: &str = "pi-agent";
 
 struct SysMeta<'a> {
     bootloader_name: &'a str,
@@ -34,15 +33,6 @@ struct SysMeta<'a> {
     kernel_phys: u64,
     kernel_virt: u64,
 }
-
-struct PiSession {
-    wt_id: u64,
-    owner_pid: u32,
-    name: String,
-}
-
-static ACTIVE_PI_SESSION: crate::sync::TaskMutex<Option<PiSession>> =
-    crate::sync::TaskMutex::new(None);
 
 /// 启动交互式 `vexel> ` 控制台主循环（永不返回）。
 pub fn run(
@@ -54,7 +44,7 @@ pub fn run(
 ) -> ! {
     let ctx = SysMeta { bootloader_name, bootloader_ver, firmware_name, kernel_phys, kernel_virt };
     kprintln!();
-    kprintln!("\x1b[1;36mVexelOS v0.7.0 Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m', '\x1b[33msh\x1b[0m', '\x1b[33mpi --chat\x1b[0m' or press \x1b[33mF1-F4\x1b[0m for Telemetry HUD.");
+    kprintln!("\x1b[1;36mVexelOS v0.7.0 Interactive Kernel Shell\x1b[0m - type '\x1b[33mhelp\x1b[0m', '\x1b[33msh\x1b[0m', '\x1b[33mwt\x1b[0m' or press \x1b[33mF1-F4\x1b[0m for Telemetry HUD.");
     if !pit::is_calibrated() {
         kprintln!("\x1b[33m[WARN]\x1b[0m PIT IRQ0 inactive (ticks=0); using safe IRQ1/COM1 idle fallback.");
     }
@@ -277,7 +267,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "sh" => cmd_sh(),
         "exec" => cmd_exec(parts.next()),
         "demo" => cmd_demo(parts.next()),
-        "pi" => cmd_pi(cmdline),
+        "wt" => cmd_wt(parts.next(), parts.next()),
         "bench-all" | "bench" => {
             let _ = bench::run_all_benchmarks();
         }
@@ -305,7 +295,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mls [path]\x1b[0m / \x1b[33mcat <path>\x1b[0m / \x1b[33mstat <path>\x1b[0m VFS browse, streaming read & metadata");
         kprintln!("  \x1b[33msh\x1b[0m / \x1b[33mexec <path>\x1b[0m                     Launch Ring 3 /bin/sh.elf or static ELF64");
         kprintln!("  \x1b[33mdemo <agent|contracts|mmap|swarm|net>\x1b[0m Ring 3 subsystem & AI-Native contract demos");
-        kprintln!("  \x1b[33mpi [--chat|-i|--force] [prompt]\x1b[0m      Mini-Pi Coding Agent (+ 'pi diff|apply|discard')");
+        kprintln!("  \x1b[33mwt [status|ls|diff <name>]\x1b[0m           Inspect /wt Checkouts & LayerFS telemetry");
         kprintln!("  \x1b[33mbench-all\x1b[0m / \x1b[33mbench-agent\x1b[0m / \x1b[33mbench-crash\x1b[0m RDTSC benchmarks & 65-pt crash sweep");
         kprintln!("  \x1b[33mnet [info|dhcp]\x1b[0m / \x1b[33maudit\x1b[0m              Intel e1000 TCP/IP & Capsicum audit ring");
     });
@@ -752,150 +742,58 @@ fn cmd_net(subcmd: Option<&str>) {
     }
 }
 
-fn get_active_pi_session() -> Option<(u64, u32, String)> {
-    let mut guard = ACTIVE_PI_SESSION.lock();
-    if let Some(sess) = guard.as_ref() {
-        if checkout::verify_id_and_owner(sess.wt_id, sess.owner_pid).is_ok() {
-            return Some((sess.wt_id, sess.owner_pid, sess.name.clone()));
-        }
-        *guard = None;
-    }
-    for name in [PI_CHECKOUT_NAME, "pi-chat"] {
-        if let Some(wt_id) = checkout::find_id_by_name(name) {
-            let owner = checkout::owner_pid(wt_id).unwrap_or(0);
-            *guard = Some(PiSession { wt_id, owner_pid: owner, name: String::from(name) });
-            return Some((wt_id, owner, String::from(name)));
-        }
-    }
-    None
-}
-
-fn cmd_pi(cmdline: &str) {
-    let rest = cmdline.strip_prefix("pi").unwrap_or("").trim();
-    match rest {
-        "diff" => {
-            console::with_batch(|| {
-                let Some((wt_id, _, name)) = get_active_pi_session() else {
-                    kprintln!("\x1b[33m[PI DIFF]\x1b[0m No active '{}' Checkout found.", PI_CHECKOUT_NAME);
-                    return;
-                };
-                match checkout::diff_checkout(wt_id) {
-                    Ok((entries, truncated)) => {
-                        kprintln!(
-                            "\x1b[1;36m=== Checkout Diff (/wt/{}, wt_id={:#x}, {} Source changes{}) ===\x1b[0m",
-                            name, wt_id, entries.len(), if truncated { " (truncated at 512)" } else { "" }
-                        );
-                        if entries.is_empty() {
-                            kprintln!("  (no staged Source changes)");
-                        } else {
-                            for (tag, rel) in &entries { kprintln!("  {} {}", tag, rel); }
+fn cmd_wt(subcmd: Option<&str>, arg: Option<&str>) {
+    match subcmd {
+        None | Some("status") | Some("ls") => console::with_batch(|| {
+            let t = checkout::telemetry();
+            kprintln!("\x1b[1;36m=== /wt Checkouts & LayerFS Telemetry ===\x1b[0m");
+            kprintln!(
+                "  Active={} Created={} Snaps={} Forks={} Applies={} Epoch={}",
+                t.active_checkouts, t.total_created, t.total_snaps,
+                t.total_forks, t.total_applies, t.change_epoch
+            );
+            kprintln!(
+                "  MemTier={}p TrashPending={} Reclaimed={}({}p) Conflicts={} Secrets={}",
+                t.mem_tier_pages, t.trash_pending, t.trash_reclaimed_items,
+                t.trash_reclaimed_pages, t.conflict_denials, t.secret_denials
+            );
+            match vfs::readdir("/wt") {
+                Ok(entries) if entries.is_empty() => kprintln!("  /wt: (empty)"),
+                Ok(entries) => {
+                    for e in entries {
+                        kprintln!("  /wt/{} (ino={})", e.name, e.ino);
+                    }
+                }
+                Err(e) => kprintln!("  /wt: unavailable ({})", e),
+            }
+        }),
+        Some("diff") => console::with_batch(|| {
+            let Some(name) = arg else {
+                kprintln!("\x1b[33mUsage:\x1b[0m wt diff <name>");
+                return;
+            };
+            let Some(wt_id) = checkout::find_id_by_name(name) else {
+                kprintln!("\x1b[33m[WT DIFF]\x1b[0m No active Checkout '/wt/{}'.", name);
+                return;
+            };
+            match checkout::diff_checkout(wt_id) {
+                Ok((entries, truncated)) => {
+                    kprintln!(
+                        "\x1b[1;36m=== Checkout Diff (/wt/{}, {} Source changes{}) ===\x1b[0m",
+                        name, entries.len(), if truncated { " (truncated)" } else { "" }
+                    );
+                    if entries.is_empty() {
+                        kprintln!("  (no staged Source changes)");
+                    } else {
+                        for (tag, rel) in &entries {
+                            kprintln!("  {} {}", tag, rel);
                         }
                     }
-                    Err(e) => kprintln!("\x1b[31m[PI DIFF] Failed:\x1b[0m {:?}", e),
                 }
-            });
-            return;
-        }
-        "apply" => {
-            let Some((wt_id, owner_pid, name)) = get_active_pi_session() else {
-                kprintln!("\x1b[33m[PI APPLY]\x1b[0m No active '{}' Checkout found.", PI_CHECKOUT_NAME);
-                return;
-            };
-            if let Err(e) = checkout::verify_id_and_owner(wt_id, owner_pid) {
-                *ACTIVE_PI_SESSION.lock() = None;
-                kprintln!("\x1b[31m[PI APPLY] Stale session:\x1b[0m {:?}", e);
-                return;
+                Err(e) => kprintln!("\x1b[31m[WT DIFF] Failed:\x1b[0m {:?}", e),
             }
-            match checkout::apply_checkout(wt_id) {
-                Ok(n) => {
-                    if let Err(e) = vfs::sync_all() {
-                        kprintln!("\x1b[31m[PI APPLY] sync_all failed ({:?}); '{}' preserved.\x1b[0m", e, name);
-                        return;
-                    }
-                    let dr = checkout::discard_checkout(wt_id, None, false);
-                    checkout::gc_drain();
-                    *ACTIVE_PI_SESSION.lock() = None;
-                    kprintln!("\x1b[32m[PI APPLY]\x1b[0m Committed {} Source file(s) via JBD2 WAL (reclaim={:?}).", n, dr);
-                }
-                Err(CheckoutError::TooManyChanges) => kprintln!("\x1b[31m[PI APPLY] TooManyChanges (>{}); '{}' preserved.\x1b[0m", checkout::MAX_REVIEWABLE_DIFFS, name),
-                Err(CheckoutError::Conflict) => kprintln!("\x1b[31m[PI APPLY] ECONFLICT:\x1b[0m base modified concurrently; '{}' preserved.", name),
-                Err(e) => kprintln!("\x1b[31m[PI APPLY] Failed:\x1b[0m {:?} ('{}' preserved).", e, name),
-            }
-            return;
-        }
-        "discard" => {
-            let Some((wt_id, _, name)) = get_active_pi_session() else {
-                kprintln!("\x1b[33m[PI DISCARD]\x1b[0m No active '{}' Checkout found.", PI_CHECKOUT_NAME);
-                return;
-            };
-            match checkout::discard_checkout(wt_id, None, false) {
-                Ok(()) => {
-                    checkout::gc_drain();
-                    *ACTIVE_PI_SESSION.lock() = None;
-                    kprintln!("\x1b[32m[PI DISCARD]\x1b[0m Discarded '{}' and drained IDLE_GC trash.", name);
-                }
-                Err(e) => kprintln!("\x1b[31m[PI DISCARD] Failed:\x1b[0m {:?}", e),
-            }
-            return;
-        }
-        _ => {}
-    }
-
-    let (force_rerun, rest) = match rest.strip_prefix("--force") {
-        Some("") => (true, ""),
-        Some(after) if after.starts_with(' ') => (true, after.trim()),
-        _ => (false, rest),
-    };
-    let (chat_mode, prompt_str) = if rest == "--chat" || rest == "-i" {
-        (true, "")
-    } else if let Some(after) = rest.strip_prefix("--chat ").or_else(|| rest.strip_prefix("-i ")) {
-        (true, after.trim())
-    } else {
-        (false, rest)
-    };
-
-    if !chat_mode && (!e1000::is_present() || !e1000::link_up() || !net::config().configured) {
-        kprintln!("\x1b[33m[PI]\x1b[0m Intel e1000 / DHCP link required (or use 'pi --chat' offline).");
-        return;
-    }
-    if let Some((stale_id, _, stale_name)) = get_active_pi_session() {
-        if !force_rerun {
-            kprintln!("\x1b[33m[PI]\x1b[0m Pending '{}' ({:#x}); run 'pi diff|apply|discard' or 'pi --force'.", stale_name, stale_id);
-            return;
-        }
-        let _ = checkout::discard_checkout(stale_id, None, false);
-        checkout::gc_drain();
-        *ACTIVE_PI_SESSION.lock() = None;
-    }
-
-    let argv: Vec<String> = if chat_mode {
-        alloc::vec![String::from("/bin/mini_pi.elf"), String::from("--chat")]
-    } else {
-        Vec::new()
-    };
-    kprintln!("\x1b[1;36m=== Mini-Pi Ring 3 Coding Agent (/bin/mini_pi.elf{}) ===\x1b[0m", if chat_mode { " --chat" } else { "" });
-    let aud0 = user::cap::audit_stats();
-    let res = user::run_elf_with_args_and_prompt_and_wait("/bin/mini_pi.elf", &argv, prompt_str);
-    tty::force_release_foreground();
-    match res {
-        Ok((pid, code)) => {
-            let found = checkout::find_id_by_name_and_owner(PI_CHECKOUT_NAME, pid)
-                .map(|id| (id, PI_CHECKOUT_NAME))
-                .or_else(|| checkout::find_id_by_name_and_owner("pi-chat", pid).map(|id| (id, "pi-chat")));
-            if let Some((wt_id, name)) = found {
-                *ACTIVE_PI_SESSION.lock() = Some(PiSession { wt_id, owner_pid: pid, name: String::from(name) });
-            }
-            let aud1 = user::cap::audit_stats();
-            kprintln!(
-                "{}[PI]\x1b[0m pid={} exit={} secret_deny=+{} net_deny=+{} active_tcp={}",
-                if code == 0 { "\x1b[32m" } else { "\x1b[33m" }, pid, code,
-                aud1.secret_denials.saturating_sub(aud0.secret_denials),
-                aud1.net_denials.saturating_sub(aud0.net_denials),
-                net::tcp::active_count()
-            );
-            kprintln!("  Use 'pi diff', 'pi apply', or 'pi discard' to manage staged changes.");
-        }
-        Err(e) => kprintln!("\x1b[31m[PI] Failed:\x1b[0m {}", e),
+        }),
+        Some(other) => kprintln!("\x1b[33mUsage:\x1b[0m wt [status|ls|diff <name>] (got '{}')", other),
     }
 }
 

@@ -6,7 +6,7 @@
 //!   `Ctrl-D` EOF、`Ctrl-C` 清行并向阻塞读者返回 `-EINTR`）；
 //! - 严格遵守前台 TTY 归属隔离（`TTY_FG_PID`）：
 //!   - 仅当 Ring 3 进程显式绑定为前台交互 TTY（`SANDBOX_OP_TTY_FG`）时阻塞等待行输入；
-//!   - 非交互后台/批处理 ELF（如 Mode 6/8 `mini_pi`）在未绑定前台且无预注入数据时维持原有立即返回 `0` EOF 行为，
+//!   - 非交互后台/批处理 ELF（如 `net_demo`、`swarm_demo`）在未绑定前台且无预注入数据时维持原有立即返回 `0` EOF 行为，
 //!     绝不卡死任何既有非交互自动化冒烟；
 //!   - 持有前台 TTY 的进程退出时自动释放归属，将输入无缝交还内核控制台；
 //! - 完整接通 `SYS_READ(0)` Dekker `SeqCst` 休眠唤醒与 `EventPoll` (`EPOLLIN`) 就绪通知；

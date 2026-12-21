@@ -45,9 +45,9 @@ pub use policy::{
 pub use vfs_adapter::debug_verify_worktree_auth;
 #[allow(unused_imports)]
 pub use vfs_adapter::{
-    OpenedCheckoutFile, WorktreeFs, find_id_by_name, find_id_by_name_and_owner,
+    OpenedCheckoutFile, WorktreeFs, find_id_by_name,
     list_formatted_in_checkout, list_in_checkout, name_for_id, open_file_by_id,
-    readdir_bounded_by_id, rename_in_checkout, unlink_in_checkout, verify_id_and_owner,
+    readdir_bounded_by_id, rename_in_checkout, unlink_in_checkout,
 };
 
 use alloc::collections::BTreeMap;

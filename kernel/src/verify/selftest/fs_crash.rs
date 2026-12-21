@@ -465,7 +465,7 @@ pub fn test_m11_ahci_dma_and_e1000_irq() {
         }
     }
 
-    // 2. 当存在 Intel e1000 网卡且 APIC 启用时，断言真实硬件 IRQ 计数 > 0（驱动 DHCP/ping/net_demo/mini_pi 唤醒）
+    // 2. 当存在 Intel e1000 网卡且 APIC 启用时，断言真实硬件 IRQ 计数 > 0（驱动 DHCP/ping/net_demo 唤醒）
     if e1000::is_present() && apic::is_enabled() {
         assert!(
             e1000::irq_count() > 0,
