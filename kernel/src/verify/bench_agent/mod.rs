@@ -5,10 +5,13 @@
 //! - 严禁硬编码或捏造任何加速比/开销数字，B4 如实报告每项安全隔离机制的真实 CPU 周期成本；
 //! - 每次运行结束后强制排空 `IDLE_GC` 垃圾队列、释放共享 2 MiB 模板与临时目录，核验 `buddy_leaked == 0`、`slub_leaked == 0` 与 `ext4` 零残留。
 
+mod ablation;
+mod ablation_smp;
 mod suites;
 
 pub use suites::{AgentB1Report, AgentB2Report, AgentB3Report, AgentB4Report};
 
+use alloc::boxed::Box;
 use alloc::format;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -204,6 +207,22 @@ pub struct AgentDemoReport {
     pub passed: bool,
 }
 
+#[inline(never)]
+fn sample_mem_leak_baseline() -> (usize, usize, usize, usize, usize, usize) {
+    let b = buddy::stats();
+    let s = slub::snapshot();
+    let pc = page_cache::stats().cached_pages;
+    let rd = crate::drivers::block::ramdisk_overlay_frames();
+    (
+        b.free_frames,
+        b.slab_frames,
+        s.total_active_objects,
+        s.large_active_pages,
+        pc,
+        rd,
+    )
+}
+
 /// 执行旗舰 `demo agent` 6 步端到端闭环（在 `/mnt/ext4/.agent_demo_base` 构造真实基线 -> 运行 `/bin/agent_demo.elf` -> 零泄漏/零残留核验）。
 #[inline(never)]
 pub fn run_demo_agent() -> Result<AgentDemoReport, &'static str> {
@@ -221,10 +240,7 @@ pub fn run_demo_agent() -> Result<AgentDemoReport, &'static str> {
     buddy::drain_deferred_refcount_releases();
     checkout::gc_drain();
 
-    let buddy_before = buddy::stats();
-    let slub_before = slub::snapshot();
-    let pc_before = page_cache::stats();
-    let rd_before = crate::drivers::block::ramdisk_overlay_frames();
+    let (b0_free, b0_slab, s0_objs, s0_large, pc0, rd0) = sample_mem_leak_baseline();
     let aud_before = cap::audit_stats();
     let wt_before = checkout::telemetry();
     let splits_before = vmm::cow_2m_split_count();
@@ -288,10 +304,7 @@ pub fn run_demo_agent() -> Result<AgentDemoReport, &'static str> {
     checkout::clear_host_change_log_prefix(base);
     let scratch_clean = vfs::stat(base).is_err();
 
-    let buddy_after = buddy::stats();
-    let slub_after = slub::snapshot();
-    let pc_after = page_cache::stats();
-    let rd_after = crate::drivers::block::ramdisk_overlay_frames();
+    let (b1_free, b1_slab, s1_objs, s1_large, pc1, rd1) = sample_mem_leak_baseline();
     let aud_after = cap::audit_stats();
     let wt_after = checkout::telemetry();
     let splits_after = vmm::cow_2m_split_count();
@@ -299,15 +312,13 @@ pub fn run_demo_agent() -> Result<AgentDemoReport, &'static str> {
 
     let (_, exit_code) = run_res?;
 
-    let raw_buddy_delta = (buddy_before.free_frames as isize) - (buddy_after.free_frames as isize);
-    let pc_pages_delta = (pc_after.cached_pages as isize) - (pc_before.cached_pages as isize);
-    let slab_frames_delta = (buddy_after.slab_frames as isize) - (buddy_before.slab_frames as isize);
-    let ramdisk_delta = (rd_after as isize) - (rd_before as isize);
+    let raw_buddy_delta = (b0_free as isize) - (b1_free as isize);
+    let pc_pages_delta = (pc1 as isize) - (pc0 as isize);
+    let slab_frames_delta = (b1_slab as isize) - (b0_slab as isize);
+    let ramdisk_delta = (rd1 as isize) - (rd0 as isize);
     let net_buddy_leaked = raw_buddy_delta - pc_pages_delta - slab_frames_delta - ramdisk_delta;
-    let slub_leaked_objs = (slub_after.total_active_objects as isize)
-        - (slub_before.total_active_objects as isize);
-    let slub_leaked_large_pages =
-        (slub_after.large_active_pages as isize) - (slub_before.large_active_pages as isize);
+    let slub_leaked_objs = (s1_objs as isize) - (s0_objs as isize);
+    let slub_leaked_large_pages = (s1_large as isize) - (s0_large as isize);
 
     let secret_denials_delta = aud_after
         .secret_denials
@@ -419,51 +430,53 @@ pub struct AgentBenchReport {
     pub b2: AgentB2Report,
     pub b3: AgentB3Report,
     pub b4: AgentB4Report,
+    pub ablation_ok: bool,
     pub buddy_leaked_frames: isize,
     pub slub_leaked_objs: isize,
     pub slub_leaked_large_pages: isize,
     pub all_ok: bool,
 }
 
+#[inline(never)]
+fn run_and_print_ablation(tsc_hz: u64) -> Result<bool, &'static str> {
+    let ab = Box::new(ablation::run_all_ablation_groups()?);
+    print_ablation_report(&ab, tsc_hz);
+    Ok(ab.all_ok)
+}
 
-/// 运行完整 M7 `bench-agent` (B1–B4) 定量基准并输出结构化表格与机器可读 `[BENCH][AGENT_B1..B4]` 标记。
+/// 运行完整 `bench-agent`（B1–B4 + 5 组单因素消融）定量基准并输出结构化串口标记。
 #[inline(never)]
 pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
     ensure_agent_infra_warmed();
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
+    address_space::SandboxMemAccount::drain_deferred_vm_refunds();
     checkout::gc_drain();
 
-    let buddy_before = buddy::stats();
-    let slub_before = slub::snapshot();
-    let pc_before = page_cache::stats();
-    let rd_before = crate::drivers::block::ramdisk_overlay_frames();
+    let (b0_free, b0_slab, s0_objs, s0_large, pc0, rd0) = sample_mem_leak_baseline();
     let tsc_hz = current_tsc_hz();
 
     let b1 = suites::run_b1_worktree_efficiency()?;
     let b2 = suites::run_b2_template_and_quota()?;
     let b3 = suites::run_b3_mixed_agent_tail_latency()?;
     let b4 = suites::run_b4_honest_security_overhead()?;
+    let ablation_ok = run_and_print_ablation(tsc_hz)?;
 
     address_space::release_shared_template_2m();
     checkout::gc_drain();
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
+    address_space::SandboxMemAccount::drain_deferred_vm_refunds();
 
-    let buddy_after = buddy::stats();
-    let slub_after = slub::snapshot();
-    let pc_after = page_cache::stats();
-    let rd_after = crate::drivers::block::ramdisk_overlay_frames();
+    let (b1_free, b1_slab, s1_objs, s1_large, pc1, rd1) = sample_mem_leak_baseline();
 
-    let raw_buddy_delta = (buddy_before.free_frames as isize) - (buddy_after.free_frames as isize);
-    let pc_pages_delta = (pc_after.cached_pages as isize) - (pc_before.cached_pages as isize);
-    let slab_frames_delta = (buddy_after.slab_frames as isize) - (buddy_before.slab_frames as isize);
-    let ramdisk_delta = (rd_after as isize) - (rd_before as isize);
+    let raw_buddy_delta = (b0_free as isize) - (b1_free as isize);
+    let pc_pages_delta = (pc1 as isize) - (pc0 as isize);
+    let slab_frames_delta = (b1_slab as isize) - (b0_slab as isize);
+    let ramdisk_delta = (rd1 as isize) - (rd0 as isize);
     let net_buddy_leaked = raw_buddy_delta - pc_pages_delta - slab_frames_delta - ramdisk_delta;
-    let slub_leaked_objs = (slub_after.total_active_objects as isize)
-        - (slub_before.total_active_objects as isize);
-    let slub_leaked_large_pages =
-        (slub_after.large_active_pages as isize) - (slub_before.large_active_pages as isize);
+    let slub_leaked_objs = (s1_objs as isize) - (s0_objs as isize);
+    let slub_leaked_large_pages = (s1_large as isize) - (s0_large as isize);
 
     let all_ok = b1.wt_create_med > 0
         && b1.copy_create_med > 0
@@ -486,6 +499,7 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
         && b4.direct_lookup_med > 0
         && b4.fenced_lookup_med > 0
         && b4.zero_on_free_med > 0
+        && ablation_ok
         && net_buddy_leaked == 0
         && slub_leaked_objs == 0
         && slub_leaked_large_pages == 0;
@@ -495,6 +509,7 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
         b2,
         b3,
         b4,
+        ablation_ok,
         buddy_leaked_frames: net_buddy_leaked,
         slub_leaked_objs,
         slub_leaked_large_pages,
@@ -659,6 +674,177 @@ fn print_bench_agent_report(rep: &AgentBenchReport, tsc_hz: u64) {
             rep.slub_leaked_objs,
             rep.slub_leaked_large_pages,
             if rep.all_ok { "ok" } else { "fail" }
+        );
+    });
+}
+
+#[inline(never)]
+fn print_ablation_report(ab: &ablation::AblationSuiteReport, tsc_hz: u64) {
+    let g1 = &ab.g1;
+    let g2 = &ab.g2;
+    let g3 = &ab.g3;
+    let g4 = &ab.g4;
+    let g5 = &ab.g5;
+    console::with_batch(|| {
+        kprintln!("\x1b[1;36m--- 5-Group Single-Factor Ablation Suite (`[BENCH][ABLATION_G1..G5]`) ---\x1b[0m");
+        kprintln!(
+            "  [G1 Storage] ext4_copy: create={}c ({}us) wb={} | naive_cow32: commit={}c p95={}c {}p | ovnfs32: commit={}c {}p wb={} | layerfs32: commit={}c p95={}c rewind={}c {}p cas_saved={}p wb={}",
+            g1.ext4_create_med,
+            cycles_to_us(g1.ext4_create_med, tsc_hz),
+            g1.ext4_wb,
+            g1.naive_commit32_med,
+            g1.naive_commit32_p95,
+            g1.naive_pages,
+            g1.ovnfs_commit32_med,
+            g1.ovnfs_pages,
+            g1.ovnfs_wb,
+            g1.lfs_commit32_med,
+            g1.lfs_commit32_p95,
+            g1.lfs_rewind_med,
+            g1.lfs_pages,
+            g1.lfs_cas_saved,
+            g1.lfs_wb
+        );
+        kprintln!(
+            "[BENCH][ABLATION_G1] rounds={} ext4_create_med={} ext4_create_p95={} ext4_commit_med={} ext4_rewind_med={} ext4_wb={} naive_create_med={} naive_commit32_med={} naive_commit32_p95={} naive_rewind_med={} naive_pages={} ovnfs_create_med={} ovnfs_commit32_med={} ovnfs_commit32_p95={} ovnfs_rewind_med={} ovnfs_pages={} ovnfs_wb={} lfs_create_med={} lfs_commit32_med={} lfs_commit32_p95={} lfs_rewind_med={} lfs_rewind_p95={} lfs_pages={} lfs_cas_saved={} lfs_wb={}",
+            g1.rounds,
+            g1.ext4_create_med,
+            g1.ext4_create_p95,
+            g1.ext4_commit_med,
+            g1.ext4_rewind_med,
+            g1.ext4_wb,
+            g1.naive_create_med,
+            g1.naive_commit32_med,
+            g1.naive_commit32_p95,
+            g1.naive_rewind_med,
+            g1.naive_pages,
+            g1.ovnfs_create_med,
+            g1.ovnfs_commit32_med,
+            g1.ovnfs_commit32_p95,
+            g1.ovnfs_rewind_med,
+            g1.ovnfs_pages,
+            g1.ovnfs_wb,
+            g1.lfs_create_med,
+            g1.lfs_commit32_med,
+            g1.lfs_commit32_p95,
+            g1.lfs_rewind_med,
+            g1.lfs_rewind_p95,
+            g1.lfs_pages,
+            g1.lfs_cas_saved,
+            g1.lfs_wb
+        );
+
+        kprintln!(
+            "  [G2 Route  ] Direct BranchContext: med={}c p95={}c vs IPC Daemon: med={}c p95={}c ({}.{:02}x faster, {} ops)",
+            g2.direct_med,
+            g2.direct_p95,
+            g2.ipc_med,
+            g2.ipc_p95,
+            g2.speedup_x100 / 100,
+            g2.speedup_x100 % 100,
+            g2.ops
+        );
+        kprintln!(
+            "[BENCH][ABLATION_G2] ops={} rounds={} direct_med={} direct_p95={} ipc_med={} ipc_p95={} speedup_x100={}",
+            g2.ops,
+            g2.rounds,
+            g2.direct_med,
+            g2.direct_p95,
+            g2.ipc_med,
+            g2.ipc_p95,
+            g2.speedup_x100
+        );
+
+        kprintln!(
+            "  [G3 Quota  ] 4xWorker 2M->4K template: med={}c ({}p) vs 4K private: med={}c ({}p) | unified_quota={} parent_alive={} leaked={}",
+            g3.tpl_setup_med,
+            g3.tpl_pages,
+            g3.priv_setup_med,
+            g3.priv_pages,
+            g3.unified_quota_ok,
+            g3.parent_alive,
+            g3.leaked_pages
+        );
+        kprintln!(
+            "[BENCH][ABLATION_G3] rounds={} workers={} tpl_setup_med={} tpl_setup_p95={} priv_setup_med={} priv_setup_p95={} tpl_pages={} priv_pages={} unified_quota_ok={} parent_alive={} leaked_pages={}",
+            g3.rounds,
+            g3.workers,
+            g3.tpl_setup_med,
+            g3.tpl_setup_p95,
+            g3.priv_setup_med,
+            g3.priv_setup_p95,
+            g3.tpl_pages,
+            g3.priv_pages,
+            g3.unified_quota_ok,
+            g3.parent_alive,
+            g3.leaked_pages
+        );
+
+        kprintln!(
+            "  [G4 SMP-PIP] cpus={} RR med={}c p95={}c | EEVDF-eq med={}c p95={}c | QoS-noPIP med={}c p95={}c | QoS+PIP med={}c p95={}c (inherits={})",
+            g4.cpus,
+            g4.rr_med,
+            g4.rr_p95,
+            g4.eevdf_eq_med,
+            g4.eevdf_eq_p95,
+            g4.eevdf_qos_nopip_med,
+            g4.eevdf_qos_nopip_p95,
+            g4.eevdf_qos_pip_med,
+            g4.eevdf_qos_pip_p95,
+            g4.pip_inherits
+        );
+        kprintln!(
+            "[BENCH][ABLATION_G4] cpus={} samples={} rr_med={} rr_p95={} eevdf_eq_med={} eevdf_eq_p95={} eevdf_qos_nopip_med={} eevdf_qos_nopip_p95={} eevdf_qos_pip_med={} eevdf_qos_pip_p95={} pip_inherits={}",
+            g4.cpus,
+            g4.samples,
+            g4.rr_med,
+            g4.rr_p95,
+            g4.eevdf_eq_med,
+            g4.eevdf_eq_p95,
+            g4.eevdf_qos_nopip_med,
+            g4.eevdf_qos_nopip_p95,
+            g4.eevdf_qos_pip_med,
+            g4.eevdf_qos_pip_p95,
+            g4.pip_inherits
+        );
+
+        kprintln!(
+            "  [G5 ReapSec] cpus={} naive_surv={} domain_surv={} reap_med={}c p95={}c rcpt={}B | bare={}c +cap={}c +fence={}c +occ={}c | cas_leaked={} dom_leaked={}",
+            g5.cpus,
+            g5.naive_survivors,
+            g5.domain_survivors,
+            g5.reap_med,
+            g5.reap_p95,
+            g5.receipt_bytes,
+            g5.bare_med,
+            g5.cap_med,
+            g5.fence_med,
+            g5.occ_med,
+            ab.cas_leaked,
+            ab.domains_leaked
+        );
+        kprintln!(
+            "[BENCH][ABLATION_G5] cpus={} rounds={} naive_survivors={} domain_survivors={} reap_med={} reap_p95={} receipt_bytes={} orphans_reaped_total={} sec_rounds={} bare_med={} bare_p95={} cap_med={} cap_p95={} fence_med={} fence_p95={} occ_med={} occ_p95={} cas_leaked={} domains_leaked={} status={}",
+            g5.cpus,
+            g5.rounds,
+            g5.naive_survivors,
+            g5.domain_survivors,
+            g5.reap_med,
+            g5.reap_p95,
+            g5.receipt_bytes,
+            g5.orphans_reaped_total,
+            g5.sec_rounds,
+            g5.bare_med,
+            g5.bare_p95,
+            g5.cap_med,
+            g5.cap_p95,
+            g5.fence_med,
+            g5.fence_p95,
+            g5.occ_med,
+            g5.occ_p95,
+            ab.cas_leaked,
+            ab.domains_leaked,
+            if ab.all_ok { "ok" } else { "fail" }
         );
     });
 }

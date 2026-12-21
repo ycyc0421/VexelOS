@@ -1,22 +1,18 @@
 #!/usr/bin/env bash
 # Capture all 4 1280x800 UEFI GOP Telemetry HUD screenshots from the production VexelOS ISO
-# and verify live interactive F1/F2/F3/F4/Esc switching via QEMU PS/2 sendkey.
+# under 4-core SMP (-M q35 -smp 4) with live LayerFS workspace activity and AI-Native contracts.
 #
 # Usage:
 #   scripts/capture-screenshot.sh [ISO_PATH] [OUT_DIR] [IMG_DIR]
-# Outputs:
-#   <OUT_DIR>/m4-hud-mem.png       & <IMG_DIR>/hud-f1-memory.png    (F1: Buddy + SLUB + AI-Native MM)
-#   <OUT_DIR>/m4-hud-vmm.png       & <IMG_DIR>/hud-f2-vmm.png       (F2: 4-Level/3-Level walk_va + VMA + #PF/2M Split)
-#   <OUT_DIR>/m4-hud-sched.png     & <IMG_DIR>/hud-f3-sched-pip.png (F3: EEVDF/MLFQ/RR Gantt + Live Tasks + Mars Pathfinder PIP)
-#   <OUT_DIR>/m4-hud-fs-sec.png    & <IMG_DIR>/hud-f4-fs-audit.png  (F4: Page Cache + VFS/ext4 /wt + AI-Native Audit)
 set -euo pipefail
 
 ISO_PATH="${1:-build/vexel-os.iso}"
 OUT_DIR="${2:-docs/assets}"
 IMG_DIR="${3:-docs/images}"
+SMP_CORES="${HUD_SMP:-4}"
 
 if [[ ! -f "${ISO_PATH}" ]]; then
-    echo "ERROR: Default ISO not found: ${ISO_PATH}" >&2
+    echo "ERROR: Production ISO not found: ${ISO_PATH}" >&2
     exit 1
 fi
 
@@ -43,7 +39,7 @@ if [[ -z "${OVMF_CODE}" ]]; then
     exit 1
 fi
 
-TMP_DIR="$(mktemp -d /tmp/vexel-shot-m4.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/vexel-shot.XXXXXX)"
 MON_SOCK="${TMP_DIR}/monitor.sock"
 SERIAL_LOG="${TMP_DIR}/serial.log"
 QEMU_PID=""
@@ -69,7 +65,10 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     KVM_ARGS=(-enable-kvm -cpu host)
 fi
 
-# Start local zero-dependency Python 3 HTTP/1.1 stub for live M8 `demo net` telemetry
+bash scripts/gen-disk-images.sh "${TMP_DIR}/imgs" >/dev/null
+EXT4_WORK="${TMP_DIR}/imgs/ext4.img"
+
+# Start local zero-dependency Python 3 HTTP/1.1 stub for live CAP_NET telemetry
 python3 -c '
 import http.server
 class ReusableHTTPServer(http.server.ThreadingHTTPServer):
@@ -111,10 +110,13 @@ sys.exit(1)
 
 qemu-system-x86_64 \
     -M q35 \
+    -smp "${SMP_CORES}" \
     -m 256M \
     -vga std \
     -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on" \
     -cdrom "${ISO_PATH}" \
+    -drive "id=sataext4,file=${EXT4_WORK},format=raw,if=none" \
+    -device ide-hd,drive=sataext4,bus=ide.0 \
     -netdev user,id=n0 \
     -device e1000,netdev=n0 \
     -display none \
@@ -125,7 +127,6 @@ qemu-system-x86_64 \
     "${KVM_ARGS[@]}" &
 QEMU_PID=$!
 
-# Wait for kernel to reach interactive shell readiness
 READY=0
 for _ in $(seq 1 90); do
     if [[ -f "${SERIAL_LOG}" ]] && grep -Fq "ready; launching interactive kernel shell" "${SERIAL_LOG}"; then
@@ -136,7 +137,7 @@ for _ in $(seq 1 90); do
 done
 
 if [[ "${READY}" -ne 1 ]]; then
-    echo "ERROR: Timed out waiting for VexelOS M4 boot readiness" >&2
+    echo "ERROR: Timed out waiting for VexelOS boot readiness" >&2
     cat "${SERIAL_LOG}" 2>/dev/null || true
     exit 1
 fi
@@ -168,7 +169,17 @@ def send_key(sock, key, delay=0.08):
 
 def send_text(sock, text):
     for ch in text:
-        send_key(sock, KEY_MAP.get(ch, ch), delay=0.05)
+        send_key(sock, KEY_MAP.get(ch, ch), delay=0.04)
+
+def wait_for(marker, timeout_s=30.0):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if os.path.exists(serial_log):
+            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
+                if marker in sf.read():
+                    return True
+        time.sleep(0.3)
+    return False
 
 def capture(sock, name, out_png, alt_png=None):
     ppm = os.path.join(tmp_dir, f"{name}.ppm")
@@ -194,84 +205,61 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     except Exception:
         pass
 
-    # 1. Populate real live telemetry via Stage 2A `demo contracts` (4 AI-Native Kernel Contracts)
+    # 1. Populate live telemetry via AI-Native contracts + agent closure + CAP_NET
     send_text(s, "demo contracts\n")
-    ct_deadline = time.time() + 30.0
-    ct_ok = False
-    while time.time() < ct_deadline:
-        if os.path.exists(serial_log):
-            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
-                if "CONTRACT_DEMO PASS" in sf.read():
-                    ct_ok = True
-                    break
-        time.sleep(0.4)
-    if not ct_ok:
-        raise SystemExit("ERROR: Timed out waiting for 'demo contracts' CONTRACT_DEMO PASS before HUD screenshots!")
-    time.sleep(0.4)
-
-    # 1b. Run M7 AI-Native 6-step closure (`demo agent`) so F1/F4 show live Quota/Zero-on-Free/2M->4K/Checkout/Denials telemetry
-    send_text(s, "demo agent\n")
-    ag_deadline = time.time() + 30.0
-    ag_ok = False
-    while time.time() < ag_deadline:
-        if os.path.exists(serial_log):
-            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
-                if "AGENT DEMO PASS" in sf.read():
-                    ag_ok = True
-                    break
-        time.sleep(0.4)
-    if not ag_ok:
-        raise SystemExit("ERROR: Timed out waiting for 'demo agent' AGENT DEMO PASS before HUD screenshots!")
-    time.sleep(0.5)
-
-    # 1c. Run live M8 network + CAP_NET commands so F1/F4 showcase real e1000 SLIRP link/IP & NET_DENY telemetry
-    send_text(s, "net info\n")
-    ni_deadline = time.time() + 15.0
-    ni_ok = False
-    while time.time() < ni_deadline:
-        if os.path.exists(serial_log):
-            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
-                if "10.0.2.15" in sf.read():
-                    ni_ok = True
-                    break
-        time.sleep(0.3)
-    if not ni_ok:
-        raise SystemExit("ERROR: Timed out waiting for 'net info' DHCP 10.0.2.15 output before HUD screenshots!")
+    if not wait_for("CONTRACT_DEMO PASS", 30.0):
+        raise SystemExit("ERROR: Timed out waiting for 'demo contracts' PASS")
     time.sleep(0.3)
 
-    send_text(s, "demo net\n")
-    dn_deadline = time.time() + 30.0
-    dn_ok = False
-    while time.time() < dn_deadline:
-        if os.path.exists(serial_log):
-            with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
-                if "[DEMO NET]" in sf.read():
-                    dn_ok = True
-                    break
-        time.sleep(0.4)
-    if not dn_ok:
-        raise SystemExit("ERROR: Timed out waiting for 'demo net' completion before HUD screenshots!")
-    time.sleep(0.5)
+    send_text(s, "demo agent\n")
+    if not wait_for("AGENT DEMO PASS", 30.0):
+        raise SystemExit("ERROR: Timed out waiting for 'demo agent' PASS")
+    time.sleep(0.3)
 
-    # 2. F1: Memory Panel (Buddy + SLUB + AI-Native MM Quota/Zero-on-Free/2M->4K/WT-MemTier)
+    send_text(s, "net info\n")
+    if not wait_for("10.0.2.15", 15.0):
+        raise SystemExit("ERROR: Timed out waiting for 'net info' DHCP 10.0.2.15")
+    time.sleep(0.2)
+
+    send_text(s, "demo net\n")
+    if not wait_for("[DEMO NET]", 30.0):
+        raise SystemExit("ERROR: Timed out waiting for 'demo net'")
+    time.sleep(0.3)
+
+    # 2. Drive real 4-layer LayerFS branch/write/commit/CAS activity via /bin/sh.elf
+    send_text(s, "sh\n")
+    if not wait_for("vexel-sh>", 15.0):
+        raise SystemExit("ERROR: Timed out waiting for /bin/sh.elf prompt")
+    send_text(s, "wt create hud_ws /mnt/ext4/var\n")
+    send_text(s, "wt write hud_ws app.rs layerfs_v1\n")
+    send_text(s, "wt commit hud_ws\n")
+    send_text(s, "wt write hud_ws dup.rs layerfs_v1\n")
+    send_text(s, "wt commit hud_ws\n")
+    send_text(s, "wt branch hud_ws hud_alt\n")
+    send_text(s, "exit\n")
+    if not wait_for("returned to vexel>", 20.0):
+        raise SystemExit("ERROR: Timed out waiting for /bin/sh.elf exit")
+    time.sleep(0.3)
+
+    # 3. F1: Memory Panel (Buddy + SLUB + AI-Native MM Quota/Zero-on-Free/2M->4K/MemTier)
     send_key(s, "f1", delay=1.0)
     capture(s, "mem", os.path.join(out_dir, "m4-hud-mem.png"), os.path.join(img_dir, "hud-f1-memory.png"))
 
-    # 3. F2: VMM & Page Table Panel (Space -> 2M HugeDemo showing PS=1 3-level walk!)
+    # 4. F2: VMM & Page Table Panel (Space -> 2M HugeDemo showing PS=1 3-level walk)
     send_key(s, "f2", delay=0.8)
     send_key(s, "spc", delay=0.8)
     capture(s, "vmm", os.path.join(out_dir, "m4-hud-vmm.png"), os.path.join(img_dir, "hud-f2-vmm.png"))
 
-    # 4. F3: Scheduler & Sync Panel (press 'p' to run live Mars Pathfinder PIP comparison & populate Gantt chart!)
+    # 5. F3: 4-Core SMP Scheduler & Sync Panel (press 'p' for live Mars Pathfinder PIP Gantt)
     send_key(s, "f3", delay=0.7)
-    send_key(s, "p", delay=0.9)
+    send_key(s, "p", delay=1.0)
     capture(s, "sched", os.path.join(out_dir, "m4-hud-sched.png"), os.path.join(img_dir, "hud-f3-sched-pip.png"))
 
-    # 5. F4: Storage & Security Audit Panel (Page Cache + VFS/ext4 /wt + AI-Native Checkouts/NET_DENY/SECRET_DENY)
+    # 6. F4: 4-Layer LayerFS (branches/commits/CAS + 4 VFS mounts) & Security Audit Panel
     send_key(s, "f4", delay=0.9)
     capture(s, "fs-sec", os.path.join(out_dir, "m4-hud-fs-sec.png"), os.path.join(img_dir, "hud-f4-fs-audit.png"))
 
-    # 6. Press Esc to exit HUD back to vexel> shell and prove interactive responsiveness
+    # 7. Exit HUD back to vexel> shell and verify interactive responsiveness
     send_key(s, "esc", delay=0.8)
     send_text(s, "sysinfo\n")
     time.sleep(0.8)
@@ -284,7 +272,9 @@ with open(serial_log, "r", encoding="utf-8", errors="replace") as f:
 
 if "=== VexelOS" not in log_text or "Timer/Traps:" not in log_text:
     raise SystemExit("ERROR: Post-Esc interactive 'sysinfo' response missing in serial log!")
-print("==> [screenshot] Verified live UEFI F1/F2/F3/F4/Esc HUD switching + M8 e1000/CAP_NET + interactive shell return!")
+if "[VexelOS] SMP: online=4/4 cpus" not in log_text:
+    raise SystemExit("ERROR: Expected 4-core SMP online=4/4 in HUD screenshot run!")
+print("==> [screenshot] Verified live 4-core SMP UEFI F1/F2/F3/F4/Esc HUD + LayerFS + CAP_NET capture!")
 PY
 
 wait "${QEMU_PID}" 2>/dev/null || true
