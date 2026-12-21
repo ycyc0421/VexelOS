@@ -75,6 +75,7 @@ impl fmt::Display for SchedReason {
 
 /// 单条调度器事件跟踪记录（零堆分配、`Copy`）。
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub struct SchedEvent {
     pub tick: u64,
     pub tsc: u64,

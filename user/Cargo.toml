@@ -14,24 +14,8 @@ name = "hello"
 path = "src/bin/hello.rs"
 
 [[bin]]
-name = "cow_demo"
-path = "src/bin/cow_demo.rs"
-
-[[bin]]
-name = "cap_demo"
-path = "src/bin/cap_demo.rs"
-
-[[bin]]
-name = "fault_demo"
-path = "src/bin/fault_demo.rs"
-
-[[bin]]
 name = "bench_syscall"
 path = "src/bin/bench_syscall.rs"
-
-[[bin]]
-name = "sandbox_pipeline"
-path = "src/bin/sandbox_pipeline.rs"
 
 [[bin]]
 name = "agent_demo"

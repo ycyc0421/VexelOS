@@ -10,6 +10,7 @@ const ICMP_HDR_LEN: usize = 8;
 const ICMP_TYPE_ECHO_REPLY: u8 = 0;
 const ICMP_TYPE_ECHO_REQUEST: u8 = 8;
 
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 static NEXT_PING_SEQ: AtomicU16 = AtomicU16::new(1);
 
 #[derive(Clone, Copy)]
@@ -73,6 +74,7 @@ pub fn handle_rx(src_ip: u32, payload: &[u8]) {
 }
 
 /// 向目标 IPv4 发起单次 ICMP Echo Request，成功返回近似往返 RTT（毫秒，10 ms tick 精度）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn ping(target_ip_be: u32, timeout_ms: u64) -> Result<u64, &'static str> {
     if !crate::drivers::e1000::is_present() {
         return Err("no e1000 NIC");

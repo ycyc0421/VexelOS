@@ -750,6 +750,7 @@ pub enum TcpCapIoError {
 }
 
 /// 通过已建立的 TCP 连接可靠发送数据（严格遵守 `snd_wnd - in_flight` 流控、对端 MSS 分段与超时重传）。
+#[allow(dead_code)]
 pub fn send(handle: TcpHandle, data: &[u8], timeout_ms: u64) -> Result<usize, NetError> {
     match send_with_cap(handle, data, timeout_ms, None) {
         Ok(n) => Ok(n),
@@ -934,6 +935,7 @@ pub fn try_peek_recv(handle: TcpHandle, out: &mut [u8]) -> Option<Result<usize, 
 }
 
 /// 阻塞窥视 TCP 接收环数据但不推进读游标（供 `SYS_READ` 在 `copy_to_user` 成功后再提交消费，防 `EFAULT` 丢字节）。
+#[allow(dead_code)]
 pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<usize, NetError> {
     match peek_recv_with_cap(handle, out, timeout_ms, None) {
         Ok(n) => Ok(n),
@@ -943,6 +945,7 @@ pub fn peek_recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<u
 }
 
 /// 带可选 Capsicum `CapTokenId` 吊销复检的阻塞 TCP 接收环窥视（每轮唤醒即刻复核，绝不消费任何接收环字节）。
+#[allow(dead_code)]
 pub fn peek_recv_with_cap(
     handle: TcpHandle,
     out: &mut [u8],
@@ -1020,6 +1023,7 @@ pub fn consume_recv(handle: TcpHandle, count: usize) {
 }
 
 /// 从 TCP 接收环读取数据（有已缓冲字节立即返回；对端 FIN 且缓冲读空后返回 `Ok(0)` EOF）。
+#[allow(dead_code)]
 pub fn recv(handle: TcpHandle, out: &mut [u8], timeout_ms: u64) -> Result<usize, NetError> {
     let n = peek_recv(handle, out, timeout_ms)?;
     if n > 0 {

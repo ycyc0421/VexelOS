@@ -806,6 +806,7 @@ impl ActiveMmapInodeTable {
         false
     }
 
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     fn count(&self) -> usize {
         self.len
     }
@@ -900,11 +901,13 @@ impl Ext4Fs {
     }
 
     /// 返回当前处于活跃 `mmap` 映射状态的 Inode 数量（供遥测与零泄漏自检使用）。
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     pub fn active_mmap_inodes_count(&self) -> usize {
         self.mmap_active_inodes.lock().count()
     }
 
     /// 为 `SYS_MMAP_FILE` 校验目标路径并绑定 `(ino, dev_id, dev, file_size)`（拒绝目录、非常规文件、替换 Inode 与不支持布局）。
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     pub fn open_mmap_info(
         &self,
         rel_path: &str,

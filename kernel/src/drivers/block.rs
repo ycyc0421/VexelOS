@@ -497,7 +497,8 @@ pub fn get_device(dev_id: u32) -> Option<Arc<dyn BlockDevice>> {
         .map(|d| Arc::clone(&d.dev))
 }
 
-/// 返回当前已挂载根块设备的只读句柄及其存储后端标签（供 `bench-io` 与 M11 自检使用）。
+/// 返回当前已挂载根块设备的只读句柄及其存储后端标签（供 M11 自检使用）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn primary_ext4_device() -> Option<(u32, Arc<dyn BlockDevice>, &'static str)> {
     let reg = REGISTRY.lock();
     for &id in &reg.ext4_ata_ids {

@@ -136,7 +136,7 @@ pub fn test_m3b_hello_ring3() {
     );
 }
 
-/// M3b-3. 运行 `/bin/cow_demo.elf` 验证 Demand Paging + 真 CoW `fork()` 隔离与退出后 0 Buddy 帧泄露。
+/// M3b-3. 运行 `/bin/bench_syscall.elf` 验证 Demand Paging + 真 CoW `fork()` 隔离与退出后 0 Buddy 帧泄露。
 #[cfg(feature = "qemu-test")]
 pub fn test_m3b_cow_fork_zero_leak() {
     use crate::mm::address_space;
@@ -147,45 +147,153 @@ pub fn test_m3b_cow_fork_zero_leak() {
     let cow_before = address_space::cow_fault_count();
     let demand_before = idt::demand_fault_count();
 
-    let (pid, exit_code) =
-        user::run_elf_and_wait("/bin/cow_demo.elf").expect("failed to execute /bin/cow_demo.elf");
-    assert_eq!(exit_code, 0, "/bin/cow_demo.elf exited with non-zero status {}", exit_code);
+    let (pid, exit_code) = user::run_elf_and_wait("/bin/bench_syscall.elf")
+        .expect("failed to execute /bin/bench_syscall.elf");
+    assert_eq!(exit_code, 0, "/bin/bench_syscall.elf exited with non-zero status {}", exit_code);
 
     sched::reap_exited();
     let cow_delta = address_space::cow_fault_count().saturating_sub(cow_before);
     let demand_delta = idt::demand_fault_count().saturating_sub(demand_before);
     let free_after = buddy::stats().free_frames;
 
-    assert!(demand_delta >= 2, "expected >= 2 user demand page faults in cow_demo (got {})", demand_delta);
-    assert!(cow_delta >= 1, "expected >= 1 CoW page fault in cow_demo (got {})", cow_delta);
+    assert!(demand_delta >= 4, "expected >= 4 user demand page faults in bench_syscall (got {})", demand_delta);
+    assert!(cow_delta >= 4, "expected >= 4 CoW page faults in bench_syscall (got {})", cow_delta);
     assert_eq!(
         free_before, free_after,
-        "cow_demo leaked Buddy frames after exit/reap (before={}, after={}, leaked={})",
+        "bench_syscall leaked Buddy frames after exit/reap (before={}, after={}, leaked={})",
         free_before,
         free_after,
         free_before.saturating_sub(free_after)
     );
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m Ring 3 CoW fork() (/bin/cow_demo.elf): pid={} exit=0 demand_pf=+{} cow_pf=+{} leaked_frames=0",
+        "\x1b[32m[PASS]\x1b[0m Ring 3 CoW fork() (/bin/bench_syscall.elf): pid={} exit=0 demand_pf=+{} cow_pf=+{} leaked_frames=0",
         pid,
         demand_delta,
         cow_delta
     );
 }
 
-/// M3b-4. 运行 `/bin/cap_demo.elf` 验证 FreeBSD Capsicum 独占 scratch (`O_EXCL`)、`CAP_DERIVE` 单调衰减拒绝、
-/// `CAP_ENTER` 不可逆能力模式 (`ECAPMODE` + `fork` 继承)、跨进程 `CAP_REVOKE` 级联吊销与零泄漏清理。
+/// M3b-4. 合成 Ring 3 探针验证 FreeBSD Capsicum 独占 scratch (`O_EXCL`/`EEXIST`)、`CAP_DERIVE` 降权拒绝 (`EACCES`)、
+/// `CAP_ENTER` 不可逆能力模式 (`ECAPMODE` + 孙进程 `fork` 继承)、`CAP_REVOKE` 级联吊销 (`EREVOKED`) 与零泄漏清理。
 #[cfg(feature = "qemu-test")]
 pub fn test_m3b_capsicum_capabilities() {
     use crate::fs::{page_cache, vfs};
     use crate::user;
 
+    fn emit_exit(c: &mut alloc::vec::Vec<u8>, code: u8) {
+        c.extend_from_slice(&[0xBF, code, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
+    }
+    fn emit_expect_i8(c: &mut alloc::vec::Vec<u8>, expected: i8, fail_code: u8) {
+        c.extend_from_slice(&[0x48, 0x83, 0xF8, expected as u8, 0x74, 14]);
+        emit_exit(c, fail_code);
+    }
+    fn emit_expect_nonneg(c: &mut alloc::vec::Vec<u8>, fail_code: u8) {
+        c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x79, 14]);
+        emit_exit(c, fail_code);
+    }
+    fn emit_sys_imm(c: &mut alloc::vec::Vec<u8>, nr: u32, a1: u32, a2: u32, a3: u32) -> usize {
+        c.push(0xBF);
+        let p = c.len();
+        c.extend_from_slice(&a1.to_le_bytes());
+        c.push(0xBE);
+        c.extend_from_slice(&a2.to_le_bytes());
+        c.push(0xBA);
+        c.extend_from_slice(&a3.to_le_bytes());
+        c.push(0xB8);
+        c.extend_from_slice(&nr.to_le_bytes());
+        c.extend_from_slice(&[0x0F, 0x05]);
+        p
+    }
+
+    let mut code = alloc::vec::Vec::with_capacity(384);
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+    // 1. O_RDWR | O_CREAT | O_EXCL (0xC2) -> fd0 in r12
+    let p_open1 = emit_sys_imm(&mut code, 2, 0, 0xC2, 0o644);
+    emit_expect_nonneg(&mut code, 1);
+    code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
+    // 2. Duplicate O_EXCL -> EEXIST (-17)
+    let p_open2 = emit_sys_imm(&mut code, 2, 0, 0xC2, 0o644);
+    emit_expect_i8(&mut code, -17, 2);
+    // 3. CAP_DERIVE(r12, CAP_READ|CAP_STAT=9) -> fd_ro in r13
+    code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xBE, 9, 0, 0, 0, 0xB8, 200, 0, 0, 0, 0x0F, 0x05]);
+    emit_expect_nonneg(&mut code, 3);
+    code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
+    // 4. SYS_WRITE(r13, rsp, 4) -> EACCES (-13)
+    code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x48, 0x89, 0xE6, 0xBA, 4, 0, 0, 0, 0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+    emit_expect_i8(&mut code, -13, 4);
+    // 5. SYS_FORK() -> child enters cap_mode, tests ECAPMODE on open + unlink + grandchild fork() inheritance
+    code.extend_from_slice(&[0xB8, 57, 0, 0, 0, 0x0F, 0x05]);
+    emit_expect_nonneg(&mut code, 5);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85]); // test rax, rax; jnz parent
+    let jnz_parent = code.len();
+    code.extend_from_slice(&0i32.to_le_bytes());
+
+    // Child: SYS_CAP_ENTER() == 0
+    code.extend_from_slice(&[0xB8, 203, 0, 0, 0, 0x0F, 0x05]);
+    emit_expect_i8(&mut code, 0, 10);
+    // Child: SYS_OPEN("/etc/hostname", 0, 0) == ECAPMODE (-94)
+    let p_host1 = emit_sys_imm(&mut code, 2, 0, 0, 0);
+    emit_expect_i8(&mut code, -94, 11);
+    // Child: SYS_UNLINK(tmp, 0) == ECAPMODE (-94)
+    let p_unlk_c = emit_sys_imm(&mut code, 87, 0, 0, 0);
+    emit_expect_i8(&mut code, -94, 12);
+    // Child: SYS_FORK() -> grandchild inherits cap_mode
+    code.extend_from_slice(&[0xB8, 57, 0, 0, 0, 0x0F, 0x05]);
+    emit_expect_nonneg(&mut code, 13);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85]); // jnz child_wait
+    let jnz_cwait = code.len();
+    code.extend_from_slice(&0i32.to_le_bytes());
+    // Grandchild: SYS_OPEN("/etc/hostname", 0, 0) == ECAPMODE (-94), exit(0)
+    let p_host2 = emit_sys_imm(&mut code, 2, 0, 0, 0);
+    emit_expect_i8(&mut code, -94, 14);
+    emit_exit(&mut code, 0);
+
+    // Child wait grandchild: waitpid(rax, rsp)
+    let cwait_pos = code.len();
+    let rel_cw = (cwait_pos as i32) - ((jnz_cwait + 4) as i32);
+    code[jnz_cwait..jnz_cwait + 4].copy_from_slice(&rel_cw.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0xC7, 0x48, 0x89, 0xE6, 0xB8, 61, 0, 0, 0, 0x0F, 0x05]);
+    emit_expect_nonneg(&mut code, 15);
+    code.extend_from_slice(&[0x83, 0x3C, 0x24, 0x00, 0x74, 14]);
+    emit_exit(&mut code, 16);
+    emit_exit(&mut code, 0);
+
+    // Parent: waitpid(rax, rsp) -> status==0 -> CAP_REVOKE(r12) -> READ(r13)==EREVOKED(-128) -> close -> unlink -> exit(0)
+    let parent_pos = code.len();
+    let rel_p = (parent_pos as i32) - ((jnz_parent + 4) as i32);
+    code[jnz_parent..jnz_parent + 4].copy_from_slice(&rel_p.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0xC7, 0x48, 0x89, 0xE6, 0xB8, 61, 0, 0, 0, 0x0F, 0x05]);
+    emit_expect_nonneg(&mut code, 20);
+    code.extend_from_slice(&[0x83, 0x3C, 0x24, 0x00, 0x74, 14]);
+    emit_exit(&mut code, 21);
+    code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 201, 0, 0, 0, 0x0F, 0x05]); // CAP_REVOKE(r12)
+    emit_expect_i8(&mut code, 0, 22);
+    code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0x48, 0x89, 0xE6, 0xBA, 1, 0, 0, 0, 0xB8, 0, 0, 0, 0, 0x0F, 0x05]); // READ(r13)
+    emit_expect_i8(&mut code, -128, 23);
+    code.extend_from_slice(&[0x4C, 0x89, 0xEF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close(r13)
+    code.extend_from_slice(&[0x4C, 0x89, 0xE7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // close(r12)
+    let p_unlk_p = emit_sys_imm(&mut code, 87, 0, 0, 0);
+    emit_expect_i8(&mut code, 0, 24);
+    emit_exit(&mut code, 0);
+
+    let tmp_va = 0x0040_0000u32 + (code.len() as u32);
+    code.extend_from_slice(b"/mnt/ext4/.cap_demo_probe.tmp\0");
+    let host_va = 0x0040_0000u32 + (code.len() as u32);
+    code.extend_from_slice(b"/etc/hostname\0");
+    for off in [p_open1, p_open2, p_unlk_c, p_unlk_p] {
+        code[off..off + 4].copy_from_slice(&tmp_va.to_le_bytes());
+    }
+    for off in [p_host1, p_host2] {
+        code[off..off + 4].copy_from_slice(&host_va.to_le_bytes());
+    }
+    let cap_elf = build_synthetic_elf64(&code);
+
     // 预热 1 轮稳定懒初始化容器与 PageCache/SLUB 缓存，再对实测轮次严格核验 Buddy/SLUB/CapTree 三重零泄漏
-    let (_, warm_rc) =
-        user::run_elf_and_wait("/bin/cap_demo.elf").expect("warmup /bin/cap_demo.elf failed");
-    assert_eq!(warm_rc, 0, "warmup /bin/cap_demo.elf exited non-zero: {}", warm_rc);
-    vfs::sync_all().expect("vfs::sync_all after cap_demo warmup");
+    let (_, warm_rc) = user::run_elf_bytes_and_wait("cap-probe-warm", &cap_elf)
+        .expect("warmup cap-probe failed");
+    assert_eq!(warm_rc, 0, "warmup cap-probe exited non-zero: {}", warm_rc);
+    vfs::sync_all().expect("vfs::sync_all after cap-probe warmup");
     sched::reap_exited();
 
     let free_before = buddy::stats().free_frames;
@@ -196,25 +304,17 @@ pub fn test_m3b_capsicum_capabilities() {
     let audit_before = user::cap::audit_stats();
     let cap_nodes_before = user::cap::active_node_count();
 
-    let (pid, exit_code) =
-        user::run_elf_and_wait("/bin/cap_demo.elf").expect("failed to execute /bin/cap_demo.elf");
-    assert_eq!(exit_code, 0, "/bin/cap_demo.elf exited with non-zero status {}", exit_code);
+    let (pid, exit_code) = user::run_elf_bytes_and_wait("cap-probe", &cap_elf)
+        .expect("failed to execute cap-probe");
+    assert_eq!(exit_code, 0, "cap-probe exited with non-zero status {}", exit_code);
 
-    vfs::sync_all().expect("vfs::sync_all after cap_demo");
+    vfs::sync_all().expect("vfs::sync_all after cap-probe");
     sched::reap_exited();
-    assert_eq!(
-        user::cap::active_node_count(),
-        cap_nodes_before,
-        "cap_demo leaked CAP_TREE nodes!"
-    );
+    assert_eq!(user::cap::active_node_count(), cap_nodes_before, "cap-probe leaked CAP_TREE nodes!");
 
-    // 确认 /mnt/ext4 上无 .cap_demo_* 临时文件残留（必须在采样 SLUB 前释放临时 Vec<DirEntry>！）
     {
-        let entries = vfs::readdir("/mnt/ext4").expect("readdir /mnt/ext4 after cap_demo");
-        assert!(
-            !entries.iter().any(|e| e.name.starts_with(".cap_demo_")),
-            "cap_demo left residual scratch file on /mnt/ext4!"
-        );
+        let entries = vfs::readdir("/mnt/ext4").expect("readdir /mnt/ext4 after cap-probe");
+        assert!(!entries.iter().any(|e| e.name.starts_with(".cap_demo_")), "cap-probe left residual scratch file!");
     }
 
     let free_after = buddy::stats().free_frames;
@@ -222,54 +322,27 @@ pub fn test_m3b_capsicum_capabilities() {
     let pc_after = page_cache::stats().cached_pages;
     let rd_after = crate::drivers::block::ramdisk_overlay_frames();
     let slub_after = slub::snapshot();
-    let raw_buddy_delta = (free_before as isize) - (free_after as isize);
-    let pc_delta = (pc_after as isize) - (pc_before as isize);
-    let slab_delta = (slab_after as isize) - (slab_before as isize);
-    let rd_delta = (rd_after as isize) - (rd_before as isize);
-    let net_buddy_leaked = raw_buddy_delta - pc_delta - slab_delta - rd_delta;
-    assert_eq!(
-        net_buddy_leaked, 0,
-        "cap_demo leaked {} Buddy frames (raw={}, pc_delta={}, slab_delta={}, rd_delta={})",
-        net_buddy_leaked, raw_buddy_delta, pc_delta, slab_delta, rd_delta
-    );
-    assert_eq!(
-        slub_after.total_active_objects, slub_before.total_active_objects,
-        "cap_demo leaked SLUB active objects (before={}, after={})",
-        slub_before.total_active_objects, slub_after.total_active_objects
-    );
-    assert_eq!(
-        slub_after.large_active_pages, slub_before.large_active_pages,
-        "cap_demo leaked SLUB large pages"
-    );
+    let net_buddy_leaked = ((free_before as isize) - (free_after as isize))
+        - ((pc_after as isize) - (pc_before as isize))
+        - ((slab_after as isize) - (slab_before as isize))
+        - ((rd_after as isize) - (rd_before as isize));
+    assert_eq!(net_buddy_leaked, 0, "cap-probe leaked {} Buddy frames", net_buddy_leaked);
+    assert_eq!(slub_after.total_active_objects, slub_before.total_active_objects, "cap-probe leaked SLUB objects");
+    assert_eq!(slub_after.large_active_pages, slub_before.large_active_pages, "cap-probe leaked SLUB large pages");
 
     let audit_after = user::cap::audit_stats();
-    assert!(
-        audit_after.derives > audit_before.derives,
-        "expected CAP_DERIVE audit event"
-    );
-    assert!(
-        audit_after.revokes > audit_before.revokes,
-        "expected CAP_REVOKE audit event"
-    );
-    assert!(
-        audit_after.cap_denials > audit_before.cap_denials,
-        "expected EACCES CAP_DENIED audit event"
-    );
-    assert!(
-        audit_after.revoked_denials > audit_before.revoked_denials,
-        "expected EREVOKED CAP_REVOKED audit event"
-    );
-    assert!(
-        audit_after.cap_mode_enters > audit_before.cap_mode_enters,
-        "expected CAP_ENTER audit event"
-    );
+    assert!(audit_after.derives > audit_before.derives, "expected CAP_DERIVE audit event");
+    assert!(audit_after.revokes > audit_before.revokes, "expected CAP_REVOKE audit event");
+    assert!(audit_after.cap_denials > audit_before.cap_denials, "expected EACCES CAP_DENIED audit event");
+    assert!(audit_after.revoked_denials > audit_before.revoked_denials, "expected EREVOKED audit event");
+    assert!(audit_after.cap_mode_enters > audit_before.cap_mode_enters, "expected CAP_ENTER audit event");
     assert!(
         audit_after.cap_mode_denials >= audit_before.cap_mode_denials + 3,
         "expected >= 3 ECAPMODE audit events (open + unlink + inherited fork open)"
     );
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m Capsicum Capability FD (/bin/cap_demo.elf): pid={} exit=0 derives={} revokes={} EACCES={} ECAPMODE={} EREVOKED={} leaked_frames=0",
+        "\x1b[32m[PASS]\x1b[0m Capsicum Capability FD (O_EXCL+fork probe): pid={} exit=0 derives={} revokes={} EACCES={} ECAPMODE={} EREVOKED={} leaked_frames=0",
         pid,
         audit_after.derives - audit_before.derives,
         audit_after.revokes - audit_before.revokes,
@@ -279,7 +352,7 @@ pub fn test_m3b_capsicum_capabilities() {
     );
 }
 
-/// M3b-5. 运行 `/bin/fault_demo.elf` 验证非法 Ring 3 内核地址读取被安全捕获为 `-11` (`SIGSEGV`) 且内核健康。
+/// M3b-5. 紧凑合成 Ring 3 越界读探针验证非法内核地址访问被安全捕获为 `-11` (`SIGSEGV`) 且内核健康零泄漏。
 #[cfg(feature = "qemu-test")]
 pub fn test_m3b_user_fault_containment() {
     use crate::user;
@@ -288,11 +361,18 @@ pub fn test_m3b_user_fault_containment() {
     let free_before = buddy::stats().free_frames;
     let audit_before = user::cap::audit_stats();
 
-    let (pid, exit_code) =
-        user::run_elf_and_wait("/bin/fault_demo.elf").expect("failed to execute /bin/fault_demo.elf");
+    // movabs rax, 0xffff800000000000; mov rax, [rax]; jmp .
+    let fault_code: [u8; 15] = [
+        0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF,
+        0x48, 0x8B, 0x00,
+        0xEB, 0xFE,
+    ];
+    let fault_elf = build_synthetic_elf64(&fault_code);
+    let (pid, exit_code) = user::run_elf_bytes_and_wait("fault-probe", &fault_elf)
+        .expect("failed to execute synthetic fault probe");
     assert_eq!(
         exit_code, -11,
-        "/bin/fault_demo.elf must be terminated with -11 (SIGSEGV), got {}",
+        "synthetic fault probe must be terminated with -11 (SIGSEGV), got {}",
         exit_code
     );
 
@@ -300,17 +380,17 @@ pub fn test_m3b_user_fault_containment() {
     let audit_after = user::cap::audit_stats();
     assert!(
         audit_after.user_faults > audit_before.user_faults,
-        "expected USER_FAULT audit event for fault_demo"
+        "expected USER_FAULT audit event for fault probe"
     );
     let free_after = buddy::stats().free_frames;
     assert_eq!(
         free_before, free_after,
-        "fault_demo termination leaked Buddy frames (before={}, after={})",
+        "fault probe termination leaked Buddy frames (before={}, after={})",
         free_before, free_after
     );
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m Ring 3 Fault Containment (/bin/fault_demo.elf): pid={} exit=-11 (SIGSEGV) user_faults={} leaked_frames=0",
+        "\x1b[32m[PASS]\x1b[0m Ring 3 Fault Containment (synthetic probe): pid={} exit=-11 (SIGSEGV) user_faults={} leaked_frames=0",
         pid,
         audit_after.user_faults - audit_before.user_faults
     );
@@ -325,7 +405,7 @@ pub fn test_m3b_repeated_spawn_fork_zero_leak() {
     // 预热 1 轮使懒初始化容器稳定，随后精确核对 SLUB 活跃对象与 Buddy 空闲帧回归基线
     let (_, rc_w1) = user::run_elf_and_wait("/bin/hello.elf").expect("warmup hello.elf");
     assert_eq!(rc_w1, 0);
-    let (_, rc_w2) = user::run_elf_and_wait("/bin/cow_demo.elf").expect("warmup cow_demo.elf");
+    let (_, rc_w2) = user::run_elf_and_wait("/bin/bench_syscall.elf").expect("warmup bench_syscall.elf");
     assert_eq!(rc_w2, 0);
     sched::reap_exited();
 
@@ -336,7 +416,7 @@ pub fn test_m3b_repeated_spawn_fork_zero_leak() {
     for _ in 0..ROUNDS {
         let (_, rc1) = user::run_elf_and_wait("/bin/hello.elf").expect("repeat hello.elf");
         assert_eq!(rc1, 0);
-        let (_, rc2) = user::run_elf_and_wait("/bin/cow_demo.elf").expect("repeat cow_demo.elf");
+        let (_, rc2) = user::run_elf_and_wait("/bin/bench_syscall.elf").expect("repeat bench_syscall.elf");
         assert_eq!(rc2, 0);
         sched::reap_exited();
     }
@@ -791,7 +871,7 @@ pub fn test_m10b_smp_parallel_sched() {
         let distinct = cpu_bitmap.load(Ordering::Acquire).count_ones() as usize;
         let got_sum = *work_sum.lock();
 
-        // 2. 并行 Ring 3 多核执行：并发运行 /bin/cow_demo.elf (mmap+fork+CoW+TLB Shootdown) 与 /bin/hello.elf
+        // 2. 并行 Ring 3 多核执行：并发运行 /bin/bench_syscall.elf (mmap+fork+CoW+TLB Shootdown) 与 /bin/hello.elf
         let r3_started = Arc::new(AtomicUsize::new(0));
         let cow_exit = Arc::new(AtomicI32::new(-1));
         let hello_exit = Arc::new(AtomicI32::new(-1));
@@ -805,8 +885,8 @@ pub fn test_m10b_smp_parallel_sched() {
                 spin += 1;
                 core::hint::spin_loop();
             }
-            let (_, rc) = crate::user::run_elf_and_wait("/bin/cow_demo.elf")
-                .expect("M10b: parallel /bin/cow_demo.elf failed");
+            let (_, rc) = crate::user::run_elf_and_wait("/bin/bench_syscall.elf")
+                .expect("M10b: parallel /bin/bench_syscall.elf failed");
             ce.store(rc, Ordering::Release);
         })
         .expect("M10b: spawn m10b-r3-cow failed");
@@ -850,7 +930,7 @@ pub fn test_m10b_smp_parallel_sched() {
         total_work, expected_work,
         "M10b: parallel worker accumulation mismatch"
     );
-    assert_eq!(cow_rc, 0, "M10b: parallel /bin/cow_demo.elf exited {}", cow_rc);
+    assert_eq!(cow_rc, 0, "M10b: parallel /bin/bench_syscall.elf exited {}", cow_rc);
     assert_eq!(
         hello_rc, 0,
         "M10b: parallel /bin/hello.elf exited {}",

@@ -464,9 +464,9 @@ pub(super) fn run_suite_ring3() -> Result<Ring3SuiteReport, &'static str> {
     if warm_rc != 0 {
         return Err("warmup /bin/hello.elf exited non-zero");
     }
-    let (_, warm_cow) = user::run_elf_and_wait("/bin/cow_demo.elf")?;
+    let (_, warm_cow) = user::run_elf_and_wait("/bin/bench_syscall.elf")?;
     if warm_cow != 0 {
-        return Err("warmup /bin/cow_demo.elf exited non-zero");
+        return Err("warmup /bin/bench_syscall.elf exited non-zero");
     }
     sched::reap_exited();
 

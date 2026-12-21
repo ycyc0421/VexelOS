@@ -232,11 +232,6 @@ pub fn test_m4_bench_all() {
     assert_eq!(r3.slub_leaked_objs, 0, "Ring 3 bench leaked SLUB objects");
     assert_eq!(r3.slub_leaked_large_pages, 0, "Ring 3 bench leaked SLUB large pages");
 
-    let wl = rep.workload.expect("M6 demo workload closure must succeed");
-    assert!(wl.passed, "M6 demo workload closure gate must pass");
-    assert_eq!(wl.buddy_leaked_frames, 0, "demo workload leaked Buddy frames");
-    assert_eq!(wl.slub_leaked_objs, 0, "demo workload leaked SLUB objects");
-
     let ad = rep.agent_demo.expect("M7 demo agent closure must succeed");
     assert!(ad.passed, "M7 demo agent closure gate must pass");
     assert_eq!(ad.buddy_leaked_frames, 0, "demo agent leaked Buddy frames");
@@ -265,7 +260,7 @@ pub fn test_m4_bench_all() {
         "\x1b[32m[PASS]\x1b[0m M7 AI-Native Execution Kernel (demo agent + bench-agent B1-B4): 4 PathClasses + Fence + Secret/ECAPMODE/ECONFLICT + Quota + 2M->4K + Zero-on-Free + IDLE_GC verified (buddy_leaked=0, slub_leaked=0)"
     );
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m M4 Benchmark Suite (bench-all): 4 suites + workload closure verified (mem+sched+storage+ring3+workload, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
+        "\x1b[32m[PASS]\x1b[0m M4 Benchmark Suite (bench-all): 5 suites verified (mem+sched+storage+ring3+agent, zero-leak=ok, ext4-clean=ok, sentinel-safe=ok)"
     );
 }
 

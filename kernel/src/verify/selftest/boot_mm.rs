@@ -22,7 +22,7 @@ use crate::mm::vmm::{self, PageFlags, PageSize};
 
 /// `bench-mem` 微基准实测结果。
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
+#[allow(dead_code)]
 pub struct BenchMemResult {
     pub touches: u64,
     pub cycles_4k_total: u64,
@@ -487,17 +487,6 @@ pub fn try_test_hugepage_split() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// 交互式 `test-hugepage` 命令入口（出错时清晰告警而非 Panic）。
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
-pub fn test_hugepage_split() {
-    if let Err(reason) = try_test_hugepage_split() {
-        kprintln!(
-            "\x1b[33m[WARN]\x1b[0m HugePage 2M->4K Split: skipped ({})",
-            reason
-        );
-    }
-}
-
 /// 7. 可容错版本的按需调页 `#PF` 测试：访问未映射 Anonymous VMA 触发自动补页、清零校验与完整回收。
 pub fn try_test_demand_paging() -> Result<(), &'static str> {
     let stats_before = buddy::stats();
@@ -564,17 +553,6 @@ pub fn try_test_demand_paging() -> Result<(), &'static str> {
         faults_after
     );
     Ok(())
-}
-
-/// 交互式 `test-demand` 命令入口。
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
-pub fn test_demand_paging() {
-    if let Err(reason) = try_test_demand_paging() {
-        kprintln!(
-            "\x1b[33m[WARN]\x1b[0m Demand Paging #PF: skipped ({})",
-            reason
-        );
-    }
 }
 
 /// 8. `bench-mem` 内存微基准：对比 4 KiB 分页 vs 2 MiB 大页跨页访存及 SLUB 分配/释放延迟。

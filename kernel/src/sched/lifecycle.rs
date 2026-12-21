@@ -1091,6 +1091,7 @@ pub fn cpu_snapshots() -> Vec<CpuSchedSnapshot> {
 
 /// 无锁汇总所有在线 CPU 累计收到的 `IPI_RESCHED (0xF1)` 次数。
 #[inline]
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn total_ipi_resched() -> u64 {
     let total = smp::total_cpu_count().min(MAX_CPUS);
     let mut sum = 0u64;

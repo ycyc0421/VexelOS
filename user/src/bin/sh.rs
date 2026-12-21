@@ -320,8 +320,8 @@ fn builtin_help() -> i32 {
   pi [args...]        Launch /bin/mini_pi.elf with foreground TTY handoff\n\
   exit [code]         Release foreground TTY and exit shell\n\
 Ring 3 /bin/*.elf programs (run by name or full path, supports 'a | b | c'):\n\
-  hello, cow_demo, cap_demo, fault_demo, bench_syscall, sandbox_pipeline,\n\
-  agent_demo, net_demo, swarm_demo, mmap_demo, contract_demo, mini_pi, sh\n",
+  hello, bench_syscall, agent_demo, net_demo, swarm_demo,\n\
+  mmap_demo, contract_demo, mini_pi, sh\n",
     );
     0
 }
@@ -552,11 +552,7 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
         b"/bin" | b"bin" => {
             const BIN_ENTRIES: &[(&[u8], &[u8])] = &[
                 (b"hello.elf", b"/bin/hello.elf\0"),
-                (b"cow_demo.elf", b"/bin/cow_demo.elf\0"),
-                (b"cap_demo.elf", b"/bin/cap_demo.elf\0"),
-                (b"fault_demo.elf", b"/bin/fault_demo.elf\0"),
                 (b"bench_syscall.elf", b"/bin/bench_syscall.elf\0"),
-                (b"sandbox_pipeline.elf", b"/bin/sandbox_pipeline.elf\0"),
                 (b"agent_demo.elf", b"/bin/agent_demo.elf\0"),
                 (b"net_demo.elf", b"/bin/net_demo.elf\0"),
                 (b"swarm_demo.elf", b"/bin/swarm_demo.elf\0"),

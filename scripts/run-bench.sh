@@ -208,7 +208,6 @@ ring3 = {}
 ring3_syscall = {}
 ring3_cow = {}
 ring3_fork = {}
-workload = {}
 agent_demo = {}
 agent_b1 = {}
 agent_b2 = {}
@@ -252,8 +251,6 @@ for line in raw_lines:
             ring3_fork = kv
     elif line.startswith("[BENCH][RING3]"):
         ring3 = parse_kv(line)
-    elif line.startswith("[BENCH][WORKLOAD]"):
-        workload = parse_kv(line)
     elif line.startswith("[BENCH][AGENT_DEMO]"):
         agent_demo = parse_kv(line)
     elif line.startswith("[BENCH][AGENT_B1]"):
@@ -286,7 +283,6 @@ required = [
     ("RING3_ELF.cow_fault", ring3_cow),
     ("RING3_ELF.fork_clone", ring3_fork),
     ("RING3", ring3),
-    ("WORKLOAD", workload),
     ("AGENT_DEMO", agent_demo),
     ("AGENT_B1", agent_b1),
     ("AGENT_B2", agent_b2),
@@ -375,13 +371,6 @@ if int(ring3.get("slub_large_leaked", "1")) != 0:
     failures.append(f"RING3 slub_large_leaked={ring3.get('slub_large_leaked')} (expected 0)")
 if ring3_fork.get("isolated") != "ok":
     failures.append(f"RING3 fork isolated={ring3_fork.get('isolated')} (expected ok)")
-
-if workload.get("status") != "pass":
-    failures.append(f"WORKLOAD status={workload.get('status')} (expected pass)")
-if int(workload.get("buddy_leaked", "1")) != 0 or int(workload.get("slub_leaked", "1")) != 0:
-    failures.append(f"WORKLOAD leaked resources: buddy={workload.get('buddy_leaked')} slub={workload.get('slub_leaked')}")
-if workload.get("scratch_clean") != "true":
-    failures.append(f"WORKLOAD scratch_clean={workload.get('scratch_clean')} (expected true)")
 
 if agent_demo.get("status") != "pass":
     failures.append(f"AGENT_DEMO status={agent_demo.get('status')} (expected pass)")
@@ -565,24 +554,9 @@ Executed inside an unprivileged Ring 3 `no_std` ELF64 binary (`/bin/bench_syscal
 
 ---
 
-## 6. Suite 5 — Flagship End-to-End Auditable Workload Closure (`demo workload` / `/bin/sandbox_pipeline.elf`)
+## 6. Suite 5 — M7 AI-Native Execution Kernel Closure (`demo agent`) & Benchmarks (`bench-agent` B1–B4)
 
-Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> Capsicum cap_enter() + CoW fork() -> EEVDF + PIP contention -> ext4 JBD2 WAL verified write & inode-bound cleanup -> F1–F4 telemetry`):
-
-| Dimension | Baseline / Metric | Result | Verification |
-| :--- | :--- | :--- | :--- |
-| **Scheduling (`SemWake2Dispatch`)** | `RR + PIP OFF` vs `EEVDF + PIP ON` | `{workload['rr_sem_cyc']}` cyc (`{workload['rr_sem_ticks']}t`) -> **`{workload['eevdf_sem_cyc']}` cyc (`{workload['eevdf_sem_ticks']}t`)** | Synchronous `Semaphore::up()` preemption outside IRQ0 |
-| **Lock Contention (PIP)** | `RR + PIP OFF` vs `EEVDF + PIP ON` | `{workload['pip_off_ticks']}t` (`{workload['pip_off_cyc']}` cyc) -> **`{workload['pip_on_ticks']}t` (`{workload['pip_on_cyc']}` cyc)** | Bounded 20-tick priority inversion eliminated |
-| **Ring 3 Sandbox Pipeline** | `/bin/sandbox_pipeline.elf` under `wl-bg-cpu` | `exit={workload['exit']}`, `wall={workload['wall_cyc']}` cyc, `cow_pf=+{workload['cow_pf']}` | Parent CoW pages untouched, FNV-1a byte-for-byte verified |
-| **Capsicum Audit Closure** | `SYS_CAP_ENTER` + `CAP_DERIVE` + `CAP_REVOKE` | `cap_enter=+{workload['cap_enter']}`, `ECAPMODE=+{workload['ecapmode']}`, `EACCES=+{workload['eacces']}`, `revokes=+{workload['revokes']}` | Visible live in `F4` HUD `AUDIT_RING` (`CAPMODE_OPEN`) |
-| **Storage & Page Cache** | Btrfs RO (`{workload['btrfs_bytes']}B`) -> ext4 JBD2 WAL | `pc_hits=+{workload['pc_hits']}`, `pc_misses=+{workload['pc_misses']}`, `pc_wb=+{workload['pc_wb']}` | `scratch_clean={workload['scratch_clean']}`, `e2fsck -fn == 0` |
-| **Deterministic Zero-Leak** | Buddy + SLUB accounting | `buddy_leaked={workload['buddy_leaked']}`, `slub_leaked={workload['slub_leaked']}`, `slub_large={workload['slub_large_leaked']}` | **`WORKLOAD PASS`** |
-
----
-
-## 7. Suite 6 — M7 AI-Native Execution Kernel Closure (`demo agent`) & Benchmarks (`bench-agent` B1–B4)
-
-### 7.1 Flagship 6-Step AI-Native Closure (`demo agent` / `/bin/agent_demo.elf`)
+### 6.1 Flagship 6-Step AI-Native Closure (`demo agent` / `/bin/agent_demo.elf`)
 
 | Verification Step | Measured Evidence | Result |
 | :--- | :--- | :--- |
@@ -592,7 +566,7 @@ Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> C
 | **2M→4K CoW + Hard Quota Fence** | `cow_2m_splits=+{agent_demo['cow_2m_splits']}`, `quota_deny=+{agent_demo['quota_deny']}`, `zero_on_free=+{agent_demo['zfree_pages']}p` | `PASS` (runaway `-12`, sibling `0`) |
 | **Zero-Leak & Clean ext4** | `exit={agent_demo['exit']}`, `wall={agent_demo['wall_cyc']}` cyc, `buddy_leaked={agent_demo['buddy_leaked']}`, `slub_leaked={agent_demo['slub_leaked']}`, `scratch_clean={agent_demo['scratch_clean']}` | **`AGENT DEMO PASS`** |
 
-### 7.2 B1 — Worktree Isolation Efficiency (`Copy-All` vs `Source-Only` vs `VexelOS Native Checkout`, `{agent_b1['rounds']}` rounds)
+### 6.2 B1 — Worktree Isolation Efficiency (`Copy-All` vs `Source-Only` vs `VexelOS Native Checkout`, `{agent_b1['rounds']}` rounds)
 
 > **Workload & Durability Boundary**: Baseline tree contains 4 `Source` files (2 KiB each = 8 KiB) + 8 `Cache` artifacts (4 KiB each = 32 KiB, total 40 KiB) on `ext4` with strict JBD2 WAL + hardware `ATA CMD_CACHE_FLUSH` per transaction. `Copy-All` and `Source-Only` persist every copied file synchronously through ext4 JBD2 WAL; `VexelOS Checkout` isolates transient speculative edits in volatile Buddy `MemTier` RAM (`0` disk writebacks during create/edit/snap+fork/discard), and only invokes `ext4` JBD2 WAL when an accepted patch is explicitly committed via `wt_apply` (1 file). Background `gc_drain` reclaim latency is measured and reported separately below.
 
@@ -605,7 +579,7 @@ Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> C
 - **Accepted-Patch Commit (`wt_apply`, 1 modified file via `ext4` JBD2 WAL + read-back fingerprint verify)**: `{agent_b1['wt_apply_med']}` cyc (`{agent_b1['wt_apply_us']}` us), `ext4` writebacks = `{agent_b1['wt_apply_disk_wb']}`.
 - **Background `IDLE_GC` Trash Reclaim (`gc_drain`, 2 discarded checkouts)**: `{agent_b1['wt_gc_drain_med']}` cyc (decoupled off the foreground `discard` path).
 
-### 7.3 B2 — 2 MiB Shared Template Scan (`4K` vs `2M`, Odd/Even Alternated), Measured `2M→4K` Split Delta & Quota Fence (`{agent_b2['rounds']}` rounds)
+### 6.3 B2 — 2 MiB Shared Template Scan (`4K` vs `2M`, Odd/Even Alternated), Measured `2M→4K` Split Delta & Quota Fence (`{agent_b2['rounds']}` rounds)
 
 | Metric | 4 KiB Mapping / Real 2 MiB Full Copy | 2 MiB Shared Template (`2M→4K` CoW) | Verification |
 | :--- | ---: | ---: | :--- |
@@ -613,7 +587,7 @@ Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> C
 | **Single-Page Write Physical Memory Expansion** | {agent_b2['full_copy_kib']} KiB (Buddy Δ = 512p) | **{agent_b2['split_cow_kib']} KiB** (Account Δ = 1p, 512× savings) | Measured live (`cow_2m_splits=+{agent_b2['cow_2m_splits']}`) |
 | **Unified Hard Quota Fence (VM + MemTier)** | Unbounded | Hard wall enforced (`quota_blocked={agent_b2['quota_blocked']}`) | Zero sibling collateral impact |
 
-### 7.4 B3 — Multi-Agent Mixed-Workload Strict 4-Group Single-Factor Ablation (`{agent_b3['samples']}` tool calls under 2 CPU Workers + `Worker` Trash Load)
+### 6.4 B3 — Multi-Agent Mixed-Workload Strict 4-Group Single-Factor Ablation (`{agent_b3['samples']}` tool calls under 2 CPU Workers + `Worker` Trash Load)
 
 > **Ablation Methodology**: Strict 4-group single-factor ladder where each adjacent step flips **exactly 1 variable** (`RR→EEVDF`, `PIP OFF→ON`, `SyncGC→IDLE_GC`). Across all 4 modes, `b3-worker-0` (lock holder), `b3-worker-1` (CPU contender), and `b3-trash-load` all run as `AgentRole::Worker` (only the kernel `wt-trash-gc` background thread runs as `AgentRole::IdleGc`). Each sample measures full end-to-end latency from `Semaphore::up()` through `b3-coord` (`AgentRole::Coordinator`, `prio=12`, `weight=9548`) acquiring the contended `RtMutex` and executing `checkout::stat_checkout()`.
 
@@ -624,7 +598,7 @@ Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> C
 | **3. `EEVDF + PIP ON + SyncGC`** (+Δ2: pure PIP lock inheritance) | {agent_b3['eevdf_pip_sync_med']} | {agent_b3['eevdf_pip_sync_p95']} | {agent_b3['eevdf_pip_sync_avg']} | {agent_b3['eevdf_pip_sync_ops']} | **{agent_b3['eevdf_pip_sync_inherits']}** |
 | **4. `EEVDF + PIP ON + IDLE_GC`** (+Δ3: pure low-weight async `IDLE_GC`) | **{agent_b3['eevdf_async_med']}** | **{agent_b3['eevdf_async_p95']}** | **{agent_b3['eevdf_async_avg']}** | {agent_b3['eevdf_async_ops']} | **{agent_b3['eevdf_pip_inherits']}** |
 
-### 7.5 B4 — Honest Security Overhead (`{agent_b4['rounds']}` rounds, Unvarnished Measured Cost)
+### 6.5 B4 — Honest Security Overhead (`{agent_b4['rounds']}` rounds, Unvarnished Measured Cost)
 
 > Security isolation is never free. Below are the exact measured per-operation CPU cycle costs of VexelOS's kernel-enforced AI-Native safety primitives on this machine:
 
@@ -638,7 +612,7 @@ Connects all four subsystems in one causal chain (`Btrfs RO CRC32C snapshot -> C
 
 ---
 
-## 8. Raw Machine-Readable Serial Output
+## 7. Raw Machine-Readable Serial Output
 
 ```text
 {chr(10).join(bench_lines)}

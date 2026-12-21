@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{cpu, pit};
-use crate::kprintln;
 use crate::sched;
 use crate::sched::task::{PRIO_NORMAL, PRIO_RT_HIGH, PRIO_RT_LOW, PRIO_RT_MID, SpawnConfig};
 use crate::sched::trace::{self, SchedPolicy, SchedReason, TRACE_CAPACITY};
@@ -18,6 +17,7 @@ use crate::sync::{RtMutex, Semaphore, pip_enabled, set_pip_enabled};
 
 /// 单次火星探路者优先级反转实验实测结果。
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub struct PipTrialResult {
     pub pip_on: bool,
     pub high_wait_ticks: u64,
@@ -236,106 +236,9 @@ pub fn run_pip_trial(enable_pip: bool) -> Result<PipTrialResult, &'static str> {
     })
 }
 
-/// 交互式 `demo pip [off|on|compare]` 命令实现。
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
-pub fn cmd_demo_pip(arg: Option<&str>) {
-    if !pit::is_calibrated() {
-        kprintln!(
-            "\x1b[33m[WARN]\x1b[0m demo pip requires active 100 Hz PIT IRQ0 ticks (PIT unavailable on this platform)."
-        );
-        return;
-    }
-    match arg.unwrap_or("compare") {
-        "off" => match run_pip_trial(false) {
-            Ok(r) => print_single_pip_result(&r),
-            Err(e) => kprintln!("\x1b[31m[DEMO PIP] Failed:\x1b[0m {}", e),
-        },
-        "on" => match run_pip_trial(true) {
-            Ok(r) => print_single_pip_result(&r),
-            Err(e) => kprintln!("\x1b[31m[DEMO PIP] Failed:\x1b[0m {}", e),
-        },
-        "compare" => {
-            kprintln!(
-                "\x1b[1;36m=== Mars Pathfinder Priority Inversion Demo (Bounded 20-Tick Trial, Policy: {}) ===\x1b[0m",
-                sched::current_policy()
-            );
-            kprintln!("  Tasks: mpf-low(prio=25, lock holder) | mpf-mid(prio=40, 20t CPU hog) | mpf-high(prio=60, waiter)");
-            let off = match run_pip_trial(false) {
-                Ok(r) => r,
-                Err(e) => {
-                    kprintln!("\x1b[31m[DEMO PIP] PIP OFF failed:\x1b[0m {}", e);
-                    return;
-                }
-            };
-            let on = match run_pip_trial(true) {
-                Ok(r) => r,
-                Err(e) => {
-                    kprintln!("\x1b[31m[DEMO PIP] PIP ON failed:\x1b[0m {}", e);
-                    return;
-                }
-            };
-            kprintln!("  Mode      HighWaitTicks  HighWaitCycles     PipInherit  PipRestore  Status");
-            kprintln!(
-                "  \x1b[31mPIP OFF\x1b[0m   {:9} ({:3}ms) {:14}  {:10}  {:10}  \x1b[31mINVERSION (20t mid starved low)\x1b[0m",
-                off.high_wait_ticks,
-                off.high_wait_ticks * 10,
-                off.high_wait_cycles,
-                off.pip_inherits,
-                off.pip_restores,
-            );
-            kprintln!(
-                "  \x1b[32mPIP ON \x1b[0m   {:9} ({:3}ms) {:14}  {:10}  {:10}  \x1b[32mRECOVERED (low boosted->60)\x1b[0m",
-                on.high_wait_ticks,
-                on.high_wait_ticks * 10,
-                on.high_wait_cycles,
-                on.pip_inherits,
-                on.pip_restores,
-            );
-            let saved_ticks = off.high_wait_ticks.saturating_sub(on.high_wait_ticks);
-            let speedup_x10 = if on.high_wait_ticks > 0 {
-                (off.high_wait_ticks * 10) / on.high_wait_ticks
-            } else {
-                off.high_wait_ticks * 10
-            };
-            kprintln!(
-                "  \x1b[36mSummary\x1b[0m : High-prio wait reduced by {} ticks ({} ms) | ~{}.{}x lower latency",
-                saved_ticks,
-                saved_ticks * 10,
-                speedup_x10 / 10,
-                speedup_x10 % 10,
-            );
-        }
-        other => {
-            kprintln!(
-                "\x1b[33mUsage:\x1b[0m demo pip [off|on|compare]  (got '{}')",
-                other
-            );
-        }
-    }
-}
-
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
-fn print_single_pip_result(r: &PipTrialResult) {
-    let tag = if r.pip_on {
-        "\x1b[32mPIP ON\x1b[0m"
-    } else {
-        "\x1b[31mPIP OFF\x1b[0m"
-    };
-    kprintln!(
-        "  [{}] high_wait={} ticks ({} ms, {} cycles) | low={}t mid={}t | PipInherit={} PipRestore={}",
-        tag,
-        r.high_wait_ticks,
-        r.high_wait_ticks * 10,
-        r.high_wait_cycles,
-        r.low_ticks,
-        r.mid_ticks,
-        r.pip_inherits,
-        r.pip_restores
-    );
-}
-
 /// Producer-Consumer 压测结果。
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub struct LockStressResult {
     pub total_items: usize,
     pub consumed_items: usize,
@@ -491,36 +394,6 @@ pub fn run_prod_cons_stress() -> LockStressResult {
         elapsed_ticks: t1.saturating_sub(t0),
         elapsed_cycles: c1.saturating_sub(c0),
     }
-}
-
-/// 交互式 `demo lock` 命令实现。
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
-pub fn cmd_demo_lock() {
-    kprintln!("\x1b[1;36m=== Producer-Consumer Contention Stress Test (Semaphore + RtMutex) ===\x1b[0m");
-    let r = run_prod_cons_stress();
-    let ok = r.consumed_items == r.total_items
-        && r.consumed_sum == r.produced_sum
-        && r.consumed_xor == r.produced_xor;
-    kprintln!(
-        "  Items      : {}/{} transferred (zero loss/corruption: {})",
-        r.consumed_items,
-        r.total_items,
-        if ok { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" }
-    );
-    kprintln!(
-        "  Checksums  : sum={:#018x} (match={})  xor={:#018x} (match={})",
-        r.consumed_sum,
-        r.consumed_sum == r.produced_sum,
-        r.consumed_xor,
-        r.consumed_xor == r.produced_xor
-    );
-    kprintln!(
-        "  Contention : mutex_locks={} contentions={} | elapsed={} ticks ({} cycles)",
-        r.mutex_acquisitions,
-        r.mutex_contentions,
-        r.elapsed_ticks,
-        r.elapsed_cycles
-    );
 }
 
 /// 单个调度策略的 `bench-sched` 评测结果。
@@ -868,58 +741,4 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
         sem_wake_avg_cycles,
         sem_wake_total_ticks,
     })
-}
-
-/// 交互式 `bench-sched` 命令：对比 `RR` / `MLFQ` / `EEVDF` 稳态切换延迟与真实唤醒派发延迟。
-#[cfg_attr(feature = "qemu-test", allow(dead_code))]
-pub fn cmd_bench_sched() {
-    if !pit::is_calibrated() {
-        kprintln!(
-            "\x1b[33m[WARN]\x1b[0m bench-sched requires active 100 Hz PIT IRQ0 ticks (PIT unavailable on this platform)."
-        );
-        return;
-    }
-    let orig = sched::current_policy();
-    kprintln!("\x1b[1;36m=== Scheduler Comparative Benchmark (Steady-State Switch & Trace Wake Latency) ===\x1b[0m");
-    let rr = match bench_one_policy(SchedPolicy::Rr) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = sched::set_policy(orig);
-            kprintln!("\x1b[31m[BENCH-SCHED] Failed (RR):\x1b[0m {}", e);
-            return;
-        }
-    };
-    let mlfq = match bench_one_policy(SchedPolicy::Mlfq) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = sched::set_policy(orig);
-            kprintln!("\x1b[31m[BENCH-SCHED] Failed (MLFQ):\x1b[0m {}", e);
-            return;
-        }
-    };
-    let eevdf = match bench_one_policy(SchedPolicy::Eevdf) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = sched::set_policy(orig);
-            kprintln!("\x1b[31m[BENCH-SCHED] Failed (EEVDF):\x1b[0m {}", e);
-            return;
-        }
-    };
-    let _ = sched::set_policy(orig);
-
-    let results = [rr, mlfq, eevdf];
-    kprintln!("  Policy   SteadySw   Switch(cyc/sw)   Irq0Wake(cyc)   SemWake2Dispatch(cyc)   SemTicks");
-    for r in &results {
-        kprintln!(
-            "  \x1b[33m{:<6}\x1b[0m   {:8}   {:14}   {:13}   {:21}   {:8}",
-            r.policy.short_name(),
-            r.steady_switches,
-            r.steady_cycles_per_switch,
-            r.wake_avg_cycles,
-            r.sem_wake_avg_cycles,
-            r.sem_wake_total_ticks,
-        );
-    }
-    kprintln!("  (Irq0Wake = sleep_ticks inside IRQ0; SemWake2Dispatch = sync Semaphore::up outside IRQ0)");
-    kprintln!("  (Restored active policy to {})", orig);
 }

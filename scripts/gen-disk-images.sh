@@ -21,14 +21,14 @@ cat >"${INITRD_ROOT}/README.txt" <<'EOF'
 VexelOS v0.7.0 - Auditable Mixed-Workload Whitebox Teaching Kernel (x86_64 Rust no_std)
 =======================================================================================
 Mount Layout:
-  /           -> POSIX USTAR InitRD (RO, includes 13 static W^X Ring 3 ELFs in /bin/, incl. /bin/sh.elf, /bin/contract_demo.elf, /bin/mmap_demo.elf, /bin/swarm_demo.elf & /bin/mini_pi.elf)
+  /           -> POSIX USTAR InitRD (RO, includes 9 static W^X Ring 3 ELFs in /bin/, incl. /bin/sh.elf, /bin/contract_demo.elf, /bin/mmap_demo.elf, /bin/swarm_demo.elf & /bin/mini_pi.elf)
   /proc       -> Dynamic Linux-style kernel telemetry (/proc/meminfo, buddyinfo,
                  slabinfo, schedstat, mounts, cacheinfo)
   /mnt/ext4   -> Linux ext4 controlled RW subset (Extent tree, JBD2 WAL, /.pi_workspace)
   /wt         -> M7 Kernel-native AI-Native Checkout engine (PathClasses, Fence, Memory Tier)
   Security    -> Capsicum capability mode + SYS_GETRANDOM (223) ChaCha20 CSPRNG + RFC 8446 TLS 1.3 HTTPS (X25519 + ChaCha20-Poly1305 + SPKI pin)
 
-Try: pi [prompt], demo swarm, demo net, demo agent, bench-agent, demo workload, bench-all, hud 1..4 (or F1-F4), audit
+Try: sh, pi [--chat], demo contracts, demo agent, demo swarm, demo mmap, demo net, bench-agent, bench-all, bench-crash, hud 1..4 (or F1-F4), audit
 EOF
 
 echo "vexel-os" >"${INITRD_ROOT}/etc/hostname"
@@ -39,7 +39,7 @@ EOF
 USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
 MINI_PI_BIN_PATH="${MINI_PI_BIN:-build/mini-pi-target/x86_64-unknown-none/release/mini_pi}"
 PACKED_ELFS=0
-for bin in hello cow_demo cap_demo fault_demo bench_syscall sandbox_pipeline agent_demo net_demo swarm_demo mmap_demo contract_demo sh; do
+for bin in hello bench_syscall agent_demo net_demo swarm_demo mmap_demo contract_demo sh; do
     if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
         cp "${USER_BIN_SRC}/${bin}" "${INITRD_ROOT}/bin/${bin}.elf"
         chmod 0755 "${INITRD_ROOT}/bin/${bin}.elf"
@@ -54,11 +54,7 @@ fi
 cat >"${INITRD_ROOT}/bin/README.txt" <<EOF
 VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
   /bin/hello.elf            - Ring 3 getpid + /README.txt & /proc/meminfo syscalls
-  /bin/cow_demo.elf         - Demand Paging (SYS_MMAP_ANON) + Copy-on-Write fork() isolation
-  /bin/cap_demo.elf         - Capsicum O_EXCL + CAP_DERIVE + CAP_ENTER (ECAPMODE) + cross-proc CAP_REVOKE
-  /bin/fault_demo.elf       - Illegal kernel VA read trapped cleanly with SIGSEGV (-11)
   /bin/bench_syscall.elf    - Ring 3 RDTSC SYS_GETPID (1000x) & CoW fork() latency benchmark
-  /bin/sandbox_pipeline.elf - End-to-end InitRD RO -> Capsicum cap_enter/CoW -> ext4 JBD2 WAL closure
   /bin/agent_demo.elf       - M7 AI-Native Checkout/Fence/Secret/ECONFLICT/Quota/2M->4K/IDLE_GC closure
   /bin/net_demo.elf         - M8a Intel e1000 DHCP + TCP HTTP/1.1 + Capsicum CAP_NET isolation closure
   /bin/swarm_demo.elf       - M12 Multi-Process Execve/Fexecve + Pipe/Dup2 + Cap-IPC + EventPoll (epoll) closure

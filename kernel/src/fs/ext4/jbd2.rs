@@ -716,6 +716,7 @@ impl Ext4Fs {
     ///    - 事务 `seq`（**已提交**）：附带 `JBD2_COMMIT_BLOCK`，目标覆盖 `jbd2_committed.txt`；
     ///    - 事务 `seq+1`（**未提交撕裂**）：缺失 `JBD2_COMMIT_BLOCK`，目标覆盖 `jbd2_torn.txt`；
     /// 3. 置位 `s_start` 并模拟掉电重挂载，验证 `replay_journal()` 精确重放已提交事务且完整回滚撕裂事务！
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     pub fn run_journal_recovery_demo(&self) -> Result<JournalDemoReport, VfsError> {
         self.sync()?;
         let lower_dev = {

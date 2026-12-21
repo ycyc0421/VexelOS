@@ -38,6 +38,7 @@ pub enum NetError {
     TimedOut,
     ConnRefused,
     NoSlots,
+    #[allow(dead_code)]
     Interrupted,
 }
 
@@ -339,6 +340,7 @@ pub fn init() {
 }
 
 /// 主动发起 ICMP Echo Request 测试往返 RTT（毫秒）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn ping(ipv4_be: u32, timeout_ms: u64) -> Result<u64, &'static str> {
     icmp::ping(ipv4_be, timeout_ms)
 }

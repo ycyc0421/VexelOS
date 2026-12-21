@@ -311,6 +311,7 @@ impl Jbd2Info {
 
 /// JBD2 崩溃恢复演示结果。
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct JournalDemoReport {
     pub initial_seq: u32,
     pub replayed_txns: u32,

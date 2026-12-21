@@ -174,23 +174,19 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     except Exception:
         pass
 
-    # 1. Populate real live telemetry via flagship `demo workload` + 2M split + Ring 3 fault containment
-    send_text(s, "test-hugepage\n")
-    time.sleep(0.9)
-    send_text(s, "demo fault\n")
-    time.sleep(0.9)
-    send_text(s, "demo workload\n")
-    wl_deadline = time.time() + 30.0
-    wl_ok = False
-    while time.time() < wl_deadline:
+    # 1. Populate real live telemetry via Stage 2A `demo contracts` (4 AI-Native Kernel Contracts)
+    send_text(s, "demo contracts\n")
+    ct_deadline = time.time() + 30.0
+    ct_ok = False
+    while time.time() < ct_deadline:
         if os.path.exists(serial_log):
             with open(serial_log, "r", encoding="utf-8", errors="replace") as sf:
-                if "WORKLOAD PASS" in sf.read():
-                    wl_ok = True
+                if "CONTRACT_DEMO PASS" in sf.read():
+                    ct_ok = True
                     break
         time.sleep(0.4)
-    if not wl_ok:
-        raise SystemExit("ERROR: Timed out waiting for 'demo workload' WORKLOAD PASS before HUD screenshots!")
+    if not ct_ok:
+        raise SystemExit("ERROR: Timed out waiting for 'demo contracts' CONTRACT_DEMO PASS before HUD screenshots!")
     time.sleep(0.4)
 
     # 1b. Run M7 AI-Native 6-step closure (`demo agent`) so F1/F4 show live Quota/Zero-on-Free/2M->4K/Checkout/Denials telemetry

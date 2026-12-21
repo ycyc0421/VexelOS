@@ -1665,6 +1665,7 @@ impl AddressSpace {
 
     /// 为 `SYS_MMAP_FILE` 注册统一页缓存文件映射 VMA（`FileShared` 或 `FilePrivate`，懒调入）。
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
     pub fn alloc_file_vma(
         &mut self,
         abs_path: &str,

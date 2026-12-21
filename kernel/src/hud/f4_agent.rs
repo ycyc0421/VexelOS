@@ -311,7 +311,7 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             cx + 12,
             th_y + 28,
             cw.saturating_sub(24),
-            "(No security audit events yet — run 'demo agent', 'demo cap' or 'demo fault' in shell)",
+            "(No security audit events yet — run 'demo agent', 'demo contracts' or 'demo net' in shell)",
             FG_MUTED,
             Some(BG_CARD),
         );

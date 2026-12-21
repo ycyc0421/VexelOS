@@ -219,7 +219,7 @@ pub extern "C" fn _start() -> ! {
         sched::start_multitasking("shell", move || {
             verify::selftest::run_all_m2_selftests(false);
             kprintln!(
-                "\x1b[36m[INFO]\x1b[0m Telemetry HUD (F1-F4 / 'hud <1..4|off>'), 'demo workload' & 'bench-all' ready"
+                "\x1b[36m[INFO]\x1b[0m Telemetry HUD (F1-F4 / 'hud <1..4|off>'), 'demo contracts', 'demo agent' & 'bench-all' ready"
             );
             console::refresh_status_bar();
             serial_println!("[VexelOS] v0.7.0 ready; launching interactive kernel shell.");

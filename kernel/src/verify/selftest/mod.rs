@@ -28,9 +28,7 @@ mod smp_sched;
 #[cfg(feature = "qemu-test")]
 mod user_ring3;
 
-pub use boot_mm::{
-    run_all_boot_selftests, test_demand_paging, test_hugepage_split, try_run_bench_mem,
-};
+pub use boot_mm::run_all_boot_selftests;
 #[cfg(feature = "qemu-test")]
 pub use contracts_tty::test_stage2a_contracts_and_tty;
 #[cfg(feature = "qemu-test")]

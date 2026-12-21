@@ -1552,6 +1552,7 @@ pub fn mark_dirty_if_dirty_or_shared_pinned(
 }
 
 /// 查询当前驻留于页缓存中的 `(dev_id, block_no)` 对应的真实 4 KiB 物理帧地址（供零拷贝物理帧同一性验证）。
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn query_block_frame_pa(dev_id: u32, block_no: u64) -> Option<PhysAddr> {
     let pc = PAGE_CACHE.lock();
     let key = PageKey { dev_id, block_no };
