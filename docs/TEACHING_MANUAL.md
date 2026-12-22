@@ -1,7 +1,7 @@
 # VexelOS 操作系统原理教学实验指导书
 
 > **适用课程**：本科《操作系统原理》《系统级编程》《计算机系统能力综合实验》课程实验与课堂白盒演示  
-> **配套系统版本**：VexelOS `v0.7.0`（生产混合 ISO `build/vexel-os.iso`，`15,161,344` 字节，SHA-256 `d61429f3b6db497023cc5aa841e279f8987f8e9721c3c23817d4f75edc92edf1`）  
+> **配套系统版本**：VexelOS `v0.7.0`（生产混合 ISO `build/vexel-os.iso`，`15,165,440` 字节，SHA-256 `e97b163074741b857525011a85ba1405f875f50072cb1ce4a656d30c3945ddb0`）  
 > **教学体系特点**：100% 离线零外部依赖 · **4 套零核心侵入补丁实验（`labs/lab1..lab4`）** · **4 核无头 100 分制一键自动判分（`make grade`）** · **开中断 (`IF=1`) 4 面板 GOP 实时教学 HUD（`F1–F4`）**  
 > **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)  
 > **配套文档**：[VexelOS 系统设计文档](./DESIGN.md) · [量化微基准与消融报告](./BENCHMARKS.md) · [VMware 实机验收手册](./VMWARE_CHECKLIST.md)

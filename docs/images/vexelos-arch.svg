@@ -11,7 +11,7 @@
   </defs>
   <rect x="0" y="0" width="920" height="510" rx="10" fill="url(#archBg)" stroke="#334155" stroke-width="1.5"/>
   <text x="460" y="28" text-anchor="middle" fill="#f8fafc" font-size="15" font-weight="700">VexelOS v0.7.0 总体架构：面向 AI Agent 并发沙箱执行的多核白盒教学操作系统内核</text>
-  <text x="460" y="45" text-anchor="middle" fill="#94a3b8" font-size="9.6">x86_64 Rust no_std + alloc · 142 个 .rs / 83,933 行 (kernel 77,793 + user 6,140) · 1 直接 Crate (limine) · 4 核 SMP · 零 XMM/x87/CRC32</text>
+  <text x="460" y="45" text-anchor="middle" fill="#94a3b8" font-size="9.6">x86_64 Rust no_std + alloc · 142 个 .rs / 84,268 行 (kernel 78,067 + user 6,201) · 1 直接 Crate (limine) · 4 核 SMP · 零 XMM/x87/CRC32</text>
 
   <!-- Layer 4: Userland, Shell, HUD & Teaching Kit -->
   <rect x="20" y="57" width="880" height="94" rx="8" fill="#172554" stroke="#38bdf8" stroke-width="1.4"/>
@@ -24,7 +24,7 @@
 
   <rect x="278" y="85" width="204" height="56" rx="5" fill="#0f172a" stroke="#0ea5e9"/>
   <text x="380" y="102" text-anchor="middle" fill="#e2e8f0" font-size="10.1" font-weight="700">Ring 3 交互式 Shell (/bin/sh.elf)</text>
-  <text x="380" y="116" text-anchor="middle" fill="#94a3b8" font-size="8.6">管道 | · 重定向 &lt; &gt; &gt;&gt; · 12 内建命令</text>
+  <text x="380" y="116" text-anchor="middle" fill="#94a3b8" font-size="8.6">管道 | · 重定向 &lt; &gt; &gt;&gt; · 13 内建命令</text>
   <text x="380" y="129" text-anchor="middle" fill="#7dd3fc" font-size="8.4">wt 时间线 CLI · domrun 72B 回执沙箱</text>
 
   <rect x="492" y="85" width="196" height="56" rx="5" fill="#0f172a" stroke="#0ea5e9"/>

@@ -14,7 +14,7 @@
 | **Storage Backend** | `ext4=RW(ahci-dma)` (AHCI disks=`1`, post-bench `e2fsck -fn` exit `0`) |
 | **Guest CPU Telemetry** | `vendor=AuthenticAMD`, `pit_cal=true`, `est_mhz=2494 MHz`, `tsc_hz=2494941900 Hz` |
 | **Hardware Protections** | `NXE=true`, `CPUID.PCID=false`, `CR4.PCIDE=false`, `SMEP=true` |
-| **Production ISO** | `build/vexel-os.iso` (`sha256=d61429f3b6db497023cc5aa841e279f8987f8e9721c3c23817d4f75edc92edf1`) |
+| **Production ISO** | `build/vexel-os.iso` (`sha256=e97b163074741b857525011a85ba1405f875f50072cb1ce4a656d30c3945ddb0`) |
 | **Reproducible Command** | `make bench` |
 
 ---

@@ -3,7 +3,7 @@
 > **VexelOS：面向 AI Agent 并发沙箱执行的 `no_std` Rust x86_64 多核白盒教学操作系统内核**  
 > **A Multicore Whitebox Teaching OS Kernel in `no_std` Rust for Concurrent AI Agent Sandboxed Execution (`v0.7.0`)**
 
-传统方案借助用户态 `git worktree`、`fuse-overlayfs` 或容器胶水拼接 AI Agent 沙箱，无法在单一内核边界内统一解决**工作区快照去重与零写放大隔离、虚拟内存与工作区叠加层统一硬配额防 OOM 连坐、多核并发下低尾延迟调度与跨核孤儿进程收割，以及不可逆能力安全审计**。**VexelOS `v0.7.0`** 面向 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK` · 方向 1：操作系统内核实现，队伍 ID：`T2026102699913644`）**，基于 **142 个 Rust 源文件 / 83,933 行**零第三方算法依赖的 `no_std + alloc` 内核与用户态代码（仅 **1 个直接外部 Crate：`limine 0.5.0`** 及其传递依赖 `bitflags 2.13.2`），完整构建起可实测、可消融、可教学的多核内核执行闭环。
+传统方案借助用户态 `git worktree`、`fuse-overlayfs` 或容器胶水拼接 AI Agent 沙箱，无法在单一内核边界内统一解决**工作区快照去重与零写放大隔离、虚拟内存与工作区叠加层统一硬配额防 OOM 连坐、多核并发下低尾延迟调度与跨核孤儿进程收割，以及不可逆能力安全审计**。**VexelOS `v0.7.0`** 面向 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK` · 方向 1：操作系统内核实现，队伍 ID：`T2026102699913644`）**，基于 **142 个 Rust 源文件 / 84,268 行**零第三方算法依赖的 `no_std + alloc` 内核与用户态代码（仅 **1 个直接外部 Crate：`limine 0.5.0`** 及其传递依赖 `bitflags 2.13.2`），完整构建起可实测、可消融、可教学的多核内核执行闭环。
 
 ![VexelOS v0.7.0 四层模块化多核内核总体架构图](./docs/images/vexelos-arch.svg)
 
@@ -11,7 +11,7 @@
 
 ## 核心架构亮点
 
-- **4 核 SMP 硬件底座与零 VirtIO 双模引导**：采用 Limine `v9.6.7` UEFI + Legacy BIOS 混合单 ISO（`15,161,344` 字节，~14.46 MiB），实现 Per-CPU `GS_BASE`、ACPI MADT/xAPIC/IOAPIC、100 Hz LAPIC Timer、无死锁 IPI TLB Shootdown、Ticket `IrqSpinLock`、PCI AHCI SATA DMA、Intel `e1000` 硬件中断驱动以及 PAT WC + 最高 16 MiB 分片 `ScanlineBuffer` 双缓冲 GOP 控制台；面向 VMware Workstation / Intel x86_64 宿主 Fusion 硬件规范设计，零 VirtIO 依赖，生产镜像零 `0xf4` 调试退出指令。
+- **4 核 SMP 硬件底座与零 VirtIO 双模引导**：采用 Limine `v9.6.7` UEFI + Legacy BIOS 混合单 ISO（`15,165,440` 字节，~14.46 MiB），实现 Per-CPU `GS_BASE`、ACPI MADT/xAPIC/IOAPIC、100 Hz LAPIC Timer、无死锁 IPI TLB Shootdown、Ticket `IrqSpinLock`、PCI AHCI SATA DMA、Intel `e1000` 硬件中断驱动以及 PAT WC + 最高 16 MiB 分片 `ScanlineBuffer` 双缓冲 GOP 控制台；面向 VMware Workstation / Intel x86_64 宿主 Fusion 硬件规范设计，零 VirtIO 依赖，生产镜像零 `0xf4` 调试退出指令。
 - **4 层内核原生 `LayerFS` 工作区文件系统（`kernel/src/fs/layerfs/`）**：严格向下无环 4 层结构——`cas`/`policy`（纯 32 位整数 FIPS 180-4 SHA-256 页级内容寻址去重、释放清零与 `Source`/`Cache`/`Local(Secret)`/`Hidden` 四类路径分流）、`history`（不可变扁平 `Manifest` 与 $O(1)$ `branch`/`commit`/`rewind`/`log`）、`overlay`/`fence`（单一 `WorkspaceQuotaLedger` 总账、`Change-Time Fence` 变更围栏与 53-bit `Slot+Gen` `ESTALE` 防陈旧）与 `merge`/`vfs_adapter`（SHA-256 三路合并与异步低优 `IDLE_GC`）。会话期工作树驻留内存态 CAS 零磁盘写放大，经审阅三路 `merge` 原子落盘 `ext4` JBD2 WAL 持久化。
 - **持久化存储与 65 点掉电一致性保障**：1024 桶零堆开放寻址 Page Cache（`LRU` / `Clock` 热切换）、统一 `VMM↔PageCache` 文件映射 `mmap`（`SYS_MMAP_FILE=206`）与可睡眠 `#PF`、标准 `ext4` Extent + JBD2 WAL 事务守护（`Ext4TxGuard`），并通过 65 点整块掉电与 4 KiB 跨扇区撕裂故障注入（`bench-crash`）及宿主机 `e2fsck -fn == 0` 严格互验。
 - **统一层次硬配额、`2M→4K` 写时裂变与多核实时同步**：Linux Buddy（Order `0..10`）+ SLUB（`kmalloc-16..2048`）+ `PG_ZERO_ON_FREE` 释放清零；`Session→ToolCall` 层次 `SandboxMemAccount` 统一记账用户态 VM 与 LayerFS 内存页，防止单个失控 Worker 触发 OOM 连坐；共享 2 MiB 大页模板写时在线裂变为 4 KiB CoW 页；4 核 SMP 支持 `EEVDF`/`MLFQ`/`RR` 在线热切换、只降不升 `AgentRole` QoS 与跨核传递式 `RtMutex` 优先级继承（PIP）。
@@ -22,7 +22,7 @@
 
 ## 4 核 5 组单因素消融与全栈量化实测核心指标
 
-> **实测口径声明**：以下全部数据由 `make bench`（`scripts/run-bench.sh`）驱动冻结生产镜像 `build/vexel-os.iso`（`15,161,344` 字节，SHA-256 `d61429f3b6db497023cc5aa841e279f8987f8e9721c3c23817d4f75edc92edf1`）在 **QEMU 8.2.2 + UEFI/OVMF + KVM (`-M q35 -smp 4 -cpu host`, `AuthenticAMD 2494 MHz`, `256 MiB RAM`, `ext4=RW(ahci-dma)`)** 下通过全序列化 `lfence; rdtsc; lfence` 纯整型实测采集，与 [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md) 逐字一致。
+> **实测口径声明**：以下全部数据由 `make bench`（`scripts/run-bench.sh`）驱动冻结生产镜像 `build/vexel-os.iso`（`15,165,440` 字节，SHA-256 `e97b163074741b857525011a85ba1405f875f50072cb1ce4a656d30c3945ddb0`）在 **QEMU 8.2.2 + UEFI/OVMF + KVM (`-M q35 -smp 4 -cpu host`, `AuthenticAMD 2494 MHz`, `256 MiB RAM`, `ext4=RW(ahci-dma)`)** 下通过全序列化 `lfence; rdtsc; lfence` 纯整型实测采集，与 [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md) 逐字一致。
 
 | 评测维度 | 实验设计 / 对照组 | 4 核 AHCI DMA 冻结 ISO 实测结果 | 核心结论 |
 | :--- | :--- | :--- | :--- |
@@ -93,7 +93,7 @@ bash scripts/build-docs-pdf.sh  # 离线生成纯开源嵌入字体设计文档 
 
 ## 工程约束、跨平台兼容与文档导航
 
-- **源码与依赖洁净度**：`kernel/`（129 文件 / `77,793` 行）+ `user/`（13 文件 / `6,140` 行）合计 **142 个 `.rs` 文件 / 83,933 行**（`kernel/src/` + `user/src/` 共 140 源码文件 `83,917` 行 + 2 个 `build.rs` 16 行），强制 `cargo build --locked` 零警告通过；**仅 1 个直接外部 Crate（`limine 0.5.0`，传递依赖 `bitflags 2.13.2`）**；全部内核与 8/8 用户态 ELF 经 `make verify-iso` 核验满足**零 XMM/AVX、零 x87、零硬件 `crc32`、生产核零 `0xf4` 与 4 KiB 页级 `W^X`**。
+- **源码与依赖洁净度**：`kernel/`（129 文件 / `78,067` 行）+ `user/`（13 文件 / `6,201` 行）合计 **142 个 `.rs` 文件 / 84,268 行**（`kernel/src/` + `user/src/` 共 140 源码文件 `84,252` 行 + 2 个 `build.rs` 16 行），强制 `cargo build --locked` 零警告通过；**仅 1 个直接外部 Crate（`limine 0.5.0`，传递依赖 `bitflags 2.13.2`）**；全部内核与 8/8 用户态 ELF 经 `make verify-iso` 核验满足**零 XMM/AVX、零 x87、零硬件 `crc32`、生产核零 `0xf4` 与 4 KiB 页级 `W^X`**。
 - **验证与 VMware 兼容状态**：已在 QEMU 完成全套 8 模式自动化冒烟（BIOS/UEFI、4 核 SMP、PCI AHCI SATA DMA、`e1000` 硬件中断、无串口安全降级、65 点掉电恢复与 `e2fsck -fn == 0`）、4 核 KVM 量化评测与 4 实验 100/100 判分；默认生产 ISO 已针对 VMware Workstation / Intel x86_64 宿主 Fusion 完成零 VirtIO 硬件兼容设计，提供 [`docs/VMWARE_CHECKLIST.md`](./docs/VMWARE_CHECKLIST.md) 8 项实机验收清单供实机点验。
 
 | 文档 | 说明 |

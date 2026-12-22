@@ -4,7 +4,7 @@
 > **核心定位**：面向 AI Agent 并发沙箱执行的 `no_std` Rust x86_64 多核白盒教学操作系统内核  
 > **赛事与赛道**：2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK` · 方向 1：操作系统内核实现）  
 > **参赛队伍 ID**：`T2026102699913644` · **工具链**：Rust Edition 2024（`nightly-2026-12-08`，强制 `cargo build --locked`）  
-> **生产 ISO 指纹**：`build/vexel-os.iso`（`15,161,344` 字节，~14.46 MiB，SHA-256 `d61429f3b6db497023cc5aa841e279f8987f8e9721c3c23817d4f75edc92edf1`）  
+> **生产 ISO 指纹**：`build/vexel-os.iso`（`15,165,440` 字节，~14.46 MiB，SHA-256 `e97b163074741b857525011a85ba1405f875f50072cb1ce4a656d30c3945ddb0`）  
 > **许可协议**：文档与配图采用 [CC BY-SA 4.0](./LICENSE-DOCS.md) · 源代码采用 [MIT License](../LICENSE) · 第三方声明见 [THIRD_PARTY.md](./THIRD_PARTY.md)
 
 ---
@@ -35,7 +35,7 @@
 3. **多核混合负载下的控制面尾延迟与孤儿进程泄露**：低延迟交互型控制面（Coordinator）、计算密集型探索任务（Worker）与后台垃圾回收（IdleGc）共享多核处理器与内核锁；缺少跨核传递性优先级继承（PIP）时极易发生多锁链优先级反转，而工具调用产生的双层 `fork()` 孤儿孙进程在传统 POSIX 模型下往往脱离父进程管控成为长存残留。
 4. **传统教学内核的黑盒与脱节困境**：多数教学内核停留在单核玩具文件系统与纯串口日志阶段，学生难以直观看见真实 4 核 SMP 调度、4K/2M 页表裂变、JBD2 日志崩溃恢复与能力沙箱如何协同工作。
 
-为此，**VexelOS `v0.7.0`** 确立了清晰统一的内核命题：**面向 AI Agent 并发沙箱执行的 `no_std` Rust x86_64 多核白盒教学操作系统内核**。系统在 **142 个 Rust 源文件 / 83,933 行**零第三方算法依赖的源码内，将 **4 核 SMP 硬件底座**、**统一 `VMM↔PageCache` 内存子系统与层次配额**、**`ext4` JBD2 WAL + 4 层内核原生 `LayerFS`**、**四大 AI Agent 执行契约 + Capsicum 能力沙箱 + 裸机 `e1000` 网络栈**、**开中断 (`IF=1`) 4 面板 GOP 教学 HUD** 与 **4 套零侵入自动判分实验**融合为完整自洽的工程闭环。
+为此，**VexelOS `v0.7.0`** 确立了清晰统一的内核命题：**面向 AI Agent 并发沙箱执行的 `no_std` Rust x86_64 多核白盒教学操作系统内核**。系统在 **142 个 Rust 源文件 / 84,268 行**零第三方算法依赖的源码内，将 **4 核 SMP 硬件底座**、**统一 `VMM↔PageCache` 内存子系统与层次配额**、**`ext4` JBD2 WAL + 4 层内核原生 `LayerFS`**、**四大 AI Agent 执行契约 + Capsicum 能力沙箱 + 裸机 `e1000` 网络栈**、**开中断 (`IF=1`) 4 面板 GOP 教学 HUD** 与 **4 套零侵入自动判分实验**融合为完整自洽的工程闭环。
 
 ### 1.2 四层模块化总体架构
 
@@ -52,25 +52,25 @@ VexelOS 自底向上划分为严格无环的四层模块化架构，跨层调用
 
 ### 1.3 源码规模与极简依赖统计
 
-全仓强制采用 `cargo build --locked` 离线构建，**仅依赖 1 个直接外部 Crate（`limine 0.5.0` 及其传递依赖 `bitflags 2.13.2`）**，零第三方内存分配器、文件系统、密码学、网络协议栈或 ELF 加载库。精确源码分布统计如下（共计 **142 个 `.rs` 文件 / 83,933 行**，其中核心源码目录 `kernel/src/` + `user/src/` 为 140 文件 83,917 行，另含 2 个 `build.rs` 共 16 行）：
+全仓强制采用 `cargo build --locked` 离线构建，**仅依赖 1 个直接外部 Crate（`limine 0.5.0` 及其传递依赖 `bitflags 2.13.2`）**，零第三方内存分配器、文件系统、密码学、网络协议栈或 ELF 加载库。精确源码分布统计如下（共计 **142 个 `.rs` 文件 / 84,268 行**，其中核心源码目录 `kernel/src/` + `user/src/` 为 140 文件 84,252 行，另含 2 个 `build.rs` 共 16 行）：
 
 | 子系统目录 | `.rs` 文件数 | 代码行数 (LoC) | 核心职责 |
 | :--- | ---: | ---: | :--- |
-| `kernel/src/arch/` | 12 | 5,255 | CPUID/PAT/NXE/SMEP/PCID、Per-CPU `GS_BASE`、ACPI MADT、xAPIC/IOAPIC/LAPIC Timer、IPI Shootdown、GDT/TSS/IST1-3、256 项 `naked_asm!` IDT、`SYSCALL`/`swapgs` |
+| `kernel/src/arch/` | 12 | 5,272 | CPUID/PAT/NXE/SMEP/PCID、Per-CPU `GS_BASE`、ACPI MADT、xAPIC/IOAPIC/LAPIC Timer、IPI Shootdown、GDT/TSS/IST1-3、256 项 `naked_asm!` IDT、`SYSCALL`/`swapgs` |
 | `kernel/src/mm/` | 9 | 8,774 | Buddy (Order `0..10`) + `PG_ZERO_ON_FREE`、SLUB (`kmalloc-16..2048`)、4K/2M VMM + PAT WC + UC MMIO、VMA、`AddressSpace` + 层次配额 + 统一文件 `mmap` |
-| `kernel/src/sched/` | 11 | 6,019 | 4 核 SMP 两阶段切换、`IPI_RESCHED`、EEVDF / MLFQ / RR、三级 `AgentRole` QoS、传递性 PIP、1024 槽零堆调度轨迹环 |
+| `kernel/src/sched/` | 11 | 6,044 | 4 核 SMP 两阶段切换、`IPI_RESCHED`、EEVDF / MLFQ / RR、三级 `AgentRole` QoS、传递性 PIP、1024 槽零堆调度轨迹环 |
 | `kernel/src/sync/` | 4 | 650 | 公平 Ticket `IrqSpinLock`（自旋期轮询 TLB Shootdown）、阻塞 `Semaphore`、传递性 `RtMutex` 与 `TaskMutex` |
-| `kernel/src/drivers/` | 8 | 5,285 | PCI 枚举、PCI AHCI SATA DMA（MSI/IOAPIC）、ATA PIO、统一块设备抽象、Intel `e1000` 硬件中断网卡、加固 `i8042` PS/2、交互式 TTY |
+| `kernel/src/drivers/` | 8 | 5,342 | PCI 枚举、PCI AHCI SATA DMA（MSI/IOAPIC）、ATA PIO、统一块设备抽象、Intel `e1000` 硬件中断网卡、加固 `i8042` PS/2、交互式 TTY |
 | `kernel/src/fs/` | 20 | 12,953 | 统一 VFS、1024 桶零堆 `PageCache`、InitRD、`/proc`、`ext4/`（6 文件 5,166 行，含 JBD2 与 65 点掉电注入）、`layerfs/`（8 文件 3,877 行） |
 | `kernel/src/agent/` | 5 | 1,200 | `BranchContext` 透明路由、`AgentDomain` 4 核孤儿收割、层次配额桥接、72B `ExecutionReceipt`、`Concord` 版本代数 |
-| `kernel/src/user/` | 13 | 8,469 | 38 项受控系统调用（`syscall/` 7 文件）、静态 `W^X` ELF64 加载器、Capsicum + 64 条审计环、能力传递 IPC、`EventPoll(epoll)`、`uaccess` |
+| `kernel/src/user/` | 13 | 8,472 | 38 项受控系统调用（`syscall/` 7 文件）、静态 `W^X` ELF64 加载器、Capsicum + 64 条审计环、能力传递 IPC、`EventPoll(epoll)`、`uaccess` |
 | `kernel/src/net/` | 9 | 3,202 | 零依赖 L2–L4 TCP/IP（Eth/ARP/IPv4/ICMP/UDP/DHCP/DNS/16 槽 TCP）、`NET_POLL_LOCK` PIP 串行化与纯整数 ChaCha20 CSPRNG |
 | `kernel/src/hud/` | 5 | 2,812 | 开中断 (`IF=1`) 4 面板 GOP 实时教学遥测 HUD（`f1_mm`/`f2_pt`/`f3_sched`/`f4_agent`/`mod`） |
-| `kernel/src/verify/` | 25 | 18,364 | 内核全栈自检回归套件、序列化 `RDTSC` 核心微基准、5 组单因素消融评测与子系统演示驱动 |
-| `kernel/src/` 顶层 | 7 | 4,802 | `main.rs`、`boot.rs`、`serial.rs`、`font.rs`、`fb.rs`、`console.rs`、`shell.rs`（1,039 行精简内核运维命令台） |
-| `user/src/` | 12 | 6,132 | 零依赖 Ring 3 系统调用库 `lib.rs`（1,207 行）与 **8 个静态 `W^X` ELF**（其中 `sh/` 4 文件 2,269 行） |
+| `kernel/src/verify/` | 25 | 18,390 | 内核全栈自检回归套件、序列化 `RDTSC` 核心微基准、5 组单因素消融评测与子系统演示驱动 |
+| `kernel/src/` 顶层 | 7 | 4,948 | `main.rs`、`boot.rs`、`serial.rs`、`font.rs`、`fb.rs`、`console.rs`、`shell.rs`（1,053 行精简内核运维命令台） |
+| `user/src/` | 12 | 6,193 | 零依赖 Ring 3 系统调用库 `lib.rs`（1,207 行）与 **8 个静态 `W^X` ELF**（其中 `sh/` 4 文件 2,330 行） |
 | `kernel/build.rs` & `user/build.rs` | 2 | 16 | 链接脚本变更重编声明 |
-| **全仓 Rust 合计** | **142** | **83,933** | **仅 1 直接外部 Crate (`limine 0.5.0`)，`--locked` 零编译警告** |
+| **全仓 Rust 合计** | **142** | **84,268** | **仅 1 直接外部 Crate (`limine 0.5.0`)，`--locked` 零编译警告** |
 
 ---
 
@@ -78,7 +78,7 @@ VexelOS 自底向上划分为严格无环的四层模块化架构，跨层调用
 
 ### 2.1 Limine 双模混合 ISO 与 Per-CPU SMP 启动
 
-`scripts/build-iso.sh` 使用锁定版本 Limine `v9.6.7-binary` 与 `xorriso` 生成同时内置 Legacy BIOS 与 UEFI El Torito 引导项的单一混合 ISO `build/vexel-os.iso`（`15,161,344` 字节），打包 `/boot/{vexel-os,initrd.tar,ext4.img}` 与 `/notices/{LICENSE,LICENSE-DOCS.md,THIRD_PARTY.md}`。内核引导阶段基于 Limine Base Revision 3 校验 HHDM（`0xffff_8000_0000_0000`）、高半核加载基址（`0xffff_ffff_8000_0000`）、256 项全量物理内存图与 GOP 帧缓冲描述符。
+`scripts/build-iso.sh` 使用锁定版本 Limine `v9.6.7-binary` 与 `xorriso` 生成同时内置 Legacy BIOS 与 UEFI El Torito 引导项的单一混合 ISO `build/vexel-os.iso`（`15,165,440` 字节），打包 `/boot/{vexel-os,initrd.tar,ext4.img}` 与 `/notices/{LICENSE,LICENSE-DOCS.md,THIRD_PARTY.md}`。内核引导阶段基于 Limine Base Revision 3 校验 HHDM（`0xffff_8000_0000_0000`）、高半核加载基址（`0xffff_ffff_8000_0000`）、256 项全量物理内存图与 GOP 帧缓冲描述符。
 
 在多核初始化阶段，BSP 解析 ACPI MADT 发现处理器本地 APIC ID 与 IOAPIC 拓扑，完成 Per-CPU `GS_BASE` 结构体初始化、独立 GDT/TSS/IST1-3 栈分配与 256 项 `naked_asm!` IDT 安装后，唤醒全部应用处理器（AP）至多 4 核在线（`online=4/4`）：
 
@@ -92,7 +92,7 @@ VexelOS 自底向上划分为严格无环的四层模块化架构，跨层调用
 
 1. **PCI AHCI SATA DMA 与块设备分层（`drivers/ahci.rs`、`ata.rs`、`block.rs`）**：通过 PCI 配置空间枚举 AHCI HBA（`Class 0x01 / Subclass 0x06`），对 ABAR 寄存器执行全物理内存图防重叠校验并以 `UC` 强序映射；支持 32/64-bit MSI 中断优先绑定与 IOAPIC INTx 自动回退，通过 PRDT 物理散射/聚集列表完成零拷贝 DMA 读写；未检测到 AHCI 控制器时自动平滑回退至 ATA PIO 或 Limine 模块 Buddy RAMDisk。
 2. **Intel `e1000` 裸机硬件中断网卡（`drivers/e1000.rs`）**：原生兼容 QEMU `82540EM (0x100E)` 与 VMware `82545EM (0x100F)`，配置 32×2048 B DMA 收发描述符环与 IOAPIC 硬件中断；接收路径采用静态 1536 B `.bss` 租借缓冲将驱动栈帧压缩至 `< 200 B`，无网卡环境静默降级。
-3. **GOP PAT WC、最高 16 MiB 分片 `ScanlineBuffer` 与外设加固**：探测 `IA32_PAT` 并将 GOP 帧缓冲重映射为 `Write-Combining (WC)` 缓存属性；控制台与 HUD 均采用按扫描行分片（单片 `<= 1 MiB`、上限 `16 MiB`、8 字节对齐标量 64-bit MMIO 写入）的双缓冲引擎，突破连续物理内存上限以支持 `1280×800` 及 `1920×1080` 高分辨率零闪烁 `2xBUF`；`i8042` PS/2 驱动过滤辅口鼠标包并辅以 100 Hz 轮询兜底；COM1 (`0x3F8`) 具备浮空总线检测与连续 8 次 TX 超时自动熔断，确保无串口或阻塞串口环境下绝不卡死。
+3. **GOP PAT WC、最高 16 MiB 分片 `ScanlineBuffer` 与外设加固**：探测 `IA32_PAT` 并将 GOP 帧缓冲重映射为 `Write-Combining (WC)` 缓存属性；控制台与 HUD 均采用按扫描行分片（单片 `<= 1 MiB`、上限 `16 MiB`、8 字节对齐标量 64-bit MMIO 写入与 2D 脏矩形局部刷屏合并提交）的双缓冲引擎，突破连续物理内存上限以支持 `1280×800` 及 `1920×1080` 高分辨率零闪烁 `2xBUF`；`i8042` PS/2 驱动关闭辅口上报并通过 IOAPIC `IRQ12` (`0x2C`) 兜底排空辅口鼠标缓冲、辅以 100 Hz 轮询防失锁；COM1 (`0x3F8`) 具备浮空总线检测与连续 8 次 TX 超时自动熔断，确保无串口或阻塞串口环境下绝不卡死。
 
 ---
 
@@ -202,7 +202,7 @@ VexelOS 通过 `SYSCALL`/`SYSRET` 暴露 **精确 38 项受控系统调用**（`
 
 | ELF 二进制 | 职责与覆盖子系统 |
 | :--- | :--- |
-| `/bin/sh.elf` | 零堆交互式 POSIX Shell（4 文件 2,269 行）：前台 TTY 控制（`Ctrl-C`/`Ctrl-D`）、多级管道 `\|`、`<`/`>`/`>>` 重定向、12 个内建命令（`help`/`echo`/`cat`/`grep`/`wc`/`ls`/`pwd`/`rm`/`cp`/`mv`/`touch`/`exit`）、原生 `wt` 时间线命令集（`create`/`write`/`commit`/`log`/`rewind`/`diff`/`branch`/`merge`/`discard`）与 `domrun` 72B 回执隔离执行器 |
+| `/bin/sh.elf` | 零堆交互式 POSIX Shell（4 文件 2,330 行）：前台 TTY 控制（`Ctrl-C`/`Ctrl-D`）、多级管道 `\|`、`<`/`>`/`>>` 重定向、13 个内建命令（`help`/`clear`/`echo`/`cat`/`grep`/`wc`/`ls`/`pwd`/`rm`/`cp`/`mv`/`touch`/`exit`）、原生 `wt` 时间线命令集（`create`/`write`/`commit`/`log`/`rewind`/`diff`/`branch`/`merge`/`discard`）与 `domrun` 72B 回执隔离执行器 |
 | `/bin/contract_demo.elf` | 四大 AI Agent 内核执行契约端到端验证（透明 POSIX 路由、`First-Commit-Wins`、层次配额、4 核双层 `fork` 孤儿收割、72B `ExecutionReceipt`、`Concord` 版本冲突检测） |
 | `/bin/agent_demo.elf` | `LayerFS` + Capsicum `cap_enter` + `Secret` 防外泄 + `AgentRole` 禁提权 + `2M→4K` 裂变 + 统一硬配额综合沙箱演练 |
 | `/bin/swarm_demo.elf` | 多进程 `execve`/`fexecve` + 能力 FD 传递 IPC（`SYS_IPC_*`）+ `EventPoll`（`SYS_EPOLL_*`）协同验证 |
@@ -237,7 +237,7 @@ VexelOS 通过 `SYSCALL`/`SYSRET` 暴露 **精确 38 项受控系统调用**（`
 
 ## 第 8 章 定量性能评测与 5 组单因素消融分析
 
-本节全部数据由 `make bench`（`scripts/run-bench.sh`）自动驱动冻结生产镜像 `build/vexel-os.iso`（`sha256=d61429f3b6db497023cc5aa841e279f8987f8e9721c3c23817d4f75edc92edf1`），在 **QEMU 8.2.2 + UEFI/OVMF + KVM (`-M q35 -smp 4 -cpu host`, `AuthenticAMD 2494 MHz`, `256 MiB RAM`, `ext4=RW(ahci-dma)`)** 环境下通过全序列化 `lfence; rdtsc; lfence` 纯整型实测采集，与 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) 逐字一致，测试结束后突变磁盘经 `e2fsck -fn` 验证退出码为 `0`。
+本节全部数据由 `make bench`（`scripts/run-bench.sh`）自动驱动冻结生产镜像 `build/vexel-os.iso`（`sha256=e97b163074741b857525011a85ba1405f875f50072cb1ce4a656d30c3945ddb0`），在 **QEMU 8.2.2 + UEFI/OVMF + KVM (`-M q35 -smp 4 -cpu host`, `AuthenticAMD 2494 MHz`, `256 MiB RAM`, `ext4=RW(ahci-dma)`)** 环境下通过全序列化 `lfence; rdtsc; lfence` 纯整型实测采集，与 [`docs/BENCHMARKS.md`](./BENCHMARKS.md) 逐字一致，测试结束后突变磁盘经 `e2fsck -fn` 验证退出码为 `0`。
 
 ### 8.1 核心内核子系统微基准实测
 

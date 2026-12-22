@@ -1,6 +1,6 @@
 # VexelOS VMware 实机验收与希冀 GitLab 交付手册
 
-> **适用镜像**：VexelOS `v0.7.0` 生产混合 ISO `build/vexel-os.iso`（`15,161,344` 字节，~14.46 MiB，SHA-256 `d61429f3b6db497023cc5aa841e279f8987f8e9721c3c23817d4f75edc92edf1`）  
+> **适用镜像**：VexelOS `v0.7.0` 生产混合 ISO `build/vexel-os.iso`（`15,165,440` 字节，~14.46 MiB，SHA-256 `e97b163074741b857525011a85ba1405f875f50072cb1ce4a656d30c3945ddb0`）  
 > **硬件验证状态**：已完成面向 VMware 硬件规范的零 VirtIO 兼容设计与 QEMU 全模式自动化验证（含 4 核 SMP、UEFI/BIOS 双启、PCI AHCI SATA DMA、Intel `e1000` 硬件中断、无串口安全降级、65 点 `bench-crash` 与 `e2fsck -fn == 0`）；本手册提供 **8 项标准实机点验清单**，供项目所有者在 VMware Workstation / Intel x86_64 宿主 Fusion 环境完成最终实机确认  
 > **文档许可协议**：[Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)](./LICENSE-DOCS.md)
 
