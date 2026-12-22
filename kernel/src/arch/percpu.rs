@@ -16,6 +16,11 @@ pub use crate::arch::x86_64::percpu::{
     current_user_proc_ptr, init_ap, set_kernel_rsp0,
 };
 
+#[cfg(target_arch = "riscv64")]
+pub use crate::arch::riscv64::percpu::{
+    current, current_cpu_id, current_tid, current_user_proc_ptr, set_kernel_rsp0,
+};
+
 /// 内核静态支持的最大逻辑 CPU 核心数（兼顾 256–512 MiB 内存紧凑性与多核扩展）。
 pub const MAX_CPUS: usize = 16;
 
@@ -66,7 +71,10 @@ pub struct PerCpu {
     pub pending_prev_action: AtomicU8,
     /// `0x71`: 本 CPU 是否已完成多核调度器就绪注册并进入调度循环。
     pub sched_ready: AtomicBool,
-    _pad2: [u8; 6],
+    /// `0x72`: 多路复用软件 IPI 待处理位图（RISC-V 单一 SSIP 向量分发用；x86_64 保持 0）。
+    #[allow(dead_code)]
+    pub pending_ipi_mask: AtomicU8,
+    _pad2: [u8; 5],
     /// `0x78`: 本 CPU 累计非空闲运行滴答数（用于 F3 HUD / `smp` 利用率计算）。
     pub busy_ticks: AtomicU64,
     /// `0x80`: 本 CPU 累计空闲滴答数。
@@ -128,7 +136,8 @@ impl PerCpu {
             pending_prev_tid: AtomicU32::new(u32::MAX),
             pending_prev_action: AtomicU8::new(0),
             sched_ready: AtomicBool::new(false),
-            _pad2: [0; 6],
+            pending_ipi_mask: AtomicU8::new(0),
+            _pad2: [0; 5],
             busy_ticks: AtomicU64::new(0),
             idle_ticks: AtomicU64::new(0),
             switches: AtomicU64::new(0),
@@ -170,6 +179,7 @@ pub fn set_active_pml4_phys(pml4_phys: u64) {
 
 /// 更新 BSP 的硬件处理器 ID（在读取硬件 APIC/Hart ID 后校正）。
 #[inline]
+#[allow(dead_code)]
 pub fn update_bsp_lapic_id(lapic_id: u32) {
     unsafe {
         addr_of_mut!(PER_CPU[0].lapic_id).write(lapic_id);

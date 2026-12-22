@@ -14,12 +14,57 @@
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(target_arch = "riscv64")]
+use core::sync::atomic::AtomicU64;
 
+#[cfg(target_arch = "x86_64")]
 use crate::arch::{inb, outb};
 use crate::sync::IrqSpinLock;
 
-/// COM1 串口基址。
+/// COM1 串口基址（x86_64 端口 I/O）。
+#[cfg(target_arch = "x86_64")]
 const COM1_PORT: u16 = 0x3F8;
+
+/// QEMU `virt` ns16550a MMIO UART 物理基址（RISC-V 64）。
+#[cfg(target_arch = "riscv64")]
+pub const RV64_UART0_PHYS: u64 = 0x1000_0000;
+
+/// RISC-V 64 当前活跃的 ns16550a MMIO 虚拟基址（`0` 表示尚未映射，回退 OpenSBI 控制台）。
+#[cfg(target_arch = "riscv64")]
+static UART_MMIO_BASE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+unsafe fn uart_read(off: u16) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { inb(COM1_PORT + off) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let base = UART_MMIO_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return 0xFF;
+        }
+        unsafe { core::ptr::read_volatile((base + off as u64) as *const u8) }
+    }
+}
+
+#[inline]
+unsafe fn uart_write(off: u16, val: u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { outb(COM1_PORT + off, val) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let base = UART_MMIO_BASE.load(Ordering::Acquire);
+        if base != 0 {
+            unsafe {
+                core::ptr::write_volatile((base + off as u64) as *mut u8, val);
+            }
+        }
+    }
+}
 
 /// 发送/回环等待的最大自旋次数（防止无串口或阻塞时死等）。
 const TX_WAIT_LIMIT: usize = 10_000;
@@ -36,7 +81,67 @@ static TX_CONSECUTIVE_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 /// 串口输出互斥锁（保存并屏蔽中断，避免中断上下文与主循环日志交错或死锁）。
 static SERIAL_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
-/// 探测并初始化标准 COM1 (`0x3F8`) 16550 UART 为 115200 bps、8N1、FIFO 启用模式。
+/// RV64 中断驱动接收环形缓冲（供 PLIC IRQ 10 排空 ns16550a RX FIFO，杜绝电平中断风暴）。
+#[cfg(target_arch = "riscv64")]
+struct RxRing {
+    buf: [u8; 128],
+    head: usize,
+    tail: usize,
+}
+
+#[cfg(target_arch = "riscv64")]
+impl RxRing {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 128],
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        let next = (self.head + 1) & 127;
+        if next != self.tail {
+            self.buf[self.head] = b;
+            self.head = next;
+        }
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        if self.head == self.tail {
+            None
+        } else {
+            let b = self.buf[self.tail];
+            self.tail = (self.tail + 1) & 127;
+            Some(b)
+        }
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+static RX_RING: IrqSpinLock<RxRing> = IrqSpinLock::new(RxRing::new());
+
+/// PLIC UART0 IRQ 10 中断回调：排空 ns16550a 接收 FIFO 并存入环形缓冲。
+#[cfg(target_arch = "riscv64")]
+pub fn on_rx_irq() -> bool {
+    if !SERIAL_AVAILABLE.load(Ordering::Acquire) || UART_MMIO_BASE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut got_any = false;
+    let mut ring = RX_RING.lock();
+    for _ in 0..64 {
+        let lsr = unsafe { uart_read(5) };
+        if lsr == 0xFF || (lsr & 0x01) == 0 {
+            break;
+        }
+        let b = unsafe { uart_read(0) };
+        ring.push(b);
+        got_any = true;
+    }
+    got_any
+}
+
+/// 探测并初始化标准 16550 UART（x86_64 COM1 `0x3F8` / RV64 `0x1000_0000` MMIO ns16550a）为 115200 bps、8N1、FIFO 启用模式。
 ///
 /// 若检测到浮空总线、Scratch 寄存器不可读写或 Loopback 自检失败，则将串口标记为不可用，
 /// 后续写入与接收操作将零延迟静默跳过。
@@ -44,58 +149,95 @@ pub fn init() {
     SERIAL_AVAILABLE.store(false, Ordering::Release);
     TX_CONSECUTIVE_TIMEOUTS.store(0, Ordering::Release);
 
+    #[cfg(target_arch = "riscv64")]
+    {
+        // 启动早期（VMM 尚未建立显式 MMIO 映射前）优先使用 OpenSBI 调试控制台输出，
+        // 待 `mm::init()` 建立 `RV64_UART_MMIO_VA` 后由 `activate_mmio_uart()` 无缝切至 ns16550a MMIO。
+        UART_MMIO_BASE.store(0, Ordering::Release);
+        SERIAL_AVAILABLE.store(true, Ordering::Release);
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    init_16550_hw();
+}
+
+/// 在 VMM 完成 `RV64_UART_MMIO_VA` 映射后启用 QEMU `virt` `ns16550a` (`0x1000_0000`) MMIO 串口收发。
+#[cfg(target_arch = "riscv64")]
+pub fn activate_mmio_uart(mmio_va: u64) {
+    let _guard = SERIAL_LOCK.lock();
+    UART_MMIO_BASE.store(mmio_va, Ordering::Release);
+    TX_CONSECUTIVE_TIMEOUTS.store(0, Ordering::Release);
+    unsafe {
+        // 仅在检测到非浮空总线时初始化 ns16550a 并启用接收中断 (IER bit 0)
+        if uart_read(5) == 0xFF {
+            UART_MMIO_BASE.store(0, Ordering::Release);
+            return;
+        }
+        // 关闭中断 -> 8N1 -> 启用并清空 FIFO -> 开启接收数据就绪中断 (RDAI, bit 0)
+        uart_write(1, 0x00);
+        uart_write(3, 0x03);
+        uart_write(2, 0xC7);
+        uart_write(4, 0x0F);
+        uart_write(1, 0x01);
+    }
+    SERIAL_AVAILABLE.store(true, Ordering::Release);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn init_16550_hw() {
     unsafe {
         // 1. 拒绝浮空总线（未挂载 UART 时 I/O 读取通常返回 0xFF）
-        if inb(COM1_PORT + 5) == 0xFF {
+        if uart_read(5) == 0xFF {
             return;
         }
 
         // 2. 验证 16550 Scratch 寄存器 (COM1 + 7) 可读写
-        outb(COM1_PORT + 7, 0xA5);
-        if inb(COM1_PORT + 7) != 0xA5 {
+        uart_write(7, 0xA5);
+        if uart_read(7) != 0xA5 {
             return;
         }
-        outb(COM1_PORT + 7, 0x5A);
-        if inb(COM1_PORT + 7) != 0x5A {
+        uart_write(7, 0x5A);
+        if uart_read(7) != 0x5A {
             return;
         }
 
         // 3. 关闭全部串口中断
-        outb(COM1_PORT + 1, 0x00);
+        uart_write(1, 0x00);
         // 4. 开启 DLAB（除数锁存访问位），配置波特率分频器
-        outb(COM1_PORT + 3, 0x80);
+        uart_write(3, 0x80);
         // 5. 分频值 = 1 -> 115200 bps（低字节、高字节）
-        outb(COM1_PORT, 0x01);
-        outb(COM1_PORT + 1, 0x00);
+        uart_write(0, 0x01);
+        uart_write(1, 0x00);
         // 6. 关闭 DLAB，设置 8 位数据位、无校验、1 位停止位 (8N1)
-        outb(COM1_PORT + 3, 0x03);
+        uart_write(3, 0x03);
         // 7. 启用并清空收发 FIFO（14 字节触发阈值）
-        outb(COM1_PORT + 2, 0xC7);
+        uart_write(2, 0xC7);
 
         // 8. 标准 16550 Loopback 自检：MCR = 0x1E，发送 0xAE 并校验回环接收字节
-        outb(COM1_PORT + 4, 0x1E);
-        outb(COM1_PORT, 0xAE);
+        uart_write(4, 0x1E);
+        uart_write(0, 0xAE);
 
         let mut loopback_ok = false;
         for _ in 0..TX_WAIT_LIMIT {
-            let lsr = inb(COM1_PORT + 5);
+            let lsr = uart_read(5);
             if lsr == 0xFF {
                 break;
             }
             if (lsr & 0x01) != 0 {
-                loopback_ok = inb(COM1_PORT) == 0xAE;
+                loopback_ok = uart_read(0) == 0xAE;
                 break;
             }
             core::hint::spin_loop();
         }
 
         if !loopback_ok {
-            outb(COM1_PORT + 4, 0x00);
+            uart_write(4, 0x00);
             return;
         }
 
         // 9. 退出 Loopback，置位 DTR / RTS / OUT1 / OUT2 (0x0F)，进入正常工作模式
-        outb(COM1_PORT + 4, 0x0F);
+        uart_write(4, 0x0F);
     }
 
     SERIAL_AVAILABLE.store(true, Ordering::Release);
@@ -107,19 +249,25 @@ pub fn is_available() -> bool {
     SERIAL_AVAILABLE.load(Ordering::Acquire)
 }
 
-/// 非阻塞读取一个 COM1 串口输入字节（若无 UART 或接收缓冲为空立即返回 `None`）。
+/// 非阻塞读取一个串口输入字节（若无 UART 或接收缓冲为空立即返回 `None`）。
 #[cfg_attr(feature = "qemu-test", allow(dead_code))]
 pub fn try_read_byte() -> Option<u8> {
     if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
         return None;
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if let Some(b) = RX_RING.lock().pop() {
+            return Some(b);
+        }
+    }
     let _guard = SERIAL_LOCK.lock();
     unsafe {
-        let lsr = inb(COM1_PORT + 5);
+        let lsr = uart_read(5);
         if lsr == 0xFF || (lsr & 0x01) == 0 {
             return None;
         }
-        Some(inb(COM1_PORT))
+        Some(uart_read(0))
     }
 }
 
@@ -157,10 +305,17 @@ fn write_byte_unlocked(byte: u8) -> bool {
     if !SERIAL_AVAILABLE.load(Ordering::Acquire) {
         return false;
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if UART_MMIO_BASE.load(Ordering::Acquire) == 0 {
+            crate::arch::riscv64::sbi::debug_console_write_byte(byte);
+            return true;
+        }
+    }
     unsafe {
         let mut ready = false;
         for _ in 0..TX_WAIT_LIMIT {
-            let lsr = inb(COM1_PORT + 5);
+            let lsr = uart_read(5);
             if lsr == 0xFF {
                 break;
             }
@@ -171,7 +326,7 @@ fn write_byte_unlocked(byte: u8) -> bool {
             core::hint::spin_loop();
         }
         if ready {
-            outb(COM1_PORT, byte);
+            uart_write(0, byte);
             advance_tx_breaker_state(&TX_CONSECUTIVE_TIMEOUTS, &SERIAL_AVAILABLE, true);
             true
         } else {

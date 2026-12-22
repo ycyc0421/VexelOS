@@ -14,10 +14,18 @@ pub mod random;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 
+#[cfg(target_arch = "riscv64")]
+pub mod riscv64;
+
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::{
     acpi, apic, are_interrupts_enabled, cli, cpu, gdt, idt, inb, inl, inw, io_wait, outb, outl,
     outw, pic, pit, smp, sti, syscall,
+};
+
+#[cfg(target_arch = "riscv64")]
+pub use riscv64::{
+    apic, are_interrupts_enabled, cli, cpu, gdt, idt, pit, plic, smp, sti, syscall,
 };
 
 use crate::boot::BootInfo;
@@ -28,10 +36,18 @@ pub fn early_init(info: &BootInfo<'_>) -> x86_64::cpu::CpuActiveState {
     x86_64::early_init(info)
 }
 
+/// 执行早期体系结构初始化（RISC-V 64：Per-CPU `tp/sscratch`、CSR 加固与 ASID 探测、CSPRNG、`stvec` 陷阱入口）。
+#[cfg(target_arch = "riscv64")]
+pub fn early_init(info: &BootInfo<'_>) -> riscv64::cpu::CpuActiveState {
+    riscv64::early_init(info)
+}
+
 /// 初始化中断控制器、系统时钟、平台输入设备、开中断与多核 SMP 启动。
 pub fn irq_smp_init(info: &BootInfo<'_>) {
     #[cfg(target_arch = "x86_64")]
     x86_64::irq_smp_init(info);
+    #[cfg(target_arch = "riscv64")]
+    riscv64::irq_smp_init(info);
 }
 
 /// 保存当前本地中断开关状态并关闭中断，返回先前是否处于开中断状态。
@@ -41,6 +57,10 @@ pub fn save_and_disable_irq() -> bool {
     {
         x86_64::save_and_disable_irq()
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::save_and_disable_irq()
+    }
 }
 
 /// 根据先前保存的状态恢复本地中断开关。
@@ -48,6 +68,8 @@ pub fn save_and_disable_irq() -> bool {
 pub fn restore_irq(was_enabled: bool) {
     #[cfg(target_arch = "x86_64")]
     x86_64::restore_irq(was_enabled);
+    #[cfg(target_arch = "riscv64")]
+    riscv64::restore_irq(was_enabled);
 }
 
 /// 查询当前本地中断是否处于开启状态。
@@ -57,6 +79,10 @@ pub fn irq_enabled() -> bool {
     {
         x86_64::are_interrupts_enabled()
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::are_interrupts_enabled()
+    }
 }
 
 /// 等待下一次中断（单次低功耗休眠指令）。
@@ -65,6 +91,8 @@ pub fn irq_enabled() -> bool {
 pub fn halt_cpu() {
     #[cfg(target_arch = "x86_64")]
     x86_64::halt_cpu();
+    #[cfg(target_arch = "riscv64")]
+    riscv64::halt_cpu();
 }
 
 /// 原子开启中断并进入低功耗等待状态（供空闲循环与无唤醒竞态等待路径使用）。
@@ -72,12 +100,16 @@ pub fn halt_cpu() {
 pub fn enable_irq_and_halt() {
     #[cfg(target_arch = "x86_64")]
     x86_64::enable_irq_and_halt();
+    #[cfg(target_arch = "riscv64")]
+    riscv64::enable_irq_and_halt();
 }
 
 /// 永久关中断并进入停机循环。
 pub fn halt_forever() -> ! {
     #[cfg(target_arch = "x86_64")]
-    x86_64::halt_forever()
+    x86_64::halt_forever();
+    #[cfg(target_arch = "riscv64")]
+    riscv64::halt_forever()
 }
 
 /// 自旋等待提示指令（降低总线争用与功耗）。
@@ -90,14 +122,18 @@ pub fn cpu_relax() {
 /// 触发平台硬件重启，失败则进入永久停机。
 pub fn reboot() -> ! {
     #[cfg(target_arch = "x86_64")]
-    x86_64::reboot()
+    x86_64::reboot();
+    #[cfg(target_arch = "riscv64")]
+    riscv64::reboot()
 }
 
 /// 仅在 `qemu-test` feature 下通过测试退出设备终止 QEMU 并返回指定退出码。
 #[cfg(feature = "qemu-test")]
 pub fn qemu_exit(code: u32) -> ! {
     #[cfg(target_arch = "x86_64")]
-    x86_64::qemu_exit(code)
+    x86_64::qemu_exit(code);
+    #[cfg(target_arch = "riscv64")]
+    riscv64::qemu_exit(code)
 }
 
 /// 读取全局单调系统时钟滴答数（100 Hz）。
@@ -106,6 +142,10 @@ pub fn mono_ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         x86_64::mono_ticks()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::mono_ticks()
     }
 }
 
@@ -116,6 +156,10 @@ pub fn tsc_per_ms() -> u64 {
     {
         x86_64::tsc_per_ms()
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::tsc_per_ms()
+    }
 }
 
 /// 读取快速硬件周期计数（非序列化路径）。
@@ -124,6 +168,10 @@ pub fn read_cycles() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         x86_64::read_cycles()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::read_cycles()
     }
 }
 
@@ -134,6 +182,10 @@ pub fn read_cycles_ordered() -> u64 {
     {
         x86_64::read_cycles_ordered()
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::read_cycles_ordered()
+    }
 }
 
 /// MMIO / DMA 设备寄存器访问内存屏障。
@@ -141,6 +193,8 @@ pub fn read_cycles_ordered() -> u64 {
 pub fn mmio_fence() {
     #[cfg(target_arch = "x86_64")]
     x86_64::mmio_fence();
+    #[cfg(target_arch = "riscv64")]
+    riscv64::mmio_fence();
 }
 
 /// 向目标在线逻辑 CPU 发送单播重调度 IPI。
@@ -148,6 +202,8 @@ pub fn mmio_fence() {
 pub fn send_resched_ipi(target_cpu: usize) {
     #[cfg(target_arch = "x86_64")]
     x86_64::send_resched_ipi(target_cpu);
+    #[cfg(target_arch = "riscv64")]
+    riscv64::send_resched_ipi(target_cpu);
 }
 
 /// 在内核 Panic 路径向所有其他在线兄弟核广播停机 IPI。
@@ -155,6 +211,8 @@ pub fn send_resched_ipi(target_cpu: usize) {
 pub fn send_halt_ipi() {
     #[cfg(target_arch = "x86_64")]
     x86_64::send_halt_ipi();
+    #[cfg(target_arch = "riscv64")]
+    riscv64::send_halt_ipi();
 }
 
 /// 同步更新当前 CPU 的特权态内核栈顶指针。
@@ -167,6 +225,10 @@ pub unsafe fn set_kernel_stack(stack_top: u64) {
     unsafe {
         x86_64::set_kernel_stack(stack_top);
     }
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        riscv64::set_kernel_stack(stack_top);
+    }
 }
 
 /// 读取当前硬件栈指针寄存器值。
@@ -176,5 +238,9 @@ pub fn current_stack_ptr() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         x86_64::current_stack_ptr()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::current_stack_ptr()
     }
 }

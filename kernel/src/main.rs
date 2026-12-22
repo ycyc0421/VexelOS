@@ -253,7 +253,10 @@ fn print_m1_banner(
 
     console::with_batch(|| {
         kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
+        #[cfg(target_arch = "x86_64")]
         kprintln!("\x1b[1;37m  VexelOS v0.7.0 \x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  x86_64 Rust no_std + alloc\x1b[0m");
+        #[cfg(target_arch = "riscv64")]
+        kprintln!("\x1b[1;37m  VexelOS v0.7.0 \x1b[0m \x1b[90m|  26OS_HDK (Team T2026102699913644)  |  riscv64imac Sv39 Rust no_std + alloc\x1b[0m");
         kprintln!("\x1b[1;36m========================================================================================\x1b[0m");
         kprintln!(
             "  \x1b[36mPlatform\x1b[0m : {} {} ({})  |  CPU: {}  |  COM1: {}",

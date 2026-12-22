@@ -16,6 +16,7 @@ pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
 #[allow(dead_code)]
 pub const PAGE_SHIFT_2M: u32 = 21;
 /// 1 GiB 巨页大小。
+#[allow(dead_code)]
 pub const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
 
 /// 内核动态虚拟地址空间基址：
@@ -64,15 +65,33 @@ pub const E1000_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2000_0000;
 pub const E1000_MMIO_SIZE: u64 = 128 * 1024;
 
 /// xAPIC (Local APIC) MMIO 专用高半核虚拟地址槽（4 KiB，强 UC/WT/NX）。
+#[allow(dead_code)]
 pub const LAPIC_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2010_0000;
 /// IOAPIC MMIO 专用高半核虚拟地址槽（4 KiB，强 UC/WT/NX）。
+#[allow(dead_code)]
 pub const IOAPIC_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2011_0000;
 /// ACPI 只读临时映射窗口（最高 256 KiB = 64 页，兼容 BIOS ROM `0xE0000..0xFFFFF` 等未在 HHDM 中映射的物理页）。
+#[allow(dead_code)]
 pub const ACPI_TEMP_VA: u64 = KERNEL_VMALLOC_BASE + 0x2012_0000;
 /// PCI AHCI SATA HBA BAR5 (ABAR) MMIO 专用高半核虚拟地址窗口（最高 64 KiB = 16 页，强 UC/WT/NX）。
 pub const AHCI_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2020_0000;
 /// PCI AHCI ABAR 最大映射长度（64 KiB）。
 pub const AHCI_MMIO_SIZE: u64 = 64 * 1024;
+
+/// RISC-V 64 平台 MMIO 专用高半核虚拟地址窗口（UART / SiFive Test / PLIC / PCIe ECAM）。
+#[cfg(target_arch = "riscv64")]
+pub const RV64_UART_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2030_0000;
+#[cfg(target_arch = "riscv64")]
+pub const RV64_SIFIVE_TEST_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2030_1000;
+#[cfg(target_arch = "riscv64")]
+pub const RV64_PLIC_PRIO_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2031_0000;
+#[cfg(target_arch = "riscv64")]
+pub const RV64_PLIC_ENABLE_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2031_1000;
+#[cfg(target_arch = "riscv64")]
+pub const RV64_PLIC_CTX_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2032_0000;
+/// PCIe ECAM 2 MiB 对齐映射窗口（覆盖 Bus 0..15，共 16 MiB = 8 × 2 MiB 大页）。
+#[cfg(target_arch = "riscv64")]
+pub const RV64_PCIE_ECAM_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2400_0000;
 
 /// AP 核受保护内核栈与异常栈专用高半核虚拟窗口（每核 4 槽 × 32 KiB）。
 pub const SMP_AP_STACK_REGION_BASE: u64 = KERNEL_VMALLOC_BASE + 0x2100_0000;
@@ -275,6 +294,7 @@ impl VirtAddr {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub const fn pml4_index(self) -> usize {
         ((self.0 >> 39) & 0x1FF) as usize
     }

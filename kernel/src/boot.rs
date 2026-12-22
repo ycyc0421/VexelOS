@@ -15,6 +15,10 @@ use limine::BaseRevision;
 use limine::firmware_type::FirmwareType;
 use limine::framebuffer::Framebuffer;
 use limine::memory_map::{Entry, EntryType};
+#[cfg(target_arch = "riscv64")]
+use limine::paging::Mode;
+#[cfg(target_arch = "riscv64")]
+use limine::request::{BspHartidRequest, PagingModeRequest};
 use limine::request::{
     BootloaderInfoRequest, ExecutableAddressRequest, FirmwareTypeRequest, FramebufferRequest,
     HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker,
@@ -89,6 +93,16 @@ static MP_REQUEST: MpRequest = MpRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
+
+#[cfg(target_arch = "riscv64")]
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static PAGING_MODE_REQUEST: PagingModeRequest = PagingModeRequest::new().with_mode(Mode::SV39);
+
+#[cfg(target_arch = "riscv64")]
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static BSP_HARTID_REQUEST: BspHartidRequest = BspHartidRequest::new();
 
 /// Limine 物理内存区域类型分类（完整覆盖全部协议条目类型）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -295,8 +309,29 @@ pub fn mp_response() -> Option<&'static limine::response::MpResponse> {
     MP_REQUEST.get_response()
 }
 
+/// 在 `boot::init()` 之前早期查询 Limine HHDM 虚拟基址偏移（供 RV64 早期 MMIO 串口探测使用）。
+#[inline]
+#[allow(dead_code)]
+pub fn hhdm_offset_early() -> Option<u64> {
+    HHDM_REQUEST.get_response().map(|r| r.offset())
+}
+
+/// 返回 RISC-V 64 BSP 的硬件 Hart ID（优先 `BspHartidRequest`，缺失时回退 `MpRequest`）。
+#[cfg(target_arch = "riscv64")]
+#[inline]
+pub fn bsp_hartid() -> u64 {
+    if let Some(resp) = BSP_HARTID_REQUEST.get_response() {
+        return resp.bsp_hartid();
+    }
+    if let Some(mp) = MP_REQUEST.get_response() {
+        return mp.bsp_hartid();
+    }
+    0
+}
+
 /// 返回 ACPI RSDP 物理地址（自动兼容 Limine Rev 3 物理地址与早期 Rev HHDM 虚拟地址）。
 #[inline]
+#[allow(dead_code)]
 pub fn rsdp_phys() -> Option<u64> {
     let resp = RSDP_REQUEST.get_response()?;
     let raw = resp.address() as u64;
@@ -324,6 +359,11 @@ pub fn init() -> BootInfo<'static> {
     let _ = core::hint::black_box(&STACK_SIZE_REQUEST);
     let _ = core::hint::black_box(&MP_REQUEST);
     let _ = core::hint::black_box(&RSDP_REQUEST);
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = core::hint::black_box(&PAGING_MODE_REQUEST);
+        let _ = core::hint::black_box(&BSP_HARTID_REQUEST);
+    }
 
     assert!(
         BASE_REVISION.is_supported(),
@@ -350,6 +390,21 @@ pub fn init() -> BootInfo<'static> {
         .get_response()
         .expect("Missing Limine HHDM response")
         .offset();
+
+    #[cfg(target_arch = "riscv64")]
+    {
+        if let Some(pm) = PAGING_MODE_REQUEST.get_response() {
+            assert!(
+                pm.mode() == Mode::SV39,
+                "Limine RV64 paging mode must be SV39"
+            );
+        }
+        assert!(
+            hhdm_offset >= 0xffff_ffc0_0000_0000,
+            "Limine RV64 HHDM offset {:#018x} is outside Sv39 higher-half",
+            hhdm_offset
+        );
+    }
 
     let kernel_addr = KERNEL_ADDRESS_REQUEST
         .get_response()

@@ -14,6 +14,12 @@ mod x86_64;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::*;
 
+#[cfg(target_arch = "riscv64")]
+mod sv39;
+
+#[cfg(target_arch = "riscv64")]
+pub use sv39::*;
+
 /// 映射页粒度分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageSize {
@@ -50,6 +56,7 @@ pub enum VmmError {
 
 /// GOP 帧缓冲页表缓存属性配置结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum FbCacheMode {
     NoFramebuffer,
     Inherited(&'static str),

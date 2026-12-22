@@ -19,6 +19,7 @@ use crate::serial_println;
 use crate::sync::IrqSpinLock;
 
 /// Intel SDM Vol. 1 §7.3.17.1 建议的 `RDRAND` / `RDSEED` 单字最大重试次数。
+#[cfg(target_arch = "x86_64")]
 const RDRAND_MAX_RETRIES: usize = 10;
 
 /// RFC 8439 ChaCha20 常量 `"expand 32-byte k"`。
