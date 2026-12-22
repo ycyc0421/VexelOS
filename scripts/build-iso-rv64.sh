@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the VexelOS RISC-V 64 (riscv64imac Sv39) kernel, 8 Ring 3 ELFs, and package a UEFI bootable ISO.
+# Build the VexelOS RISC-V 64 (riscv64imac Sv39) kernel, 9 Ring 3 ELFs, and package a UEFI bootable ISO.
 set -euo pipefail
 
 MODE="default"
@@ -52,14 +52,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [build-iso-rv64] Compiling 8 Ring 3 riscv64imac no_std ELF64 userland binaries (target/user-rv64)..."
+echo "==> [build-iso-rv64] Compiling 9 Ring 3 riscv64imac no_std ELF64 userland binaries (target/user-rv64)..."
 CARGO_PROFILE_RELEASE_LTO="false" \
     RUSTFLAGS="-C relocation-model=static -C code-model=medium -C link-arg=-z -C link-arg=max-page-size=0x1000" \
     CARGO_TARGET_DIR="target/user-rv64" \
     cargo build --locked --manifest-path user/Cargo.toml --release --target "${TARGET_TRIPLE}"
 
 USER_BIN_DIR="target/user-rv64/${TARGET_TRIPLE}/release"
-for bin in hello bench_syscall agent_demo net_demo swarm_demo mmap_demo contract_demo sh; do
+for bin in hello bench_syscall bench_concurrent agent_demo net_demo swarm_demo mmap_demo contract_demo sh; do
     if [[ ! -f "${USER_BIN_DIR}/${bin}" ]]; then
         echo "ERROR: Expected Ring 3 RV64 user ELF not found at ${USER_BIN_DIR}/${bin}" >&2
         exit 1
@@ -80,7 +80,7 @@ rm -rf "${STAGE_DIR}"
 IMG_DIR="${STAGE_DIR}/boot"
 mkdir -p build "${STAGE_DIR}/boot/limine" "${STAGE_DIR}/EFI/BOOT" "${STAGE_DIR}/notices"
 
-echo "==> [build-iso-rv64] Generating RV64 InitRD (with 8 /bin/*.elf) & ext4 (JBD2) disk images..."
+echo "==> [build-iso-rv64] Generating RV64 InitRD (with 9 /bin/*.elf) & ext4 (JBD2) disk images..."
 USER_BIN_DIR="${USER_BIN_DIR}" bash scripts/gen-disk-images.sh "${IMG_DIR}"
 
 cp "${KERNEL_ELF}" "${STAGE_DIR}/boot/vexel-os"

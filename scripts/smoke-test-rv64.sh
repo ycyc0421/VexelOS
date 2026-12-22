@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Headless QEMU RISC-V 64 (`-machine virt`) UEFI + OpenSBI smoke test for VexelOS.
 # Verifies:
-# 1. UEFI 1-core RAMDisk fallback (Sv39, PLIC, SBI Timer, 8/8 EM_RISCV Ring 3 ELFs, 0 leaks);
+# 1. UEFI 1-core RAMDisk fallback (Sv39, PLIC, SBI Timer, 9/9 EM_RISCV Ring 3 ELFs, 0 leaks);
 # 2. UEFI 4-core SMP + PCIe `ich9-ahci` (ext4+JBD2 + post-QEMU `e2fsck -fn == 0`) +
 #    PCIe `e1000` (DHCP + local HTTP /health + net_demo.elf) + `-device ramfb` 1280x800 HUD!
 set -euo pipefail
@@ -205,6 +205,9 @@ run_rv64_case() {
         "MMAP_DEMO PASS"
         "CONTRACT_DEMO PASS"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
+        "[PASS] Domain CPU Accounting & Hierarchical Stride+EEVDF Scheduler:"
+        "[BENCH_CONCURRENT] SMOKE PASS"
+        "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
     )
     for marker in "${required_markers[@]}"; do
         if ! grep -Fq "${marker}" "${log_file}"; then
