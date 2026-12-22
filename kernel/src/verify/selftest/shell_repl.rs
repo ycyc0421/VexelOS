@@ -400,7 +400,7 @@ pub fn test_stage2b_shell_repl() {
         "/bin/sh.elf must leave 0 active AgentDomains"
     );
 
-    // 2. `/bin/sh.elf -c` 非交互单条管道执行（验证带引号多段管道且不抢占前台 TTY）
+    // 2. `/bin/sh.elf -c` 非交互单条管道执行（验证带引号多段管道、内置 clear 且不抢占前台 TTY）
     let (_cmd_pid, cmd_exit) = user::run_elf_with_args_and_prompt_and_wait(
         "/bin/sh.elf",
         &[
@@ -416,6 +416,17 @@ pub fn test_stage2b_shell_repl() {
         "/bin/sh.elf -c exited with non-zero status {}",
         cmd_exit
     );
+    let (_clr_pid, clr_exit) = user::run_elf_with_args_and_prompt_and_wait(
+        "/bin/sh.elf",
+        &[
+            String::from("/bin/sh.elf"),
+            String::from("-c"),
+            String::from("clear"),
+        ],
+        "",
+    )
+    .expect("run /bin/sh.elf -c clear");
+    assert_eq!(clr_exit, 0, "/bin/sh.elf -c clear must exit 0");
     assert_eq!(
         tty::foreground_pid(),
         0,

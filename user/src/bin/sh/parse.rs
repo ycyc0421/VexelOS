@@ -257,6 +257,58 @@ pub fn write_all(fd: u64, data: &[u8]) {
     }
 }
 
+/// Fixed 512 B buffered writer for multi-line built-in output (coalesces `ls` into 1-2 `SYS_WRITE`s).
+pub struct BufOut {
+    fd: u64,
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl BufOut {
+    pub const fn new(fd: u64) -> Self {
+        Self {
+            fd,
+            buf: [0; 512],
+            len: 0,
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if self.len > 0 {
+            write_all(self.fd, &self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    pub fn push_bytes(&mut self, data: &[u8]) {
+        if data.len() >= self.buf.len() {
+            self.flush();
+            write_all(self.fd, data);
+            return;
+        }
+        if self.len + data.len() > self.buf.len() {
+            self.flush();
+        }
+        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+        self.len += data.len();
+    }
+
+    pub fn push_u64(&mut self, mut v: u64) {
+        if v == 0 {
+            self.push_bytes(b"0");
+            return;
+        }
+        let mut tmp = [0u8; 20];
+        let mut idx = tmp.len();
+        while v > 0 {
+            idx -= 1;
+            tmp[idx] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        self.push_bytes(&tmp[idx..]);
+    }
+}
+
 pub fn write_u64(fd: u64, mut v: u64) {
     let mut buf = [0u8; 20];
     let mut idx = buf.len();

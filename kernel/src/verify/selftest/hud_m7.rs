@@ -375,6 +375,21 @@ pub fn test_m5_vmware_console_and_serial() {
         flushes_after
     );
 
+    // 2B. 校验 2D 脏矩形提交：单字符输出仅刷新局部字形边界（<< 整行 1280x18 = 23,040 px）
+    if console::is_double_buffered() {
+        let f0 = console::mmio_flush_count();
+        crate::kprint!(".");
+        let f1 = console::mmio_flush_count();
+        assert_eq!(f1, f0 + 1, "single char outside batch must trigger 1 flush");
+        let px = console::mmio_last_blit_pixels();
+        assert!(
+            px > 0 && px <= 1024,
+            "2D dirty-rect blit for single char must stay narrow (<= 1024 px, got {})",
+            px
+        );
+        kprintln!();
+    }
+
     // 3. 校验状态栏 StatusTelemetry MEM used/total 口径一致性（绝不出现 used > total 或 0/total）
     let b = buddy::stats();
     let t = console::collect_status_telemetry();

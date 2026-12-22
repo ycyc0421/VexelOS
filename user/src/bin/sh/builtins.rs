@@ -6,7 +6,7 @@ use vexel_user::{
 };
 
 use crate::parse::{
-    MAX_LINE, MAX_PATH, Pipeline, RedirOutMode, contains_subslice, is_space, make_nul_path,
+    BufOut, MAX_LINE, MAX_PATH, Pipeline, RedirOutMode, contains_subslice, is_space, make_nul_path,
     normalize_root_path, same_host_mount_domain, same_normalized_root_path, write_all, write_i64,
     write_u64,
 };
@@ -229,8 +229,8 @@ fn open_redir_out(path: &[u8], mode: RedirOutMode) -> Result<u64, i64> {
 pub fn is_stream_builtin(cmd: &[u8]) -> bool {
     matches!(
         cmd,
-        b"help" | b"/help" | b"echo" | b"cat" | b"grep" | b"wc" | b"ls" | b"pwd" | b"rm"
-            | b"cp" | b"touch" | b"mv"
+        b"help" | b"/help" | b"clear" | b"echo" | b"cat" | b"grep" | b"wc" | b"ls" | b"pwd"
+            | b"rm" | b"cp" | b"touch" | b"mv"
     )
 }
 
@@ -240,6 +240,10 @@ pub fn run_stream_builtin(pipe: &Pipeline, st_idx: usize, wts: Option<&WtTable>)
     };
     match cmd {
         b"help" | b"/help" => builtin_help(),
+        b"clear" => {
+            write_all(1, b"\x1b[2J\x1b[H");
+            0
+        }
         b"echo" => builtin_echo(pipe, st_idx),
         b"cat" => builtin_cat(pipe, st_idx),
         b"grep" => builtin_grep(pipe, st_idx),
@@ -262,6 +266,7 @@ fn builtin_help() -> i32 {
         1,
         b"VexelOS Ring 3 Shell (/bin/sh.elf) built-ins (pipes '|', redirections '<', '>', '>>'):\n\
   help | /help        Show this help message\n\
+  clear               Clear terminal screen (ANSI CSI 2J + H)\n\
   echo [args...]      Write arguments to stdout\n\
   cat [path...]       Concatenate files or stdin to stdout\n\
   grep <pat> [path]   Filter lines matching substring from file or stdin\n\
@@ -732,7 +737,12 @@ fn builtin_mv(pipe: &Pipeline, st_idx: usize, wts: Option<&WtTable>) -> i32 {
     0
 }
 
-fn ls_probe_entries(entries: &[(&[u8], &[u8])]) -> i32 {
+#[inline(never)]
+fn ls_probe_entries(prefix: &[u8], entries: &[(&[u8], &[u8])]) -> i32 {
+    let mut out = BufOut::new(1);
+    if !prefix.is_empty() {
+        out.push_bytes(prefix);
+    }
     for &(label, path_nul) in entries {
         let fd = sys_open(path_nul, O_RDONLY, 0);
         if fd >= 0 {
@@ -740,15 +750,15 @@ fn ls_probe_entries(entries: &[(&[u8], &[u8])]) -> i32 {
             let ok = sys_stat(fd as u64, &mut st) == 0;
             let _ = sys_close(fd as u64);
             if ok {
-                let tag: &[u8] = if st.file_type == 2 { b"D " } else { b"F " };
-                write_all(1, tag);
-                write_all(1, label);
-                write_all(1, b"  (");
-                write_u64(1, st.size);
-                write_all(1, b" B)\n");
+                out.push_bytes(if st.file_type == 2 { b"D " } else { b"F " });
+                out.push_bytes(label);
+                out.push_bytes(b"  (");
+                out.push_u64(st.size);
+                out.push_bytes(b" B)\n");
             }
         }
     }
+    out.flush();
     0
 }
 
@@ -765,8 +775,7 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
                 (b"proc/mounts", b"/proc/mounts\0"),
                 (b"mnt/ext4/welcome.txt", b"/mnt/ext4/welcome.txt\0"),
             ];
-            write_all(1, b"D bin\nD etc\nD proc\nD mnt/ext4\n");
-            ls_probe_entries(ROOT_ENTRIES)
+            ls_probe_entries(b"D bin\nD etc\nD proc\nD mnt/ext4\n", ROOT_ENTRIES)
         }
         b"/bin" | b"bin" => {
             const BIN_ENTRIES: &[(&[u8], &[u8])] = &[
@@ -780,14 +789,14 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
                 (b"sh.elf", b"/bin/sh.elf\0"),
                 (b"README.txt", b"/bin/README.txt\0"),
             ];
-            ls_probe_entries(BIN_ENTRIES)
+            ls_probe_entries(b"", BIN_ENTRIES)
         }
         b"/etc" | b"etc" => {
             const ETC_ENTRIES: &[(&[u8], &[u8])] = &[
                 (b"hostname", b"/etc/hostname\0"),
                 (b"motd", b"/etc/motd\0"),
             ];
-            ls_probe_entries(ETC_ENTRIES)
+            ls_probe_entries(b"", ETC_ENTRIES)
         }
         b"/proc" | b"proc" => {
             const PROC_ENTRIES: &[(&[u8], &[u8])] = &[
@@ -798,14 +807,14 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
                 (b"mounts", b"/proc/mounts\0"),
                 (b"cacheinfo", b"/proc/cacheinfo\0"),
             ];
-            ls_probe_entries(PROC_ENTRIES)
+            ls_probe_entries(b"", PROC_ENTRIES)
         }
         b"/mnt/ext4" | b"mnt/ext4" => {
             const EXT4_ENTRIES: &[(&[u8], &[u8])] = &[
                 (b"welcome.txt", b"/mnt/ext4/welcome.txt\0"),
                 (b"docs/m3a-ext4.txt", b"/mnt/ext4/docs/m3a-ext4.txt\0"),
             ];
-            ls_probe_entries(EXT4_ENTRIES)
+            ls_probe_entries(b"", EXT4_ENTRIES)
         }
         other => {
             let mut path_buf = [0u8; MAX_PATH];
