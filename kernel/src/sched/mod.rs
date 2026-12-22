@@ -27,12 +27,17 @@ mod smp;
 mod wait;
 
 pub use lifecycle::{
-    cpu_snapshots, current_agent_role, current_ticks_run, current_tid, current_tid_lockfree,
-    current_user_proc, handle_current_user_file_pf, has_any_direct_user_child,
-    is_direct_user_child, is_live_user_task, join, kill_user_task, pin_current_to_cpu,
-    reap_exited, set_current_agent_role, set_current_cpu_mask, spawn, spawn_on_cpu,
-    spawn_user_task_with_role_and_hook, spawn_with_config, spawn_with_config_on_cpu, status,
-    task_snapshots, try_handle_current_user_pf, update_current_address_space,
+    active_domain_sched_slot_count, alloc_domain_sched_slot, attach_current_to_domain_slot,
+    bind_domain_slot_id, cpu_snapshots, current_agent_role, current_ticks_run, current_tid,
+    current_tid_lockfree, current_user_proc, domain_sched_hud_summary, free_domain_sched_slot,
+    freeze_domain_sched_slot, handle_current_user_file_pf, has_any_direct_user_child,
+    is_direct_user_child, is_domain_accounting_enabled, is_hierarchical_sched_enabled,
+    is_live_user_task, join, kill_user_task, pin_current_to_cpu, reap_exited,
+    set_current_agent_role, set_current_cpu_mask, set_domain_accounting_enabled,
+    set_domain_slot_weight, set_hierarchical_sched_enabled, snapshot_domain_sched_slot, spawn,
+    spawn_in_domain_slot_on_cpu, spawn_on_cpu, spawn_user_task_with_role_and_hook,
+    spawn_with_config, spawn_with_config_on_cpu, status, task_snapshots,
+    try_handle_current_user_pf, update_current_address_space,
 };
 #[cfg(feature = "qemu-test")]
 pub use lifecycle::{spawn_user_task, total_ipi_resched};
@@ -60,7 +65,11 @@ use crate::arch::percpu::MAX_CPUS;
 use crate::arch::{self, apic, percpu, smp as arch_smp};
 use crate::mm::addr::TASK_STACK_MAX_SLOTS;
 use crate::mm::vmm::VmmError;
-use crate::sched::eevdf::{EevdfRunQueue, calc_vslice, weight_for_nice};
+use crate::sched::eevdf::{
+    COORD_GROUP_DEFAULT_WEIGHT, DomainSchedSlot, EevdfRunQueue, MAX_DOMAIN_SCHED_SLOTS,
+    SYSTEM_COORD_GROUP, SYSTEM_DEFAULT_GROUP, TOTAL_SCHED_GROUPS, calc_vslice, weight_for_nice,
+};
+use crate::agent::receipt::DOMAIN_CPU_WEIGHT_DEFAULT;
 use crate::sched::mlfq::MlfqRunQueue;
 use crate::sched::rr::{RR_QUANTUM_TICKS, RrRunQueue};
 use crate::sched::task::{
@@ -125,6 +134,16 @@ const PREV_ACT_NONE: u8 = 0;
 const PREV_ACT_REQUEUE_READY: u8 = 1;
 const PREV_ACT_MARK_EXITED: u8 = 2;
 const PREV_ACT_MARK_IDLE_READY: u8 = 3;
+/// 无活跃在途虚拟服务预留的组索引哨兵。
+const NO_GROUP_SENTINEL: u16 = u16::MAX;
+
+/// 构造预分配的 66 槽执行域/系统组调度数组（64 用户执行域 + 1 默认组 + 1 协调者组，零堆分配）。
+const fn init_domain_slots() -> [DomainSchedSlot; TOTAL_SCHED_GROUPS] {
+    let mut slots = [DomainSchedSlot::empty(); TOTAL_SCHED_GROUPS];
+    slots[SYSTEM_DEFAULT_GROUP] = DomainSchedSlot::new_system(DOMAIN_CPU_WEIGHT_DEFAULT);
+    slots[SYSTEM_COORD_GROUP] = DomainSchedSlot::new_system(COORD_GROUP_DEFAULT_WEIGHT);
+    slots
+}
 
 /// `RtMutex` 在调度器 PI 图中的运行时状态。
 struct PiMutexState {
@@ -165,6 +184,16 @@ struct Scheduler {
     user_reap_queue: Vec<(GuardedStack, Box<Task>)>,
     /// `set_pip_enabled` 重算期间零堆/零大栈收集优先级变更任务的 `.bss` 暂存数组。
     pip_updates_scratch: [(Tid, u8, u8); MAX_TASKS],
+    /// 预分配 64 用户执行域 + 2 系统组（默认普通组/协调者组）调度与真实 CPU 记账槽位（零堆分配）。
+    domain_slots: [DomainSchedSlot; TOTAL_SCHED_GROUPS],
+    /// 每逻辑 CPU 最近一次统一结算的硬件周期游标（`arch::read_cycles()`，零堆、跨架构）。
+    last_account_tsc: [u64; MAX_CPUS],
+    /// 每逻辑 CPU 在途虚拟服务预留 `(group_idx, generation, remaining_pass_delta)`。
+    cpu_reserved_pass: [(u16, u32, u64); MAX_CPUS],
+    /// 是否启用执行域真实 on-CPU 运行时间记账（支持 A/B 单因素热切）。
+    accounting_enabled: bool,
+    /// 是否在 EEVDF 下启用两层执行域公平调度（外层 Stride + 内层 EEVDF，支持与平铺 EEVDF 热切对照）。
+    hierarchical_sched: bool,
     total_switches: u64,
 }
 
@@ -190,8 +219,278 @@ impl Scheduler {
             reap_queue: Vec::new(),
             user_reap_queue: Vec::new(),
             pip_updates_scratch: [(0, 0, 0); MAX_TASKS],
+            domain_slots: init_domain_slots(),
+            last_account_tsc: [0; MAX_CPUS],
+            cpu_reserved_pass: [(NO_GROUP_SENTINEL, 0, 0); MAX_CPUS],
+            accounting_enabled: true,
+            hierarchical_sched: true,
             total_switches: 0,
         }
+    }
+
+    /// 静态解析任务所属外层调度组索引（用户执行域 `0..64` / 协调者组 `65` / 默认普通组 `64`）。
+    #[inline]
+    fn group_index_for_task_static(
+        domain_slots: &[DomainSchedSlot; TOTAL_SCHED_GROUPS],
+        task: &Task,
+    ) -> usize {
+        if let Some((slot_idx, slot_gen)) = task.domain_sched_ref {
+            let idx = slot_idx as usize;
+            if idx < MAX_DOMAIN_SCHED_SLOTS
+                && domain_slots[idx].in_use
+                && domain_slots[idx].generation == slot_gen
+            {
+                return idx;
+            }
+        }
+        if task.agent_role == AgentRole::Coordinator {
+            SYSTEM_COORD_GROUP
+        } else {
+            SYSTEM_DEFAULT_GROUP
+        }
+    }
+
+    #[inline]
+    fn group_index_for_task(&self, task: &Task) -> usize {
+        Self::group_index_for_task_static(&self.domain_slots, task)
+    }
+
+    #[inline]
+    fn group_index_for_tid(&self, tid: Tid) -> Option<usize> {
+        let task = self.tasks.get(&tid)?;
+        if task.is_idle {
+            return None;
+        }
+        Some(self.group_index_for_task(task))
+    }
+
+    /// 计算当前全系统存在可运行或正在运行任务的外层调度组位图。
+    fn active_group_mask_locked(&self) -> u128 {
+        let mut mask = self.eevdf.ready_group_mask(&self.tasks, |t| {
+            Self::group_index_for_task_static(&self.domain_slots, t)
+        });
+        let cpu_limit = arch_smp::total_cpu_count().clamp(1, MAX_CPUS);
+        for c in 0..cpu_limit {
+            if !self.cpu_sched_ready[c] {
+                continue;
+            }
+            let tid = self.current_per_cpu[c];
+            if tid == self.idle_per_cpu[c] {
+                continue;
+            }
+            if let Some(g) = self.group_index_for_tid(tid)
+                && g < 128
+            {
+                mask |= 1u128 << g;
+            }
+        }
+        mask
+    }
+
+    /// 统一每核真实 on-CPU 运行时间与 Stride `pass` 结算核心（已解析 `cur_group` 的零重复查表快路径）。
+    #[inline]
+    pub(super) fn settle_current_cpu_with_group_locked(
+        &mut self,
+        cpu_id: usize,
+        now_tsc: u64,
+        cur_group: Option<usize>,
+    ) {
+        if !self.accounting_enabled && !self.hierarchical_sched {
+            return;
+        }
+        let c = cpu_id.min(MAX_CPUS - 1);
+        let Some(g_idx) = cur_group else {
+            self.last_account_tsc[c] = now_tsc;
+            return;
+        };
+        let record_stats = self.accounting_enabled;
+        let advance_stride = self.hierarchical_sched;
+        let (_delta, dpass, _anomaly) = eevdf::settle_domain_runtime_ex(
+            &mut self.domain_slots[g_idx],
+            &mut self.last_account_tsc[c],
+            now_tsc,
+            record_stats,
+            advance_stride,
+        );
+        if dpass > 0 {
+            let (res_g, res_gen, ref mut res_rem) = self.cpu_reserved_pass[c];
+            if res_g as usize == g_idx && *res_rem > 0 {
+                let slot = &mut self.domain_slots[g_idx];
+                if slot.in_use && slot.generation == res_gen {
+                    let consumed = dpass.min(*res_rem);
+                    *res_rem -= consumed;
+                    slot.reserved_pass_delta = slot.reserved_pass_delta.saturating_sub(consumed);
+                } else {
+                    *res_rem = 0;
+                }
+            }
+        }
+    }
+
+    /// 统一每核真实 on-CPU 运行时间与 Stride `pass` 结算核心（零堆分配、无锁反序、单游标防重计）。
+    #[inline]
+    pub(super) fn settle_current_cpu_locked(&mut self, cpu_id: usize, now_tsc: u64) {
+        if !self.accounting_enabled && !self.hierarchical_sched {
+            return;
+        }
+        let c = cpu_id.min(MAX_CPUS - 1);
+        let cur_tid = self.current_per_cpu[c];
+        let cur_group = if cur_tid == self.idle_per_cpu[c] {
+            None
+        } else {
+            self.group_index_for_tid(cur_tid)
+        };
+        self.settle_current_cpu_with_group_locked(c, now_tsc, cur_group);
+    }
+
+    /// 冲销并清空指定 CPU 尚未耗尽的在途虚拟服务预留（切换离核、提前 yield 或任务退出时调用）。
+    pub(super) fn cancel_cpu_reservation_locked(&mut self, cpu_id: usize) {
+        let c = cpu_id.min(MAX_CPUS - 1);
+        let (res_g, res_gen, res_rem) = self.cpu_reserved_pass[c];
+        self.cpu_reserved_pass[c] = (NO_GROUP_SENTINEL, 0, 0);
+        if res_rem > 0 && (res_g as usize) < TOTAL_SCHED_GROUPS {
+            let slot = &mut self.domain_slots[res_g as usize];
+            if slot.in_use && slot.generation == res_gen {
+                slot.reserved_pass_delta = slot.reserved_pass_delta.saturating_sub(res_rem);
+            }
+        }
+    }
+
+    /// 在多核分派任务上核瞬间为其所属外层组预留一片虚拟服务（约 1 tick = 10 ms），防止他核并发涌入同一执行域。
+    /// 单核环境下无并发他核竞争，跳过预留以消除额外开销。
+    pub(super) fn reserve_cpu_pass_locked(&mut self, cpu_id: usize, group_idx: usize) {
+        self.cancel_cpu_reservation_locked(cpu_id);
+        if !self.hierarchical_sched
+            || group_idx >= TOTAL_SCHED_GROUPS
+            || arch_smp::online_cpu_count() <= 1
+        {
+            return;
+        }
+        let slot = &mut self.domain_slots[group_idx];
+        if !slot.in_use || slot.frozen {
+            return;
+        }
+        let nominal_slice_cycles = arch::tsc_per_ms().max(1_000).saturating_mul(10);
+        let (res_delta, _) = eevdf::calc_stride_pass_delta(nominal_slice_cycles, slot.weight, 0);
+        if res_delta == 0 {
+            return;
+        }
+        slot.reserved_pass_delta = slot.reserved_pass_delta.saturating_add(res_delta);
+        self.cpu_reserved_pass[cpu_id.min(MAX_CPUS - 1)] =
+            (group_idx as u16, slot.generation, res_delta);
+    }
+
+    /// 计算 `group_idx` 剔除 `self_cpu` 自身在途预留后的有效 `pass`（本核比较自身与其他域时绝不自罚未来预留）。
+    #[inline]
+    fn effective_pass_excluding_cpu(&self, group_idx: usize, self_cpu: usize) -> u64 {
+        let mut eff = self.domain_slots[group_idx].effective_pass();
+        let c = self_cpu.min(MAX_CPUS - 1);
+        let (rg, rgen, rrem) = self.cpu_reserved_pass[c];
+        if rg as usize == group_idx
+            && rrem > 0
+            && self.domain_slots[group_idx].generation == rgen
+        {
+            eff = eff.saturating_sub(rrem);
+        }
+        eff
+    }
+
+    /// 当执行域从空（无就绪且无运行任务）转为有可运行任务时执行唤醒限幅，防囤积信用。
+    pub(super) fn note_group_wakeup_locked(&mut self, group_idx: usize) {
+        if !self.hierarchical_sched || group_idx >= TOTAL_SCHED_GROUPS {
+            return;
+        }
+        let active_mask = self.active_group_mask_locked();
+        if group_idx < 128 && (active_mask & (1u128 << group_idx)) == 0 {
+            eevdf::clamp_domain_wakeup_pass(&mut self.domain_slots, group_idx, active_mask);
+        }
+    }
+
+    /// 递增任务所属执行域的 PIP 跨组/提权事件计数（仅对活跃未冻结用户执行域与系统组生效）。
+    pub(super) fn note_pip_boost_for_tid_locked(&mut self, tid: Tid) {
+        if let Some(g_idx) = self.group_index_for_tid(tid) {
+            let slot = &mut self.domain_slots[g_idx];
+            if slot.in_use && !slot.frozen {
+                slot.pip_boost_events = slot.pip_boost_events.saturating_add(1);
+            }
+        }
+    }
+
+    /// 脱离并清零任务的执行域槽位绑定（任务退出或显式离域时在 `SCHED` 锁内调用）。
+    pub(super) fn detach_task_domain_slot_locked(&mut self, tid: Tid) {
+        let slot_ref = match self.tasks.get_mut(&tid) {
+            Some(t) => {
+                t.last_enqueue_cycles = 0;
+                t.pip_domain_bypass = false;
+                t.pip_handoff_pending = false;
+                t.domain_sched_ref.take()
+            }
+            None => None,
+        };
+        if let Some((slot_idx, slot_gen)) = slot_ref {
+            let idx = slot_idx as usize;
+            if idx < MAX_DOMAIN_SCHED_SLOTS {
+                let slot = &mut self.domain_slots[idx];
+                if slot.in_use && slot.generation == slot_gen {
+                    slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// 两层公平调度（外层 Stride + 内层 EEVDF + 跨域 PIP 越组通道）在时钟滴答上的抢占判定。
+    pub(super) fn should_preempt_hierarchical_tick_locked(
+        &self,
+        cpu_id: usize,
+        cur_tid: Tid,
+        cur_ve: u64,
+        cur_vd: u64,
+        exhausted: bool,
+    ) -> bool {
+        let cur_bypass = self
+            .tasks
+            .get(&cur_tid)
+            .is_some_and(|t| t.pip_domain_bypass);
+        if !cur_bypass && self.eevdf.has_pip_bypass_for_cpu(&self.tasks, cpu_id) {
+            return true;
+        }
+        if cur_bypass {
+            // 持锁越组提权运行期间不被普通外层 Stride 打断，确保锁链尽快释放
+            return false;
+        }
+        if exhausted {
+            return true;
+        }
+        let Some(cur_g) = self.group_index_for_tid(cur_tid) else {
+            return false;
+        };
+        let (eligible_mask, _) = self.eevdf.scan_ready_groups_for_cpu(&self.tasks, cpu_id, |t| {
+            Self::group_index_for_task_static(&self.domain_slots, t)
+        });
+        let cur_eff = self.effective_pass_excluding_cpu(cur_g, cpu_id);
+        let mut m = eligible_mask;
+        while m != 0 {
+            let og = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if og != cur_g
+                && og < TOTAL_SCHED_GROUPS
+                && self.domain_slots[og].in_use
+                && !self.domain_slots[og].frozen
+                && self.domain_slots[og].effective_pass() < cur_eff
+            {
+                return true;
+            }
+        }
+        let (rf_buf, rf_len) = self.running_fair_tids();
+        self.eevdf.should_preempt_in_group_for_cpu(
+            &self.tasks,
+            &rf_buf[..rf_len],
+            cur_ve,
+            cur_vd,
+            cpu_id,
+            cur_g,
+            |t| Self::group_index_for_task_static(&self.domain_slots, t),
+        )
     }
 
     #[inline]
@@ -267,7 +566,8 @@ impl Scheduler {
     fn running_fair_tids(&self) -> ([Tid; MAX_CPUS], usize) {
         let mut out = [0u32; MAX_CPUS];
         let mut len = 0usize;
-        for c in 0..MAX_CPUS {
+        let cpu_limit = arch_smp::total_cpu_count().clamp(1, MAX_CPUS);
+        for c in 0..cpu_limit {
             if !self.cpu_sched_ready[c] {
                 continue;
             }
@@ -336,18 +636,30 @@ impl Scheduler {
         }
     }
 
-    /// 将处于 `Ready` 状态的非空闲任务插入 RT 优先带或当前活跃常规策略队列。
-    fn enqueue_ready_locked(&mut self, tid: Tid) {
+    /// 将处于 `Ready` 状态的非空闲任务插入 RT 优先带或当前活跃常规策略队列（复用可选已采样时间戳减少冗余 `rdtsc`）。
+    fn enqueue_ready_with_ts_locked(&mut self, tid: Tid, stamp_ts: Option<u64>) {
         if self.is_idle_tid(tid) {
             return;
         }
-        let Some(task) = self.tasks.get(&tid) else {
-            return;
+        let accounting = self.accounting_enabled;
+        let (is_ready, is_rt, mlfq_level) = match self.tasks.get_mut(&tid) {
+            Some(task) => {
+                if task.state != TaskState::Ready {
+                    return;
+                }
+                if accounting && task.last_enqueue_cycles == 0 {
+                    if let Some(ts) = stamp_ts {
+                        task.last_enqueue_cycles = ts;
+                    }
+                }
+                (true, task.is_rt_band(), task.mlfq_level)
+            }
+            None => return,
         };
-        if task.state != TaskState::Ready {
+        if !is_ready {
             return;
         }
-        if task.is_rt_band() {
+        if is_rt {
             if !self.rt_queue.contains(&tid) {
                 self.rt_queue.push(tid);
             }
@@ -355,12 +667,21 @@ impl Scheduler {
         }
         match self.policy {
             SchedPolicy::Eevdf => self.eevdf.enqueue(tid),
-            SchedPolicy::Mlfq => {
-                let level = task.mlfq_level;
-                self.mlfq.enqueue(tid, level);
-            }
+            SchedPolicy::Mlfq => self.mlfq.enqueue(tid, mlfq_level),
             SchedPolicy::Rr => self.rr.enqueue(tid),
         }
+    }
+
+    /// 将处于 `Ready` 状态的非空闲任务插入 RT 优先带或当前活跃常规策略队列。
+    fn enqueue_ready_locked(&mut self, tid: Tid) {
+        let ts = if self.accounting_enabled {
+            let c = percpu::current_cpu_id().min(MAX_CPUS - 1);
+            let cached = self.last_account_tsc[c];
+            Some(if cached != 0 { cached } else { arch::read_cycles() })
+        } else {
+            None
+        };
+        self.enqueue_ready_with_ts_locked(tid, ts);
     }
 
     /// 从任意就绪队列（RT 或常规策略）移除指定任务。
@@ -424,16 +745,36 @@ impl Scheduler {
         }
     }
 
-    /// 按“RT/PIP 优先带 -> 当前活跃常规策略 -> None (回退本核 idle)”为 `cpu_id` 挑选下一个运行任务。
+    /// 按“RT/PIP 优先带 -> 跨域 PIP 越组通道 / 两层 Stride+EEVDF（或平铺常规策略）-> None (回退本核 idle)”
+    /// 为 `cpu_id` 挑选下一个运行任务。
     fn pick_next_for_cpu_locked(&mut self, cpu_id: usize) -> Option<Tid> {
         if let Some(rt_tid) = self.pick_rt_next_for_cpu_locked(cpu_id) {
             return Some(rt_tid);
         }
         match self.policy {
             SchedPolicy::Eevdf => {
-                let (buf, len) = self.running_fair_tids();
-                self.eevdf
-                    .pick_next_for_cpu(&self.tasks, cpu_id, &buf[..len])
+                if self.hierarchical_sched {
+                    let (eligible_mask, bypass_idx) =
+                        self.eevdf.scan_ready_groups_for_cpu(&self.tasks, cpu_id, |t| {
+                            Self::group_index_for_task_static(&self.domain_slots, t)
+                        });
+                    if let Some(bidx) = bypass_idx {
+                        return Some(self.eevdf.take_ready_at(bidx));
+                    }
+                    let target_group = eevdf::pick_next_domain(&self.domain_slots, eligible_mask)?;
+                    let (buf, len) = self.running_fair_tids();
+                    self.eevdf.pick_next_in_group_for_cpu(
+                        &self.tasks,
+                        cpu_id,
+                        &buf[..len],
+                        target_group,
+                        |t| Self::group_index_for_task_static(&self.domain_slots, t),
+                    )
+                } else {
+                    let (buf, len) = self.running_fair_tids();
+                    self.eevdf
+                        .pick_next_for_cpu(&self.tasks, cpu_id, &buf[..len])
+                }
             }
             SchedPolicy::Mlfq => self.mlfq.pick_next_for_cpu(&self.tasks, cpu_id),
             SchedPolicy::Rr => self.rr.pick_next_for_cpu(&self.tasks, cpu_id),
@@ -569,6 +910,11 @@ impl Scheduler {
         if !is_rt_band && needs_fair_pip_boost {
             self.sync_pip_fair_boost_locked(tid);
         }
+        if !is_rt_band
+            && let Some(g_idx) = self.group_index_for_tid(tid)
+        {
+            self.note_group_wakeup_locked(g_idx);
+        }
         self.enqueue_ready_locked(tid);
         self.mark_kick_target_locked(self_cpu, tid, kick_mask);
         trace::record(self.current_tid_on(self_cpu), tid, self.policy, SchedReason::Wake);
@@ -688,7 +1034,7 @@ impl Scheduler {
         if wtid == cur_tid {
             return false;
         }
-        let (w_rt, w_ready, w_can_run, w_level, w_ve, w_vd) = match self.tasks.get(&wtid) {
+        let (w_rt, w_ready, w_can_run, w_level, w_ve, w_vd, w_bypass) = match self.tasks.get(&wtid) {
             Some(t) => (
                 t.is_rt_band(),
                 t.state == TaskState::Ready,
@@ -696,6 +1042,7 @@ impl Scheduler {
                 t.mlfq_level,
                 t.eligible_time,
                 t.vdeadline,
+                t.pip_domain_bypass || t.pip_handoff_pending,
             ),
             None => return false,
         };
@@ -708,8 +1055,14 @@ impl Scheduler {
         if w_rt {
             return false;
         }
-        let (cur_rt, cur_level, cur_ve, cur_vd) = match self.tasks.get(&cur_tid) {
-            Some(t) => (t.is_rt_band(), t.mlfq_level, t.eligible_time, t.vdeadline),
+        let (cur_rt, cur_level, cur_ve, cur_vd, cur_bypass) = match self.tasks.get(&cur_tid) {
+            Some(t) => (
+                t.is_rt_band(),
+                t.mlfq_level,
+                t.eligible_time,
+                t.vdeadline,
+                t.pip_domain_bypass,
+            ),
             None => return false,
         };
         if cur_rt {
@@ -718,6 +1071,47 @@ impl Scheduler {
         match self.policy {
             SchedPolicy::Mlfq => w_level < cur_level,
             SchedPolicy::Eevdf => {
+                if self.hierarchical_sched {
+                    if w_bypass && !cur_bypass {
+                        return true;
+                    }
+                    if cur_bypass {
+                        return false;
+                    }
+                    let wg = self.group_index_for_tid(wtid);
+                    let cg = self.group_index_for_tid(cur_tid);
+                    if let (Some(wg_idx), Some(cg_idx)) = (wg, cg) {
+                        if wg_idx != cg_idx {
+                            // 仅对比唤醒组与本核当前组剔除本核未来预留后的真实有效 pass；
+                            // 协调者组高于普通域时即时抢占；同级普通执行域采用 ~1ms 唤醒粒度防微秒级信号量/IPC 抖动抢占
+                            let w_eff = self.domain_slots[wg_idx].effective_pass();
+                            let c_eff = self.effective_pass_excluding_cpu(cg_idx, cpu_id);
+                            if wg_idx == SYSTEM_COORD_GROUP
+                                && self.domain_slots[wg_idx].weight
+                                    > self.domain_slots[cg_idx].weight
+                            {
+                                return w_eff <= c_eff;
+                            }
+                            let gran_cycles = arch::tsc_per_ms().max(1_000);
+                            let (gran_pass, _) = eevdf::calc_stride_pass_delta(
+                                gran_cycles,
+                                self.domain_slots[cg_idx].weight,
+                                0,
+                            );
+                            return c_eff.saturating_sub(w_eff) >= gran_pass;
+                        }
+                        let (rf_buf, rf_len) = self.running_fair_tids();
+                        return self.eevdf.should_preempt_in_group_for_cpu(
+                            &self.tasks,
+                            &rf_buf[..rf_len],
+                            cur_ve,
+                            cur_vd,
+                            cpu_id,
+                            cg_idx,
+                            |t| Self::group_index_for_task_static(&self.domain_slots, t),
+                        );
+                    }
+                }
                 let avg_v = self.update_avg_vruntime_locked();
                 let cur_ineligible = cur_ve > avg_v;
                 w_ve <= avg_v && (cur_ineligible || w_vd < cur_vd)
@@ -781,6 +1175,57 @@ impl CpuSchedSnapshot {
     }
 }
 
+/// F3 HUD 执行域 CPU 份额单条只读快照（零堆分配）。
+#[derive(Clone, Copy, Debug)]
+pub struct DomainSchedHudSnapshot {
+    pub slot_idx: u16,
+    pub domain_id: u64,
+    pub is_system_group: bool,
+    pub frozen: bool,
+    pub weight: u32,
+    pub runnable_count: u32,
+    pub running_count: u32,
+    #[allow(dead_code)]
+    pub active_tasks: u32,
+    pub runtime_cycles: u64,
+    pub context_switches: u64,
+    #[allow(dead_code)]
+    pub migrations: u64,
+    pub pip_boost_events: u32,
+}
+
+impl DomainSchedHudSnapshot {
+    pub const fn empty() -> Self {
+        Self {
+            slot_idx: 0,
+            domain_id: 0,
+            is_system_group: false,
+            frozen: false,
+            weight: 0,
+            runnable_count: 0,
+            running_count: 0,
+            active_tasks: 0,
+            runtime_cycles: 0,
+            context_switches: 0,
+            migrations: 0,
+            pip_boost_events: 0,
+        }
+    }
+}
+
+/// F3 HUD 执行域 CPU 份额汇总快照（锁外一次采集、零堆分配、保持 `IF=1` 渲染契约）。
+#[derive(Clone, Copy, Debug)]
+pub struct DomainSchedHudSummary {
+    pub accounting_enabled: bool,
+    pub hierarchical_sched: bool,
+    pub total_runtime_cycles: u64,
+    pub active_user_domains: usize,
+    pub pip_inherits: u64,
+    pub pip_restores: u64,
+    pub entries: [DomainSchedHudSnapshot; 6],
+    pub len: usize,
+}
+
 /// RAII 单核亲和性钉扎守卫：构造时将当前任务钉扎至目标 CPU，离开作用域自动恢复原 `cpu_mask`。
 pub struct CpuPinGuard {
     prev_mask: u16,
@@ -816,6 +1261,10 @@ static REAP_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static SCHED_ONLINE_CPUS: AtomicUsize = AtomicUsize::new(0);
 /// 当前正在阻塞等待键盘输入的 Shell TID（`NO_TID_SENTINEL` 表示无等待者，受 `SCHED` 锁同步）。
 static INPUT_WAITER_TID: AtomicU32 = AtomicU32::new(NO_TID_SENTINEL);
+/// 执行域真实 on-CPU 记账无锁镜像（同步 `SCHED.accounting_enabled`）。
+static DOMAIN_ACCOUNTING_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 两层执行域公平调度无锁镜像（同步 `SCHED.hierarchical_sched`）。
+static DOMAIN_HIERARCHICAL_SCHED: AtomicBool = AtomicBool::new(true);
 
 #[inline]
 const fn policy_to_u8(p: SchedPolicy) -> u8 {

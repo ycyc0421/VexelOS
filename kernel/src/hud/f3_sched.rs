@@ -4,9 +4,10 @@ use crate::console::{HUD_MIN_HEIGHT, HUD_MIN_WIDTH, HudSurface};
 use crate::font::FONT_WIDTH;
 #[cfg(feature = "qemu-test")]
 use crate::sched;
+use crate::sched::eevdf::SYSTEM_COORD_GROUP;
 use crate::sched::task::{TaskSnapshot, TaskState, Tid};
 use crate::sched::trace::{SchedPolicy, SchedReason};
-use crate::sched::{CpuSchedSnapshot, SchedStatus};
+use crate::sched::{CpuSchedSnapshot, DomainSchedHudSummary, SchedStatus};
 
 use super::{
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, ACCENT_TEAL, ACCENT_VIOLET, BG_BADGE_OFF,
@@ -237,11 +238,13 @@ pub fn verify_narrow_task_row_bounds() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_panel_sched(
     fb: &mut HudSurface<'_>,
     st: &SchedStatus,
     tasks: &[TaskSnapshot],
     cpus: &[CpuSchedSnapshot],
+    dom_cpu: &DomainSchedHudSummary,
     gantt: &GanttPrep,
     pip: Option<PipCompareRecord>,
     pip_err: Option<&'static str>,
@@ -520,12 +523,172 @@ pub(super) fn draw_panel_sched(
         }
     }
 
-    // 2. 中部卡片：直接消费锁外预采集的跟踪环数据，在统一单调 TSC 坐标轴上绘制 CPU 切片与 PIP/Boost 事件
-    let gantt_y = smp_y + smp_h + 8;
-    let gantt_h = if bottom.saturating_sub(gantt_y) >= 420 {
-        228
+    // 1.75 紧凑 Execution Domain CPU Share 区块（锁外采样、零堆分配、保持 IF=1 渲染契约）
+    let dom_y = smp_y + smp_h + 6;
+    let dom_h = if narrow_smp { 34usize } else { 44usize };
+    fb.fill_rect(cx, dom_y, cw, dom_h, BG_CARD);
+    fb.draw_rect_outline(cx, dom_y, cw, dom_h, BORDER_CARD);
+    fb.fill_rect(cx, dom_y, 3, dom_h, ACCENT_VIOLET);
+
+    let mode_tag = if dom_cpu.hierarchical_sched {
+        "STRIDE+EEVDF"
     } else {
-        150
+        "FLAT-EEVDF"
+    };
+    let acct_tag = if dom_cpu.accounting_enabled { "ON" } else { "OFF" };
+    let total_rt = dom_cpu.total_runtime_cycles.max(1);
+
+    if narrow_smp {
+        fb.draw_fmt_clipped(
+            cx + 8,
+            dom_y + 3,
+            cw.saturating_sub(14),
+            ACCENT_VIOLET,
+            Some(BG_CARD),
+            format_args!(
+                "Domain Share [{}|ACCT:{}] doms={} pip:{}/{}",
+                mode_tag, acct_tag, dom_cpu.active_user_domains, dom_cpu.pip_inherits, dom_cpu.pip_restores
+            ),
+        );
+        let shown = dom_cpu.len.min(3).max(1);
+        let cell_w = cw.saturating_sub(14) / shown;
+        for i in 0..dom_cpu.len.min(3) {
+            let e = &dom_cpu.entries[i];
+            let pct = ((e.runtime_cycles as u128).saturating_mul(100) / (total_rt as u128)) as u64;
+            let sx = cx + 8 + i * cell_w;
+            let sw = cell_w.saturating_sub(4);
+            let fg = if !e.is_system_group && !e.frozen {
+                ACCENT_CYAN
+            } else {
+                FG_PRIMARY
+            };
+            if e.is_system_group {
+                let lbl = if e.slot_idx as usize == SYSTEM_COORD_GROUP {
+                    "COORD"
+                } else {
+                    "DFLT"
+                };
+                fb.draw_fmt_clipped(
+                    sx,
+                    dom_y + 18,
+                    sw,
+                    fg,
+                    Some(BG_CARD),
+                    format_args!("{}:w{} r{} {}%", lbl, e.weight, e.runnable_count, pct),
+                );
+            } else {
+                fb.draw_fmt_clipped(
+                    sx,
+                    dom_y + 18,
+                    sw,
+                    fg,
+                    Some(BG_CARD),
+                    format_args!(
+                        "D#{}:w{} r{} {}% p{}",
+                        e.domain_id, e.weight, e.runnable_count, pct, e.pip_boost_events
+                    ),
+                );
+            }
+        }
+    } else {
+        let hdr_w = 248usize;
+        fb.draw_fmt_clipped(
+            cx + 10,
+            dom_y + 5,
+            hdr_w.saturating_sub(10),
+            ACCENT_VIOLET,
+            Some(BG_CARD),
+            format_args!("Domain CPU Share [{}]", mode_tag),
+        );
+        fb.draw_fmt_clipped(
+            cx + 10,
+            dom_y + 23,
+            hdr_w.saturating_sub(10),
+            FG_MUTED,
+            Some(BG_CARD),
+            format_args!(
+                "ACCT:{} doms:{} PIP:{}/{}",
+                acct_tag, dom_cpu.active_user_domains, dom_cpu.pip_inherits, dom_cpu.pip_restores
+            ),
+        );
+        let strip_x = cx + hdr_w + 6;
+        let strip_w = cw.saturating_sub(hdr_w + 14);
+        let shown = dom_cpu.len.min(4).max(1);
+        let gap = 6usize;
+        let cell_w = strip_w.saturating_sub(gap * shown.saturating_sub(1)) / shown;
+        for i in 0..dom_cpu.len.min(4) {
+            let e = &dom_cpu.entries[i];
+            let pct = ((e.runtime_cycles as u128).saturating_mul(100) / (total_rt as u128)) as u64;
+            let sx = strip_x + i * (cell_w + gap);
+            let bg = if !e.is_system_group && !e.frozen {
+                BG_HEADER
+            } else {
+                BG_TRACK
+            };
+            let bdr = if !e.is_system_group && !e.frozen {
+                ACCENT_VIOLET
+            } else {
+                BORDER_CARD
+            };
+            let title_fg = if !e.is_system_group && !e.frozen {
+                ACCENT_CYAN
+            } else if e.frozen {
+                FG_DIM
+            } else {
+                FG_PRIMARY
+            };
+            fb.fill_rect(sx, dom_y + 4, cell_w, dom_h.saturating_sub(8), bg);
+            fb.draw_rect_outline(sx, dom_y + 4, cell_w, dom_h.saturating_sub(8), bdr);
+            if e.is_system_group {
+                let lbl = if e.slot_idx as usize == SYSTEM_COORD_GROUP {
+                    "COORD"
+                } else {
+                    "DEFAULT"
+                };
+                fb.draw_fmt_clipped(
+                    sx + 6,
+                    dom_y + 6,
+                    cell_w.saturating_sub(10),
+                    title_fg,
+                    Some(bg),
+                    format_args!("{} w:{} {:>3}%", lbl, e.weight, pct),
+                );
+            } else {
+                fb.draw_fmt_clipped(
+                    sx + 6,
+                    dom_y + 6,
+                    cell_w.saturating_sub(10),
+                    title_fg,
+                    Some(bg),
+                    format_args!(
+                        "Dom#{} w:{} {:>3}%{}",
+                        e.domain_id,
+                        e.weight,
+                        pct,
+                        if e.frozen { " [F]" } else { "" }
+                    ),
+                );
+            }
+            fb.draw_fmt_clipped(
+                sx + 6,
+                dom_y + 22,
+                cell_w.saturating_sub(10),
+                FG_MUTED,
+                Some(bg),
+                format_args!(
+                    "run:{}/{} sw:{} pip:{}",
+                    e.runnable_count, e.running_count, e.context_switches, e.pip_boost_events
+                ),
+            );
+        }
+    }
+
+    // 2. 中部卡片：直接消费锁外预采集的跟踪环数据，在统一单调 TSC 坐标轴上绘制 CPU 切片与 PIP/Boost 事件
+    let gantt_y = dom_y + dom_h + 6;
+    let gantt_h = if bottom.saturating_sub(gantt_y) >= 380 {
+        196
+    } else {
+        122
     };
     draw_card(
         fb,

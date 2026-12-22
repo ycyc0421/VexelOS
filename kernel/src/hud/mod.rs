@@ -488,6 +488,7 @@ impl HudController {
                 let st = sched::status();
                 let tasks = sched::task_snapshots();
                 let cpus = sched::cpu_snapshots();
+                let dom_cpu = sched::domain_sched_hud_summary();
                 let events = trace::snapshot_recent(512);
                 // 全部开关切片过滤、泳道归并与时间轴范围均在 CONSOLE 锁外预采集完成（锁内零堆分配）
                 let gantt = GanttPrep::from_events(&events);
@@ -495,7 +496,9 @@ impl HudController {
                 let pip_err = self.last_pip_err;
                 console::render_hud(|fb| {
                     draw_frame_chrome(fb, &header);
-                    f3_sched::draw_panel_sched(fb, &st, &tasks, &cpus, &gantt, pip, pip_err);
+                    f3_sched::draw_panel_sched(
+                        fb, &st, &tasks, &cpus, &dom_cpu, &gantt, pip, pip_err,
+                    );
                 })
             }
             HudPanel::FsSec => {

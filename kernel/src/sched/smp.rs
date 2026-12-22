@@ -167,6 +167,34 @@ pub(super) unsafe fn switch_locked(
     let prev_tid = sched.current_tid_on(cpu_id);
     let idle_tid = sched.idle_tid_on(cpu_id);
 
+    let prev_group = if prev_tid != idle_tid {
+        sched.group_index_for_tid(prev_tid)
+    } else {
+        None
+    };
+
+    // 统一在上下文切换前结算当前核真实 on-CPU 周期并冲销本核在途虚拟服务预留（同刻绝不重复计费、零重复查表）
+    let accounting_or_hier = sched.accounting_enabled || sched.hierarchical_sched;
+    let now_tsc = if accounting_or_hier {
+        arch::read_cycles()
+    } else {
+        0
+    };
+    if accounting_or_hier {
+        sched.settle_current_cpu_with_group_locked(cpu_id, now_tsc, prev_group);
+        if sched.hierarchical_sched {
+            sched.cancel_cpu_reservation_locked(cpu_id);
+        }
+    }
+
+    if let Some(pg) = prev_group {
+        sched.domain_slots[pg].running_count =
+            sched.domain_slots[pg].running_count.saturating_sub(1);
+    }
+    if exiting && prev_tid != idle_tid {
+        sched.detach_task_domain_slot_locked(prev_tid);
+    }
+
     let (next_tid, prev_action) = if requeue_current && prev_tid != idle_tid {
         // 在持 SCHED 锁期间（他核完全不可见）精确比较 prev 与本核就绪队列，随后立即移除 prev 杜绝切换前暴露
         let prev_can_run_here = sched
@@ -177,13 +205,22 @@ pub(super) unsafe fn switch_locked(
             if let Some(prev_task) = sched.tasks.get_mut(&prev_tid) {
                 prev_task.state = TaskState::Ready;
             }
-            sched.enqueue_ready_locked(prev_tid);
+            // 临时比较入队不写入 last_enqueue_cycles，省去冗余时间戳采样
+            sched.enqueue_ready_with_ts_locked(prev_tid, None);
         }
 
         let picked = sched.pick_next_for_cpu_locked(cpu_id);
         if picked == Some(prev_tid) {
             if let Some(cur) = sched.tasks.get_mut(&prev_tid) {
                 cur.state = TaskState::Running;
+                cur.last_enqueue_cycles = 0;
+            }
+            if let Some(pg) = prev_group {
+                sched.domain_slots[pg].running_count =
+                    sched.domain_slots[pg].running_count.saturating_add(1);
+                if sched.hierarchical_sched {
+                    sched.reserve_cpu_pass_locked(cpu_id, pg);
+                }
             }
             let kick = sched.pending_kick_mask | extra_kick_mask;
             sched.pending_kick_mask = 0;
@@ -200,6 +237,7 @@ pub(super) unsafe fn switch_locked(
         }
         if let Some(prev_task) = sched.tasks.get_mut(&prev_tid) {
             prev_task.state = TaskState::Switching;
+            prev_task.last_enqueue_cycles = 0;
         }
         (picked.unwrap_or(idle_tid), PREV_ACT_REQUEUE_READY)
     } else if prev_tid == idle_tid {
@@ -245,22 +283,66 @@ pub(super) unsafe fn switch_locked(
     sched.total_switches = sched.total_switches.saturating_add(1);
     sched.pending_kick_mask |= extra_kick_mask;
 
-    let (next_stack_top, next_pml4, next_pcid, next_user_ptr) = {
+    let (next_stack_top, next_pml4, next_pcid, next_user_ptr, migrated, wait_cycles, next_group) = {
         let next_task = sched
             .tasks
             .get_mut(&next_tid)
             .expect("next task missing during switch");
+        let did_migrate =
+            !next_task.is_idle && next_task.switches > 0 && (next_task.last_cpu as usize) != cpu_id;
+        let wait_cyc = if sched.accounting_enabled
+            && !next_task.is_idle
+            && next_task.last_enqueue_cycles != 0
+        {
+            now_tsc.saturating_sub(next_task.last_enqueue_cycles)
+        } else {
+            0
+        };
+        next_task.last_enqueue_cycles = 0;
+        next_task.pip_handoff_pending = false;
         next_task.state = TaskState::Running;
         next_task.last_cpu = cpu_id as u8;
         next_task.switches = next_task.switches.saturating_add(1);
+        let ng = if next_task.is_idle {
+            None
+        } else {
+            Some(Scheduler::group_index_for_task_static(
+                &sched.domain_slots,
+                next_task,
+            ))
+        };
         let stack_top = next_task.kernel_stack_top();
         assert!(stack_top != 0, "next task missing kernel stack top");
         let user_ptr = next_task
             .user_proc
             .as_ref()
             .map_or(0usize, |arc| Arc::as_ptr(arc) as usize);
-        (stack_top, next_task.pml4_phys, next_task.pcid, user_ptr)
+        (
+            stack_top,
+            next_task.pml4_phys,
+            next_task.pcid,
+            user_ptr,
+            did_migrate,
+            wait_cyc,
+            ng,
+        )
     };
+    if let Some(ng) = next_group {
+        let slot = &mut sched.domain_slots[ng];
+        slot.running_count = slot.running_count.saturating_add(1);
+        if sched.accounting_enabled && !slot.frozen {
+            slot.context_switches = slot.context_switches.saturating_add(1);
+            if migrated {
+                slot.migrations = slot.migrations.saturating_add(1);
+            }
+            if wait_cycles > 0 {
+                slot.runnable_wait_cycles = slot.runnable_wait_cycles.saturating_add(wait_cycles);
+            }
+        }
+        if sched.hierarchical_sched {
+            sched.reserve_cpu_pass_locked(cpu_id, ng);
+        }
+    }
     sched.sync_atomic_counters();
 
     trace::record_switch(prev_tid, next_tid, policy, reason);
@@ -425,6 +507,7 @@ pub fn init_ap(cpu_id: usize) -> ! {
         if existing != IDLE_TID && sched.tasks.contains_key(&existing) {
             sched.current_per_cpu[cpu_id] = existing;
             sched.cpu_sched_ready[cpu_id] = true;
+            sched.last_account_tsc[cpu_id] = arch::read_cycles();
             sched.sync_atomic_counters();
             Some(existing)
         } else {
@@ -458,6 +541,7 @@ pub fn init_ap(cpu_id: usize) -> ! {
                     sched.idle_per_cpu[cpu_id] = tid;
                     sched.current_per_cpu[cpu_id] = tid;
                     sched.cpu_sched_ready[cpu_id] = true;
+                    sched.last_account_tsc[cpu_id] = arch::read_cycles();
                     sched.sync_atomic_counters();
                     Some(tid)
                 } else {
@@ -584,6 +668,13 @@ where
 
         sched.tasks.insert(IDLE_TID, idle_task);
         sched.tasks.insert(INIT_TID, init_task);
+        sched.last_account_tsc[0] = arch::read_cycles();
+        if let Some(init_g) = sched.group_index_for_tid(INIT_TID) {
+            sched.domain_slots[init_g].running_count = 1;
+            if sched.hierarchical_sched {
+                sched.reserve_cpu_pass_locked(0, init_g);
+            }
+        }
 
         for (c, stack_top, guard_va, slot) in prebuilt_ap_idles {
             if let Some(ap_tid) = sched.alloc_tid_locked() {
@@ -704,6 +795,11 @@ fn account_cpu_tick_locked(sched: &mut Scheduler, cpu_id: usize) -> bool {
     let pcpu = percpu::current();
     let mut need_resched = pcpu.need_resched.swap(false, Ordering::AcqRel);
 
+    if sched.accounting_enabled || sched.hierarchical_sched {
+        let now_tsc = arch::read_cycles();
+        sched.settle_current_cpu_locked(cpu_id, now_tsc);
+    }
+
     if cur_tid == idle_tid {
         pcpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
         if sched.has_runnable_for_cpu(cpu_id) {
@@ -756,17 +852,25 @@ fn account_cpu_tick_locked(sched: &mut Scheduler, cpu_id: usize) -> bool {
                 } else {
                     (false, 0, u64::MAX)
                 };
-                let (rf_buf, rf_len) = sched.running_fair_tids();
-                if exhausted
-                    || sched.eevdf.should_preempt_current_for_cpu(
-                        &sched.tasks,
-                        &rf_buf[..rf_len],
-                        cur_ve,
-                        cur_vd,
-                        cpu_id,
-                    )
-                {
-                    need_resched = true;
+                if sched.hierarchical_sched {
+                    if sched.should_preempt_hierarchical_tick_locked(
+                        cpu_id, cur_tid, cur_ve, cur_vd, exhausted,
+                    ) {
+                        need_resched = true;
+                    }
+                } else {
+                    let (rf_buf, rf_len) = sched.running_fair_tids();
+                    if exhausted
+                        || sched.eevdf.should_preempt_current_for_cpu(
+                            &sched.tasks,
+                            &rf_buf[..rf_len],
+                            cur_ve,
+                            cur_vd,
+                            cpu_id,
+                        )
+                    {
+                        need_resched = true;
+                    }
                 }
             }
             SchedPolicy::Mlfq => {

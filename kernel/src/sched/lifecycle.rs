@@ -5,12 +5,16 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use crate::agent::receipt::DomainCpuStats;
 use crate::arch::percpu::MAX_CPUS;
 use crate::arch::{self, percpu, smp};
 use crate::mm::addr::PhysAddr;
 use crate::mm::address_space::UserPfOutcome;
 use crate::mm::vmm::{self, VmmError};
-use crate::sched::eevdf::{calc_vslice, weight_for_nice};
+use crate::sched::eevdf::{
+    self, MAX_DOMAIN_SCHED_SLOTS, SYSTEM_COORD_GROUP, SYSTEM_DEFAULT_GROUP, TOTAL_SCHED_GROUPS,
+    calc_vslice, weight_for_nice,
+};
 use crate::sched::mlfq::MlfqRunQueue;
 use crate::sched::rr::RR_QUANTUM_TICKS;
 use crate::sched::task::{
@@ -24,8 +28,10 @@ use super::pip::release_all_owned_mutexes_locked;
 use super::smp::{send_resched_ipis, switch_locked, switch_or_defer_locked, task_entry_trampoline};
 use super::wait::{sleep_ticks_uninterruptible, yield_now};
 use super::{
-    CpuSchedSnapshot, IDLE_TID, MAX_DYNAMIC_TID, MIN_DYNAMIC_TID, REAP_IN_FLIGHT, REAP_PENDING,
-    SCHED, SchedStatus, USER_REAP_PENDING, WakeTarget, find_free_tid, is_active, resched_if_needed,
+    CpuSchedSnapshot, DOMAIN_ACCOUNTING_ENABLED, DOMAIN_HIERARCHICAL_SCHED,
+    DomainSchedHudSnapshot, DomainSchedHudSummary, IDLE_TID, MAX_DYNAMIC_TID, MIN_DYNAMIC_TID,
+    REAP_IN_FLIGHT, REAP_PENDING, SCHED, SchedStatus, USER_REAP_PENDING, WakeTarget,
+    find_free_tid, is_active, resched_if_needed,
 };
 
 /// 派生新的内核任务（默认 `PRIO_NORMAL`、`nice = 0`、`slice = 4 ticks`、`cpu_mask = u16::MAX`）。
@@ -175,6 +181,8 @@ where
             dyn_entry,
         );
         raw_task.cpu_mask = eff_mask;
+        let group_idx = sched.group_index_for_task(&raw_task);
+        sched.note_group_wakeup_locked(group_idx);
         let task = task_slot.into_box(raw_task);
         sched.tasks.insert(tid, task);
         sched.enqueue_ready_locked(tid);
@@ -282,7 +290,23 @@ where
         user_proc.bind_pid(tid);
         // 在子任务入队可运行队列之前，严格在 `SCHED -> EXIT_TABLE` 锁序下提交真实 TID 绑定
         on_tid_assigned(tid);
-        let task = task_slot.into_box(Task::new_user(
+        let inherited_domain_ref = if user_proc.domain_id() != 0 && !user_proc.is_killed() {
+            let parent_tid = sched.current_tid_on(cpu_id);
+            sched
+                .tasks
+                .get(&parent_tid)
+                .and_then(|pt| pt.domain_sched_ref)
+                .filter(|&(slot_idx, slot_gen)| {
+                    let idx = slot_idx as usize;
+                    idx < MAX_DOMAIN_SCHED_SLOTS
+                        && sched.domain_slots[idx].in_use
+                        && !sched.domain_slots[idx].frozen
+                        && sched.domain_slots[idx].generation == slot_gen
+                })
+        } else {
+            None
+        };
+        let mut raw_task = Task::new_user(
             tid,
             name,
             cfg,
@@ -296,7 +320,16 @@ where
             pcid,
             user_proc,
             initial_frame,
-        ));
+        );
+        if let Some((slot_idx, slot_gen)) = inherited_domain_ref {
+            raw_task.domain_sched_ref = Some((slot_idx, slot_gen));
+            let slot = &mut sched.domain_slots[slot_idx as usize];
+            slot.active_tasks = slot.active_tasks.saturating_add(1);
+            slot.active_tasks_peak = slot.active_tasks_peak.max(slot.active_tasks);
+        }
+        let group_idx = sched.group_index_for_task(&raw_task);
+        sched.note_group_wakeup_locked(group_idx);
+        let task = task_slot.into_box(raw_task);
         sched.tasks.insert(tid, task);
         sched.enqueue_ready_locked(tid);
         let mut kick_mask = 0u16;
@@ -884,6 +917,7 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
             }
         }
 
+        let old_group = sched.group_index_for_tid(cur);
         {
             let Some(t) = sched.tasks.get_mut(&cur) else {
                 return Err(());
@@ -907,6 +941,23 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
                 }
             }
         }
+        let new_group = sched.group_index_for_tid(cur);
+        if old_group != new_group {
+            let now_tsc = arch::read_cycles();
+            sched.settle_current_cpu_locked(cpu_id, now_tsc);
+            sched.cancel_cpu_reservation_locked(cpu_id);
+            if let Some(og) = old_group {
+                sched.domain_slots[og].running_count =
+                    sched.domain_slots[og].running_count.saturating_sub(1);
+            }
+            if let Some(ng) = new_group {
+                sched.domain_slots[ng].running_count =
+                    sched.domain_slots[ng].running_count.saturating_add(1);
+                if sched.hierarchical_sched {
+                    sched.reserve_cpu_pass_locked(cpu_id, ng);
+                }
+            }
+        }
         if eff > new_base_prio {
             sched.sync_pip_fair_boost_locked(cur);
         }
@@ -921,13 +972,21 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
         let (rf_buf, rf_len) = sched_ref.running_fair_tids();
         sched_ref.should_preempt_for_rt_on_cpu(cpu_id)
             || match policy {
-                SchedPolicy::Eevdf => sched_ref.eevdf.should_preempt_current_for_cpu(
-                    &sched_ref.tasks,
-                    &rf_buf[..rf_len],
-                    cur_ve,
-                    cur_vd,
-                    cpu_id,
-                ),
+                SchedPolicy::Eevdf => {
+                    if sched_ref.hierarchical_sched {
+                        sched_ref.should_preempt_hierarchical_tick_locked(
+                            cpu_id, cur, cur_ve, cur_vd, false,
+                        )
+                    } else {
+                        sched_ref.eevdf.should_preempt_current_for_cpu(
+                            &sched_ref.tasks,
+                            &rf_buf[..rf_len],
+                            cur_ve,
+                            cur_vd,
+                            cpu_id,
+                        )
+                    }
+                }
                 SchedPolicy::Mlfq => {
                     sched_ref
                         .mlfq
@@ -1155,4 +1214,509 @@ pub(crate) fn verify_tid_wrap_collision_free() -> bool {
     // 模拟全部槽位耗尽时干净返回 None
     let exhausted = find_free_tid(MIN_DYNAMIC_TID, 8, |_| true);
     exhausted.is_none()
+}
+
+// ============================================================================
+// 执行域真实 on-CPU 记账槽位生命周期、两层调度 A/B 控制与 F3 HUD 只读遥测
+// ============================================================================
+
+/// 在预分配 64 槽数组中申请一个执行域 CPU 记账与 Stride 调度槽位（零堆分配，返回 `(slot_idx, generation)`）。
+pub fn alloc_domain_sched_slot(weight: u32) -> Option<(u16, u32)> {
+    let mut sched = SCHED.lock();
+    let active_mask = sched.active_group_mask_locked();
+    let mut init_pass = u64::MAX;
+    for idx in 0..TOTAL_SCHED_GROUPS {
+        if (active_mask & (1u128 << idx)) != 0
+            && sched.domain_slots[idx].in_use
+            && !sched.domain_slots[idx].frozen
+        {
+            init_pass = init_pass.min(sched.domain_slots[idx].pass);
+        }
+    }
+    if init_pass == u64::MAX {
+        init_pass = 0;
+    }
+
+    for idx in 0..MAX_DOMAIN_SCHED_SLOTS {
+        if !sched.domain_slots[idx].in_use {
+            sched.domain_slots[idx].reset_for_alloc(weight, init_pass);
+            let slot_gen = sched.domain_slots[idx].generation;
+            return Some((idx as u16, slot_gen));
+        }
+    }
+    None
+}
+
+/// 将已分配的调度槽位绑定至内核 `AgentDomain` 的唯一 `domain_id`（仅用于 HUD 与诊断展示）。
+pub fn bind_domain_slot_id(slot_ref: (u16, u32), domain_id: u64) {
+    let idx = slot_ref.0 as usize;
+    if idx >= MAX_DOMAIN_SCHED_SLOTS {
+        return;
+    }
+    let mut sched = SCHED.lock();
+    let slot = &mut sched.domain_slots[idx];
+    if slot.in_use && slot.generation == slot_ref.1 {
+        slot.domain_id = domain_id;
+    }
+}
+
+/// 调整目标执行域的固定 CPU 权重（允许范围 `10..=1000`；槽位已冻结或代次过期返回 `false`）。
+pub fn set_domain_slot_weight(slot_ref: (u16, u32), weight: u32) -> bool {
+    let idx = slot_ref.0 as usize;
+    if idx >= MAX_DOMAIN_SCHED_SLOTS {
+        return false;
+    }
+    let mut sched = SCHED.lock();
+    let slot = &mut sched.domain_slots[idx];
+    if !slot.in_use || slot.frozen || slot.generation != slot_ref.1 {
+        return false;
+    }
+    slot.weight = eevdf::clamp_domain_weight(weight);
+    slot.pass_rem = 0;
+    true
+}
+
+/// 将当前正在执行的任务原子切换归属至指定执行域槽位（先结算当前核历史周期，再切换归属并刷新预留）。
+pub fn attach_current_to_domain_slot(slot_ref: (u16, u32)) -> bool {
+    if !is_active() {
+        return false;
+    }
+    let idx = slot_ref.0 as usize;
+    if idx >= MAX_DOMAIN_SCHED_SLOTS {
+        return false;
+    }
+    let mut sched = SCHED.lock();
+    let cpu_id = percpu::current_cpu_id();
+    let cur_tid = sched.current_tid_on(cpu_id);
+    if sched.is_idle_tid(cur_tid) {
+        return false;
+    }
+    let valid = sched.domain_slots[idx].in_use
+        && !sched.domain_slots[idx].frozen
+        && sched.domain_slots[idx].generation == slot_ref.1;
+    if !valid {
+        return false;
+    }
+
+    // 切换归属前先对原归属结算并冲销原核预留，防止把入域前的运行时间错记入新执行域
+    let now_tsc = arch::read_cycles();
+    sched.settle_current_cpu_locked(cpu_id, now_tsc);
+    sched.cancel_cpu_reservation_locked(cpu_id);
+
+    if let Some(old_g) = sched.group_index_for_tid(cur_tid) {
+        sched.domain_slots[old_g].running_count =
+            sched.domain_slots[old_g].running_count.saturating_sub(1);
+    }
+    sched.detach_task_domain_slot_locked(cur_tid);
+    sched.note_group_wakeup_locked(idx);
+
+    if let Some(cur) = sched.tasks.get_mut(&cur_tid) {
+        cur.domain_sched_ref = Some(slot_ref);
+    }
+    let slot = &mut sched.domain_slots[idx];
+    slot.active_tasks = slot.active_tasks.saturating_add(1);
+    slot.active_tasks_peak = slot.active_tasks_peak.max(slot.active_tasks);
+    slot.running_count = slot.running_count.saturating_add(1);
+    if sched.hierarchical_sched {
+        sched.reserve_cpu_pass_locked(cpu_id, idx);
+    }
+    true
+}
+
+/// 将当前运行任务从所属执行域槽位干净脱离（结算最后一片 on-CPU 周期后归还默认组）。
+#[allow(dead_code)]
+pub fn detach_current_from_domain_slot() {
+    if !is_active() {
+        return;
+    }
+    let mut sched = SCHED.lock();
+    let cpu_id = percpu::current_cpu_id();
+    let cur_tid = sched.current_tid_on(cpu_id);
+    if sched.is_idle_tid(cur_tid) {
+        return;
+    }
+    let now_tsc = arch::read_cycles();
+    sched.settle_current_cpu_locked(cpu_id, now_tsc);
+    sched.cancel_cpu_reservation_locked(cpu_id);
+
+    if let Some(old_g) = sched.group_index_for_tid(cur_tid) {
+        sched.domain_slots[old_g].running_count =
+            sched.domain_slots[old_g].running_count.saturating_sub(1);
+    }
+    sched.detach_task_domain_slot_locked(cur_tid);
+
+    if let Some(new_g) = sched.group_index_for_tid(cur_tid) {
+        sched.domain_slots[new_g].running_count =
+            sched.domain_slots[new_g].running_count.saturating_add(1);
+        if sched.hierarchical_sched {
+            sched.reserve_cpu_pass_locked(cpu_id, new_g);
+        }
+    }
+}
+
+/// 派生直接归属指定执行域槽位的内核工作任务（在入队变可运行前完成槽位绑定，供白盒自检与 Exp C A/B 实验复用）。
+pub fn spawn_in_domain_slot_on_cpu<F>(
+    name: &str,
+    cfg: SpawnConfig,
+    cpu_mask: u16,
+    slot_ref: (u16, u32),
+    entry: F,
+) -> Result<Tid, VmmError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let idx = slot_ref.0 as usize;
+    if idx >= MAX_DOMAIN_SCHED_SLOTS {
+        return Err(VmmError::PermissionDenied);
+    }
+    let eff_mask = if cpu_mask == 0 { u16::MAX } else { cpu_mask };
+    reap_exited();
+    let entry_box: Box<F> = try_box(entry)?;
+    let dyn_entry: Box<dyn FnOnce() + Send + 'static> = entry_box;
+    let task_slot = RawTaskSlot::alloc()?;
+    let stack = GuardedStack::alloc()?;
+    let tramp = task_entry_trampoline as *const () as usize as u64;
+    let weight = weight_for_nice(cfg.nice);
+    let vslice = calc_vslice(cfg.slice_ticks, weight);
+    let entry_depth = spinlock::irq_disable_depth();
+
+    unsafe {
+        let sched_ptr = SCHED.lock_raw();
+        let sched = &mut *sched_ptr;
+        let cpu_id = percpu::current_cpu_id();
+
+        let slot_ok = sched.domain_slots[idx].in_use
+            && !sched.domain_slots[idx].frozen
+            && sched.domain_slots[idx].generation == slot_ref.1;
+        if !slot_ok {
+            SCHED.unlock_raw();
+            stack.free();
+            drop(task_slot);
+            drop(dyn_entry);
+            return Err(VmmError::PermissionDenied);
+        }
+
+        let Some(tid) = sched.alloc_tid_locked() else {
+            SCHED.unlock_raw();
+            stack.free();
+            drop(task_slot);
+            drop(dyn_entry);
+            return Err(VmmError::NoVirtualSpace);
+        };
+
+        if let Err(err) = sched.try_reserve_spawn_slot() {
+            SCHED.unlock_raw();
+            stack.free();
+            drop(task_slot);
+            drop(dyn_entry);
+            return Err(err);
+        }
+
+        let cur_avg_v = sched.update_avg_vruntime_locked();
+        let init_mlfq_lvl = if AgentRole::from_nice(cfg.nice) == AgentRole::IdleGc {
+            3
+        } else {
+            0
+        };
+        let init_quantum = match sched.policy {
+            SchedPolicy::Mlfq => MlfqRunQueue::quantum_for_level(init_mlfq_lvl),
+            SchedPolicy::Rr => RR_QUANTUM_TICKS,
+            SchedPolicy::Eevdf => cfg.slice_ticks.clamp(1, task::MAX_SLICE_TICKS),
+        };
+
+        let mut raw_task = Task::new(
+            tid,
+            name,
+            cfg,
+            weight,
+            cur_avg_v,
+            cur_avg_v.saturating_add(vslice),
+            init_quantum,
+            stack,
+            tramp,
+            dyn_entry,
+        );
+        raw_task.cpu_mask = eff_mask;
+        raw_task.domain_sched_ref = Some(slot_ref);
+        sched.note_group_wakeup_locked(idx);
+        {
+            let slot = &mut sched.domain_slots[idx];
+            slot.active_tasks = slot.active_tasks.saturating_add(1);
+            slot.active_tasks_peak = slot.active_tasks_peak.max(slot.active_tasks);
+        }
+        let task = task_slot.into_box(raw_task);
+        sched.tasks.insert(tid, task);
+        sched.enqueue_ready_locked(tid);
+        let mut kick_mask = 0u16;
+        sched.mark_kick_target_locked(cpu_id, tid, &mut kick_mask);
+        sched.sync_atomic_counters();
+        trace::record(sched.current_tid_on(cpu_id), tid, sched.policy, SchedReason::Wake);
+
+        if sched.should_preempt_for_wakeup_on_cpu(cpu_id, Some(tid)) {
+            switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake, kick_mask);
+        } else {
+            SCHED.unlock_raw();
+            send_resched_ipis(kick_mask);
+        }
+        Ok(tid)
+    }
+}
+
+/// 在执行域关闭时原子冻结其 CPU 统计槽位并返回冻结快照（允许 `close` 后 `destroy` 前精确读取）。
+pub fn freeze_domain_sched_slot(slot_ref: (u16, u32)) -> Option<DomainCpuStats> {
+    let idx = slot_ref.0 as usize;
+    if idx >= MAX_DOMAIN_SCHED_SLOTS {
+        return None;
+    }
+    let mut sched = SCHED.lock();
+    let cur_cpu = percpu::current_cpu_id();
+    let cur_tid = sched.current_tid_on(cur_cpu);
+    if sched.group_index_for_tid(cur_tid) == Some(idx) {
+        let now_tsc = arch::read_cycles();
+        sched.settle_current_cpu_locked(cur_cpu, now_tsc);
+    }
+    for c in 0..MAX_CPUS {
+        let (rg, rgen, _) = sched.cpu_reserved_pass[c];
+        if rg as usize == idx && rgen == slot_ref.1 {
+            sched.cancel_cpu_reservation_locked(c);
+        }
+    }
+    let accounting = sched.accounting_enabled;
+    let hier = sched.hierarchical_sched;
+    let slot = &mut sched.domain_slots[idx];
+    if !slot.in_use || slot.generation != slot_ref.1 {
+        return None;
+    }
+    slot.frozen = true;
+    slot.reserved_pass_delta = 0;
+    Some(slot.to_cpu_stats(accounting, hier))
+}
+
+/// 读取指定执行域槽位的实时或已冻结 [`DomainCpuStats`] 快照（零堆分配）。
+pub fn snapshot_domain_sched_slot(slot_ref: (u16, u32)) -> Option<DomainCpuStats> {
+    let idx = slot_ref.0 as usize;
+    if idx >= MAX_DOMAIN_SCHED_SLOTS {
+        return None;
+    }
+    let mut sched = SCHED.lock();
+    let accounting = sched.accounting_enabled;
+    let hier = sched.hierarchical_sched;
+    let live_match = sched.domain_slots[idx].in_use
+        && sched.domain_slots[idx].generation == slot_ref.1;
+    if !live_match {
+        return None;
+    }
+    if !sched.domain_slots[idx].frozen {
+        let cur_cpu = percpu::current_cpu_id();
+        let cur_tid = sched.current_tid_on(cur_cpu);
+        if sched.group_index_for_tid(cur_tid) == Some(idx) {
+            let now_tsc = arch::read_cycles();
+            sched.settle_current_cpu_locked(cur_cpu, now_tsc);
+        }
+    }
+    Some(sched.domain_slots[idx].to_cpu_stats(accounting, hier))
+}
+
+/// 销毁并释放执行域调度槽位，同时递增 `generation` 防止旧代引用污染后续新域。
+pub fn free_domain_sched_slot(slot_ref: (u16, u32)) {
+    let idx = slot_ref.0 as usize;
+    if idx >= MAX_DOMAIN_SCHED_SLOTS {
+        return;
+    }
+    let mut sched = SCHED.lock();
+    for c in 0..MAX_CPUS {
+        let (rg, rgen, _) = sched.cpu_reserved_pass[c];
+        if rg as usize == idx && rgen == slot_ref.1 {
+            sched.cancel_cpu_reservation_locked(c);
+        }
+    }
+    let slot = &mut sched.domain_slots[idx];
+    if slot.in_use && slot.generation == slot_ref.1 {
+        slot.release_and_bump_gen();
+    }
+}
+
+/// 统计当前已占用（未销毁）的用户执行域调度槽位总数（供零泄漏自检校验）。
+#[allow(dead_code)]
+pub fn active_domain_sched_slot_count() -> usize {
+    let sched = SCHED.lock();
+    sched.domain_slots[..MAX_DOMAIN_SCHED_SLOTS]
+        .iter()
+        .filter(|s| s.in_use)
+        .count()
+}
+
+/// 热切换执行域真实 on-CPU 记账开关（返回切换前状态，供 Exp C1 单因素 A/B 实验使用）。
+pub fn set_domain_accounting_enabled(enabled: bool) -> bool {
+    let mut sched = SCHED.lock();
+    let prev = sched.accounting_enabled;
+    if prev != enabled {
+        let now_tsc = arch::read_cycles();
+        if prev {
+            let cur_cpu = percpu::current_cpu_id();
+            sched.settle_current_cpu_locked(cur_cpu, now_tsc);
+        }
+        sched.accounting_enabled = enabled;
+        DOMAIN_ACCOUNTING_ENABLED.store(enabled, Ordering::Release);
+        if enabled {
+            for c in 0..MAX_CPUS {
+                if sched.cpu_sched_ready[c] {
+                    sched.last_account_tsc[c] = now_tsc;
+                }
+            }
+        }
+    }
+    prev
+}
+
+/// 无锁查询执行域真实 on-CPU 记账当前是否开启。
+#[inline]
+pub fn is_domain_accounting_enabled() -> bool {
+    DOMAIN_ACCOUNTING_ENABLED.load(Ordering::Acquire)
+}
+
+/// 热切换两层公平调度（`true` = 外层 Stride + 内层 EEVDF，`false` = 平铺 EEVDF；返回旧状态）。
+pub fn set_hierarchical_sched_enabled(enabled: bool) -> bool {
+    let mut sched = SCHED.lock();
+    let prev = sched.hierarchical_sched;
+    if prev != enabled {
+        let now_tsc = arch::read_cycles();
+        for c in 0..MAX_CPUS {
+            sched.cancel_cpu_reservation_locked(c);
+            if sched.cpu_sched_ready[c] {
+                sched.last_account_tsc[c] = now_tsc;
+            }
+        }
+        sched.hierarchical_sched = enabled;
+        DOMAIN_HIERARCHICAL_SCHED.store(enabled, Ordering::Release);
+        if enabled {
+            // 对齐活跃组基线 pass 防止从平铺切回分层瞬间出现历史漂移
+            let mut base_pass = 0u64;
+            for idx in 0..TOTAL_SCHED_GROUPS {
+                if sched.domain_slots[idx].in_use && !sched.domain_slots[idx].frozen {
+                    base_pass = base_pass.max(sched.domain_slots[idx].pass);
+                }
+            }
+            for idx in 0..TOTAL_SCHED_GROUPS {
+                if sched.domain_slots[idx].in_use && !sched.domain_slots[idx].frozen {
+                    sched.domain_slots[idx].pass = base_pass;
+                    sched.domain_slots[idx].pass_rem = 0;
+                    sched.domain_slots[idx].reserved_pass_delta = 0;
+                }
+            }
+            for c in 0..MAX_CPUS {
+                if sched.cpu_sched_ready[c] {
+                    let tid = sched.current_per_cpu[c];
+                    if tid != sched.idle_per_cpu[c]
+                        && let Some(g) = sched.group_index_for_tid(tid)
+                    {
+                        sched.reserve_cpu_pass_locked(c, g);
+                    }
+                }
+            }
+        }
+    }
+    prev
+}
+
+/// 无锁查询两层执行域公平调度当前是否开启。
+#[inline]
+pub fn is_hierarchical_sched_enabled() -> bool {
+    DOMAIN_HIERARCHICAL_SCHED.load(Ordering::Acquire)
+}
+
+/// 锁外采集 F3 HUD 执行域 CPU 份额摘要（零堆分配、单次短锁 `SCHED`，保持 `IF=1` 渲染契约）。
+pub fn domain_sched_hud_summary() -> DomainSchedHudSummary {
+    let trace_st = trace::stats();
+    let mut entries = [DomainSchedHudSnapshot::empty(); 6];
+    let mut len = 0usize;
+    let mut total_runtime_cycles = 0u64;
+    let mut active_user_domains = 0usize;
+
+    let (accounting_enabled, hierarchical_sched) = {
+        let sched = SCHED.lock();
+        let group_of = |t: &Task| {
+            if let Some((slot_idx, slot_gen)) = t.domain_sched_ref {
+                let idx = slot_idx as usize;
+                if idx < MAX_DOMAIN_SCHED_SLOTS
+                    && sched.domain_slots[idx].in_use
+                    && sched.domain_slots[idx].generation == slot_gen
+                {
+                    return idx;
+                }
+            }
+            if t.agent_role == AgentRole::Coordinator {
+                SYSTEM_COORD_GROUP
+            } else {
+                SYSTEM_DEFAULT_GROUP
+            }
+        };
+
+        // 1. 优先汇总所有活跃/未销毁用户执行域
+        for idx in 0..MAX_DOMAIN_SCHED_SLOTS {
+            let s = &sched.domain_slots[idx];
+            if !s.in_use {
+                continue;
+            }
+            active_user_domains += 1;
+            total_runtime_cycles = total_runtime_cycles.saturating_add(s.runtime_cycles);
+            if len < entries.len() {
+                let ready_cnt = sched.eevdf.count_ready_in_group(&sched.tasks, idx, group_of);
+                entries[len] = DomainSchedHudSnapshot {
+                    slot_idx: idx as u16,
+                    domain_id: s.domain_id,
+                    is_system_group: false,
+                    frozen: s.frozen,
+                    weight: s.weight,
+                    runnable_count: ready_cnt,
+                    running_count: s.running_count,
+                    active_tasks: s.active_tasks,
+                    runtime_cycles: s.runtime_cycles,
+                    context_switches: s.context_switches,
+                    migrations: s.migrations,
+                    pip_boost_events: s.pip_boost_events,
+                };
+                len += 1;
+            }
+        }
+
+        // 2. 补充常驻协调者组与默认普通组，确保空闲态下 F3 依然呈现真实 on-CPU 占比
+        for &sys_idx in &[SYSTEM_COORD_GROUP, SYSTEM_DEFAULT_GROUP] {
+            let s = &sched.domain_slots[sys_idx];
+            total_runtime_cycles = total_runtime_cycles.saturating_add(s.runtime_cycles);
+            if len < entries.len() {
+                let ready_cnt = sched
+                    .eevdf
+                    .count_ready_in_group(&sched.tasks, sys_idx, group_of);
+                entries[len] = DomainSchedHudSnapshot {
+                    slot_idx: sys_idx as u16,
+                    domain_id: 0,
+                    is_system_group: true,
+                    frozen: false,
+                    weight: s.weight,
+                    runnable_count: ready_cnt,
+                    running_count: s.running_count,
+                    active_tasks: ready_cnt.saturating_add(s.running_count),
+                    runtime_cycles: s.runtime_cycles,
+                    context_switches: s.context_switches,
+                    migrations: s.migrations,
+                    pip_boost_events: s.pip_boost_events,
+                };
+                len += 1;
+            }
+        }
+
+        (sched.accounting_enabled, sched.hierarchical_sched)
+    };
+
+    DomainSchedHudSummary {
+        accounting_enabled,
+        hierarchical_sched,
+        total_runtime_cycles,
+        active_user_domains,
+        pip_inherits: trace_st.pip_inherits,
+        pip_restores: trace_st.pip_restores,
+        entries,
+        len,
+    }
 }

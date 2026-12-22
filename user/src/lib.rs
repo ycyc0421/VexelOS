@@ -68,6 +68,23 @@ pub const DOMAIN_OP_BRANCH_JOIN_GROUP: u64 = 7;
 pub const DOMAIN_OP_GET_GEN: u64 = 8;
 pub const DOMAIN_OP_WRITE_IF_GEN: u64 = 9;
 pub const DOMAIN_OP_APPLY_IF_GEN: u64 = 10;
+pub const DOMAIN_OP_STATS_V1: u64 = 11;
+pub const DOMAIN_OP_SET_CPU_WEIGHT: u64 = 12;
+pub const DOMAIN_OP_SCHED_CTL: u64 = 13;
+
+pub const DOMAIN_CPU_STATS_VERSION: u32 = 1;
+pub const DOMAIN_CPU_WEIGHT_MIN: u32 = 10;
+pub const DOMAIN_CPU_WEIGHT_DEFAULT: u32 = 100;
+pub const DOMAIN_CPU_WEIGHT_MAX: u32 = 1000;
+
+pub const DOMAIN_CPU_FLAG_FROZEN: u32 = 1 << 0;
+pub const DOMAIN_CPU_FLAG_ACCOUNTING_ENABLED: u32 = 1 << 1;
+pub const DOMAIN_CPU_FLAG_HIERARCHICAL_SCHED: u32 = 1 << 2;
+pub const DOMAIN_CPU_FLAG_CLOCK_ANOMALY: u32 = 1 << 3;
+
+pub const DOMAIN_SCHED_CTL_GET_FLAGS: u64 = 0;
+pub const DOMAIN_SCHED_CTL_SET_ACCOUNTING: u64 = 1;
+pub const DOMAIN_SCHED_CTL_SET_MODE: u64 = 2;
 
 pub const DOMAIN_FLAG_AUTO_REAP: u64 = 1 << 0;
 pub const DOMAIN_CLOSE_ABORT: u64 = 1 << 0;
@@ -277,6 +294,24 @@ pub struct ExecutionReceipt {
 }
 
 const _: () = assert!(core::mem::size_of::<ExecutionReceipt>() == 72);
+
+/// 与内核 `DomainCpuStats` 严格对齐的 56 字节执行域真实 on-CPU 运行与调度统计。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DomainCpuStats {
+    pub version: u32,
+    pub reserved: u32,
+    pub runtime_cycles: u64,
+    pub runnable_wait_cycles: u64,
+    pub context_switches: u64,
+    pub migrations: u64,
+    pub cpu_weight: u32,
+    pub pip_boost_events: u32,
+    pub active_tasks_peak: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<DomainCpuStats>() == 56);
 
 /// 与内核 `GenWriteReq` 严格对齐的 32 字节 OCC 条件写请求结构。
 #[repr(C)]
@@ -1085,6 +1120,39 @@ pub fn sys_domain_receipt(domain_id: u64, receipt: &mut ExecutionReceipt) -> i64
 #[inline]
 pub fn sys_domain_destroy(domain_id: u64) -> i64 {
     unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_DESTROY, domain_id, 0, 0, 0) }
+}
+
+#[inline]
+pub fn sys_domain_stats_v1(domain_id: u64, stats: &mut DomainCpuStats) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_STATS_V1,
+            domain_id,
+            (stats as *mut DomainCpuStats) as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_set_cpu_weight(domain_id: u64, weight: u32) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_SET_CPU_WEIGHT,
+            domain_id,
+            weight as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_sched_ctl(subcmd: u64, val: u64) -> i64 {
+    unsafe { syscall5(SYS_AGENT_DOMAIN, DOMAIN_OP_SCHED_CTL, subcmd, val, 0, 0) }
 }
 
 #[inline]

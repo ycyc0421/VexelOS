@@ -17,15 +17,20 @@ use alloc::vec::Vec;
 use crate::agent::branch::{self, BranchContext};
 use crate::agent::checkout;
 use crate::agent::domain::{self, DOMAIN_CLOSE_ABORT, DomainError};
-use crate::agent::receipt::ExecutionReceipt;
+use crate::agent::receipt::{
+    DOMAIN_SCHED_CTL_GET_FLAGS, DOMAIN_SCHED_CTL_SET_ACCOUNTING, DOMAIN_SCHED_CTL_SET_MODE,
+    DomainCpuStats, ExecutionReceipt,
+};
+use crate::sched;
 use crate::user::cap::{self, AuditEventKind, CapRights};
 use crate::user::{UserProcess, uaccess};
 
 use super::{
     DOMAIN_OP_APPLY_IF_GEN, DOMAIN_OP_BRANCH_GROUP_CREATE, DOMAIN_OP_BRANCH_JOIN_GROUP,
     DOMAIN_OP_CLOSE, DOMAIN_OP_CREATE, DOMAIN_OP_DESTROY, DOMAIN_OP_ENTER, DOMAIN_OP_GET_GEN,
-    DOMAIN_OP_RECEIPT, DOMAIN_OP_WRITE_IF_GEN, EACCES, ECAPMODE, ECONFLICT, EINVAL, ENOENT,
-    ENOMEM, EPERM, GenWriteReq, MAX_IO_CHUNK, checkout_err_to_errno,
+    DOMAIN_OP_RECEIPT, DOMAIN_OP_SCHED_CTL, DOMAIN_OP_SET_CPU_WEIGHT, DOMAIN_OP_STATS_V1,
+    DOMAIN_OP_WRITE_IF_GEN, EACCES, ECAPMODE, ECONFLICT, EINVAL, ENOENT, ENOMEM, EPERM,
+    GenWriteReq, MAX_IO_CHUNK, checkout_err_to_errno,
 };
 
 #[inline]
@@ -51,6 +56,20 @@ fn copy_receipt_to_user(
         core::slice::from_raw_parts(
             (receipt as *const ExecutionReceipt) as *const u8,
             core::mem::size_of::<ExecutionReceipt>(),
+        )
+    };
+    uaccess::copy_to_user(&proc.address_space, out_ptr, raw)
+}
+
+fn copy_cpu_stats_to_user(
+    proc: &UserProcess,
+    out_ptr: u64,
+    stats: &DomainCpuStats,
+) -> Result<(), i64> {
+    let raw = unsafe {
+        core::slice::from_raw_parts(
+            (stats as *const DomainCpuStats) as *const u8,
+            core::mem::size_of::<DomainCpuStats>(),
         )
     };
     uaccess::copy_to_user(&proc.address_space, out_ptr, raw)
@@ -215,6 +234,10 @@ pub(super) fn sys_agent_domain(
             crate::drivers::tty::release_foreground_if_owner(proc.pid());
             // 工具子域强制单调降权至 Worker QoS（若已为 IdleGc 则维持低优不变）
             let _ = crate::sched::set_current_agent_role(crate::sched::task::AgentRole::Worker);
+            // 原子切换当前任务的执行域真实 on-CPU 记账与外层 Stride 槽位归属（先结旧账，再入新域）
+            if let Some(cpu_slot) = domain::domain_cpu_slot(domain_id) {
+                let _ = sched::attach_current_to_domain_slot(cpu_slot);
+            }
             0
         }
         DOMAIN_OP_CLOSE => {
@@ -527,6 +550,104 @@ pub(super) fn sys_agent_domain(
             match checkout::apply_checkout_checked(wt_id, Some(expected_gen)) {
                 Ok(n) => n as i64,
                 Err(e) => checkout_err_to_errno(e),
+            }
+        }
+        DOMAIN_OP_STATS_V1 => {
+            if proc.in_cap_mode() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::READ,
+                    "DOMAIN_STATS_V1_CAPMODE_DENIED",
+                );
+                return ECAPMODE;
+            }
+            let domain_id = a1;
+            let stats_out_ptr = a2;
+            if domain_id == 0 || stats_out_ptr == 0 {
+                return EINVAL;
+            }
+            if let Err(e) = uaccess::validate_user_range(
+                stats_out_ptr,
+                core::mem::size_of::<DomainCpuStats>(),
+            ) {
+                return e;
+            }
+            let stats = match domain::get_cpu_stats(domain_id, proc.pid()) {
+                Ok(s) => s,
+                Err(e) => return domain_err_to_errno(e),
+            };
+            if let Err(e) = copy_cpu_stats_to_user(proc, stats_out_ptr, &stats) {
+                return e;
+            }
+            0
+        }
+        DOMAIN_OP_SET_CPU_WEIGHT => {
+            if proc.in_cap_mode() || proc.domain_id() != 0 {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "DOMAIN_SET_WEIGHT_CONFINED",
+                );
+                return ECAPMODE;
+            }
+            let domain_id = a1;
+            let Ok(weight) = u32::try_from(a2) else {
+                return EINVAL;
+            };
+            if domain_id == 0 {
+                return EINVAL;
+            }
+            match domain::set_cpu_weight(domain_id, proc.pid(), weight) {
+                Ok(()) => 0,
+                Err(e) => domain_err_to_errno(e),
+            }
+        }
+        DOMAIN_OP_SCHED_CTL => {
+            if proc.in_cap_mode() || proc.domain_id() != 0 || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::WRITE,
+                    "DOMAIN_SCHED_CTL_CONFINED",
+                );
+                return ECAPMODE;
+            }
+            let subcmd = a1;
+            let val = a2;
+            match subcmd {
+                DOMAIN_SCHED_CTL_GET_FLAGS => {
+                    let mut bits = 0i64;
+                    if sched::is_domain_accounting_enabled() {
+                        bits |= 1 << 0;
+                    }
+                    if sched::is_hierarchical_sched_enabled() {
+                        bits |= 1 << 1;
+                    }
+                    bits
+                }
+                DOMAIN_SCHED_CTL_SET_ACCOUNTING => {
+                    let prev = sched::set_domain_accounting_enabled(val != 0);
+                    i64::from(prev)
+                }
+                DOMAIN_SCHED_CTL_SET_MODE => {
+                    if val > 1 {
+                        return EINVAL;
+                    }
+                    let prev = sched::set_hierarchical_sched_enabled(val != 0);
+                    i64::from(prev)
+                }
+                _ => EINVAL,
             }
         }
         _ => EINVAL,
