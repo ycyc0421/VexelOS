@@ -1,5 +1,5 @@
 diff --git a/kernel/src/fs/ext4/jbd2.rs b/kernel/src/fs/ext4/jbd2.rs
-index 5ed6d34..6d4aad4 100644
+index 5ed6d34..ad84015 100644
 --- a/kernel/src/fs/ext4/jbd2.rs
 +++ b/kernel/src/fs/ext4/jbd2.rs
 @@ -666,24 +666,14 @@ impl Ext4Inner {
@@ -9,9 +9,9 @@ index 5ed6d34..6d4aad4 100644
 -        // Pass 2: 全部已提交事务已通过预检，开始安装重放至目标磁盘块
 -        let mut replayed_blks = 0u32;
 +        // TODO(Lab 3): Replay every committed transaction in `committed_txns` to its
-+        // target ext4 disk block (skip blocks superseded by `revoke_map`, restore
-+        // `JBD2_MAGIC` when `escaped` is set, write via `page_cache::write_block`, and
-+        // increment `replayed_blks`).
++        // target ext4 disk block (skip blocks superseded by `revoke_map` via `seq_le`,
++        // restore `JBD2_MAGIC` when `escaped` is set, write via `page_cache::write_block`,
++        // and increment `replayed_blks`).
 +        let replayed_blks = 0u32;
          for txn in &committed_txns {
              for &(data_jblk, target_blk, escaped) in &txn.writes {

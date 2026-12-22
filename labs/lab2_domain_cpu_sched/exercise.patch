@@ -1,0 +1,114 @@
+diff --git a/kernel/src/sched/eevdf.rs b/kernel/src/sched/eevdf.rs
+index 14f469f..6269c97 100644
+--- a/kernel/src/sched/eevdf.rs
++++ b/kernel/src/sched/eevdf.rs
+@@ -202,30 +202,18 @@ pub fn settle_domain_runtime_ex(
+     record_stats: bool,
+     advance_stride: bool,
+ ) -> (u64, u64, bool) {
+-    if *last_tsc == 0 {
+-        *last_tsc = now_tsc;
+-        return (0, 0, false);
+-    }
+-    if now_tsc < *last_tsc {
+-        *last_tsc = now_tsc;
+-        slot.clock_anomalies = slot.clock_anomalies.saturating_add(1);
+-        return (0, 0, true);
+-    }
+-    let delta = now_tsc - *last_tsc;
++    // TODO(Lab 2A): Settle on-CPU cycles into `slot.runtime_cycles` (when `record_stats` is true
++    // and `!slot.frozen`), detect backward clock anomalies (`now_tsc < *last_tsc`), advance
++    // `slot.pass` / `slot.pass_rem` via `calc_stride_pass_delta` when `advance_stride` is true,
++    // and update `*last_tsc = now_tsc` to prevent duplicate billing on identical timestamps.
++    let _ = (
++        slot,
++        record_stats,
++        advance_stride,
++        calc_stride_pass_delta as fn(u64, u32, u64) -> (u64, u64),
++    );
+     *last_tsc = now_tsc;
+-    if delta == 0 || slot.frozen {
+-        return (0, 0, false);
+-    }
+-    if record_stats {
+-        slot.runtime_cycles = slot.runtime_cycles.saturating_add(delta);
+-    }
+-    if !advance_stride {
+-        return (delta, 0, false);
+-    }
+-    let (dpass, new_rem) = calc_stride_pass_delta(delta, slot.weight, slot.pass_rem);
+-    slot.pass = slot.pass.saturating_add(dpass);
+-    slot.pass_rem = new_rem;
+-    (delta, dpass, false)
++    (0, 0, false)
+ }
+ 
+ /// 纯函数、无硬件依赖的执行域运行时间结算与外层 Stride `pass` 推进核心。
+@@ -284,28 +272,21 @@ pub fn clamp_domain_wakeup_pass(
+ /// 采用位图 `trailing_zeros` 迭代，复杂度为 $O(\text{活跃域数})$ 而非扫描全表。
+ #[inline]
+ pub fn pick_next_domain(slots: &[DomainSchedSlot], eligible_mask: u128) -> Option<usize> {
+-    let mut best: Option<(usize, u64, u64)> = None;
++    // TODO(Lab 2B): Select the active, non-frozen domain in `eligible_mask` with the minimum
++    // `effective_pass()` (`pass + reserved_pass_delta`), breaking ties by `(effective_pass, pass, idx)`.
+     let mut m = eligible_mask;
+     while m != 0 {
+         let idx = m.trailing_zeros() as usize;
+         m &= m - 1;
+-        let Some(s) = slots.get(idx) else {
+-            continue;
+-        };
+-        if !s.in_use || s.frozen {
+-            continue;
+-        }
+-        let eff_pass = s.effective_pass();
+-        let cand = (eff_pass, s.pass, idx);
+-        let replace = match best {
+-            None => true,
+-            Some((bidx, beff, bpass)) => cand < (beff, bpass, bidx),
+-        };
+-        if replace {
+-            best = Some((idx, eff_pass, s.pass));
+-        }
+-    }
+-    best.map(|(idx, _, _)| idx)
++        if let Some(s) = slots.get(idx)
++            && s.in_use
++            && !s.frozen
++        {
++            let _ = s.effective_pass();
++            return Some(idx);
++        }
++    }
++    None
+ }
+ 
+ /// `nice = 0` 对应的基准权重（与 Linux `NICE_0_LOAD` 完全一致）。
+diff --git a/kernel/src/sync/rt_mutex.rs b/kernel/src/sync/rt_mutex.rs
+index 054c3d8..e9a3125 100644
+--- a/kernel/src/sync/rt_mutex.rs
++++ b/kernel/src/sync/rt_mutex.rs
+@@ -45,7 +45,10 @@ impl fmt::Display for RtMutexError {
+ /// 查询当前全局 PIP 开关状态。
+ #[inline]
+ pub fn pip_enabled() -> bool {
+-    PIP_ENABLED.load(Ordering::Acquire)
++    // TODO(Lab 2C): Return `PIP_ENABLED.load(Ordering::Acquire)` so blocked waiters
++    // transitively donate their priority along the `RtMutex` ownership chain across domains.
++    let _ = PIP_ENABLED.load(Ordering::Acquire);
++    false
+ }
+ 
+ /// 调度器内部受控更新全局 PIP 原子标志（由 `sched::set_pip_enabled` 在持 `SCHED` 锁时调用）。
+@@ -57,7 +60,10 @@ pub(crate) fn store_pip_enabled_raw(enabled: bool) {
+ /// 运行时切换全局 PIP 开关，并在调度器锁内即时重建全部活跃互斥锁的 PI 优先级捐赠与就绪队列位置。
+ #[inline]
+ pub fn set_pip_enabled(enabled: bool) {
+-    sched::set_pip_enabled(enabled);
++    // TODO(Lab 2C): Forward `enabled` to `sched::set_pip_enabled(enabled)` to rebuild
++    // priority-inheritance chains dynamically across all active locks.
++    let _ = enabled;
++    sched::set_pip_enabled(false);
+ }
+ 
+ /// `RtMutex` 运行时统计快照。

@@ -37,8 +37,33 @@ index 0b0a0c2..331fcc0 100644
      Ok(CasBlobRef { hash, size, page_count })
  }
  
+diff --git a/kernel/src/fs/workspace/history.rs b/kernel/src/fs/workspace/history.rs
+index a9b2470..f116efc 100644
+--- a/kernel/src/fs/workspace/history.rs
++++ b/kernel/src/fs/workspace/history.rs
+@@ -379,11 +379,15 @@ impl CommitHistory {
+ 
+     #[inline]
+     pub(super) fn unique_cas_pages(&self) -> usize {
+-        if HISTORY_PAGE_CACHE_ENABLED.load(Ordering::Acquire) {
+-            self.cached_history_unique_pages
+-        } else {
+-            self.recompute_history_unique_pages_slow()
+-        }
++        // TODO(Lab 4C): Return `self.cached_history_unique_pages` when
++        // `HISTORY_PAGE_CACHE_ENABLED` is true so steady-state writes trigger 0 full
++        // history rescans; fall back to `self.recompute_history_unique_pages_slow()` only
++        // when the cache A/B switch is disabled.
++        let _ = (
++            self.cached_history_unique_pages,
++            HISTORY_PAGE_CACHE_ENABLED.load(Ordering::Acquire),
++        );
++        self.recompute_history_unique_pages_slow()
+     }
+ 
+     pub(super) fn commit(
 diff --git a/kernel/src/fs/workspace/policy.rs b/kernel/src/fs/workspace/policy.rs
-index b46554a..1e966f5 100644
+index 485f5fa..52f6e57 100644
 --- a/kernel/src/fs/workspace/policy.rs
 +++ b/kernel/src/fs/workspace/policy.rs
 @@ -89,7 +89,10 @@ fn is_hidden_segment(seg: &str) -> bool {

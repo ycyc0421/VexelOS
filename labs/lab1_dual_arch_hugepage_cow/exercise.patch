@@ -1,15 +1,16 @@
 diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
-index 72012b7..1dc2e60 100644
+index a8cd27c..b8cd811 100644
 --- a/kernel/src/mm/address_space.rs
 +++ b/kernel/src/mm/address_space.rs
-@@ -2495,45 +2495,17 @@ impl AddressSpace {
+@@ -2647,45 +2647,18 @@ impl AddressSpace {
              let template_vma = is_template_vma(&area);
              let mut precharged = false;
  
 -            // 若命中 2 MiB 共享只读模板大页：严格先校验常驻页上限与沙箱配额预扣，再在线裂变为 512×4K 只读页
 +            // TODO(Lab 1): Pre-charge 1 VM page on `self.mem_account`, split the shared 2 MiB
-+            // PDE into 512 x 4 KiB read-only PTEs via `vmm::try_split_user_2m_in_from_pf`,
-+            // roll back the quota charge on error, and re-walk `page_va` into `walk`.
++            // PDE / Sv39 L1 huge page into 512 x 4 KiB read-only PTEs via
++            // `vmm::try_split_user_2m_in_from_pf`, roll back the quota charge on error,
++            // and re-walk `page_va` into `walk`.
              if walk.page_size == Some(PageSize::Size2M) {
 -                if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
 -                    return Ok(UserPfOutcome::Denied(

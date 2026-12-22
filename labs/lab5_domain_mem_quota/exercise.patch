@@ -1,0 +1,68 @@
+diff --git a/kernel/src/agent/domain.rs b/kernel/src/agent/domain.rs
+index 431d3cf..4a11b0b 100644
+--- a/kernel/src/agent/domain.rs
++++ b/kernel/src/agent/domain.rs
+@@ -409,23 +409,27 @@ impl Drop for DomainCreateTx {
+         if self.committed {
+             return;
+         }
+-        // 严格逆序撤销：先释放 CPU 记账槽 -> 再恢复账本 -> 再释放写租约 -> 最后清空 Creating 域槽
+-        if let Some(cpu_slot) = self.cpu_stats_slot.take() {
+-            sched::free_domain_sched_slot(cpu_slot);
+-        }
+-        if let Some(child_acct) = self.bound_child.take()
+-            && let Some(prev_acct) = self.prev_wt_account.take()
+-        {
+-            checkout::restore_account_transactional(self.branch_id, &child_acct, prev_acct);
+-        }
+-        if self.lease_gen != 0 {
+-            checkout::release_write_lease(self.branch_id, self.domain_id, self.lease_gen);
+-            self.lease_gen = 0;
+-        }
+-        let dropped_sess = DOMAIN_REGISTRY
+-            .lock()
+-            .clear_creating_slot(self.domain_id, self.slot_gen);
+-        drop(dropped_sess);
++        // TODO(Lab 5B): Unwind partial domain creation in strict reverse order:
++        // 1) free `self.cpu_stats_slot` via `sched::free_domain_sched_slot`;
++        // 2) restore workspace account via `checkout::restore_account_transactional`;
++        // 3) release exclusive write lease via `checkout::release_write_lease`;
++        // 4) clear the `Creating` slot via `DOMAIN_REGISTRY.lock().clear_creating_slot(...)`
++        //    and drop the returned session `Arc` outside the lock.
++        let _ = (
++            self.domain_id,
++            self.slot_gen,
++            self.branch_id,
++            self.lease_gen,
++            self.cpu_stats_slot.take(),
++            self.bound_child.take(),
++            self.prev_wt_account.take(),
++            sched::free_domain_sched_slot as fn((u16, u32)),
++            checkout::restore_account_transactional
++                as fn(u64, &Arc<SandboxMemAccount>, Option<Arc<SandboxMemAccount>>),
++            checkout::release_write_lease as fn(u64, u64, u64),
++            DomainRegistry::clear_creating_slot
++                as fn(&mut DomainRegistry, u64, u64) -> Option<Option<Arc<SandboxMemAccount>>>,
++        );
+     }
+ }
+ 
+diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
+index a8cd27c..ac959a5 100644
+--- a/kernel/src/mm/address_space.rs
++++ b/kernel/src/mm/address_space.rs
+@@ -1068,10 +1068,10 @@ impl SandboxMemAccount {
+         if let Some(ref parent) = self.parent
+             && parent.try_charge_common_inner(pages, record_hit).is_err()
+         {
+-            self.rollback_used_self_only(pages);
+-            if record_hit {
+-                self.quota_hits.fetch_add(1, Ordering::AcqRel);
+-            }
++            // TODO(Lab 5A): Atomically roll back `pages` from `self` via
++            // `self.rollback_used_self_only(pages)` when the parent `Session` account rejects
++            // the charge, and increment `self.quota_hits` when `record_hit` is true.
++            let _ = (record_hit, Self::rollback_used_self_only as fn(&Self, u32));
+             return Err(());
+         }
+         self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
