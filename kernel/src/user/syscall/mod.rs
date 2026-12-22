@@ -135,6 +135,9 @@ pub const DOMAIN_OP_BRANCH_JOIN_GROUP: u64 = 7;
 pub const DOMAIN_OP_GET_GEN: u64 = 8;
 pub const DOMAIN_OP_WRITE_IF_GEN: u64 = 9;
 pub const DOMAIN_OP_APPLY_IF_GEN: u64 = 10;
+pub const DOMAIN_OP_STATS_V1: u64 = 11;
+pub const DOMAIN_OP_SET_CPU_WEIGHT: u64 = 12;
+pub const DOMAIN_OP_SCHED_CTL: u64 = 13;
 
 // `SYS_WT_CTL` 子操作码
 pub const WT_OP_OPEN: u64 = 1;

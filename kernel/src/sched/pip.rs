@@ -59,17 +59,27 @@ pub(super) fn release_all_owned_mutexes_locked(
         };
 
         if let Some(next_tid) = next_owner {
+            let cur_group = sched.group_index_for_tid(dying_tid);
+            let next_group = sched.group_index_for_tid(next_tid);
             let mut rem_max_prio = 0u8;
+            let mut rem_cross_group = false;
             if pip_enabled()
                 && let Some(m) = sched.pi_mutexes.get(&mutex_id)
             {
                 for &wtid in &m.waiters {
                     if let Some(wt) = sched.tasks.get(&wtid) {
                         rem_max_prio = rem_max_prio.max(wt.effective_prio);
+                        if !rem_cross_group {
+                            let wg = sched.group_index_for_tid(wtid);
+                            if wg.is_some() && next_group.is_some() && wg != next_group {
+                                rem_cross_group = true;
+                            }
+                        }
                     }
                 }
             }
             let mut next_boosted = false;
+            let mut next_bypassed = false;
             if let Some(nt) = sched.tasks.get_mut(&next_tid) {
                 nt.waiting_on = None;
                 if !nt.owned_mutexes.contains(&mutex_id) {
@@ -78,8 +88,24 @@ pub(super) fn release_all_owned_mutexes_locked(
                 if rem_max_prio > nt.effective_prio {
                     nt.effective_prio = rem_max_prio;
                     next_boosted = true;
-                    trace::record(dying_tid, next_tid, policy, SchedReason::PipInherit);
                 }
+                if rem_cross_group && !nt.is_rt_band() && !nt.pip_domain_bypass {
+                    nt.pip_domain_bypass = true;
+                    next_bypassed = true;
+                }
+                // 跨域显式移交锁所有权时置单次派发提示（上核瞬间清零），避免无关后台工作组插队拉长锁链尾延迟
+                if pip_enabled()
+                    && !nt.is_rt_band()
+                    && next_group.is_some()
+                    && cur_group.is_some()
+                    && next_group != cur_group
+                {
+                    nt.pip_handoff_pending = true;
+                }
+            }
+            if next_boosted || next_bypassed {
+                sched.note_pip_boost_for_tid_locked(next_tid);
+                trace::record(dying_tid, next_tid, policy, SchedReason::PipInherit);
             }
             if next_boosted {
                 sched.sync_pip_fair_boost_locked(next_tid);
@@ -137,31 +163,55 @@ pub(crate) fn set_pip_enabled(enabled: bool) {
 
         rt_mutex::store_pip_enabled_raw(enabled);
 
-        // 1. 记录每个任务旧 effective_prio 并重置为 base_prio
+        // 1. 记录每个任务旧 effective_prio 并重置为 base_prio（同步清空跨域 PIP 越组标记）
         for task in sched.tasks.values_mut() {
             task.pi_saved_prio = task.effective_prio;
             task.effective_prio = task.base_prio;
+            task.pip_domain_bypass = false;
         }
 
-        // 2. 若启用 PIP，对全部已持有互斥锁迭代不动点传播最大等待者优先级（无环图必收敛）
+        // 2. 若启用 PIP，对全部已持有互斥锁迭代不动点传播最大等待者优先级与跨域越组提权（无环图必收敛）
         if enabled {
             for _ in 0..MAX_PI_CHAIN_DEPTH {
                 let mut changed = false;
-                for m in sched.pi_mutexes.values() {
-                    let Some(owner_tid) = m.owner else {
-                        continue;
-                    };
+                let mut mutex_count = 0usize;
+                let mut mutex_owners = [(0u64, 0u32); MAX_TASKS];
+                for (&mid, m) in sched.pi_mutexes.iter() {
+                    if let Some(owner_tid) = m.owner
+                        && mutex_count < mutex_owners.len()
+                    {
+                        mutex_owners[mutex_count] = (mid, owner_tid);
+                        mutex_count += 1;
+                    }
+                }
+                for &(mid, owner_tid) in &mutex_owners[..mutex_count] {
+                    let owner_group = sched.group_index_for_tid(owner_tid);
                     let mut max_waiter_prio = 0u8;
-                    for &wtid in &m.waiters {
-                        if let Some(wt) = sched.tasks.get(&wtid) {
-                            max_waiter_prio = max_waiter_prio.max(wt.effective_prio);
+                    let mut cross_group = false;
+                    if let Some(m) = sched.pi_mutexes.get(&mid) {
+                        for &wtid in &m.waiters {
+                            if let Some(wt) = sched.tasks.get(&wtid) {
+                                max_waiter_prio = max_waiter_prio.max(wt.effective_prio);
+                                if !cross_group {
+                                    let wg = sched.group_index_for_tid(wtid);
+                                    if wt.pip_domain_bypass
+                                        || (wg.is_some() && owner_group.is_some() && wg != owner_group)
+                                    {
+                                        cross_group = true;
+                                    }
+                                }
+                            }
                         }
                     }
-                    if let Some(owner) = sched.tasks.get_mut(&owner_tid)
-                        && max_waiter_prio > owner.effective_prio
-                    {
-                        owner.effective_prio = max_waiter_prio;
-                        changed = true;
+                    if let Some(owner) = sched.tasks.get_mut(&owner_tid) {
+                        if max_waiter_prio > owner.effective_prio {
+                            owner.effective_prio = max_waiter_prio;
+                            changed = true;
+                        }
+                        if cross_group && !owner.is_rt_band() && !owner.pip_domain_bypass {
+                            owner.pip_domain_bypass = true;
+                            changed = true;
+                        }
                     }
                 }
                 if !changed {
@@ -329,7 +379,7 @@ pub(crate) fn rt_mutex_lock(mutex_id: u64) -> Result<(bool, bool), RtMutexError>
     }
 }
 
-/// 沿 `waiter -> mutex -> owner -> waiting_on -> ...` 传递性传播优先级继承（有界上限 `MAX_PI_CHAIN_DEPTH`）。
+/// 沿 `waiter -> mutex -> owner -> waiting_on -> ...` 传递性传播优先级继承与跨域越组提权（有界上限 `MAX_PI_CHAIN_DEPTH`）。
 fn propagate_pip_chain_locked(
     sched: &mut Scheduler,
     self_cpu: usize,
@@ -341,23 +391,37 @@ fn propagate_pip_chain_locked(
     let mut any_boost = false;
     let mut cur_mutex = start_mutex;
     let policy = sched.policy;
+    let donor_group = sched.group_index_for_tid(trigger_tid);
 
     for _ in 0..MAX_PI_CHAIN_DEPTH {
         let Some(owner_tid) = sched.pi_mutexes.get(&cur_mutex).and_then(|m| m.owner) else {
             break;
         };
-        let (owner_eff, next_wait_mutex) = match sched.tasks.get(&owner_tid) {
-            Some(t) => (t.effective_prio, t.waiting_on),
+        let (owner_eff, owner_bypass, owner_is_rt, next_wait_mutex) = match sched.tasks.get(&owner_tid) {
+            Some(t) => (t.effective_prio, t.pip_domain_bypass, t.is_rt_band(), t.waiting_on),
             None => break,
         };
-        if donor_prio <= owner_eff {
+        let owner_group = sched.group_index_for_tid(owner_tid);
+        let cross_group = donor_group.is_some() && owner_group.is_some() && donor_group != owner_group;
+        let need_prio_boost = donor_prio > owner_eff;
+        let need_domain_bypass = cross_group && !owner_is_rt && !owner_bypass;
+
+        if !need_prio_boost && !need_domain_bypass {
             break;
         }
 
         if let Some(owner) = sched.tasks.get_mut(&owner_tid) {
-            owner.effective_prio = donor_prio;
+            if need_prio_boost {
+                owner.effective_prio = donor_prio;
+            }
+            if need_domain_bypass && !owner.is_rt_band() {
+                owner.pip_domain_bypass = true;
+            }
         }
-        sched.sync_pip_fair_boost_locked(owner_tid);
+        sched.note_pip_boost_for_tid_locked(owner_tid);
+        if need_prio_boost {
+            sched.sync_pip_fair_boost_locked(owner_tid);
+        }
         sched.reposition_if_ready_locked(owner_tid);
         sched.mark_kick_target_locked(self_cpu, owner_tid, kick_mask);
         trace::record(trigger_tid, owner_tid, policy, SchedReason::PipInherit);
@@ -400,15 +464,17 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
             cur.owned_mutexes.swap_remove(pos);
         }
 
-        // 2. 基于 base_prio 与剩余仍持有互斥锁的最大等待者优先级精确重算 effective_prio（分块栈上拷贝，零堆分配）
-        let (base_prio, old_eff, owned_len) = sched
+        // 2. 基于 base_prio 与剩余仍持有互斥锁的最大等待者优先级精确重算 effective_prio 与跨域越组标记（分块栈上拷贝，零堆分配）
+        let (base_prio, old_eff, old_bypass, owned_len) = sched
             .tasks
             .get(&cur_tid)
-            .map_or((PRIO_NORMAL, PRIO_NORMAL, 0), |t| {
-                (t.base_prio, t.effective_prio, t.owned_mutexes.len())
+            .map_or((PRIO_NORMAL, PRIO_NORMAL, false, 0), |t| {
+                (t.base_prio, t.effective_prio, t.pip_domain_bypass, t.owned_mutexes.len())
             });
+        let cur_group = sched.group_index_for_tid(cur_tid);
 
         let mut recomputed = base_prio;
+        let mut still_cross_group = false;
         if pip_enabled() && owned_len > 0 {
             let mut offset = 0usize;
             while offset < owned_len {
@@ -428,6 +494,14 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
                         for &wtid in &other_m.waiters {
                             if let Some(wt) = sched.tasks.get(&wtid) {
                                 recomputed = recomputed.max(wt.effective_prio);
+                                if !still_cross_group {
+                                    let wg = sched.group_index_for_tid(wtid);
+                                    if wt.pip_domain_bypass
+                                        || (wg.is_some() && cur_group.is_some() && wg != cur_group)
+                                    {
+                                        still_cross_group = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -435,16 +509,26 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
                 offset += chunk_len;
             }
         }
-        if recomputed < old_eff {
+        let mut restored_pip = false;
+        let bypass_cleared = old_bypass && !still_cross_group;
+        if recomputed < old_eff || bypass_cleared {
             if let Some(cur) = sched.tasks.get_mut(&cur_tid) {
-                cur.effective_prio = recomputed;
+                if recomputed < old_eff {
+                    cur.effective_prio = recomputed;
+                }
+                if bypass_cleared {
+                    cur.pip_domain_bypass = false;
+                }
             }
-            // 若经 PIP 从 RT 带回落至公平带，必须重锚定冻结的 vruntime/eligible_time 防止垄断公平带 CPU
-            if old_eff >= PRIO_RT_LOW && recomputed < PRIO_RT_LOW {
-                sched.reanchor_from_rt_to_fair_locked(cur_tid);
+            if recomputed < old_eff {
+                // 若经 PIP 从 RT 带回落至公平带，必须重锚定冻结的 vruntime/eligible_time 防止垄断公平带 CPU
+                if old_eff >= PRIO_RT_LOW && recomputed < PRIO_RT_LOW {
+                    sched.reanchor_from_rt_to_fair_locked(cur_tid);
+                }
+                sched.sync_pip_fair_boost_locked(cur_tid);
             }
-            sched.sync_pip_fair_boost_locked(cur_tid);
             trace::record(cur_tid, cur_tid, policy, SchedReason::PipRestore);
+            restored_pip = true;
         }
 
         // 3. 挑选本锁等待队列中有效优先级最高者（平局按 FIFO）在 SCHED 内执行显式所有权移交
@@ -471,19 +555,30 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
         };
 
         if let Some(next_tid) = next_owner {
-            // 若该互斥锁仍有其余等待者且 PIP 开启，确保新持锁者继承剩余等待者最高优先级
+            // 若该互斥锁仍有其余等待者且 PIP 开启，确保新持锁者继承剩余等待者最高优先级与跨域越组提权
+            let next_group = sched.group_index_for_tid(next_tid);
             let mut rem_max_prio = 0u8;
+            let mut rem_cross_group = false;
             if pip_enabled()
                 && let Some(m) = sched.pi_mutexes.get(&mutex_id)
             {
                 for &wtid in &m.waiters {
                     if let Some(wt) = sched.tasks.get(&wtid) {
                         rem_max_prio = rem_max_prio.max(wt.effective_prio);
+                        if !rem_cross_group {
+                            let wg = sched.group_index_for_tid(wtid);
+                            if wt.pip_domain_bypass
+                                || (wg.is_some() && next_group.is_some() && wg != next_group)
+                            {
+                                rem_cross_group = true;
+                            }
+                        }
                     }
                 }
             }
 
             let mut next_boosted = false;
+            let mut next_bypassed = false;
             if let Some(nt) = sched.tasks.get_mut(&next_tid) {
                 nt.waiting_on = None;
                 if !nt.owned_mutexes.contains(&mutex_id) {
@@ -492,8 +587,24 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
                 if rem_max_prio > nt.effective_prio {
                     nt.effective_prio = rem_max_prio;
                     next_boosted = true;
-                    trace::record(cur_tid, next_tid, policy, SchedReason::PipInherit);
                 }
+                if rem_cross_group && !nt.is_rt_band() && !nt.pip_domain_bypass {
+                    nt.pip_domain_bypass = true;
+                    next_bypassed = true;
+                }
+                // 跨域显式移交锁所有权时置单次派发提示（上核瞬间清零），避免无关后台工作组插队拉长锁链尾延迟
+                if pip_enabled()
+                    && !nt.is_rt_band()
+                    && next_group.is_some()
+                    && cur_group.is_some()
+                    && next_group != cur_group
+                {
+                    nt.pip_handoff_pending = true;
+                }
+            }
+            if next_boosted || next_bypassed {
+                sched.note_pip_boost_for_tid_locked(next_tid);
+                trace::record(cur_tid, next_tid, policy, SchedReason::PipInherit);
             }
             if next_boosted {
                 sched.sync_pip_fair_boost_locked(next_tid);
@@ -506,7 +617,9 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
                 &mut kick_mask,
             );
             sched.sync_atomic_counters();
-            if sched.should_preempt_for_wakeup_on_cpu(cpu_id, next_owner) {
+            if sched.should_preempt_for_wakeup_on_cpu(cpu_id, next_owner)
+                || (restored_pip && sched.hierarchical_sched && sched.has_runnable_for_cpu(cpu_id))
+            {
                 switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake, kick_mask);
             } else {
                 SCHED.unlock_raw();
@@ -520,8 +633,10 @@ pub(crate) fn rt_mutex_unlock(mutex_id: u64) {
 
         sched.sync_atomic_counters();
 
-        // 4. 若当前核有更高优先级就绪任务满足策略感知抢占条件（RT/MLFQ/EEVDF），立即抢占或安全延迟重调度
-        if sched.should_preempt_for_wakeup_on_cpu(cpu_id, None) {
+        // 4. 若当前核有更高优先级就绪任务满足策略感知抢占条件（RT/MLFQ/EEVDF），或刚撤回跨域 PIP 提权且他域就绪，立即抢占或安全延迟重调度
+        if sched.should_preempt_for_wakeup_on_cpu(cpu_id, None)
+            || (restored_pip && sched.hierarchical_sched && sched.has_runnable_for_cpu(cpu_id))
+        {
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake, 0);
         } else {
             SCHED.unlock_raw();

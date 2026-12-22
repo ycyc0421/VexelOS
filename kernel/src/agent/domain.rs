@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::agent::checkout;
 use crate::agent::quota;
 use crate::agent::receipt::{
+    DOMAIN_CPU_WEIGHT_DEFAULT, DOMAIN_CPU_WEIGHT_MAX, DOMAIN_CPU_WEIGHT_MIN, DomainCpuStats,
     ExecutionReceipt, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_COMMITTED, RECEIPT_FLAG_CONFLICT_LOST,
     RECEIPT_FLAG_EXITED, RECEIPT_FLAG_OOM_HIT, RECEIPT_FLAG_ORPHANS_REAPED,
 };
@@ -79,6 +80,10 @@ struct AgentDomain {
     orphans_reaped: u32,
     /// 分支提交或销毁前冻结的真实变更统计与代数快照（确保 commit/discard 后回执依然精确）。
     frozen_diff: Option<(u32, u32, u32, u64)>,
+    /// 预分配于 `SCHED` 内的执行域真实 on-CPU 记账与两层 Stride 槽位引用 `(slot_idx, generation)`。
+    cpu_stats_slot: Option<(u16, u32)>,
+    /// 域关闭瞬间冻结的 [`DomainCpuStats`] 最终快照（支持 `close` 后 `destroy` 前精确读取）。
+    frozen_cpu_stats: Option<DomainCpuStats>,
 }
 
 impl AgentDomain {
@@ -102,6 +107,8 @@ impl AgentDomain {
             sec_denies: 0,
             orphans_reaped: 0,
             frozen_diff: None,
+            cpu_stats_slot: None,
+            frozen_cpu_stats: None,
         }
     }
 
@@ -226,27 +233,32 @@ impl DomainRegistry {
         Err(DomainError::SlotsFull)
     }
 
-    fn remove_domain_and_unmap(&mut self, id: u64) -> Option<Option<Arc<SandboxMemAccount>>> {
+    fn remove_domain_and_unmap(
+        &mut self,
+        id: u64,
+    ) -> Option<(Option<Arc<SandboxMemAccount>>, Option<(u16, u32)>)> {
         let mut unmap_buf = [0u32; MAX_DOMAIN_MEMBERS];
         let mut unmap_len = 0usize;
-        let mut found_acct = None;
+        let mut found = None;
         for slot in &mut self.domains {
             if let Some(dom) = slot.as_mut()
                 && dom.domain_id == id
             {
                 unmap_len = dom.member_len.min(MAX_DOMAIN_MEMBERS);
                 unmap_buf[..unmap_len].copy_from_slice(&dom.members[..unmap_len]);
-                found_acct = Some(dom.mem_account.take());
+                let acct = dom.mem_account.take();
+                let cpu_slot = dom.cpu_stats_slot.take();
+                found = Some((acct, cpu_slot));
                 *slot = None;
                 break;
             }
         }
-        if found_acct.is_some() {
+        if found.is_some() {
             for &m in &unmap_buf[..unmap_len] {
                 let _ = self.unmap_pid(m);
             }
         }
-        found_acct
+        found
     }
 
     fn pid_domain(&self, pid: Tid) -> Option<u64> {
@@ -338,16 +350,31 @@ pub fn create_domain(
         }
     }
 
-    let mut reg = DOMAIN_REGISTRY.lock();
-    let dom = reg.alloc_empty_domain()?;
-    let domain_id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::AcqRel);
-    dom.domain_id = domain_id;
-    dom.creator_pid = creator_pid;
-    dom.branch_id = branch_id;
-    dom.flags_cfg = flags_cfg;
-    dom.state = DomainState::Active;
-    dom.mem_account = child_account;
-    dom.start_tsc = cpu::rdtsc_ordered();
+    let cpu_slot = sched::alloc_domain_sched_slot(DOMAIN_CPU_WEIGHT_DEFAULT)
+        .ok_or(DomainError::SlotsFull)?;
+
+    let domain_id = {
+        let mut reg = DOMAIN_REGISTRY.lock();
+        let dom = match reg.alloc_empty_domain() {
+            Ok(d) => d,
+            Err(e) => {
+                drop(reg);
+                sched::free_domain_sched_slot(cpu_slot);
+                return Err(e);
+            }
+        };
+        let domain_id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::AcqRel);
+        dom.domain_id = domain_id;
+        dom.creator_pid = creator_pid;
+        dom.branch_id = branch_id;
+        dom.flags_cfg = flags_cfg;
+        dom.state = DomainState::Active;
+        dom.mem_account = child_account;
+        dom.start_tsc = cpu::rdtsc_ordered();
+        dom.cpu_stats_slot = Some(cpu_slot);
+        domain_id
+    };
+    sched::bind_domain_slot_id(cpu_slot, domain_id);
     Ok(domain_id)
 }
 
@@ -711,6 +738,12 @@ fn reap_domain_internal(
         None
     };
 
+    let cpu_slot_opt = {
+        let reg = DOMAIN_REGISTRY.lock();
+        reg.get(domain_id).and_then(|d| d.cpu_stats_slot)
+    };
+    let frozen_cpu = cpu_slot_opt.and_then(sched::freeze_domain_sched_slot);
+
     let mut reg = DOMAIN_REGISTRY.lock();
     let Some(dom) = reg.get_mut(domain_id) else {
         return Err(DomainError::NotFound);
@@ -731,6 +764,9 @@ fn reap_domain_internal(
         && dom.frozen_diff.is_none()
     {
         dom.frozen_diff = Some(d);
+    }
+    if let Some(fc) = frozen_cpu {
+        dom.frozen_cpu_stats = Some(fc);
     }
     Ok(dom.snapshot_receipt_locked(live_diff))
 }
@@ -774,13 +810,73 @@ pub fn destroy_domain(domain_id: u64, caller_pid: Tid) -> Result<(), DomainError
     if need_reap {
         let _ = reap_domain_internal(domain_id, true, caller_pid)?;
     }
-    let removed_acct = {
+    let removed = {
         let mut reg = DOMAIN_REGISTRY.lock();
         reg.remove_domain_and_unmap(domain_id)
     };
-    drop(removed_acct);
+    if let Some((removed_acct, removed_cpu_slot)) = removed {
+        if let Some(slot) = removed_cpu_slot {
+            sched::free_domain_sched_slot(slot);
+        }
+        drop(removed_acct);
+    }
     SandboxMemAccount::drain_deferred_vm_refunds();
     Ok(())
+}
+
+/// 查询目标执行域绑定的 `SCHED` CPU 记账槽位引用（锁外移交调度器，严守无嵌套锁序）。
+pub fn domain_cpu_slot(domain_id: u64) -> Option<(u16, u32)> {
+    let reg = DOMAIN_REGISTRY.lock();
+    reg.get(domain_id).and_then(|d| d.cpu_stats_slot)
+}
+
+/// 读取指定执行域当前（运行中）或关闭后冻结的 [`DomainCpuStats`] 真实 on-CPU 统计。
+pub fn get_cpu_stats(domain_id: u64, caller_pid: Tid) -> Result<DomainCpuStats, DomainError> {
+    let (frozen_opt, slot_opt) = {
+        let reg = DOMAIN_REGISTRY.lock();
+        let Some(dom) = reg.get(domain_id) else {
+            return Err(DomainError::NotFound);
+        };
+        if dom.creator_pid != caller_pid {
+            return Err(DomainError::PermissionDenied);
+        }
+        (dom.frozen_cpu_stats, dom.cpu_stats_slot)
+    };
+    if let Some(frozen) = frozen_opt {
+        return Ok(frozen);
+    }
+    let Some(slot) = slot_opt else {
+        return Err(DomainError::NotFound);
+    };
+    sched::snapshot_domain_sched_slot(slot).ok_or(DomainError::NotFound)
+}
+
+/// 设置执行域固定 CPU 权重（允许范围 `10..=1000`，仅允许创建者在未关闭前配置）。
+pub fn set_cpu_weight(domain_id: u64, caller_pid: Tid, weight: u32) -> Result<(), DomainError> {
+    if !(DOMAIN_CPU_WEIGHT_MIN..=DOMAIN_CPU_WEIGHT_MAX).contains(&weight) {
+        return Err(DomainError::InvalidArg);
+    }
+    let slot = {
+        let reg = DOMAIN_REGISTRY.lock();
+        let Some(dom) = reg.get(domain_id) else {
+            return Err(DomainError::NotFound);
+        };
+        if dom.creator_pid != caller_pid {
+            return Err(DomainError::PermissionDenied);
+        }
+        if reg.pid_domain(caller_pid) == Some(domain_id) {
+            return Err(DomainError::PermissionDenied);
+        }
+        if dom.state != DomainState::Active {
+            return Err(DomainError::Closing);
+        }
+        dom.cpu_stats_slot.ok_or(DomainError::NotFound)?
+    };
+    if sched::set_domain_slot_weight(slot, weight) {
+        Ok(())
+    } else {
+        Err(DomainError::Closing)
+    }
 }
 
 /// 零堆分配检查是否存在由 `creator_pid` 创建且尚未销毁的 `AgentDomain`。

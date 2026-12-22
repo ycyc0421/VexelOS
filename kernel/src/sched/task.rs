@@ -478,6 +478,14 @@ pub struct Task {
     pub waiting_on: Option<u64>,
     /// 动态 `set_pip_enabled` 重建期间记录旧有效优先级的零分配暂存槽。
     pub(crate) pi_saved_prio: u8,
+    /// 跨域 `RtMutex` PIP 临时越组提权标记（解锁恢复常态，不改变真实归属域记账与服务债）。
+    pub pip_domain_bypass: bool,
+    /// `RtMutex` 解锁显式移交所有权后的单次派发提示（上核瞬间即清零，防无关后台任务插队拉长锁链尾延迟）。
+    pub pip_handoff_pending: bool,
+    /// 执行域调度与真实 on-CPU 记账槽位引用 `(slot_idx, generation)`（架构无关，带代次防重用污染）。
+    pub domain_sched_ref: Option<(u16, u32)>,
+    /// 任务最近一次进入就绪队列的硬件周期时间戳（用于累计 `runnable_wait_cycles`，0 表示未在等待）。
+    pub last_enqueue_cycles: u64,
     // M3b 每进程地址空间与 Ring 3 进程状态（内核线程固定使用内核 PML4、pcid=0、user_proc=None）
     pub pml4_phys: PhysAddr,
     pub pcid: u16,
@@ -563,6 +571,10 @@ impl Task {
             owned_mutexes: Vec::new(),
             waiting_on: None,
             pi_saved_prio: cfg.base_prio,
+            pip_domain_bypass: false,
+            pip_handoff_pending: false,
+            domain_sched_ref: None,
+            last_enqueue_cycles: 0,
             pml4_phys: vmm::kernel_pml4_phys(),
             pcid: 0,
             user_proc: None,
@@ -647,6 +659,10 @@ impl Task {
             owned_mutexes: Vec::new(),
             waiting_on: None,
             pi_saved_prio: cfg.base_prio,
+            pip_domain_bypass: false,
+            pip_handoff_pending: false,
+            domain_sched_ref: None,
+            last_enqueue_cycles: 0,
             pml4_phys,
             pcid,
             user_proc: Some(user_proc),
@@ -701,6 +717,10 @@ impl Task {
             owned_mutexes: Vec::new(),
             waiting_on: None,
             pi_saved_prio: PRIO_IDLE,
+            pip_domain_bypass: false,
+            pip_handoff_pending: false,
+            domain_sched_ref: None,
+            last_enqueue_cycles: 0,
             pml4_phys: vmm::kernel_pml4_phys(),
             pcid: 0,
             user_proc: None,
