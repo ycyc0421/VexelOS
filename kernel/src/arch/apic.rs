@@ -316,6 +316,8 @@ pub fn init_bsp(memory_regions: &[MemoryRegion]) -> bool {
 
     let irq0_ok = route_isa_irq(&madt, 0, pic::PIC1_OFFSET, bsp_id);
     let irq1_ok = route_isa_irq(&madt, 1, pic::PIC1_OFFSET + 1, bsp_id);
+    // 同步路由 ISA IRQ12 (PS/2 AUX -> 0x2C) 以兜底排空虚拟机偶发注入的鼠标字节，防单字节 0x60 缓冲锁死 IRQ1
+    let _irq12_ok = route_isa_irq(&madt, 12, pic::PIC2_OFFSET + 4, bsp_id);
     if !irq0_ok {
         serial_println!("[APIC] Failed to route ISA IRQ0 via IOAPIC; keeping 8259A PIC fallback");
         let _ = vmm::unmap_4k_in(k_pml4, VirtAddr::new(IOAPIC_MMIO_VA));

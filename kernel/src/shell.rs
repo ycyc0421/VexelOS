@@ -77,11 +77,12 @@ pub fn run(
     let mut hud = HudController::new(ctx.kernel_virt);
     let mut prompt_after_hud_exit = false;
     let mut last_status_tick = pit::ticks();
+    let mut last_net_tick = last_status_tick;
+    let mut last_net_seq = net::irq_event_seq();
 
     loop {
         let mut got_event = false;
         ps2::poll();
-        net::poll_if_ready();
 
         while let Some((ev, is_repeat)) = ps2::pop_event_ex() {
             got_event = true;
@@ -95,9 +96,20 @@ pub fn run(
         }
 
         let now = pit::ticks();
+        let net_seq = net::irq_event_seq();
+        if !got_event
+            && (net_seq != last_net_seq
+                || !e1000::irq_enabled()
+                || now.saturating_sub(last_net_tick) >= 5)
+        {
+            last_net_seq = net_seq;
+            last_net_tick = now;
+            net::poll_if_ready();
+        }
+
         if hud.is_active() {
             hud.maybe_refresh(now);
-        } else if now.saturating_sub(last_status_tick) >= STATUS_REFRESH_TICKS {
+        } else if !got_event && now.saturating_sub(last_status_tick) >= STATUS_REFRESH_TICKS {
             last_status_tick = now;
             console::refresh_status_bar();
         }
@@ -145,12 +157,14 @@ fn serial_byte_to_key(b: u8) -> Option<KeyEvent> {
 }
 
 fn replace_input_line(line: &mut String, new_text: &str) {
-    for _ in 0..line.len() {
-        kprint!("\x08 \x08");
-    }
-    line.clear();
-    line.push_str(new_text);
-    kprint!("{}", line);
+    console::with_batch(|| {
+        for _ in 0..line.len() {
+            kprint!("\x08 \x08");
+        }
+        line.clear();
+        line.push_str(new_text);
+        kprint!("{}", line);
+    });
 }
 
 fn restore_shell_after_hud(line: &str, prompt_after_hud_exit: &mut bool, console_dirty: bool) {

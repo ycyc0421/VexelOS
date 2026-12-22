@@ -343,24 +343,28 @@ fn key_event_to_byte(ev: KeyEvent) -> Option<u8> {
 }
 
 /// 在开中断任务上下文中吸收 PS/2 键盘与 COM1 串口输入进入内核 TTY 行规则（仅在前台绑定时执行，不干扰内核 Shell）。
+///
+/// 经 `console::with_batch` 合并单轮排空的全部回显字符，避免连敲或多键突发时逐字节触发 GOP MMIO 刷屏。
 pub fn poll_hw_if_foreground() {
     if !has_foreground() {
         return;
     }
     let mut woke = false;
     ps2::poll();
-    while let Some((ev, _is_repeat)) = ps2::pop_event_ex() {
-        if let Some(b) = key_event_to_byte(ev)
-            && feed_byte_and_echo(b)
-        {
-            woke = true;
+    crate::console::with_batch(|| {
+        while let Some((ev, _is_repeat)) = ps2::pop_event_ex() {
+            if let Some(b) = key_event_to_byte(ev)
+                && feed_byte_and_echo(b)
+            {
+                woke = true;
+            }
         }
-    }
-    while let Some(b) = serial::try_read_byte() {
-        if feed_byte_and_echo(b) {
-            woke = true;
+        while let Some(b) = serial::try_read_byte() {
+            if feed_byte_and_echo(b) {
+                woke = true;
+            }
         }
-    }
+    });
     if woke {
         bump_and_wake();
     }

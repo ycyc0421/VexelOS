@@ -26,27 +26,30 @@ fn write_console_chunks(proc: &UserProcess, buf_ptr: u64, len: usize) -> i64 {
     const CONSOLE_BOUNCE_SIZE: usize = 512;
     let mut kbuf = [0u8; CONSOLE_BOUNCE_SIZE];
     let mut total = 0usize;
-    while total < len {
-        let chunk = (len - total).min(CONSOLE_BOUNCE_SIZE);
-        let Some(src_va) = buf_ptr.checked_add(total as u64) else {
-            return if total > 0 { total as i64 } else { EFAULT };
-        };
-        if let Err(e) = uaccess::copy_from_user(&proc.address_space, src_va, &mut kbuf[..chunk]) {
-            return if total > 0 { total as i64 } else { e };
-        }
-        // 将 Ring 3 控制台输出镜像至 GOP 双缓冲控制台与 COM1 串口
-        if let Ok(s) = core::str::from_utf8(&kbuf[..chunk]) {
-            kprint!("{}", s);
-        } else {
-            for &b in &kbuf[..chunk] {
-                if b.is_ascii_graphic() || b == b' ' || b == b'\n' || b == b'\t' {
-                    kprint!("{}", b as char);
+    crate::console::with_batch(|| {
+        while total < len {
+            let chunk = (len - total).min(CONSOLE_BOUNCE_SIZE);
+            let Some(src_va) = buf_ptr.checked_add(total as u64) else {
+                return if total > 0 { total as i64 } else { EFAULT };
+            };
+            if let Err(e) = uaccess::copy_from_user(&proc.address_space, src_va, &mut kbuf[..chunk])
+            {
+                return if total > 0 { total as i64 } else { e };
+            }
+            // 将 Ring 3 控制台输出镜像至 GOP 双缓冲控制台与 COM1 串口
+            if let Ok(s) = core::str::from_utf8(&kbuf[..chunk]) {
+                kprint!("{}", s);
+            } else {
+                for &b in &kbuf[..chunk] {
+                    if b.is_ascii_graphic() || b == b' ' || b == b'\n' || b == b'\t' {
+                        kprint!("{}", b as char);
+                    }
                 }
             }
+            total += chunk;
         }
-        total += chunk;
-    }
-    total as i64
+        total as i64
+    })
 }
 
 #[inline(never)]

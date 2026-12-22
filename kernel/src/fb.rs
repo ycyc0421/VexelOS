@@ -220,30 +220,34 @@ impl<'a> FramebufferCanvas<'a> {
     }
 
     /// 将单个连续扫描行切片 `src_rows`（起点对应屏幕第 `src_y_base` 行，每行 `pitch` 字节）
-    /// 中 `[y_start, y_end)` 扫描行安全、对齐地批量提交至 GOP MMIO。
+    /// 中 2D 脏矩形 `[x_start, x_end) × [y_start, y_end)` 安全、对齐地提交至 GOP MMIO。
     ///
-    /// 当 32bpp 且当前扫描行 `dst` 与 `src` 均满足 8 字节对齐时，采用纯标量 `*mut u64`
-    /// `write_volatile` 每次写入 2 个像素（奇数宽度尾部回落单个 `u32` `write_volatile`），
-    /// 将 MMIO 事务数减半且严格零 SIMD/XMM 指令。
-    pub fn blit_scanline_slice(
+    /// 当 32bpp 且扫描行基址满足 8 字节对齐时，自动将 `[x_start, x_end)` 向偶数像素边界对齐，
+    /// 采用纯标量 `*mut u64` `write_volatile` 每次写入 2 个像素（奇数尾部回落单 `u32`），
+    /// 将单字符回显 MMIO 写入量从整行 92 KiB 压降至 576 B（160x 降幅）且严格零 SIMD/XMM。
+    pub fn blit_scanline_rect(
         &mut self,
         src_rows: &[u8],
         src_y_base: usize,
+        x_start: usize,
+        x_end: usize,
         y_start: usize,
         y_end: usize,
     ) {
         if self.pitch == 0 {
             return;
         }
+        let x0 = x_start.min(self.width);
+        let x1 = x_end.min(self.width);
         let y0 = y_start.max(src_y_base).min(self.height);
         let max_src_rows = src_rows.len() / self.pitch;
         let src_y_end = src_y_base.saturating_add(max_src_rows).min(self.height);
         let y1 = y_end.min(src_y_end);
-        if y0 >= y1 {
+        if x0 >= x1 || y0 >= y1 {
             return;
         }
 
-        let row_bytes = self.width * self.bytes_per_pixel;
+        let bpp = self.bytes_per_pixel;
         let src_base_ptr = src_rows.as_ptr();
 
         for y in y0..y1 {
@@ -256,41 +260,56 @@ impl<'a> FramebufferCanvas<'a> {
                     PixelWriteMode::AlignedU32
                         if (dst as usize).is_multiple_of(8) && (src as usize).is_multiple_of(8) =>
                     {
-                        let pairs = self.width / 2;
+                        let ax0 = x0 & !1;
+                        let ax1_even = (x1.saturating_add(1).min(self.width)) & !1;
+                        let start_pair = ax0 / 2;
+                        let end_pair = ax1_even / 2;
                         let d64 = dst.cast::<u64>();
                         let s64 = src.cast::<u64>();
-                        for i in 0..pairs {
+                        for i in start_pair..end_pair {
                             d64.add(i).write_volatile(s64.add(i).read());
                         }
-                        if (self.width & 1) != 0 {
-                            let tail = pairs * 2;
+                        if x1 > ax1_even {
                             dst.cast::<u32>()
-                                .add(tail)
-                                .write_volatile(src.cast::<u32>().add(tail).read());
+                                .add(ax1_even)
+                                .write_volatile(src.cast::<u32>().add(ax1_even).read());
                         }
                     }
                     PixelWriteMode::AlignedU32 if (src as usize).is_multiple_of(4) => {
                         let d32 = dst.cast::<u32>();
                         let s32 = src.cast::<u32>();
-                        for x in 0..self.width {
+                        for x in x0..x1 {
                             d32.add(x).write_volatile(s32.add(x).read());
                         }
                     }
                     PixelWriteMode::AlignedU16 if (src as usize).is_multiple_of(2) => {
                         let d16 = dst.cast::<u16>();
                         let s16 = src.cast::<u16>();
-                        for x in 0..self.width {
+                        for x in x0..x1 {
                             d16.add(x).write_volatile(s16.add(x).read());
                         }
                     }
                     _ => {
-                        for b in 0..row_bytes {
+                        let b0 = x0 * bpp;
+                        let b1 = x1 * bpp;
+                        for b in b0..b1 {
                             dst.add(b).write_volatile(src.add(b).read());
                         }
                     }
                 }
             }
         }
+    }
+
+    /// 将单个连续扫描行切片 `src_rows` 中 `[y_start, y_end)` 完整扫描行安全、对齐地提交至 GOP MMIO。
+    pub fn blit_scanline_slice(
+        &mut self,
+        src_rows: &[u8],
+        src_y_base: usize,
+        y_start: usize,
+        y_end: usize,
+    ) {
+        self.blit_scanline_rect(src_rows, src_y_base, 0, self.width, y_start, y_end);
     }
 
     /// 将整帧后备缓冲区中 `[y_start, y_end)` 扫描行安全、对齐地批量提交至 GOP MMIO。

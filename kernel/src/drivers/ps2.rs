@@ -26,13 +26,17 @@ const CMD_WRITE_CONFIG: u8 = 0x60;
 const CMD_DISABLE_PORT2: u8 = 0xA7;
 const CMD_DISABLE_PORT1: u8 = 0xAD;
 const CMD_ENABLE_PORT1: u8 = 0xAE;
+const CMD_WRITE_PORT2_INPUT: u8 = 0xD4;
 
 const KBD_CMD_ENABLE_SCANNING: u8 = 0xF4;
+const AUX_CMD_DISABLE_REPORTING: u8 = 0xF5;
 const KBD_ACK: u8 = 0xFA;
 
 const FLUSH_LIMIT: usize = 256;
 /// 宽裕的有界 I/O 等待上限（配合 `inb(0x80)` 端口延迟，兼容 VMware 实机控制器响应时序）。
 const WAIT_LIMIT: usize = 100_000;
+/// 辅口鼠标禁流探测使用的短有界等待上限，避免无 Port 2 平台拖慢启动。
+const AUX_WAIT_LIMIT: usize = 8_000;
 /// 单次 IRQ1 或轮询排空的最大字节预算，防止异常总线导致死循环。
 const DRAIN_BUDGET: usize = 32;
 const RING_CAPACITY: usize = 128;
@@ -438,6 +442,34 @@ unsafe fn drain_output_buffer() -> Result<(), IoWaitErr> {
     Err(IoWaitErr::Timeout)
 }
 
+/// 有界向辅口 PS/2 鼠标发送 `0xD4 -> 0xF5` (Disable Data Reporting) 并吸收可选 `0xFA` ACK，
+/// 防止 VMware 鼠标滑过窗口时向共享单字节 `0x60` 注入 AUX 字节阻塞键盘 IRQ1（非致命）。
+unsafe fn try_disable_aux_data_reporting() {
+    let wait_ibf_short = || -> bool {
+        for _ in 0..AUX_WAIT_LIMIT {
+            let st = unsafe { inb(PS2_STATUS_CMD_PORT) };
+            if st == 0xFF { return false; }
+            if (st & STATUS_INPUT_FULL) == 0 { return true; }
+            unsafe { port80_delay() };
+            core::hint::spin_loop();
+        }
+        false
+    };
+    if !wait_ibf_short() { return; }
+    unsafe { outb(PS2_STATUS_CMD_PORT, CMD_WRITE_PORT2_INPUT) };
+    if !wait_ibf_short() { return; }
+    unsafe { outb(PS2_DATA_PORT, AUX_CMD_DISABLE_REPORTING) };
+    for _ in 0..AUX_WAIT_LIMIT {
+        let st = unsafe { inb(PS2_STATUS_CMD_PORT) };
+        if st == 0xFF { return; }
+        if (st & STATUS_OUTPUT_FULL) != 0 && unsafe { inb(PS2_DATA_PORT) } == KBD_ACK {
+            break;
+        }
+        unsafe { port80_delay() };
+        core::hint::spin_loop();
+    }
+}
+
 /// 有界向端口 1 键盘发送 `0xF4` (Enable Scanning) 并尽量吸收 `0xFA` ACK（辅口字节直接丢弃）。
 unsafe fn enable_keyboard_scanning() {
     if unsafe { wait_input_clear() }.is_err() {
@@ -524,7 +556,15 @@ pub fn init() -> bool {
             );
         }
 
-        // 2. 有界清空残留输出字节（含可能已积压的鼠标字节）
+        // 2. 向辅口 PS/2 鼠标发送 0xD4 -> 0xF5 停止数据上报，再二次禁用 Port 2 并排空残留字节
+        try_disable_aux_data_reporting();
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init("wait failed before second 0xA7", err == IoWaitErr::FloatingBus);
+        }
+        outb(PS2_STATUS_CMD_PORT, CMD_DISABLE_PORT2);
+        if let Err(err) = wait_input_clear() {
+            return fail_ps2_init("wait failed after second 0xA7", err == IoWaitErr::FloatingBus);
+        }
         if let Err(IoWaitErr::FloatingBus) = drain_output_buffer() {
             return fail_ps2_init("floating bus during initial flush", true);
         }
@@ -695,8 +735,9 @@ pub fn irq_count() -> u64 {
 }
 
 /// 在已持有 `PS2` 锁时有界排空 `0x60`：优先读状态口 `0x64`，丢弃辅口鼠标字节 (`status & 0x20 != 0`)，
-/// 解码键盘扫描码并压入事件环形缓冲区。
-fn drain_and_decode_locked(state: &mut Ps2State) {
+/// 解码键盘扫描码并压入事件环形缓冲区；返回本次是否至少解码出 1 字节键盘扫描码。
+fn drain_and_decode_locked(state: &mut Ps2State) -> bool {
+    let mut got_kbd = false;
     for _ in 0..DRAIN_BUDGET {
         let status = unsafe { inb(PS2_STATUS_CMD_PORT) };
         if status == 0xFF || (status & STATUS_OUTPUT_FULL) == 0 {
@@ -707,19 +748,31 @@ fn drain_and_decode_locked(state: &mut Ps2State) {
             // 丢弃辅口（PS/2 鼠标）数据包，绝不阻塞键盘流
             continue;
         }
+        got_kbd = true;
         state.handle_scancode(byte);
     }
+    got_kbd
 }
 
-/// IRQ1 中断服务回调：有界排空输出缓冲、丢弃辅口鼠标字节并将键盘扫描码解码入环形缓冲。
+/// IRQ1 中断服务回调：在纯叶级 `PS2.lock()` 下必达排空 `0x60` 输出缓冲、丢弃辅口鼠标字节并解码入队，
+/// 彻底消除多核 SMP 下 `try_lock()` 失败漏读导致边沿触发 IRQ1 锁死的竞态。
 pub fn on_irq1() {
     if !PS2_PRESENT.load(Ordering::Acquire) {
         return;
     }
     PS2_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
-    if let Some(mut state) = PS2.try_lock() {
-        drain_and_decode_locked(&mut state);
+    let mut state = PS2.lock();
+    let _ = drain_and_decode_locked(&mut state);
+}
+
+/// IRQ12（PS/2 辅口鼠标）兜底中断服务回调：即时排空 `0x60` 丢弃残留鼠标字节，防止单字节硬件输出缓冲卡死 IRQ1；
+/// 若顺带排空出紧随其后的键盘扫描码则返回 `true`，供调用方同步唤醒输入等待者。
+pub fn on_irq12() -> bool {
+    if !PS2_PRESENT.load(Ordering::Acquire) {
+        return false;
     }
+    let mut state = PS2.lock();
+    drain_and_decode_locked(&mut state)
 }
 
 /// 非阻塞主动轮询兜底接口（由 `shell.rs` 在 100 Hz PIT 唤醒及 `hlt` 前调用）：

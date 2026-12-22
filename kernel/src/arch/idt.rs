@@ -751,6 +751,21 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                             crate::sched::on_input_irq();
                         }
                     }
+                    12 => {
+                        let got_kbd = drivers::ps2::on_irq12();
+                        if use_apic {
+                            apic::eoi();
+                        } else {
+                            pic::send_eoi(12);
+                        }
+                        if got_kbd {
+                            if drivers::tty::has_foreground() {
+                                drivers::tty::on_ps2_irq();
+                            } else {
+                                crate::sched::on_input_irq();
+                            }
+                        }
+                    }
                     _ => {
                         if use_apic {
                             apic::eoi();

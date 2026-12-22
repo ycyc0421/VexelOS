@@ -140,20 +140,31 @@ where
         let sched = &mut *sched_ptr;
         let cpu_id = percpu::current_cpu_id();
         let cur_tid = sched.current_tid_on(cpu_id);
-        if cur_tid == sched.idle_tid_on(cpu_id) || has_input() {
+        if cur_tid == sched.idle_tid_on(cpu_id) {
             SCHED.unlock_raw();
             None
         } else {
-            let wake_tick = pit::ticks().saturating_add(ticks);
-            // 此时 IF == 0 且持有 SCHED 锁，IRQ1 绝无法在发布 waiter 与置位 Sleeping 之间抢先到达
-            INPUT_WAITER_TID.store(cur_tid, Ordering::Release);
-            sched.prepare_fair_block_locked(cur_tid);
-            if let Some(t) = sched.tasks.get_mut(&cur_tid) {
-                t.state = TaskState::Sleeping { wake_tick };
+            // 严格 Dekker SeqCst 序：先发布等待者再复核 has_input()，闭合多核 SMP 跨核 IRQ1 丢失唤醒窗口
+            INPUT_WAITER_TID.store(cur_tid, Ordering::SeqCst);
+            if has_input() {
+                let _ = INPUT_WAITER_TID.compare_exchange(
+                    cur_tid,
+                    NO_TID_SENTINEL,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                );
+                SCHED.unlock_raw();
+                None
+            } else {
+                let wake_tick = pit::ticks().saturating_add(ticks);
+                sched.prepare_fair_block_locked(cur_tid);
+                if let Some(t) = sched.tasks.get_mut(&cur_tid) {
+                    t.state = TaskState::Sleeping { wake_tick };
+                }
+                sched.sleepers.push((cur_tid, wake_tick));
+                switch_locked(sched_ptr, SchedReason::Block, false, false, 0);
+                Some(cur_tid)
             }
-            sched.sleepers.push((cur_tid, wake_tick));
-            switch_locked(sched_ptr, SchedReason::Block, false, false, 0);
-            Some(cur_tid)
         }
     };
     if let Some(cur) = slept_tid {
@@ -171,7 +182,7 @@ pub fn on_input_irq() {
     if !is_active() {
         return;
     }
-    if INPUT_WAITER_TID.load(Ordering::Acquire) == NO_TID_SENTINEL {
+    if INPUT_WAITER_TID.load(Ordering::SeqCst) == NO_TID_SENTINEL {
         return;
     }
     let entry_depth = spinlock::irq_disable_depth();
@@ -179,12 +190,13 @@ pub fn on_input_irq() {
         let sched_ptr = SCHED.lock_raw();
         let sched = &mut *sched_ptr;
         let cpu_id = percpu::current_cpu_id();
-        let waiter = INPUT_WAITER_TID.swap(NO_TID_SENTINEL, Ordering::AcqRel);
+        let waiter = INPUT_WAITER_TID.swap(NO_TID_SENTINEL, Ordering::SeqCst);
         if waiter == NO_TID_SENTINEL {
             SCHED.unlock_raw();
             return;
         }
         sched.sleepers.retain(|&(tid, _)| tid != waiter);
+        let had_other_runnable = sched.has_runnable_for_cpu(cpu_id);
         let mut kick_mask = 0u16;
         let woke = sched.wake_task_for_reason_locked(
             cpu_id,
@@ -194,6 +206,12 @@ pub fn on_input_irq() {
         );
         sched.sync_atomic_counters();
         if woke && sched.should_preempt_for_wakeup_on_cpu(cpu_id, Some(waiter)) {
+            if entry_depth == 0
+                && !had_other_runnable
+                && sched.current_tid_on(cpu_id) == sched.idle_tid_on(cpu_id)
+            {
+                kick_mask = 0;
+            }
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake, kick_mask);
         } else {
             SCHED.unlock_raw();
@@ -294,6 +312,7 @@ pub fn wake_io_waiter(waiter_slot: &AtomicU32) {
             return;
         }
         sched.sleepers.retain(|&(tid, _)| tid != waiter);
+        let had_other_runnable = sched.has_runnable_for_cpu(cpu_id);
         let mut kick_mask = 0u16;
         let woke = sched.wake_task_for_reason_locked(
             cpu_id,
@@ -303,6 +322,12 @@ pub fn wake_io_waiter(waiter_slot: &AtomicU32) {
         );
         sched.sync_atomic_counters();
         if woke && sched.should_preempt_for_wakeup_on_cpu(cpu_id, Some(waiter)) {
+            if entry_depth == 0
+                && !had_other_runnable
+                && sched.current_tid_on(cpu_id) == sched.idle_tid_on(cpu_id)
+            {
+                kick_mask = 0;
+            }
             switch_or_defer_locked(sched_ptr, entry_depth, SchedReason::Wake, kick_mask);
         } else {
             SCHED.unlock_raw();

@@ -362,16 +362,20 @@ impl ScanlineBuffer {
         }
     }
 
-    /// 按脏区 `[y_start, y_end)` 将涉及的分片对齐提交至 GOP MMIO。
-    pub fn blit_to_canvas(
+    /// 按 2D 脏矩形 `[x_start, x_end) × [y_start, y_end)` 将涉及的分片对齐提交至 GOP MMIO。
+    pub fn blit_rect_to_canvas(
         &self,
         canvas: &mut FramebufferCanvas<'static>,
+        x_start: usize,
+        x_end: usize,
         y_start: usize,
         y_end: usize,
     ) {
+        let x0 = x_start.min(self.width);
+        let x1 = x_end.min(self.width);
         let y0 = y_start.min(self.height);
         let y1 = y_end.min(self.height);
-        if y0 >= y1 {
+        if x0 >= x1 || y0 >= y1 {
             return;
         }
         let first_c = y0 / self.rows_per_chunk;
@@ -382,14 +386,26 @@ impl ScanlineBuffer {
             let seg_y0 = y0.max(c_y_base);
             let seg_y1 = y1.min(c_y_end);
             if seg_y0 < seg_y1 {
-                canvas.blit_scanline_slice(
+                canvas.blit_scanline_rect(
                     self.chunks[c_idx].as_bytes(),
                     c_y_base,
+                    x0,
+                    x1,
                     seg_y0,
                     seg_y1,
                 );
             }
         }
+    }
+
+    /// 按脏区 `[y_start, y_end)` 将涉及的分片完整扫描行对齐提交至 GOP MMIO。
+    pub fn blit_to_canvas(
+        &self,
+        canvas: &mut FramebufferCanvas<'static>,
+        y_start: usize,
+        y_end: usize,
+    ) {
+        self.blit_rect_to_canvas(canvas, 0, self.width, y_start, y_end);
     }
 }
 
@@ -463,8 +479,12 @@ struct GfxConsole {
     csi_cur_val: u16,
     csi_has_digits: bool,
     csi_trailing_semi: bool,
+    dirty_x_min: usize,
+    dirty_x_max: usize,
     dirty_y_min: usize,
     dirty_y_max: usize,
+    status_bar_chrome_drawn: bool,
+    status_bar_text_end_x: usize,
     cursor_visible: bool,
     cursor_col: usize,
     cursor_row: usize,
@@ -506,8 +526,12 @@ impl GfxConsole {
             csi_cur_val: 0,
             csi_has_digits: false,
             csi_trailing_semi: false,
+            dirty_x_min: usize::MAX,
+            dirty_x_max: 0,
             dirty_y_min: usize::MAX,
             dirty_y_max: 0,
+            status_bar_chrome_drawn: false,
+            status_bar_text_end_x: 0,
             cursor_visible: false,
             cursor_col: 0,
             cursor_row: 0,
@@ -523,10 +547,18 @@ impl GfxConsole {
     }
 
     #[inline]
-    fn mark_dirty(&mut self, y_start: usize, y_end: usize) {
+    fn mark_dirty_rect(&mut self, x_start: usize, x_end: usize, y_start: usize, y_end: usize) {
+        let x0 = x_start.min(self.canvas.width());
+        let x1 = x_end.min(self.canvas.width());
         let y0 = y_start.min(self.canvas.height());
         let y1 = y_end.min(self.canvas.height());
-        if y0 < y1 {
+        if x0 < x1 && y0 < y1 {
+            if x0 < self.dirty_x_min {
+                self.dirty_x_min = x0;
+            }
+            if x1 > self.dirty_x_max {
+                self.dirty_x_max = x1;
+            }
             if y0 < self.dirty_y_min {
                 self.dirty_y_min = y0;
             }
@@ -537,13 +569,27 @@ impl GfxConsole {
     }
 
     fn flush(&mut self) {
-        if self.dirty_y_min >= self.dirty_y_max {
+        if self.dirty_x_min >= self.dirty_x_max || self.dirty_y_min >= self.dirty_y_max {
             return;
         }
         if let Some(ref back) = self.backbuf {
-            back.blit_to_canvas(&mut self.canvas, self.dirty_y_min, self.dirty_y_max);
+            back.blit_rect_to_canvas(
+                &mut self.canvas,
+                self.dirty_x_min,
+                self.dirty_x_max,
+                self.dirty_y_min,
+                self.dirty_y_max,
+            );
             MMIO_FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "qemu-test")]
+            {
+                let pixels = (self.dirty_x_max - self.dirty_x_min)
+                    .saturating_mul(self.dirty_y_max - self.dirty_y_min) as u64;
+                MMIO_LAST_BLIT_PIXELS.store(pixels, Ordering::Relaxed);
+            }
         }
+        self.dirty_x_min = usize::MAX;
+        self.dirty_x_max = 0;
         self.dirty_y_min = usize::MAX;
         self.dirty_y_max = 0;
     }
@@ -557,7 +603,7 @@ impl GfxConsole {
         let packed = self.canvas.pack_color(color);
         if let Some(ref mut back) = self.backbuf {
             back.fill_rect(x, y, x_end - x, y_end - y, packed);
-            self.mark_dirty(y, y_end);
+            self.mark_dirty_rect(x, x_end, y, y_end);
         } else {
             for py in y..y_end {
                 for px in x..x_end {
@@ -583,7 +629,7 @@ impl GfxConsole {
                 fg_packed,
                 Some(bg_packed),
             );
-            self.mark_dirty(y, (y + CELL_H).min(height));
+            self.mark_dirty_rect(x, (x + CELL_W).min(width), y, (y + CELL_H).min(height));
         } else {
             for (row, &bits) in glyph.iter().enumerate() {
                 let py = y + row;
@@ -621,6 +667,8 @@ impl GfxConsole {
         let w = self.canvas.width();
         let h = self.canvas.height();
         self.fill_rect_buf(0, 0, w, h, DEFAULT_BG);
+        self.status_bar_chrome_drawn = false;
+        self.status_bar_text_end_x = 0;
         self.cur_col = 0;
         self.cur_row = 0;
         if !is_batching() {
@@ -628,19 +676,29 @@ impl GfxConsole {
         }
     }
 
-    fn clear_terminal(&mut self) {
+    fn clear_terminal_buf_only(&mut self) {
         let w = self.canvas.width();
         let h = self.canvas.height();
-        self.fill_rect_buf(0, STATUS_BAR_HEIGHT, w, h.saturating_sub(STATUS_BAR_HEIGHT), DEFAULT_BG);
+        self.fill_rect_buf(
+            0,
+            STATUS_BAR_HEIGHT,
+            w,
+            h.saturating_sub(STATUS_BAR_HEIGHT),
+            DEFAULT_BG,
+        );
         self.cur_col = 0;
         self.cur_row = 0;
         self.cursor_visible = false;
+    }
+
+    fn clear_terminal(&mut self) {
+        self.clear_terminal_buf_only();
         if !is_hud_active() && !is_batching() {
             self.flush();
         }
     }
 
-    /// 渲染顶部实时状态栏（零堆分配、单次脏区提交）。
+    /// 渲染顶部实时状态栏（零堆分配、增量 2D 脏矩形提交：静态边框与标题仅首帧绘制）。
     fn render_status_bar(&mut self, t: StatusTelemetry) {
         let w = self.canvas.width();
         let bar_h = STATUS_BAR_HEIGHT.min(self.canvas.height());
@@ -648,16 +706,17 @@ impl GfxConsole {
             return;
         }
 
-        // 顶部青色亮条 + 状态栏底板 + 底部分割线
-        self.fill_rect_buf(0, 0, w, 2, STATUS_ACCENT);
-        self.fill_rect_buf(0, 2, w, bar_h.saturating_sub(3), STATUS_BG);
-        self.fill_rect_buf(0, bar_h.saturating_sub(1), w, 1, STATUS_BORDER);
-
         let text_y = 8;
-        let mut x = 12;
+        if !self.status_bar_chrome_drawn {
+            // 顶部青色亮条 + 状态栏底板 + 底部分割线 + 静态标题
+            self.fill_rect_buf(0, 0, w, 2, STATUS_ACCENT);
+            self.fill_rect_buf(0, 2, w, bar_h.saturating_sub(3), STATUS_BG);
+            self.fill_rect_buf(0, bar_h.saturating_sub(1), w, 1, STATUS_BORDER);
+            self.draw_str_at(12, text_y, "VexelOS v0.7.0 ", STATUS_ACCENT, STATUS_BG);
+            self.status_bar_chrome_drawn = true;
+        }
 
-        self.draw_str_at(x, text_y, "VexelOS v0.7.0 ", STATUS_ACCENT, STATUS_BG);
-        x += 16 * CELL_W;
+        let mut x = 12 + 16 * CELL_W;
 
         let mut buf = StackLine::new();
         let secs = t.ticks / 100;
@@ -685,7 +744,14 @@ impl GfxConsole {
         let mode_tag = if t.double_buffered { "| 2xBUF" } else { "| DIRECT" };
         if x + mode_tag.len() * CELL_W < w {
             self.draw_str_at(x, text_y, mode_tag, STATUS_MUTED, STATUS_BG);
+            x += mode_tag.len() * CELL_W;
         }
+        let end_x = x.min(w);
+        if end_x < self.status_bar_text_end_x {
+            let clear_h = CELL_H.min(bar_h.saturating_sub(text_y + 1));
+            self.fill_rect_buf(end_x, text_y, self.status_bar_text_end_x - end_x, clear_h, STATUS_BG);
+        }
+        self.status_bar_text_end_x = end_x;
 
         if !is_batching() {
             self.flush();
@@ -723,7 +789,7 @@ impl GfxConsole {
             back.scroll_rows_up(term_top, term_bottom, CELL_H);
             let last_row_y = term_top + (self.rows - 1) * CELL_H;
             self.fill_rect_buf(0, last_row_y, self.canvas.width(), CELL_H, DEFAULT_BG);
-            self.mark_dirty(term_top, term_bottom);
+            self.mark_dirty_rect(0, self.canvas.width(), term_top, term_bottom);
         } else {
             // 非双缓冲超大分屏退化路径：清屏回到首行，保证可读不崩溃
             self.clear_terminal();
@@ -845,6 +911,41 @@ impl GfxConsole {
                         self.apply_sgr();
                         self.ansi_state = AnsiState::Normal;
                     }
+                    'J' => {
+                        let p0 = if self.csi_param_count > 0 {
+                            self.csi_params[0]
+                        } else if self.csi_has_digits {
+                            self.csi_cur_val
+                        } else {
+                            0
+                        };
+                        if p0 == 2 || p0 == 3 {
+                            self.clear_terminal_buf_only();
+                        }
+                        self.ansi_state = AnsiState::Normal;
+                    }
+                    'H' | 'f' => {
+                        if (self.csi_has_digits || self.csi_trailing_semi)
+                            && self.csi_param_count < self.csi_params.len()
+                        {
+                            self.csi_params[self.csi_param_count] =
+                                if self.csi_has_digits { self.csi_cur_val } else { 0 };
+                            self.csi_param_count += 1;
+                        }
+                        let row1 = if self.csi_param_count >= 1 && self.csi_params[0] > 0 {
+                            self.csi_params[0] as usize
+                        } else {
+                            1
+                        };
+                        let col1 = if self.csi_param_count >= 2 && self.csi_params[1] > 0 {
+                            self.csi_params[1] as usize
+                        } else {
+                            1
+                        };
+                        self.cur_row = (row1 - 1).min(self.rows.saturating_sub(1));
+                        self.cur_col = (col1 - 1).min(self.cols.saturating_sub(1));
+                        self.ansi_state = AnsiState::Normal;
+                    }
                     '@'..='~' => {
                         self.ansi_state = AnsiState::Normal;
                     }
@@ -857,6 +958,7 @@ impl GfxConsole {
         match ch {
             '\n' => self.newline(),
             '\r' => self.cur_col = 0,
+            '\x0c' => self.clear_terminal_buf_only(),
             '\t' => {
                 let next_tab = ((self.cur_col / 4) + 1) * 4;
                 while self.cur_col < next_tab && self.cur_col < self.cols {
@@ -943,6 +1045,8 @@ impl GfxConsole {
             back.blit_to_canvas(&mut self.canvas, 0, h);
             MMIO_FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        self.dirty_x_min = usize::MAX;
+        self.dirty_x_max = 0;
         self.dirty_y_min = usize::MAX;
         self.dirty_y_max = 0;
     }
@@ -1145,6 +1249,8 @@ static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONSOLE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static BATCH_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static MMIO_FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "qemu-test")]
+static MMIO_LAST_BLIT_PIXELS: AtomicU64 = AtomicU64::new(0);
 
 /// RAII 批量刷新守卫：支持任意嵌套深度，离开最外层守卫时自动执行单次脏区 GOP MMIO 提交。
 pub struct BatchGuard {
@@ -1183,6 +1289,13 @@ pub fn is_batching() -> bool {
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn mmio_flush_count() -> u64 {
     MMIO_FLUSH_COUNT.load(Ordering::Acquire)
+}
+
+/// 仅限 `qemu-test`：返回最近一次 GOP MMIO 脏矩形提交的像素面积（用于验证 2D 脏矩形裁剪效果）。
+#[cfg(feature = "qemu-test")]
+#[inline]
+pub fn mmio_last_blit_pixels() -> u64 {
+    MMIO_LAST_BLIT_PIXELS.load(Ordering::Acquire)
 }
 
 /// 在 RAII 批量刷新上下文中执行闭包（支持嵌套与提前返回），最外层退出时单次提交脏区至 GOP MMIO。
