@@ -16,7 +16,7 @@ use crate::agent::branch::{self, BranchContext};
 use crate::agent::checkout;
 use crate::agent::domain;
 use crate::arch::cpu;
-use crate::fs::layerfs::cas;
+use crate::fs::workspace::cas;
 use crate::fs::page_cache;
 use crate::fs::vfs;
 use crate::mm::addr::{PAGE_SIZE_4K, PhysAddr};
@@ -47,12 +47,12 @@ pub struct AblationG1Report {
     pub naive_commit32_p95: u64,
     pub naive_rewind_med: u64,
     pub naive_pages: usize,
-    pub ovnfs_create_med: u64,
-    pub ovnfs_commit32_med: u64,
-    pub ovnfs_commit32_p95: u64,
-    pub ovnfs_rewind_med: u64,
-    pub ovnfs_pages: usize,
-    pub ovnfs_wb: u64,
+    pub mem_snapshot_copy_create_med: u64,
+    pub mem_snapshot_copy_commit32_med: u64,
+    pub mem_snapshot_copy_commit32_p95: u64,
+    pub mem_snapshot_copy_rewind_med: u64,
+    pub mem_snapshot_copy_pages: usize,
+    pub mem_snapshot_copy_wb: u64,
     pub lfs_create_med: u64,
     pub lfs_commit32_med: u64,
     pub lfs_commit32_p95: u64,
@@ -301,7 +301,7 @@ fn g1_level2_naive(
 }
 
 #[inline(never)]
-fn g1_level3_ovnfs(
+fn g1_level3_mem_snapshot_copy(
     base: &str,
     src_blob: &[u8],
     big_blob: &[u8],
@@ -309,11 +309,11 @@ fn g1_level3_ovnfs(
     rounds: usize,
     depth: usize,
 ) -> Result<(u64, u64, u64, u64, usize, u64), &'static str> {
-    let mut ovnfs_create = vec![0u64; rounds];
-    let mut ovnfs_commit32 = vec![0u64; rounds];
-    let mut ovnfs_rewind = vec![0u64; rounds];
-    let mut ovnfs_pages = 0usize;
-    let mut ovnfs_wb = 0u64;
+    let mut snap_create = vec![0u64; rounds];
+    let mut snap_commit32 = vec![0u64; rounds];
+    let mut snap_rewind = vec![0u64; rounds];
+    let mut snap_pages = 0usize;
+    let mut snap_wb = 0u64;
     for r in 0..=rounds {
         let wb0 = page_cache::stats().writebacks;
         let name = format!("ab_g1_ov_{}", r);
@@ -346,11 +346,11 @@ fn g1_level3_ovnfs(
         }
         let cm_cyc = cpu::rdtsc_end().saturating_sub(t1);
         if r == 1 {
-            ovnfs_pages = snaps
+            snap_pages = snaps
                 .iter()
                 .map(|(b, m)| b.0.len() + m.as_ref().map_or(0, |mb| mb.0.len()))
                 .sum();
-            ovnfs_wb = page_cache::stats().writebacks.saturating_sub(wb0);
+            snap_wb = page_cache::stats().writebacks.saturating_sub(wb0);
         }
 
         let mut restore_big = vec![0u8; big_blob.len()];
@@ -364,19 +364,19 @@ fn g1_level3_ovnfs(
         drop(_wt_g);
 
         if r > 0 {
-            ovnfs_create[r - 1] = c_cyc;
-            ovnfs_commit32[r - 1] = cm_cyc;
-            ovnfs_rewind[r - 1] = rw_cyc;
+            snap_create[r - 1] = c_cyc;
+            snap_commit32[r - 1] = cm_cyc;
+            snap_rewind[r - 1] = rw_cyc;
         }
     }
-    let (create_med, _, _) = stats_med_p95_avg(&mut ovnfs_create);
-    let (commit32_med, commit32_p95, _) = stats_med_p95_avg(&mut ovnfs_commit32);
-    let (rewind_med, _, _) = stats_med_p95_avg(&mut ovnfs_rewind);
-    Ok((create_med, commit32_med, commit32_p95, rewind_med, ovnfs_pages, ovnfs_wb))
+    let (create_med, _, _) = stats_med_p95_avg(&mut snap_create);
+    let (commit32_med, commit32_p95, _) = stats_med_p95_avg(&mut snap_commit32);
+    let (rewind_med, _, _) = stats_med_p95_avg(&mut snap_rewind);
+    Ok((create_med, commit32_med, commit32_p95, rewind_med, snap_pages, snap_wb))
 }
 
 #[inline(never)]
-fn g1_level4_layerfs(
+fn g1_level4_workspace(
     base: &str,
     patch_4k: &[u8],
     rounds: usize,
@@ -448,7 +448,7 @@ fn g1_level4_layerfs(
 }
 
 /// Group 1: 4-level progressive workspace storage ablation (ext4 full copy -> naive file CoW ->
-/// PathClass+MemTier without CAS -> full LayerFS with SHA-256 CAS + immutable flat Manifest).
+/// PathClass+MemTier without CAS -> full Workspace with SHA-256 CAS + immutable flat Manifest).
 #[inline(never)]
 pub(super) fn run_g1_storage_ablation() -> Result<AblationG1Report, &'static str> {
     const MEM_ROUNDS: usize = 9;
@@ -496,13 +496,13 @@ pub(super) fn run_g1_storage_ablation() -> Result<AblationG1Report, &'static str
     let (naive_create_med, naive_commit32_med, naive_commit32_p95, naive_rewind_med, naive_pages) =
         g1_level2_naive(base, &src_blob, &big_blob, &patch_4k, CACHE_FILES, MEM_ROUNDS, DEPTH)?;
     let (
-        ovnfs_create_med,
-        ovnfs_commit32_med,
-        ovnfs_commit32_p95,
-        ovnfs_rewind_med,
-        ovnfs_pages,
-        ovnfs_wb,
-    ) = g1_level3_ovnfs(base, &src_blob, &big_blob, &patch_4k, MEM_ROUNDS, DEPTH)?;
+        mem_snapshot_copy_create_med,
+        mem_snapshot_copy_commit32_med,
+        mem_snapshot_copy_commit32_p95,
+        mem_snapshot_copy_rewind_med,
+        mem_snapshot_copy_pages,
+        mem_snapshot_copy_wb,
+    ) = g1_level3_mem_snapshot_copy(base, &src_blob, &big_blob, &patch_4k, MEM_ROUNDS, DEPTH)?;
     let (
         lfs_create_med,
         lfs_commit32_med,
@@ -512,7 +512,7 @@ pub(super) fn run_g1_storage_ablation() -> Result<AblationG1Report, &'static str
         lfs_pages,
         lfs_cas_saved,
         lfs_wb,
-    ) = g1_level4_layerfs(base, &patch_4k, MEM_ROUNDS, DEPTH)?;
+    ) = g1_level4_workspace(base, &patch_4k, MEM_ROUNDS, DEPTH)?;
 
     Ok(AblationG1Report {
         rounds: MEM_ROUNDS,
@@ -526,12 +526,12 @@ pub(super) fn run_g1_storage_ablation() -> Result<AblationG1Report, &'static str
         naive_commit32_p95,
         naive_rewind_med,
         naive_pages,
-        ovnfs_create_med,
-        ovnfs_commit32_med,
-        ovnfs_commit32_p95,
-        ovnfs_rewind_med,
-        ovnfs_pages,
-        ovnfs_wb,
+        mem_snapshot_copy_create_med,
+        mem_snapshot_copy_commit32_med,
+        mem_snapshot_copy_commit32_p95,
+        mem_snapshot_copy_rewind_med,
+        mem_snapshot_copy_pages,
+        mem_snapshot_copy_wb,
         lfs_create_med,
         lfs_commit32_med,
         lfs_commit32_p95,
@@ -675,7 +675,7 @@ pub(super) fn run_g2_branch_vs_ipc_daemon() -> Result<AblationG2Report, &'static
 }
 
 /// Group 3: Multi-worker 2 MiB shared template `2M->4K` CoW split vs. independent 4 KiB
-/// private mapping, plus unified `Session -> ToolCall` VM + LayerFS memory quota enforcement.
+/// private mapping, plus unified `Session -> ToolCall` VM + Workspace memory quota enforcement.
 #[inline(never)]
 pub(super) fn run_g3_template_and_unified_quota() -> Result<AblationG3Report, &'static str> {
     const ROUNDS: usize = 9;

@@ -8,9 +8,9 @@
 //! - `DOMAIN_OP_DESTROY (5)`：释放已关闭域槽位（零 SLUB 泄漏）；
 //! - `DOMAIN_OP_BRANCH_GROUP_CREATE (6)`：分配 `First-Commit-Wins` 并发探索兄弟组 ID；
 //! - `DOMAIN_OP_BRANCH_JOIN_GROUP (7)`：将活跃 Checkout 加入指定并发探索兄弟组；
-//! - `DOMAIN_OP_GET_GEN (8)`：查询 `Concord` 分支或文件的当前单调版本代数；
-//! - `DOMAIN_OP_WRITE_IF_GEN (9)`：`Concord` 预期代数护栏原子条件写入（陈旧返回 `ECONFLICT`）；
-//! - `DOMAIN_OP_APPLY_IF_GEN (10)`：`Concord` 预期代数护栏 + `First-Commit-Wins` 原子提交。
+//! - `DOMAIN_OP_GET_GEN (8)`：查询 OCC 分支或文件的当前单调版本代数；
+//! - `DOMAIN_OP_WRITE_IF_GEN (9)`：OCC 预期代数护栏原子条件写入（陈旧返回 `ECONFLICT`）；
+//! - `DOMAIN_OP_APPLY_IF_GEN (10)`：OCC 预期代数护栏 + `First-Commit-Wins` 提交。
 
 use alloc::vec::Vec;
 
@@ -495,7 +495,7 @@ pub(super) fn sys_agent_domain(
                             wt_id,
                             CapRights::EMPTY,
                             CapRights::WRITE,
-                            "CONCORD_WRITE_IF_GEN_SECRET_BLOCKED",
+                            "OCC_WRITE_IF_GEN_SECRET_BLOCKED",
                         );
                     }
                     checkout_err_to_errno(e)

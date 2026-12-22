@@ -7,7 +7,11 @@
 set -euo pipefail
 
 ISO_PATH="build/vexel-os.iso"
-OUT_MD="docs/BENCHMARKS.md"
+if [[ "${BENCH_UPDATE_DOCS:-0}" == "1" ]]; then
+    OUT_MD="docs/BENCHMARKS.md"
+else
+    OUT_MD="build/bench-report.md"
+fi
 TIMEOUT_SECS="${BENCH_TIMEOUT:-300}"
 SMP_CORES="${BENCH_SMP:-4}"
 
@@ -483,8 +487,8 @@ md = f"""# VexelOS v0.7.0 定量微基准、5 组单因素消融与 65 点掉电
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1. `ext4_full_copy` | {int(ab_g1['ext4_create_med']):,} | {int(ab_g1['ext4_commit_med']):,}（单快照） | {int(ab_g1['ext4_rewind_med']):,} | — | 0 | {ab_g1['ext4_wb']} |
 | 2. `naive_file_cow` | {int(ab_g1['naive_create_med']):,} | {int(ab_g1['naive_commit32_med']):,} / {int(ab_g1['naive_commit32_p95']):,} | {int(ab_g1['naive_rewind_med']):,} | {ab_g1['naive_pages']} | 0 | 0 |
-| 3. `ovnfs_class_memtier` | {int(ab_g1['ovnfs_create_med']):,} | {int(ab_g1['ovnfs_commit32_med']):,} / {int(ab_g1['ovnfs_commit32_p95']):,} | {int(ab_g1['ovnfs_rewind_med']):,} | {ab_g1['ovnfs_pages']} | 0 | {ab_g1['ovnfs_wb']} |
-| 4. `layerfs_cas_manifest` | **{int(ab_g1['lfs_create_med']):,}** | **{int(ab_g1['lfs_commit32_med']):,} / {int(ab_g1['lfs_commit32_p95']):,}** | **{int(ab_g1['lfs_rewind_med']):,}**（p95 {int(ab_g1['lfs_rewind_p95']):,}） | **{ab_g1['lfs_pages']}** | **{ab_g1['lfs_cas_saved']}** | **{ab_g1['lfs_wb']}** |
+| 3. `mem_snapshot_copy` | {int(ab_g1['mem_snapshot_copy_create_med']):,} | {int(ab_g1['mem_snapshot_copy_commit32_med']):,} / {int(ab_g1['mem_snapshot_copy_commit32_p95']):,} | {int(ab_g1['mem_snapshot_copy_rewind_med']):,} | {ab_g1['mem_snapshot_copy_pages']} | 0 | {ab_g1['mem_snapshot_copy_wb']} |
+| 4. `workspace_cas_manifest` | **{int(ab_g1['lfs_create_med']):,}** | **{int(ab_g1['lfs_commit32_med']):,} / {int(ab_g1['lfs_commit32_p95']):,}** | **{int(ab_g1['lfs_rewind_med']):,}**（p95 {int(ab_g1['lfs_rewind_p95']):,}） | **{ab_g1['lfs_pages']}** | **{ab_g1['lfs_cas_saved']}** | **{ab_g1['lfs_wb']}** |
 
 ### 3.2 消融组 2：Ring 0 `PCB BranchContext` 直接路由对比跨任务 IPC 文件服务（{ab_g2['ops']} 次操作）
 
@@ -516,7 +520,7 @@ md = f"""# VexelOS v0.7.0 定量微基准、5 组单因素消融与 65 点掉电
 | 4 核双层 fork 孤儿原子收割（N={ab_g5['rounds']}） | **{int(ab_g5['reap_med']):,}** | **{int(ab_g5['reap_p95']):,}** | `naive_survivors={ab_g5['naive_survivors']}` → `domain_survivors={ab_g5['domain_survivors']}`，`receipt={ab_g5['receipt_bytes']} B`，`reaped_total={ab_g5['orphans_reaped_total']}` |
 | Layer 0：`bare_lookup`（直查基线） | {int(ab_g5['bare_med']):,} | {int(ab_g5['bare_p95']):,} | VFS 基础 `stat` |
 | Layer 1：`+capsicum_cap_mode` | {int(ab_g5['cap_med']):,} | {int(ab_g5['cap_p95']):,} | Capsicum 能力位核验（近似零开销） |
-| Layer 2：`+ovnfs_class_fence` | {int(ab_g5['fence_med']):,} | {int(ab_g5['fence_p95']):,} | 增加 BranchContext 规范化、路径分类与围栏校验 |
+| Layer 2：`+path_class_fence` | {int(ab_g5['fence_med']):,} | {int(ab_g5['fence_p95']):,} | 增加 BranchContext 规范化、路径分类与围栏校验 |
 | Layer 3：`+occ_epoch_check` | {int(ab_g5['occ_med']):,} | {int(ab_g5['occ_p95']):,} | 增加单调纪元 OCC 校验 |
 
 - **全栈零泄漏门禁**：`buddy_leaked={agent_b4['buddy_leaked']}`、`slub_leaked={agent_b4['slub_leaked']}`、`slub_large_leaked={agent_b4['slub_large_leaked']}`、`cas_leaked={ab_g5['cas_leaked']}`、`domains_leaked={ab_g5['domains_leaked']}`（PASS）。
@@ -528,6 +532,9 @@ md = f"""# VexelOS v0.7.0 定量微基准、5 组单因素消融与 65 点掉电
 ```
 """
 
+out_dir = os.path.dirname(os.path.abspath(out_md))
+if out_dir:
+    os.makedirs(out_dir, exist_ok=True)
 tmp_out = f"{out_md}.tmp.{os.getpid()}"
 with open(tmp_out, "w", encoding="utf-8") as f:
     f.write(md)

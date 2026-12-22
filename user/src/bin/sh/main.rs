@@ -4,7 +4,7 @@
 //! - Foreground TTY lifecycle management (`SANDBOX_OP_TTY_FG`, `Ctrl-C` `-EINTR` recovery, `Ctrl-D` EOF);
 //! - Multi-stage POSIX pipelines (`|`) and `<`, `>`, `>>` I/O redirections on built-ins and ELFs;
 //! - Stream/file built-ins (`help`, `echo`, `cat`, `grep`, `wc`, `ls`, `pwd`, `rm`, `cp`, `mv`, `touch`, `exit`),
-//!   LayerFS `wt` CLI, and `domrun` isolated `AgentDomain` receipt runner;
+//!   Workspace `wt` CLI, and `domrun` isolated `AgentDomain` receipt runner;
 //! - `-c <command>` non-interactive execution mode.
 
 #![no_std]

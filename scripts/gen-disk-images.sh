@@ -53,7 +53,7 @@ VexelOS v0.7.0 Ring 3 no_std ELF64 binaries (${PACKED_ELFS} packed):
   /bin/net_demo.elf         - M8a Intel e1000 DHCP + TCP HTTP/1.1 + Capsicum CAP_NET isolation closure
   /bin/swarm_demo.elf       - M12 Multi-Process Execve/Fexecve + Pipe/Dup2 + Cap-IPC + EventPoll (epoll) closure
   /bin/mmap_demo.elf        - M14 Unified File-Backed mmap (VMM<->PageCache fusion, MAP_SHARED/PRIVATE, msync, munmap)
-  /bin/contract_demo.elf    - Stage 2A Four AI-Native Kernel Contracts (Externalization Barrier, First-Commit-Wins, Hierarchical Quota, Process-Tree Reap, ExecutionReceipt, Concord Gen)
+  /bin/contract_demo.elf    - Four Kernel Execution Contracts (Externalization Barrier, First-Commit-Wins, Hierarchical Quota, Process-Tree Reap, ExecutionReceipt, OCC Gen)
   /bin/sh.elf               - Stage 2B Ring 3 Interactive Shell (foreground TTY, multi-stage POSIX pipes, builtins & /bin/*.elf execution)
 EOF
 

@@ -1,4 +1,4 @@
-//! Layer 0: LayerFS 四类路径语义策略（`Source`/`Cache`/`Local(Secret)`/`Hidden`）、路径校验与错误码。
+//! Layer 0: 工作空间四类路径语义策略（`Source`/`Cache`/`Local(Secret)`/`Hidden`）、路径校验与错误码。
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -13,7 +13,7 @@ use alloc::sync::Arc;
 use crate::agent::{checkout, domain};
 use crate::drivers::block;
 use crate::fs::ext4::Ext4Fs;
-use crate::fs::layerfs::cas;
+use crate::fs::workspace::cas;
 use crate::fs::{page_cache, vfs};
 use crate::kprintln;
 use crate::mm::addr::{
@@ -70,12 +70,7 @@ fn drain_and_sample_slice_f_resources() -> SliceFResourceSnap {
 
 #[inline(never)]
 fn read_current_rsp() -> u64 {
-    let rsp: u64;
-    // SAFETY: 读取当前 `%rsp` 寄存器仅作栈区间白盒校验，无内存写入亦不修改栈指针。
-    unsafe {
-        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
-    }
-    rsp
+    crate::arch::current_stack_ptr()
 }
 
 #[inline(never)]

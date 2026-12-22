@@ -277,7 +277,7 @@ fn builtin_help() -> i32 {
   cp <src> <dst>      Copy a file using bounded streaming buffers\n\
   mv <src> <dst>      Move/rename a file (atomic inside same /wt branch)\n\
   touch <path>...     Create empty file(s) if absent\n\
-  wt <subcmd> ...     LayerFS workspace CLI (create|write|commit|log|rewind|diff|branch|merge|discard)\n\
+  wt <subcmd> ...     Workspace CLI (create|write|commit|log|rewind|diff|branch|merge|discard)\n\
   domrun <br> <kb> <cmd> [args...]  Run command in isolated AgentDomain and print 72B ExecutionReceipt\n\
   exit [code]         Release foreground TTY and exit shell\n\
 Ring 3 /bin/*.elf programs: hello, bench_syscall, agent_demo, net_demo, swarm_demo, mmap_demo, contract_demo, sh\n",
@@ -518,7 +518,7 @@ fn builtin_rm(pipe: &Pipeline, st_idx: usize) -> i32 {
 }
 
 /// Same-file detector via real `open(O_RDONLY)` + `stat` inode comparison:
-/// LayerFS 53-bit `FileId` (`> u32::MAX`) is globally unique across all `/wt` and `domrun` aliases;
+/// Workspace 53-bit `FileId` (`> u32::MAX`) is globally unique across all `/wt` and `domrun` aliases;
 /// host VFS inodes (`<= u32::MAX`) additionally require matching root-anchored mount domains.
 #[inline(never)]
 fn is_same_file(src: &[u8], dst: &[u8], sfd: u64, dst_nul: &[u8]) -> bool {

@@ -1,11 +1,11 @@
-//! 契约一 & 四：进程树级不可逃逸 `BranchContext` 透明 POSIX 路由、`First-Commit-Wins` 兄弟组与 `Concord` 代数护栏。
+//! 契约一 & 四：进程树级不可逃逸 `BranchContext` 透明 POSIX 路由、`First-Commit-Wins` 兄弟组与 OCC 代数护栏。
 //!
 //! 核心职责：
 //! 1. [`BranchContext`]：绑定于 `UserProcess`，跨 `fork()` 与 `execve()`/`fexecve()` 自动继承且不可脱离；
 //! 2. [`route_posix_path`]：将分支域内普通 Ring 3 ELF 发起的标准 `SYS_OPEN`/`SYS_UNLINK` 路径透明路由至绑定 `/wt/<id>`
 //!    Checkout 层，并严格阻断 `..` 穿越、宿主机 `/mnt/ext4` 主树越界及其他 `/wt/<other>` 逃逸；
 //! 3. [`alloc_branch_group`] / [`join_branch_group`]：`First-Commit-Wins` 并发探索兄弟组管理；
-//! 4. [`get_gen`] / [`write_if_gen`]：`Concord` 单调版本代数查询与防盲写冲突条件写（分支与宿主双路径统一）。
+//! 4. [`get_gen`] / [`write_if_gen`]：OCC 单调版本代数查询与防盲写冲突条件写（分支与宿主双路径统一）。
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -195,7 +195,7 @@ fn join_segments(parts: &[&str]) -> String {
     out
 }
 
-/// 查询 Concord 当前版本代数：
+/// 查询 OCC 当前版本代数：
 /// - `wt_id != 0`：查询分支（`path` 为空）或分支内相对路径的当前代数；
 /// - `wt_id == 0`：查询宿主绝对路径（如 `/mnt/ext4/...`）的当前代数。
 pub fn get_gen(wt_id: u64, path: &str) -> Result<u64, CheckoutError> {
@@ -210,7 +210,7 @@ pub fn get_gen(wt_id: u64, path: &str) -> Result<u64, CheckoutError> {
     }
 }
 
-/// 执行 Concord 预期代数护栏条件写入（`current_gen == expected_gen` 时原子覆写，否则返回 `Conflict` 且零修改）：
+/// 执行 OCC 预期代数护栏条件写入（`current_gen == expected_gen` 时原子覆写，否则返回 `Conflict` 且零修改）：
 /// - `wt_id != 0`：对指定 Checkout 内相对路径执行条件写；
 /// - `wt_id == 0`：在 `APPLY_LOCK` 串行保护下对宿主路径执行条件写并推进其单调代数。
 pub fn write_if_gen(
@@ -239,7 +239,7 @@ pub fn write_if_gen(
             0,
             CapRights::EMPTY,
             CapRights::WRITE,
-            "concord host write_if_gen stale generation",
+            "occ host write_if_gen stale generation",
         );
         return Err(CheckoutError::Conflict);
     }

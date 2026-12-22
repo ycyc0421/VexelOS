@@ -5,14 +5,14 @@
 //! 2. `drivers/tty.rs` 规范模式行编辑（Backspace + `Enter`）、`EventPoll` (`EPOLLIN`) 阻塞唤醒、
 //!    `Ctrl-C` (`-EINTR`)、`Ctrl-D` EOF 与非前台进程立即 EOF 不阻塞不变量；
 //! 3. Ring 3 `/bin/contract_demo.elf` 端到端闭环（外化屏障透明 POSIX、`First-Commit-Wins`、
-//!    层级配额 OOM 熔断、子域 4 核 SMP 原子收割防管道挂死、`ExecutionReceipt` 回执与 `Concord` 代数护栏），
+//!    层级配额 OOM 熔断、子域 4 核 SMP 原子收割防管道挂死、`ExecutionReceipt` 回执与 OCC 代数护栏），
 //!    并严格校验 `active_domain_count == 0`、`buddy_leaked == 0`、`slub_leaked == 0`。
 
 use alloc::sync::Arc;
 
 use crate::agent::{checkout, domain, quota};
 use crate::drivers::tty;
-use crate::fs::layerfs::cas;
+use crate::fs::workspace::cas;
 use crate::fs::vfs;
 use crate::kprintln;
 use crate::mm::address_space::{AddressSpace, SandboxMemAccount};
@@ -442,14 +442,14 @@ fn test_domain_zero_net_tcp_containment() {
     let _ = syscall::ECAPMODE;
 }
 
-/// LayerFS 4 层核心引擎端到端回归自检：
+/// 工作空间 4 层核心引擎端到端回归自检：
 /// 1. CAS 全局去重证明（跨双分支 + 多次提交写入相同 8 KiB，`active_blob_pages` 严格仅增 2 页且 `dedup_hits > 0`）；
 /// 2. 完整时间线闭环（`branch -> write -> commit(c1) -> mutate -> commit(c2) -> branch(from c1) -> rewind(c1) ->
 ///    stale expected_gen rejected -> rewind(0) -> merge/discard + gc_drain`，`Session -> ToolCall` 与 CAS/Buddy/SLUB 全归零）；
 /// 3. SHA-256 3-Way 同内容幂等收敛（`Theirs == Ours` 含同写与同删）及真正分歧冲突（`Conflict`）；
 /// 4. 安全与边界门禁：`cap_mode` / `has_branch_ctx()` 下 `WT_OP_REWIND`/`WT_OP_COMMIT` 返 `ECAPMODE`，`WT_OP_LOG(0,4)` 返 `EFAULT`。
 #[inline(never)]
-fn test_layerfs_engine_regressions() {
+fn test_workspace_engine_regressions() {
     checkout::gc_drain();
     assert_eq!(cas::active_blob_count(), 0);
     assert_eq!(cas::active_blob_pages(), 0);
@@ -487,7 +487,7 @@ fn test_layerfs_engine_regressions() {
     assert!(cas::dedup_saved_pages() >= saved0 + 4, "CAS dedup_saved_pages must save >= 4 pages");
     let dedup_delta = cas::dedup_hits() - hits0;
 
-    // 2. 完整时间线闭环：mutate -> commit(c2) -> branch(from c1) -> rewind(c1) -> Concord 拒陈旧写 -> rewind(0)
+    // 2. 完整时间线闭环：mutate -> commit(c2) -> branch(from c1) -> rewind(c1) -> OCC 拒陈旧写 -> rewind(0)
     let payload_mut = b"mutated-v2-content\n";
     vfs::write_all("/wt/lfs_cas_1/a.rs", payload_mut).expect("wt1 mutate a.rs");
     let c2 = checkout::commit_checkout(wt1, false).expect("wt1 commit c2");
@@ -499,7 +499,7 @@ fn test_layerfs_engine_regressions() {
     assert_eq!(vfs::read_to_vec("/wt/lfs_from_c1/a.rs").expect("read c1 a.rs"), b"v0-seed-a\n");
     assert_eq!(vfs::read_to_vec("/wt/lfs_from_c1/dup.bin").expect("read c1 dup.bin"), payload_8k);
 
-    // 在 rewind 前采样 Concord 代数，rewind(c1) 后推进单调代数必须拦截持旧 gen 的盲写
+    // 在 rewind 前采样 OCC 代数，rewind(c1) 后推进单调代数必须拦截持旧 gen 的盲写
     let gen_before_rewind = checkout::effective_file_gen(wt1, "a.rs").expect("gen before rewind");
     let new_gen = checkout::rewind_checkout(wt1, c1.commit_id).expect("rewind wt1 to c1");
     assert!(new_gen > gen_before_rewind, "rewind must advance branch/file generation");
@@ -595,14 +595,14 @@ fn test_layerfs_engine_regressions() {
     let _ = vfs::sync_all();
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m LayerFS 4-Layer Engine (CAS dedup + Timeline commit/branch/rewind/log + SHA-256 3-Way Idempotent Merge + ECAPMODE/EFAULT): dedup_hits=+{} cas_blobs=0 cas_pages=0 mem_tier=0",
+        "\x1b[32m[PASS]\x1b[0m Workspace 4-Layer Engine (CAS dedup + Timeline commit/branch/rewind/log + SHA-256 3-Way Idempotent Merge + ECAPMODE/EFAULT): dedup_hits=+{} cas_blobs=0 cas_pages=0 mem_tier=0",
         dedup_delta
     );
 }
 
 /// Phase 3B Carbon 审计 8 项缺陷定向内核回归（P1-1..P1-3 + P2-1..P2-3）。
 #[inline(never)]
-fn test_layerfs_carbon_audit_regressions() {
+fn test_workspace_audit_regressions() {
     checkout::gc_drain();
     assert_eq!(cas::active_blob_count(), 0);
     assert_eq!(cas::active_blob_pages(), 0);
@@ -907,11 +907,11 @@ fn test_layerfs_carbon_audit_regressions() {
     assert_eq!(checkout::telemetry().mem_tier_pages, 0);
 
     kprintln!(
-        "\x1b[32m[PASS]\x1b[0m LayerFS Carbon Audit Regressions (P1-1 nested redirect + P1-2/P2-1 quota/peak_pages + P1-3 full-commit preserve + P2-2 cross-class rename + P2-3 closed-domain receipt): cas=0 mem_tier=0"
+        "\x1b[32m[PASS]\x1b[0m Workspace Audit Regressions (nested redirect + quota/peak_pages + full-commit preserve + cross-class rename + closed-domain receipt): cas=0 mem_tier=0"
     );
 }
 
-/// 阶段 2A 综合自检入口：验证四大 AI-Native 内核契约 + 内核交互式 TTY 行规则 + LayerFS 引擎回归，零资源泄漏。
+/// 综合自检入口：验证四大执行隔离契约 + 内核交互式 TTY 行规则 + 工作空间引擎回归，零资源泄漏。
 pub fn test_stage2a_contracts_and_tty() {
     sched::reap_exited();
     checkout::gc_drain();
@@ -929,8 +929,8 @@ pub fn test_stage2a_contracts_and_tty() {
     test_hierarchical_quota_unit();
     test_kernel_tty_and_epoll();
     test_domain_zero_net_tcp_containment();
-    test_layerfs_engine_regressions();
-    test_layerfs_carbon_audit_regressions();
+    test_workspace_engine_regressions();
+    test_workspace_audit_regressions();
 
     let (pid, exit_code) =
         user::run_elf_and_wait("/bin/contract_demo.elf").expect("run /bin/contract_demo.elf");

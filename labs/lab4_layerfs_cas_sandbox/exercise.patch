@@ -1,7 +1,7 @@
-diff --git a/kernel/src/fs/layerfs/cas.rs b/kernel/src/fs/layerfs/cas.rs
+diff --git a/kernel/src/fs/workspace/cas.rs b/kernel/src/fs/workspace/cas.rs
 index 0b0a0c2..331fcc0 100644
---- a/kernel/src/fs/layerfs/cas.rs
-+++ b/kernel/src/fs/layerfs/cas.rs
+--- a/kernel/src/fs/workspace/cas.rs
++++ b/kernel/src/fs/workspace/cas.rs
 @@ -263,23 +263,20 @@ pub(super) fn put_write_buffer(mut wb: WriteBuffer) -> Result<CasBlobRef, Checko
      let pages = core::mem::take(&mut wb.pages);
      wb.size = 0;
@@ -37,10 +37,10 @@ index 0b0a0c2..331fcc0 100644
      Ok(CasBlobRef { hash, size, page_count })
  }
  
-diff --git a/kernel/src/fs/layerfs/policy.rs b/kernel/src/fs/layerfs/policy.rs
+diff --git a/kernel/src/fs/workspace/policy.rs b/kernel/src/fs/workspace/policy.rs
 index b46554a..1e966f5 100644
---- a/kernel/src/fs/layerfs/policy.rs
-+++ b/kernel/src/fs/layerfs/policy.rs
+--- a/kernel/src/fs/workspace/policy.rs
++++ b/kernel/src/fs/workspace/policy.rs
 @@ -89,7 +89,10 @@ fn is_hidden_segment(seg: &str) -> bool {
  
  #[inline]

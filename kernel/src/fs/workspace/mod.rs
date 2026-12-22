@@ -1,4 +1,4 @@
-//! VexelOS 深度 4 层内核 LayerFS（`/wt` 工作区引擎）。
+//! VexelOS 深度 4 层内核工作空间引擎（`/wt` Workspace）。
 //!
 //! 严格向下 4 层无环架构（下层绝不反向 `use` 上层）：
 //! - **Layer 0**（[`policy`], [`cas`]）：四类路径策略、纯 32 位整型 SHA-256、全局去重物理页 CAS 与 `WriteBuffer`；
@@ -14,33 +14,29 @@ mod overlay;
 mod policy;
 mod vfs_adapter;
 
-#[allow(unused_imports)]
-pub use cas::{BlobHash, CasBlobRef, Sha256};
-#[allow(unused_imports)]
 pub use fence::{
-    CheckoutStat, CheckoutTelemetry, IdSpace, bump_fence_for_path, clear_host_change_log_prefix,
-    decode_file_id, decode_wt_id, encode_file_id, encode_wt_id, host_path_gen,
-    note_host_path_change, telemetry,
+    CheckoutStat, CheckoutTelemetry, clear_host_change_log_prefix, decode_wt_id, encode_wt_id,
+    host_path_gen, note_host_path_change, telemetry,
 };
-#[allow(unused_imports)]
+#[cfg(feature = "qemu-test")]
+pub use fence::{bump_fence_for_path, decode_file_id};
 pub use history::{CommitId, CommitLogEntry};
 pub use merge::{
     apply_checkout, apply_checkout_checked, compute_diff_summary_by_id, diff_checkout,
     lock_apply_gate,
 };
 pub use overlay::BranchStatus;
-#[allow(unused_imports)]
 pub use policy::{
-    CheckoutError, MAX_CHECKOUT_SLOTS, MAX_COMMITS_PER_BRANCH, MAX_FROZEN_LAYERS,
-    MAX_REVIEWABLE_DIFFS, MEM_TIER_MAX_PAGES, PathClass, WT_COMMIT_TRIM_OLDEST, classify_path,
-    normalize_rel_path, normalize_rel_path_allow_root,
+    CheckoutError, MAX_CHECKOUT_SLOTS, MAX_COMMITS_PER_BRANCH, MAX_REVIEWABLE_DIFFS, PathClass,
+    classify_path, normalize_rel_path,
 };
 #[cfg(feature = "qemu-test")]
-pub use vfs_adapter::debug_verify_worktree_auth;
-#[allow(unused_imports)]
+pub use policy::{MAX_FROZEN_LAYERS, MEM_TIER_MAX_PAGES};
+#[cfg(feature = "qemu-test")]
+pub use vfs_adapter::{debug_verify_worktree_auth, list_in_checkout, readdir_bounded_by_id};
 pub use vfs_adapter::{
-    OpenedCheckoutFile, WorktreeFs, find_id_by_name, list_formatted_in_checkout, list_in_checkout,
-    name_for_id, open_file_by_id, readdir_bounded_by_id, rename_in_checkout, unlink_in_checkout,
+    WorktreeFs, find_id_by_name, list_formatted_in_checkout, open_file_by_id, rename_in_checkout,
+    unlink_in_checkout,
 };
 
 use alloc::collections::{BTreeMap, VecDeque};
@@ -562,7 +558,7 @@ pub fn write_file_if_gen(wt_id: u64, rel_path: &str, expected_gen: u64, data: &[
         STAT_CONFLICT_DENIALS.fetch_add(1, Ordering::AcqRel);
         cap::record_cap_event(
             sched::current_tid_lockfree(), AuditEventKind::ConflictDenied, -1, wt_id,
-            CapRights::EMPTY, CapRights::WRITE, "concord write_if_gen stale generation",
+            CapRights::EMPTY, CapRights::WRITE, "occ write_if_gen stale generation",
         );
         return Err(CheckoutError::Conflict);
     }

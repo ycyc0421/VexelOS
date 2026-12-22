@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Capture all 4 1280x800 UEFI GOP Telemetry HUD screenshots from the production VexelOS ISO
-# under 4-core SMP (-M q35 -smp 4) with live LayerFS workspace activity and AI-Native contracts.
+# under 4-core SMP (-M q35 -smp 4) with live Workspace activity and isolation contracts.
 #
 # Usage:
 #   scripts/capture-screenshot.sh [ISO_PATH] [OUT_DIR] [IMG_DIR]
@@ -226,14 +226,14 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         raise SystemExit("ERROR: Timed out waiting for 'demo net'")
     time.sleep(0.3)
 
-    # 2. Drive real 4-layer LayerFS branch/write/commit/CAS activity via /bin/sh.elf
+    # 2. Drive real 4-layer Workspace branch/write/commit/CAS activity via /bin/sh.elf
     send_text(s, "sh\n")
     if not wait_for("vexel-sh>", 15.0):
         raise SystemExit("ERROR: Timed out waiting for /bin/sh.elf prompt")
     send_text(s, "wt create hud_ws /mnt/ext4/var\n")
-    send_text(s, "wt write hud_ws app.rs layerfs_v1\n")
+    send_text(s, "wt write hud_ws app.rs workspace_v1\n")
     send_text(s, "wt commit hud_ws\n")
-    send_text(s, "wt write hud_ws dup.rs layerfs_v1\n")
+    send_text(s, "wt write hud_ws dup.rs workspace_v1\n")
     send_text(s, "wt commit hud_ws\n")
     send_text(s, "wt branch hud_ws hud_alt\n")
     send_text(s, "exit\n")
@@ -255,7 +255,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     send_key(s, "p", delay=1.0)
     capture(s, "sched", os.path.join(out_dir, "m4-hud-sched.png"), os.path.join(img_dir, "hud-f3-sched-pip.png"))
 
-    # 6. F4: 4-Layer LayerFS (branches/commits/CAS + 4 VFS mounts) & Security Audit Panel
+    # 6. F4: 4-Layer Workspace (branches/commits/CAS + 4 VFS mounts) & Security Audit Panel
     send_key(s, "f4", delay=0.9)
     capture(s, "fs-sec", os.path.join(out_dir, "m4-hud-fs-sec.png"), os.path.join(img_dir, "hud-f4-fs-audit.png"))
 
@@ -274,7 +274,7 @@ if "=== VexelOS" not in log_text or "Timer/Traps:" not in log_text:
     raise SystemExit("ERROR: Post-Esc interactive 'sysinfo' response missing in serial log!")
 if "[VexelOS] SMP: online=4/4 cpus" not in log_text:
     raise SystemExit("ERROR: Expected 4-core SMP online=4/4 in HUD screenshot run!")
-print("==> [screenshot] Verified live 4-core SMP UEFI F1/F2/F3/F4/Esc HUD + LayerFS + CAP_NET capture!")
+print("==> [screenshot] Verified live 4-core SMP UEFI F1/F2/F3/F4/Esc HUD + Workspace + CAP_NET capture!")
 PY
 
 wait "${QEMU_PID}" 2>/dev/null || true

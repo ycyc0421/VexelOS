@@ -1095,7 +1095,7 @@ for k, v in meta_rows:
 cover_table_rows.extend([
     '<tr><td class="cm-k">多核与硬件底座</td><td class="cm-v">x86_64 4 核 SMP（xAPIC/IOAPIC + IPI TLB Shootdown）· Limine v9.6.7 BIOS/UEFI 双模单 ISO · 零 VirtIO（PCI AHCI SATA DMA + Intel e1000 + PAT WC GOP）</td></tr>',
     '<tr><td class="cm-k">内存调度与持久层</td><td class="cm-v">4K/2M 混合分页与 2M→4K 写时裂变 · VMM↔PageCache 零拷贝 mmap · 定长槽位 EEVDF/MLFQ/RR 与跨核传递性 PIP · ext4 Extent + JBD2 物理块 WAL 核心子集</td></tr>',
-    '<tr><td class="cm-k">沙箱隔离原语</td><td class="cm-v">内存态页级 CAS 事务工作区层（<code>fs/layerfs</code>）· 层次资源容器统一硬配额 · 跨 4 核孤儿收割与 72B 回执 · 受 Capsicum 启发的能力模式与单端点 <code>CAP_NET</code></td></tr>',
+    '<tr><td class="cm-k">沙箱隔离原语</td><td class="cm-v">内存态页级 CAS 事务工作区层（<code>fs/workspace</code>）· 层次资源容器统一硬配额 · 跨 4 核孤儿收割与 72B 回执 · 受 Capsicum 启发的能力模式与单端点 <code>CAP_NET</code></td></tr>',
     '<tr><td class="cm-k">代码规模与教学</td><td class="cm-v">142 个 Rust 源文件 / 84,268 行自主 <code>no_std</code> 代码（单一直接依赖 <code>limine 0.5.0</code>）· IF=1 四面板 HUD · 4 套零侵入自动判分实验（<code>make grade</code>）</td></tr>',
 ])
 
@@ -1111,7 +1111,7 @@ cover_html = (
     '本文档系统阐述 VexelOS v0.7.0 的内核架构权衡、核心数据结构布局、多核并发协议、存储持久化边界与定量消融分析。'
     'VexelOS 立足于从零构建的 x86_64 4 核 SMP 通用教学操作系统底座，涵盖零 VirtIO 真实硬件驱动栈（PCI AHCI SATA DMA、Intel e1000、PAT WC 脏矩形 GOP）、'
     '2 MiB 至 4 KiB 写时裂变与统一文件映射、定长槽位 EEVDF/MLFQ/RR 与跨核传递性优先级继承，以及与宿主机 <code>e2fsck</code> 互认的 ext4 Extent 与 JBD2 预写日志及 65 点掉电恢复；'
-    '在此底座之上，针对并发 AI Agent 沙箱负载内建内存态页级 CAS 事务工作区层（<code>fs/layerfs</code>）、双路统一资源容器配额、跨核进程组孤儿收割、72 字节内核审计回执与受 Capsicum 启发的能力模式，'
+    '在此底座之上，针对并发 AI Agent 沙箱负载内建内存态页级 CAS 事务工作区层（<code>fs/workspace</code>）、双路统一资源容器配额、跨核进程组孤儿收割、72 字节内核审计回执与受 Capsicum 启发的能力模式，'
     '并配套开中断四面板白盒教学 HUD 与四套零侵入自动判分实验。'
     '</div>'
     '<table class="cover-meta-table"><tbody>' + "".join(cover_table_rows) + '</tbody></table>'

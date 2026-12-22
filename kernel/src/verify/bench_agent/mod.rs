@@ -687,16 +687,16 @@ fn print_ablation_report(ab: &ablation::AblationSuiteReport, tsc_hz: u64) {
     console::with_batch(|| {
         kprintln!("\x1b[1;36m--- 5-Group Single-Factor Ablation Suite (`[BENCH][ABLATION_G1..G5]`) ---\x1b[0m");
         kprintln!(
-            "  [G1 Storage] ext4_copy: create={}c ({}us) wb={} | naive_cow32: commit={}c p95={}c {}p | ovnfs32: commit={}c {}p wb={} | layerfs32: commit={}c p95={}c rewind={}c {}p cas_saved={}p wb={}",
+            "  [G1 Storage] ext4_copy: create={}c ({}us) wb={} | naive_cow32: commit={}c p95={}c {}p | mem_snapshot_copy32: commit={}c {}p wb={} | workspace32: commit={}c p95={}c rewind={}c {}p cas_saved={}p wb={}",
             g1.ext4_create_med,
             cycles_to_us(g1.ext4_create_med, tsc_hz),
             g1.ext4_wb,
             g1.naive_commit32_med,
             g1.naive_commit32_p95,
             g1.naive_pages,
-            g1.ovnfs_commit32_med,
-            g1.ovnfs_pages,
-            g1.ovnfs_wb,
+            g1.mem_snapshot_copy_commit32_med,
+            g1.mem_snapshot_copy_pages,
+            g1.mem_snapshot_copy_wb,
             g1.lfs_commit32_med,
             g1.lfs_commit32_p95,
             g1.lfs_rewind_med,
@@ -705,7 +705,7 @@ fn print_ablation_report(ab: &ablation::AblationSuiteReport, tsc_hz: u64) {
             g1.lfs_wb
         );
         kprintln!(
-            "[BENCH][ABLATION_G1] rounds={} ext4_create_med={} ext4_create_p95={} ext4_commit_med={} ext4_rewind_med={} ext4_wb={} naive_create_med={} naive_commit32_med={} naive_commit32_p95={} naive_rewind_med={} naive_pages={} ovnfs_create_med={} ovnfs_commit32_med={} ovnfs_commit32_p95={} ovnfs_rewind_med={} ovnfs_pages={} ovnfs_wb={} lfs_create_med={} lfs_commit32_med={} lfs_commit32_p95={} lfs_rewind_med={} lfs_rewind_p95={} lfs_pages={} lfs_cas_saved={} lfs_wb={}",
+            "[BENCH][ABLATION_G1] rounds={} ext4_create_med={} ext4_create_p95={} ext4_commit_med={} ext4_rewind_med={} ext4_wb={} naive_create_med={} naive_commit32_med={} naive_commit32_p95={} naive_rewind_med={} naive_pages={} mem_snapshot_copy_create_med={} mem_snapshot_copy_commit32_med={} mem_snapshot_copy_commit32_p95={} mem_snapshot_copy_rewind_med={} mem_snapshot_copy_pages={} mem_snapshot_copy_wb={} lfs_create_med={} lfs_commit32_med={} lfs_commit32_p95={} lfs_rewind_med={} lfs_rewind_p95={} lfs_pages={} lfs_cas_saved={} lfs_wb={}",
             g1.rounds,
             g1.ext4_create_med,
             g1.ext4_create_p95,
@@ -717,12 +717,12 @@ fn print_ablation_report(ab: &ablation::AblationSuiteReport, tsc_hz: u64) {
             g1.naive_commit32_p95,
             g1.naive_rewind_med,
             g1.naive_pages,
-            g1.ovnfs_create_med,
-            g1.ovnfs_commit32_med,
-            g1.ovnfs_commit32_p95,
-            g1.ovnfs_rewind_med,
-            g1.ovnfs_pages,
-            g1.ovnfs_wb,
+            g1.mem_snapshot_copy_create_med,
+            g1.mem_snapshot_copy_commit32_med,
+            g1.mem_snapshot_copy_commit32_p95,
+            g1.mem_snapshot_copy_rewind_med,
+            g1.mem_snapshot_copy_pages,
+            g1.mem_snapshot_copy_wb,
             g1.lfs_create_med,
             g1.lfs_commit32_med,
             g1.lfs_commit32_p95,

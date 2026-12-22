@@ -1,4 +1,4 @@
-//! LayerFS `wt` workspace CLI and `domrun` isolated `AgentDomain` receipt runner for `/bin/sh.elf`.
+//! Workspace `wt` CLI and `domrun` isolated `AgentDomain` receipt runner for `/bin/sh.elf`.
 
 use vexel_user::{
     ExecutionReceipt, O_CREAT, O_RDWR, O_TRUNC, RECEIPT_FLAG_OOM_HIT, UserSandboxMemStat,

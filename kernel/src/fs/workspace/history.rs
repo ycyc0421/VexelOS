@@ -143,7 +143,7 @@ pub(super) struct Manifest {
 impl Manifest {
     pub(super) fn compute_hash(&self) -> BlobHash {
         let mut h = Sha256::new();
-        h.update(b"LAYERFS-MANIFEST-V1\0");
+        h.update(b"WORKSPACE-MANIFEST-V1\0");
         for (k, v) in &self.entries {
             h.update(&(k.len() as u32).to_le_bytes());
             h.update(k.as_bytes());

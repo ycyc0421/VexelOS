@@ -1,4 +1,4 @@
-//! Layer 2: `Change-Time Fence` 传播、53-bit `Slot+Gen` 文件身份、Concord 宿主代数表与全局遥测。
+//! Layer 2: `Change-Time Fence` 传播、53-bit `Slot+Gen` 文件身份、OCC 宿主代数表与全局遥测。
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;

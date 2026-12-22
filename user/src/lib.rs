@@ -212,7 +212,7 @@ pub struct UserWtStat {
     pub _pad: u32,
 }
 
-/// 与内核 `UserWtLogEntry` 严格对齐的 64 字节 LayerFS 提交日志摘要。
+/// 与内核 `UserWtLogEntry` 严格对齐的 64 字节工作空间提交日志摘要。
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct UserWtLogEntry {
@@ -278,7 +278,7 @@ pub struct ExecutionReceipt {
 
 const _: () = assert!(core::mem::size_of::<ExecutionReceipt>() == 72);
 
-/// 与内核 `GenWriteReq` 严格对齐的 32 字节 Concord 条件写请求结构。
+/// 与内核 `GenWriteReq` 严格对齐的 32 字节 OCC 条件写请求结构。
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct GenWriteReq {
@@ -1001,7 +1001,7 @@ pub fn sys_branch_join_group(wt_id: u64, group_id: u64) -> i64 {
 }
 
 #[inline]
-pub fn sys_concord_get_gen(wt_id: u64, path_nul: &[u8]) -> i64 {
+pub fn sys_occ_get_gen(wt_id: u64, path_nul: &[u8]) -> i64 {
     if !path_nul.is_empty() && !is_nul_terminated(path_nul) {
         return EINVAL;
     }
@@ -1014,7 +1014,7 @@ pub fn sys_concord_get_gen(wt_id: u64, path_nul: &[u8]) -> i64 {
 }
 
 #[inline]
-pub fn sys_concord_write_if_gen(
+pub fn sys_occ_write_if_gen(
     wt_id: u64,
     path_nul: &[u8],
     data: &[u8],
@@ -1042,7 +1042,7 @@ pub fn sys_concord_write_if_gen(
 }
 
 #[inline]
-pub fn sys_concord_apply_if_gen(wt_id: u64, expected_gen: u64) -> i64 {
+pub fn sys_occ_apply_if_gen(wt_id: u64, expected_gen: u64) -> i64 {
     unsafe {
         syscall5(
             SYS_AGENT_DOMAIN,

@@ -121,11 +121,10 @@ pub fn run(
             }
             if pit::is_calibrated() {
                 sched::sleep_for_input_if(1, ps2::has_pending_event);
-            } else if crate::arch::are_interrupts_enabled() && ps2::is_ready() && !serial::is_available() {
+            } else if crate::arch::irq_enabled() && ps2::is_ready() && !serial::is_available() {
                 crate::arch::cli();
                 if !ps2::has_pending_event() {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    unsafe { core::arch::asm!("sti; hlt", options(nostack)); }
+                    crate::arch::enable_irq_and_halt();
                 } else {
                     crate::arch::sti();
                 }
@@ -325,7 +324,7 @@ fn cmd_help() {
         kprintln!("  \x1b[33mls [path]\x1b[0m / \x1b[33mcat <path>\x1b[0m / \x1b[33mstat <path>\x1b[0m VFS browse, streaming read & metadata");
         kprintln!("  \x1b[33msh\x1b[0m / \x1b[33mexec <path>\x1b[0m                     Launch Ring 3 /bin/sh.elf or static ELF64");
         kprintln!("  \x1b[33mdemo <agent|contracts|mmap|swarm|net>\x1b[0m Ring 3 subsystem & AI-Native contract demos");
-        kprintln!("  \x1b[33mwt|layer [status|ls|diff|log|commit|rewind|apply|discard]\x1b[0m LayerFS /wt timeline & CAS");
+        kprintln!("  \x1b[33mwt [status|ls|diff|log|commit|rewind|apply|discard]\x1b[0m       Workspace /wt timeline & CAS");
         kprintln!("  \x1b[33mbench-all\x1b[0m / \x1b[33mbench-agent\x1b[0m / \x1b[33mbench-crash\x1b[0m RDTSC benchmarks & 65-pt crash sweep");
         kprintln!("  \x1b[33mnet [info|dhcp]\x1b[0m / \x1b[33maudit\x1b[0m              Intel e1000 TCP/IP & Capsicum audit ring");
     });
@@ -340,9 +339,7 @@ fn cmd_halt() {
 fn cmd_reboot() {
     kprintln!("\x1b[33m[POWER]\x1b[0m Syncing filesystems and triggering hardware reset...");
     let _ = vfs::sync_all();
-    crate::arch::cli();
-    unsafe { core::arch::asm!("out 0x64, al", in("al") 0xFEu8, options(nomem, nostack)); }
-    crate::hlt_loop();
+    crate::arch::reboot();
 }
 
 #[inline(never)]
@@ -847,7 +844,7 @@ fn cmd_wt(subcmd: Option<&str>, arg1: Option<&str>, arg2: Option<&str>) {
             return None;
         };
         let Some(wt_id) = checkout::find_id_by_name(name) else {
-            kprintln!("\x1b[33m[WT]\x1b[0m No active LayerFS branch '/wt/{}'.", name);
+            kprintln!("\x1b[33m[WT]\x1b[0m No active Workspace branch '/wt/{}'.", name);
             return None;
         };
         Some((name, wt_id))
@@ -855,7 +852,7 @@ fn cmd_wt(subcmd: Option<&str>, arg1: Option<&str>, arg2: Option<&str>) {
     match subcmd {
         None | Some("status") | Some("ls") => console::with_batch(|| {
             let t = checkout::telemetry();
-            kprintln!("\x1b[1;36m=== /wt LayerFS Branches & CAS Telemetry ===\x1b[0m");
+            kprintln!("\x1b[1;36m=== /wt Workspace Branches & CAS Telemetry ===\x1b[0m");
             kprintln!(
                 "  Branches={} Created={} Commits={} Forks={} Rewinds={} Applies={} Epoch={}",
                 t.active_checkouts, t.total_created, t.total_snaps,
@@ -879,7 +876,7 @@ fn cmd_wt(subcmd: Option<&str>, arg1: Option<&str>, arg2: Option<&str>) {
             match checkout::diff_checkout(wt_id) {
                 Ok((entries, truncated)) => {
                     kprintln!(
-                        "\x1b[1;36m=== LayerFS Diff (/wt/{}, {} Source changes{}) ===\x1b[0m",
+                        "\x1b[1;36m=== Workspace Diff (/wt/{}, {} Source changes{}) ===\x1b[0m",
                         name, entries.len(), if truncated { " (truncated)" } else { "" }
                     );
                     if entries.is_empty() {
@@ -895,7 +892,7 @@ fn cmd_wt(subcmd: Option<&str>, arg1: Option<&str>, arg2: Option<&str>) {
             let Some((name, wt_id)) = resolve(arg1, "wt log <name>") else { return };
             match checkout::log_commits(wt_id, 16) {
                 Ok(entries) => {
-                    kprintln!("\x1b[1;36m=== LayerFS Commit Log (/wt/{}, {} commits) ===\x1b[0m", name, entries.len());
+                    kprintln!("\x1b[1;36m=== Workspace Commit Log (/wt/{}, {} commits) ===\x1b[0m", name, entries.len());
                     if entries.is_empty() {
                         kprintln!("  (at baseline C_0; no commits yet)");
                     } else {

@@ -112,7 +112,7 @@ fn slice_b_test_p1_1_domain_capmode_and_quota() {
         );
         assert_eq!(cap::audit_stats().cap_mode_denials, cm0 + 6);
 
-        // 绑定 wt_a 的合法 Concord WRITE_IF_GEN 仍零误伤放行
+        // 绑定 wt_a 的合法 OCC WRITE_IF_GEN 仍零误伤放行
         let gen_a = checkout::effective_file_gen(wt_a, "a.rs").expect("p11 gen_a");
         let path_va = scratch_va + 256;
         let data_va = scratch_va + 512;
@@ -135,7 +135,7 @@ fn slice_b_test_p1_1_domain_capmode_and_quota() {
         assert_eq!(
             syscall::test_agent_domain(&proc_cap, DOMAIN_OP_WRITE_IF_GEN, wt_a, scratch_va, 0, 0),
             13,
-            "bound cap_mode Concord WRITE_IF_GEN must continue to succeed"
+            "bound cap_mode OCC WRITE_IF_GEN must continue to succeed"
         );
     }
 

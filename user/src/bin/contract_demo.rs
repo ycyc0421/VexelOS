@@ -14,7 +14,7 @@
 //! 3. **契约三（不可伪造副作用自省回执 `ExecutionReceipt`）**：
 //!    - 核验内核出具的 72 字节 `ExecutionReceipt`：`files_created`/`files_modified`/`peak_pages`/`cpu_cycles`/
 //!      `sec_denies`/`orphans_reaped`/`flags`/`branch_gen` 全项真实非零且精确匹配事件；
-//! 4. **契约四（`Concord` 单调版本代数防陈旧盲写冲突）**：
+//! 4. **契约四（OCC 单调版本代数防陈旧盲写冲突）**：
 //!    - 读取 `gen0` -> 宿主机外部更新文件推进代数 -> 持过时 `gen0` 条件写返回 `ECONFLICT (-117)` 且原内容完好无损 ->
 //!      读取最新 `gen1 > gen0` 条件写成功。
 
@@ -26,8 +26,8 @@ use vexel_user::{
     O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, RECEIPT_FLAG_COMMITTED,
     RECEIPT_FLAG_CONFLICT_LOST, RECEIPT_FLAG_OOM_HIT, RECEIPT_FLAG_ORPHANS_REAPED,
     UserSandboxMemStat, UserWtLogEntry, WT_DISCARD_SYNC_FREE, print, print_i64, print_u64,
-    sys_branch_group_create, sys_branch_join_group, sys_close, sys_concord_apply_if_gen,
-    sys_concord_get_gen, sys_concord_write_if_gen, sys_domain_close, sys_domain_create,
+    sys_branch_group_create, sys_branch_join_group, sys_close, sys_domain_close, sys_domain_create,
+    sys_occ_apply_if_gen, sys_occ_get_gen, sys_occ_write_if_gen,
     sys_domain_destroy, sys_domain_enter, sys_domain_receipt, sys_exit, sys_fork, sys_mmap_anon,
     sys_mmap_file, sys_munmap, sys_open, sys_pipe, sys_read, sys_sandbox_get_mem_stat,
     sys_sandbox_set_mem_quota, sys_sandbox_tty_fg, sys_unlink, sys_waitpid, sys_write,
@@ -45,7 +45,7 @@ const APP_V0: &[u8] = b"fn main() { /* v0 */ }\n";
 const APP_BRANCH_A: &[u8] = b"fn main() { /* branch-a */ }\n";
 const APP_BRANCH_B: &[u8] = b"fn main() { /* branch-b */ }\n";
 const APP_HOST_V2: &[u8] = b"fn main() { /* host-v2 */ }\n";
-const APP_CONCORD_V3: &[u8] = b"fn main() { /* concord-v3 */ }\n";
+const APP_OCC_V3: &[u8] = b"fn main() { /* occ-v3 */ }\n";
 const HELPER_SRC: &[u8] = b"pub fn helper() -> i32 { 42 }\n";
 const ENV_SECRET: &[u8] = b"API_KEY=vexel_canary_secret\n";
 
@@ -706,57 +706,57 @@ extern "C" fn rust_main() -> ! {
     print(") + pipe clean EOF verified\n");
 
     // =========================================================================
-    // 契约四：Concord 单调版本代数防陈旧盲写冲突
+    // 契约四：OCC 单调版本代数防陈旧盲写冲突
     // =========================================================================
-    let wt_c = sys_wt_create(b"ct_concord\0", BASE_ROOT);
+    let wt_c = sys_wt_create(b"ct_occ\0", BASE_ROOT);
     if wt_c <= 0 {
-        fail("wt_create concord", wt_c);
+        fail("wt_create occ", wt_c);
     }
-    let gen0 = sys_concord_get_gen(wt_c as u64, b"app.rs\0");
+    let gen0 = sys_occ_get_gen(wt_c as u64, b"app.rs\0");
     if gen0 <= 0 {
-        fail("concord get_gen gen0", gen0);
+        fail("occ get_gen gen0", gen0);
     }
-    let bgen0 = sys_concord_get_gen(wt_c as u64, b"");
+    let bgen0 = sys_occ_get_gen(wt_c as u64, b"");
     if bgen0 <= 0 {
-        fail("concord get_gen branch", bgen0);
+        fail("occ get_gen branch", bgen0);
     }
 
     // 外部更新宿主文件推进单调代数
     write_host_file(HOST_APP, APP_HOST_V2);
 
     // 携带过时 gen0 的条件写必须被拒绝并返回 ECONFLICT (-117)，保留数据完好无损
-    let stale_ret = sys_concord_write_if_gen(wt_c as u64, b"app.rs\0", b"STALE_WRITE", gen0 as u64);
+    let stale_ret = sys_occ_write_if_gen(wt_c as u64, b"app.rs\0", b"STALE_WRITE", gen0 as u64);
     if stale_ret != ECONFLICT {
-        fail("concord stale write expected ECONFLICT", stale_ret);
+        fail("occ stale write expected ECONFLICT", stale_ret);
     }
 
     // 读取最新代数 gen1 (> gen0) 后条件写成功
-    let gen1 = sys_concord_get_gen(wt_c as u64, b"app.rs\0");
+    let gen1 = sys_occ_get_gen(wt_c as u64, b"app.rs\0");
     if gen1 <= gen0 {
-        fail("concord gen1 did not advance", gen1);
+        fail("occ gen1 did not advance", gen1);
     }
     let fresh_ret =
-        sys_concord_write_if_gen(wt_c as u64, b"app.rs\0", APP_CONCORD_V3, gen1 as u64);
-    if fresh_ret != APP_CONCORD_V3.len() as i64 {
-        fail("concord fresh write failed", fresh_ret);
+        sys_occ_write_if_gen(wt_c as u64, b"app.rs\0", APP_OCC_V3, gen1 as u64);
+    if fresh_ret != APP_OCC_V3.len() as i64 {
+        fail("occ fresh write failed", fresh_ret);
     }
 
     // 校验写入内容与分支陈旧 apply_if_gen 拒绝
     let cfd = sys_wt_open(wt_c as u64, b"app.rs\0", O_RDONLY, 0);
     if cfd < 0 {
-        fail("concord wt_open readback", cfd);
+        fail("occ wt_open readback", cfd);
     }
     let mut cbuf = [0u8; 64];
     let cn = sys_read(cfd as u64, &mut cbuf);
     let _ = sys_close(cfd as u64);
-    if cn != APP_CONCORD_V3.len() as i64 || !bytes_eq(&cbuf[..cn as usize], APP_CONCORD_V3) {
-        fail("concord readback mismatch", cn);
+    if cn != APP_OCC_V3.len() as i64 || !bytes_eq(&cbuf[..cn as usize], APP_OCC_V3) {
+        fail("occ readback mismatch", cn);
     }
-    if sys_concord_apply_if_gen(wt_c as u64, bgen0 as u64) != ECONFLICT {
-        fail("concord apply_if_gen stale expected ECONFLICT", -1);
+    if sys_occ_apply_if_gen(wt_c as u64, bgen0 as u64) != ECONFLICT {
+        fail("occ apply_if_gen stale expected ECONFLICT", -1);
     }
 
-    // [P1-3] 回归：分支内 rename("ren_src.rs", "ren_dst.rs") 后持旧 gen 调 write_if_gen("ren_dst.rs") 必须返回 ECONFLICT
+    // 回归：分支内 rename("ren_src.rs", "ren_dst.rs") 后持旧 gen 调 write_if_gen("ren_dst.rs") 必须返回 ECONFLICT
     let sfd = sys_wt_open(wt_c as u64, b"ren_src.rs\0", O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if sfd < 0 {
         fail("p13 open ren_src", sfd);
@@ -769,101 +769,101 @@ extern "C" fn rust_main() -> ! {
     }
     let _ = sys_write(dfd as u64, b"OLD_DATA");
     let _ = sys_close(dfd as u64);
-    let rgen0 = sys_concord_get_gen(wt_c as u64, b"ren_dst.rs\0");
+    let rgen0 = sys_occ_get_gen(wt_c as u64, b"ren_dst.rs\0");
     if rgen0 <= 0 {
         fail("p13 get_gen rgen0", rgen0);
     }
     if sys_wt_rename(wt_c as u64, b"ren_src.rs\0", b"ren_dst.rs\0") != 0 {
         fail("p13 wt_rename", -1);
     }
-    if sys_concord_write_if_gen(wt_c as u64, b"ren_dst.rs\0", b"STALE", rgen0 as u64) != ECONFLICT {
+    if sys_occ_write_if_gen(wt_c as u64, b"ren_dst.rs\0", b"STALE", rgen0 as u64) != ECONFLICT {
         fail("p13 stale write after rename expected ECONFLICT", -1);
     }
-    let rgen1 = sys_concord_get_gen(wt_c as u64, b"ren_dst.rs\0");
+    let rgen1 = sys_occ_get_gen(wt_c as u64, b"ren_dst.rs\0");
     if rgen1 <= rgen0 {
         fail("p13 gen did not advance on rename", rgen1);
     }
-    if sys_concord_write_if_gen(wt_c as u64, b"ren_dst.rs\0", b"FRESH", rgen1 as u64) != 5 {
+    if sys_occ_write_if_gen(wt_c as u64, b"ren_dst.rs\0", b"FRESH", rgen1 as u64) != 5 {
         fail("p13 fresh write after rename failed", -1);
     }
 
     let _ = sys_wt_discard(wt_c as u64, WT_DISCARD_SYNC_FREE, 0);
 
     // =========================================================================
-    // CHECK5: Ring 3 LayerFS 时间线 ABI 闭环（WT_OP_COMMIT / WT_OP_LOG / WT_OP_FORK_AT / WT_OP_REWIND）
+    // CHECK5: Ring 3 Workspace 时间线 ABI 闭环（WT_OP_COMMIT / WT_OP_LOG / WT_OP_FORK_AT / WT_OP_REWIND）
     // =========================================================================
-    let wt_t = sys_wt_create(b"ct_layerfs\0", BASE_ROOT);
+    let wt_t = sys_wt_create(b"ct_workspace\0", BASE_ROOT);
     if wt_t <= 0 {
-        fail("layerfs wt_create", wt_t);
+        fail("workspace wt_create", wt_t);
     }
     let f1 = sys_wt_open(wt_t as u64, b"timeline.rs\0", O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if f1 < 0 {
-        fail("layerfs open c1", f1);
+        fail("workspace open c1", f1);
     }
     let _ = sys_write(f1 as u64, b"TL_V1");
     let _ = sys_close(f1 as u64);
     let mut ent1 = UserWtLogEntry::default();
     let cid1 = sys_wt_commit(wt_t as u64, 0, Some(&mut ent1));
     if cid1 <= 0 || ent1.commit_id != cid1 as u64 || ent1.parent_id != 0 {
-        fail("layerfs commit c1", cid1);
+        fail("workspace commit c1", cid1);
     }
 
     let f2 = sys_wt_open(wt_t as u64, b"timeline.rs\0", O_RDWR | O_TRUNC, 0o644);
     if f2 < 0 {
-        fail("layerfs open c2", f2);
+        fail("workspace open c2", f2);
     }
     let _ = sys_write(f2 as u64, b"TL_V2_MUT");
     let _ = sys_close(f2 as u64);
     let mut ent2 = UserWtLogEntry::default();
     let cid2 = sys_wt_commit(wt_t as u64, 0, Some(&mut ent2));
     if cid2 <= cid1 || ent2.parent_id != cid1 as u64 {
-        fail("layerfs commit c2", cid2);
+        fail("workspace commit c2", cid2);
     }
 
     // WT_OP_LOG 边界：NULL 指针 + 非零数量必返 EFAULT；正常拉取按最新优先返回 [c2, c1]
     if sys_wt_log_raw(wt_t as u64, 0, 4) != EFAULT {
-        fail("layerfs log null EFAULT", -1);
+        fail("workspace log null EFAULT", -1);
     }
     let mut log_buf = [UserWtLogEntry::default(); 4];
     let log_n = sys_wt_log(wt_t as u64, &mut log_buf);
     if log_n != 2 || log_buf[0].commit_id != cid2 as u64 || log_buf[1].commit_id != cid1 as u64 {
-        fail("layerfs log entries mismatch", log_n);
+        fail("workspace log entries mismatch", log_n);
     }
 
     // 从历史提交 cid1 分叉：必须读回 "TL_V1"
-    let wt_br = sys_wt_fork_at(wt_t as u64, b"ct_layerfs_c1\0", cid1 as u64);
+    let wt_br = sys_wt_fork_at(wt_t as u64, b"ct_workspace_c1\0", cid1 as u64);
     if wt_br <= 0 {
-        fail("layerfs fork_at c1", wt_br);
+        fail("workspace fork_at c1", wt_br);
     }
     let bfd = sys_wt_open(wt_br as u64, b"timeline.rs\0", O_RDONLY, 0);
     if bfd < 0 {
-        fail("layerfs open fork_at readback", bfd);
+        fail("workspace open fork_at readback", bfd);
     }
     let mut tbuf = [0u8; 32];
     let bn = sys_read(bfd as u64, &mut tbuf);
     let _ = sys_close(bfd as u64);
     if bn != 5 || !bytes_eq(&tbuf[..5], b"TL_V1") {
-        fail("layerfs fork_at content mismatch", bn);
+        fail("workspace fork_at content mismatch", bn);
     }
 
     // WT_OP_REWIND 回滚 wt_t 到 cid1 读回 "TL_V1"，再回滚到 0 回到基线 C_0
     if sys_wt_rewind(wt_t as u64, cid1 as u64) != 0 {
-        fail("layerfs rewind c1", -1);
+        fail("workspace rewind c1", -1);
     }
     let rfd = sys_wt_open(wt_t as u64, b"timeline.rs\0", O_RDONLY, 0);
     if rfd < 0 {
-        fail("layerfs open rewind readback", rfd);
+        fail("workspace open rewind readback", rfd);
     }
     let rn = sys_read(rfd as u64, &mut tbuf);
     let _ = sys_close(rfd as u64);
     if rn != 5 || !bytes_eq(&tbuf[..5], b"TL_V1") {
-        fail("layerfs rewind content mismatch", rn);
+        fail("workspace rewind content mismatch", rn);
     }
     if sys_wt_rewind(wt_t as u64, 0) != 0 {
-        fail("layerfs rewind 0", -1);
+        fail("workspace rewind 0", -1);
     }
     if sys_wt_log(wt_t as u64, &mut log_buf) != 0 {
-        fail("layerfs log expected 0 after rewind(0)", -1);
+        fail("workspace log expected 0 after rewind(0)", -1);
     }
 
     let _ = sys_wt_discard(wt_br as u64, WT_DISCARD_SYNC_FREE, 0);
@@ -871,12 +871,12 @@ extern "C" fn rust_main() -> ! {
     let _ = sys_wt_gc_drain();
     cleanup_host_files();
 
-    print("[contract_demo.elf] CHECK4 ok: Concord gen0=");
+    print("[contract_demo.elf] CHECK4 ok: OCC gen0=");
     print_u64(gen0 as u64);
     print(" -> gen1=");
     print_u64(gen1 as u64);
     print(" stale ECONFLICT + fresh write ok\n");
-    print("[contract_demo.elf] CHECK5 ok: LayerFS commit/log/fork_at/rewind/efault verified\n");
+    print("[contract_demo.elf] CHECK5 ok: Workspace commit/log/fork_at/rewind/efault verified\n");
     print("[contract_demo.elf] CONTRACT_DEMO PASS\n");
     sys_exit(0);
 }

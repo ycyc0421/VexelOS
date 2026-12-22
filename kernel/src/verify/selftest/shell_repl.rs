@@ -10,7 +10,7 @@ use alloc::string::String;
 
 use crate::agent::{checkout, domain};
 use crate::drivers::tty;
-use crate::fs::layerfs::cas;
+use crate::fs::workspace::cas;
 use crate::fs::vfs;
 use crate::kprintln;
 use crate::mm::address_space::SandboxMemAccount;
@@ -465,11 +465,11 @@ pub fn test_stage2b_shell_repl() {
         over_len_exit
     );
 
-    // 3. 连续二次交互启动 `/bin/sh.elf` 校验内置 LayerFS `wt` 命令闭环（含 P2-4 40B 长名 create/write/commit/discard 与非法 branch 参数拒收）与零泄漏
+    // 3. 连续二次交互启动 `/bin/sh.elf` 校验内置工作空间 `wt` 命令闭环（含 40B 长名 create/write/commit/discard 与非法 branch 参数拒收）与零泄漏
     tty::reset_for_test();
     let rerun_inj = spawn_tty_injector(
         "s2b-sh-rerun",
-        b"echo sh_rerun_ok | wc\nwt create sh_wt /mnt/ext4/docs\nwt write sh_wt note.txt layerfs_sh_v1\nwt commit sh_wt\nwt log sh_wt\nwt rewind sh_wt 0\nwt diff sh_wt\nwt discard sh_wt\nwt create sh_long_workspace_name_0123456789abcdef0 /mnt/ext4/docs\nwt write sh_long_workspace_name_0123456789abcdef0 long.txt ok\nwt commit sh_long_workspace_name_0123456789abcdef0\nwt branch sh_long_workspace_name_0123456789abcdef0 sh_bad_br badid\nwt discard sh_long_workspace_name_0123456789abcdef0\nexit\n",
+        b"echo sh_rerun_ok | wc\nwt create sh_wt /mnt/ext4/docs\nwt write sh_wt note.txt workspace_sh_v1\nwt commit sh_wt\nwt log sh_wt\nwt rewind sh_wt 0\nwt diff sh_wt\nwt discard sh_wt\nwt create sh_long_workspace_name_0123456789abcdef0 /mnt/ext4/docs\nwt write sh_long_workspace_name_0123456789abcdef0 long.txt ok\nwt commit sh_long_workspace_name_0123456789abcdef0\nwt branch sh_long_workspace_name_0123456789abcdef0 sh_bad_br badid\nwt discard sh_long_workspace_name_0123456789abcdef0\nexit\n",
     );
     let (rerun_pid, rerun_exit) = user::run_elf_with_args_and_prompt_and_wait(
         "/bin/sh.elf",

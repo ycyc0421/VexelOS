@@ -55,15 +55,15 @@ LABS = [
     {
         "id": "lab4",
         "num": 4,
-        "title": "LayerFS CAS Dedup & Secret Sandbox",
+        "title": "Workspace CAS Dedup & Secret Sandbox",
         "dir": "labs/lab4_layerfs_cas_sandbox",
         "patch": "labs/lab4_layerfs_cas_sandbox/exercise.patch",
         "anchors": [
-            "kernel/src/fs/layerfs/cas.rs",
-            "kernel/src/fs/layerfs/policy.rs",
+            "kernel/src/fs/workspace/cas.rs",
+            "kernel/src/fs/workspace/policy.rs",
         ],
-        "panic_markers": ("TODO(Lab 4", "layerfs", "cas.rs", "policy.rs", "secret_deny", "dedup", "CONTRACT_DEMO"),
-        "hint": "Check SHA-256 CAS deduplication in put_write_buffer (kernel/src/fs/layerfs/cas.rs) and Secret path classification in is_secret_segment (kernel/src/fs/layerfs/policy.rs).",
+        "panic_markers": ("TODO(Lab 4", "workspace", "cas.rs", "policy.rs", "secret_deny", "dedup", "CONTRACT_DEMO"),
+        "hint": "Check SHA-256 CAS deduplication in put_write_buffer (kernel/src/fs/workspace/cas.rs) and Secret path classification in is_secret_segment (kernel/src/fs/workspace/policy.rs).",
     },
 ]
 
@@ -344,18 +344,18 @@ def evaluate_log(log_text: str, qemu_rc: int, smp_cores: int) -> tuple[list[tupl
             )
     results.append(finalize_lab(LABS[2], l3_fail, l3_miss))
 
-    # Lab 4: LayerFS CAS Dedup & Secret Sandbox (25 points)
+    # Lab 4: Workspace CAS Dedup & Secret Sandbox (25 points)
     l4_fail: list[str] = []
     l4_miss: list[str] = []
-    lfs_line = find_line("[PASS] LayerFS 4-Layer Engine")
+    lfs_line = find_line("[PASS] Workspace 4-Layer Engine")
     if not lfs_line:
-        l4_miss.append("missing '[PASS] LayerFS 4-Layer Engine'")
+        l4_miss.append("missing '[PASS] Workspace 4-Layer Engine'")
     else:
         m_hits = re.search(r"dedup_hits=\+(\d+)", lfs_line)
         if not m_hits or int(m_hits.group(1)) < 1:
-            l4_fail.append("LayerFS CAS dedup_hits did not increment")
+            l4_fail.append("Workspace CAS dedup_hits did not increment")
         if "cas_blobs=0 cas_pages=0" not in lfs_line:
-            l4_fail.append("LayerFS CAS blobs/pages leaked after teardown")
+            l4_fail.append("Workspace CAS blobs/pages leaked after teardown")
     g1_line = find_line("[BENCH][ABLATION_G1]")
     if not g1_line:
         l4_miss.append("missing '[BENCH][ABLATION_G1]'")
@@ -363,7 +363,7 @@ def evaluate_log(log_text: str, qemu_rc: int, smp_cores: int) -> tuple[list[tupl
         kv = parse_kv(g1_line)
         if int(kv.get("lfs_cas_saved", "0")) < 1 or int(kv.get("lfs_wb", "1")) != 0:
             l4_fail.append(
-                f"LayerFS G1 CAS/zero-writeback invariant failed (lfs_cas_saved={kv.get('lfs_cas_saved')}, lfs_wb={kv.get('lfs_wb')})"
+                f"Workspace G1 CAS/zero-writeback invariant failed (lfs_cas_saved={kv.get('lfs_cas_saved')}, lfs_wb={kv.get('lfs_wb')})"
             )
     if not demo_line:
         l4_miss.append("missing '[BENCH][AGENT_DEMO]' (Secret path .env sandbox denial)")

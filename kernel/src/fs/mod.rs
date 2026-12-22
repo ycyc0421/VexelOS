@@ -4,12 +4,12 @@
 //! - `/`           : POSIX USTAR InitRD（只读，来自 Limine `/boot/initrd.tar`）
 //! - `/proc`       : 动态 Linux `/proc` 实时遥测文件系统
 //! - `/mnt/ext4`   : 标准 Linux `ext4` 读写文件系统（Extent Tree + JBD2 日志）
-//! - `/wt`         : 4 层内核原生 LayerFS 工作区引擎（CAS 去重 + 时间线 + 四类路径 + Fence）
+//! - `/wt`         : 4 层内核原生工作空间引擎（CAS 去重 + 时间线 + 四类路径 + Fence）
 
 pub mod crash_inject;
 pub mod ext4;
 pub mod initrd;
-pub mod layerfs;
+pub mod workspace;
 pub mod page_cache;
 pub mod procfs;
 pub mod vfs;
@@ -168,11 +168,11 @@ pub fn init() -> FsInitSummary {
         }
     }
 
-    // 4. 挂载 4 层内核原生 LayerFS 工作区引擎于 /wt
-    let wt_fs = Arc::new(layerfs::WorktreeFs);
-    layerfs::register_mounted_fs(Arc::clone(&wt_fs));
-    let _ = vfs::mount("/wt", "layerfs", wt_fs);
-    serial_println!("[VexelOS] VFS: mounted 4-layer kernel LayerFS at /wt");
+    // 4. 挂载 4 层内核原生工作空间引擎于 /wt
+    let wt_fs = Arc::new(workspace::WorktreeFs);
+    workspace::register_mounted_fs(Arc::clone(&wt_fs));
+    let _ = vfs::mount("/wt", "workspace", wt_fs);
+    serial_println!("[VexelOS] VFS: mounted 4-layer kernel Workspace at /wt");
 
     EXT4_SOURCE_CODE.store(encode_source_kind(ext4_source_kind), Ordering::Release);
 

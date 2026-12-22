@@ -127,14 +127,14 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
         ),
     );
 
-    // 右卡：VFS Mounts & /wt LayerFS Engine
+    // 右卡：VFS Mounts & /wt Workspace Engine
     draw_card(
         fb,
         right_x,
         top,
         right_w,
         top_h,
-        "VFS Mounts & /wt LayerFS Engine",
+        "VFS Mounts & /wt Workspace Engine",
         Some(format_args!(
             "branches={} cas={}b/{}p",
             f.wt.active_checkouts, f.wt.cas_blobs, f.wt.cas_pages
@@ -199,7 +199,7 @@ pub(super) fn draw_panel_fs_sec(fb: &mut HudSurface<'_>, f: &FsSecSnap) {
             ACCENT_AMBER,
             Some(BG_CARD),
             format_args!(
-                "LayerFS: branches={} commits={} forks={} rewinds={} applies={}",
+                "Workspace: branches={} commits={} forks={} rewinds={} applies={}",
                 f.wt.active_checkouts,
                 f.wt.total_snaps,
                 f.wt.total_forks,

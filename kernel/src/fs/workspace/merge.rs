@@ -378,7 +378,7 @@ fn ensure_host_parent_dirs(wt: &Checkout, rel_path: &str, created_dirs: &mut Vec
     Ok(())
 }
 
-/// 带可选 Concord 预期代数护栏与 `First-Commit-Wins` 兄弟裁决的 3-Way SHA-256 原子合并。
+/// 带可选 OCC 预期代数护栏与 `First-Commit-Wins` 兄弟裁决的 3-Way SHA-256 合并。
 pub fn apply_checkout_checked(wt_id: u64, expected_gen: Option<u64>) -> Result<usize, CheckoutError> {
     let _apply_guard = APPLY_LOCK.lock();
     let mut reg = REGISTRY.lock();
@@ -387,7 +387,7 @@ pub fn apply_checkout_checked(wt_id: u64, expected_gen: Option<u64>) -> Result<u
         return Err(record_apply_conflict(wt_id, "wt_apply conflict_lost sibling rejected"));
     }
     if expected_gen.is_some_and(|exp| wt.branch_gen != exp) {
-        return Err(record_apply_conflict(wt_id, "concord apply_if_gen stale generation"));
+        return Err(record_apply_conflict(wt_id, "occ apply_if_gen stale generation"));
     }
     let (summary, truncated) = wt.collect_source_diff_summary(MAX_REVIEWABLE_DIFFS)?;
     if truncated {
