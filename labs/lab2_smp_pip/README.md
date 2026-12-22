@@ -1,40 +1,26 @@
-# Lab 2: Multicore Synchronization & Transitive `RtMutex` PIP
+# Lab 2：4 核 SMP 优先级反转与传递性 `RtMutex` 优先级继承（SMP Transitive PIP）
 
-## Learning Objectives
+## 实验目标
 
-1. Diagnose unbounded priority inversion (Mars Pathfinder scenario) under preemptive multicore scheduling.
-2. Enable and verify the Priority Inheritance Protocol (PIP) in VexelOS's blocking `RtMutex` synchronization primitive.
-3. Observe transitive priority donation across multi-lock chains (`Coordinator -> Lock A -> Holder A -> Lock B -> Holder B`) and confirm latency collapse on 4-core SMP.
+1. 复现多核抢占式调度下的“火星探路者”无界优先级反转问题。
+2. 启用并贯通 `RtMutex` 阻塞互斥锁的跨核传递性优先级继承协议（PIP）。
+3. 在 4 核 SMP 上验证多锁依赖链（`Coordinator -> Lock A -> Holder A -> Lock B -> Holder B`）捐赠传播、动态开关重算与精确优先级恢复。
 
-## Source Code Anchor
+## 源码锚点与上下文
 
-- Primary file: [`kernel/src/sync/rt_mutex.rs`](../../kernel/src/sync/rt_mutex.rs)
-- Target functions: `pip_enabled()` and `set_pip_enabled(enabled: bool)`
-- Scheduler integration: `sched::rt_mutex_lock`, `sched::rt_mutex_unlock`, and `sched::set_pip_enabled`
+- **目标文件**：[`kernel/src/sync/rt_mutex.rs`](../../kernel/src/sync/rt_mutex.rs)
+- **目标函数**：`pip_enabled() -> bool` 与 `set_pip_enabled(enabled: bool)`，对应 `TODO(Lab 2)` 桩代码
+- **持锁上下文**：`pip_enabled()` 在 `SCHED` 锁内无锁高频读取，须使用 `PIP_ENABLED.load(Ordering::Acquire)`；`set_pip_enabled(enabled)` 须转发给 `sched::set_pip_enabled(enabled)` 在调度器锁保护下执行全局不动点重算与跨核 `IPI_RESCHED` 唤醒。
+- **核心不变量**：动态切换后有效优先级实时重排，解锁精确还原至基础优先级与剩余持锁最大等待者优先级之较大者，保持 `pip_inherits == pip_restores`。
 
-## Core Invariants
+## 实验步骤与判分命令
 
-- **Transitive donation**: When a high-priority task blocks on a held `RtMutex`, its effective priority propagates along the acyclic `owner -> waiting_on -> owner` chain so every transitive lock holder preempts medium-priority CPU contenders.
-- **Dynamic rebuild on toggle**: Toggling `set_pip_enabled(enabled)` atomically updates `PIP_ENABLED` under scheduler protection and recomputes effective priorities for all active lock chains.
-- **Exact restoration**: Upon releasing a lock, the holder's effective priority is restored to `max(base_prio, max_waiter_prio_across_remaining_owned_locks)` with `pip_inherits == pip_restores`.
+```bash
+python3 scripts/grade-labs.py --prepare lab2   # 下发 Lab 2 题目 TODO 桩
+make iso-smoke && make grade                   # 确认 Lab 2 暴露优先级反转并 FAIL
+# 编辑 kernel/src/sync/rt_mutex.rs 完成 TODO(Lab 2)
+make iso-smoke && make grade                   # 验证 Lab 2 25/25 与 TOTAL: 100/100 PASS
+python3 scripts/grade-labs.py --restore lab2   # 还原参考实现（已编辑 TODO 时用 git checkout -- kernel/src/sync/rt_mutex.rs）
+```
 
-## Student Workflow
-
-1. Apply the starter exercise patch:
-   ```bash
-   python3 scripts/grade-labs.py --prepare lab2
-   ```
-2. Build and confirm Lab 2 fails with priority inversion exposed:
-   ```bash
-   make iso-smoke && make grade
-   ```
-3. Complete the `// TODO(Lab 2)` sections in `kernel/src/sync/rt_mutex.rs`.
-4. Rebuild and verify `Lab 2 (25/25)` and `TOTAL: 100/100 PASS`:
-   ```bash
-   make iso-smoke && make grade
-   ```
-5. To restore the reference solution at any time:
-   ```bash
-   python3 scripts/grade-labs.py --restore lab2
-   ```
-   *(If you already edited the `TODO` lines and `git apply -R` rejects the reverse patch, discard local edits with `git checkout -- kernel/src/sync/rt_mutex.rs`.)*
+> 详细函数走读、排障指南与 F3 HUD `[P]` 键实测说明见 [`docs/TEACHING_MANUAL.md`](../../docs/TEACHING_MANUAL.md)。

@@ -1,109 +1,115 @@
 # VexelOS
 
-> **VexelOS：面向 AI Agent 并发沙箱执行的 `no_std` Rust x86_64 多核白盒教学操作系统内核**  
-> **A Multicore Whitebox Teaching OS Kernel in `no_std` Rust for Concurrent AI Agent Sandboxed Execution (`v0.7.0`)**
+面向 AI Agent 并发沙箱执行的 x86_64 多核白盒教学操作系统内核（v0.7.0）
 
-传统方案借助用户态 `git worktree`、`fuse-overlayfs` 或容器胶水拼接 AI Agent 沙箱，无法在单一内核边界内统一解决**工作区快照去重与零写放大隔离、虚拟内存与工作区叠加层统一硬配额防 OOM 连坐、多核并发下低尾延迟调度与跨核孤儿进程收割，以及不可逆能力安全审计**。**VexelOS `v0.7.0`** 面向 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（`26OS_HDK` · 方向 1：操作系统内核实现，队伍 ID：`T2026102699913644`）**，基于 **142 个 Rust 源文件 / 84,268 行**零第三方算法依赖的 `no_std + alloc` 内核与用户态代码（仅 **1 个直接外部 Crate：`limine 0.5.0`** 及其传递依赖 `bitflags 2.13.2`），完整构建起可实测、可消融、可教学的多核内核执行闭环。
+`no_std Rust` · `x86_64 4-Core SMP` · `Zero-VirtIO Hardware Stack` · `4-Layer CAS LayerFS` · `Auto-Graded OS Labs`
 
-![VexelOS v0.7.0 四层模块化多核内核总体架构图](./docs/images/vexelos-arch.svg)
+现代 AI Agent 在并行代码探索与工具调用中，频繁触发分支快照、回滚与子进程派生。传统用户态方案依赖目录全量拷贝与容器外挂胶水，既造成严重磁盘写放大，又无法在单一内核边界内统一约束内存配额与跨核孤儿进程。VexelOS 将事务型工作区、统一层次配额、跨核进程域收割与不可逆能力沙箱原生下沉至 Ring 0，构建出一套可实测、可消融、可白盒观测的多核操作系统内核。
 
----
+![VexelOS 四层模块化多核内核总体架构图](./docs/images/vexelos-arch.svg)
 
-## 核心架构亮点
+## 30 秒快速上手与沙箱实录
 
-- **4 核 SMP 硬件底座与零 VirtIO 双模引导**：采用 Limine `v9.6.7` UEFI + Legacy BIOS 混合单 ISO（`15,165,440` 字节，~14.46 MiB），实现 Per-CPU `GS_BASE`、ACPI MADT/xAPIC/IOAPIC、100 Hz LAPIC Timer、无死锁 IPI TLB Shootdown、Ticket `IrqSpinLock`、PCI AHCI SATA DMA、Intel `e1000` 硬件中断驱动以及 PAT WC + 最高 16 MiB 分片 `ScanlineBuffer` 双缓冲 GOP 控制台；面向 VMware Workstation / Intel x86_64 宿主 Fusion 硬件规范设计，零 VirtIO 依赖，生产镜像零 `0xf4` 调试退出指令。
-- **4 层内核原生 `LayerFS` 工作区文件系统（`kernel/src/fs/layerfs/`）**：严格向下无环 4 层结构——`cas`/`policy`（纯 32 位整数 FIPS 180-4 SHA-256 页级内容寻址去重、释放清零与 `Source`/`Cache`/`Local(Secret)`/`Hidden` 四类路径分流）、`history`（不可变扁平 `Manifest` 与 $O(1)$ `branch`/`commit`/`rewind`/`log`）、`overlay`/`fence`（单一 `WorkspaceQuotaLedger` 总账、`Change-Time Fence` 变更围栏与 53-bit `Slot+Gen` `ESTALE` 防陈旧）与 `merge`/`vfs_adapter`（SHA-256 三路合并与异步低优 `IDLE_GC`）。会话期工作树驻留内存态 CAS 零磁盘写放大，经审阅三路 `merge` 原子落盘 `ext4` JBD2 WAL 持久化。
-- **持久化存储与 65 点掉电一致性保障**：1024 桶零堆开放寻址 Page Cache（`LRU` / `Clock` 热切换）、统一 `VMM↔PageCache` 文件映射 `mmap`（`SYS_MMAP_FILE=206`）与可睡眠 `#PF`、标准 `ext4` Extent + JBD2 WAL 事务守护（`Ext4TxGuard`），并通过 65 点整块掉电与 4 KiB 跨扇区撕裂故障注入（`bench-crash`）及宿主机 `e2fsck -fn == 0` 严格互验。
-- **统一层次硬配额、`2M→4K` 写时裂变与多核实时同步**：Linux Buddy（Order `0..10`）+ SLUB（`kmalloc-16..2048`）+ `PG_ZERO_ON_FREE` 释放清零；`Session→ToolCall` 层次 `SandboxMemAccount` 统一记账用户态 VM 与 LayerFS 内存页，防止单个失控 Worker 触发 OOM 连坐；共享 2 MiB 大页模板写时在线裂变为 4 KiB CoW 页；4 核 SMP 支持 `EEVDF`/`MLFQ`/`RR` 在线热切换、只降不升 `AgentRole` QoS 与跨核传递式 `RtMutex` 优先级继承（PIP）。
-- **四大 AI Agent 执行契约、38 项受控系统调用与 8 个静态 `W^X` ELF**：内置 `BranchContext` 透明路径路由、`AgentDomain` 4 核双层 `fork` 孤儿进程树原子收割、72 字节不可伪造 `ExecutionReceipt` 回执与 `Concord` 单调文件版本代数；完整实现 **38 项受控系统调用**（涵盖 `execve`/`fexecve`、Capsicum `SYS_CAP_ENTER` 不可逆能力模式、能力描述符 IPC、`EventPoll(epoll)`、纯整数 ChaCha20 `SYS_GETRANDOM` 与 `CAP_NET` 单端点白名单网络栈）及 **8 个静态 `ET_EXEC` 页级 `W^X` Ring 3 ELF**（含支持管道 `|`、`<`/`>`/`>>` 重定向、文件操作、`wt` 时间线与 `domrun` 72B 回执沙箱的交互式 `/bin/sh.elf`）。
-- **开中断 (`IF=1`) 4 面板白盒教学 HUD 与零侵入四实验自动判分**：按 `F1`–`F4` 实时观察 Buddy/SLUB/配额、4K/2M 页表遍历、4 核 SMP 甘特图/PIP 与 LayerFS CAS/安全审计环；内置 4 套零核心侵入补丁教学实验（`labs/lab1..lab4`）与 `make grade` 4 核无头 100 分制一键自动判分器。
+VexelOS 通过容器化锁定工具链实现全离线编译、运行、全栈冒烟与四实验自动判分：
 
----
+```bash
+make docker-image   # 首次构建锁定 Rust Nightly / Limine / QEMU+OVMF 容器
+make all            # 离线编译 8 个静态 W^X Ring 3 ELF 与 BIOS/UEFI 双模 ISO
+make run            # 以 4 核 SMP + UEFI/OVMF + Intel e1000 启动（按 F1–F4 打开 HUD）
+make test-smoke     # 运行 8 模式全栈冒烟测试与 65 点掉电恢复（含宿主机 e2fsck 互验）
+make grade          # 运行 4 核无头 100 分制四实验自动判分器
+```
 
-## 4 核 5 组单因素消融与全栈量化实测核心指标
+启动进入 `vexel>` 后键入 `sh`，即可在 Ring 3 `/bin/sh.elf` 中体验内存态分支提交、72 字节不可伪造执行回执、凭据读取拦截与微秒级回滚：
 
-> **实测口径声明**：以下全部数据由 `make bench`（`scripts/run-bench.sh`）驱动冻结生产镜像 `build/vexel-os.iso`（`15,165,440` 字节，SHA-256 `e97b163074741b857525011a85ba1405f875f50072cb1ce4a656d30c3945ddb0`）在 **QEMU 8.2.2 + UEFI/OVMF + KVM (`-M q35 -smp 4 -cpu host`, `AuthenticAMD 2494 MHz`, `256 MiB RAM`, `ext4=RW(ahci-dma)`)** 下通过全序列化 `lfence; rdtsc; lfence` 纯整型实测采集，与 [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md) 逐字一致。
+```text
+vexel-sh> wt create fix_bug /mnt/ext4/var
+[wt] created fix_bug id=65536
+vexel-sh> wt write fix_bug patch.rs fn_fix_v1
+[wt] wrote 9B to patch.rs
+vexel-sh> wt commit fix_bug
+[wt] commit #1 parent=#0 changed=1 pages=1 hash=a4e7c210
+vexel-sh> domrun fix_bug 256 /bin/hello.elf
+Hello from VexelOS Ring 3 static W^X ELF!
+[receipt] branch=fix_bug domain=1 exit=0 oom=0 reaped=0 peak_pages=14 sec_denies=0 created=1 modified=0 deleted=0 diff_entries=1 gen=101 cycles=842150
+vexel-sh> domrun fix_bug 256 cat .env
+cat: open failed rc=-13
+[receipt] branch=fix_bug domain=2 exit=1 oom=0 reaped=0 peak_pages=6 sec_denies=1 created=1 modified=0 deleted=0 diff_entries=1 gen=101 cycles=318400
+vexel-sh> wt rewind fix_bug 1
+[wt] rewound fix_bug to #1
+vexel-sh> wt discard fix_bug
+[wt] discarded fix_bug
+```
 
-| 评测维度 | 实验设计 / 对照组 | 4 核 AHCI DMA 冻结 ISO 实测结果 | 核心结论 |
+在 `vexel>` 内核交互台中还可直接运行以下命令完成全栈体验：
+
+1. **硬件与存储巡检**：输入 `sysinfo`、`smp`、`disk`、`mem` 查看 4 核 SMP 上线状态、PCI AHCI SATA DMA、PAT WC 双缓冲帧缓冲与四大 VFS 挂载点。
+2. **Ring 3 交互式 Shell**：输入 `sh` 进入 `/bin/sh.elf`，测试多级管道、`<`/`>`/`>>` 重定向、13 个内建文件命令以及 `wt` 时间线与 `domrun` 沙箱执行器。
+3. **契约与隔离演练**：依次执行 `demo contracts`、`demo agent`、`demo mmap`、`demo swarm`、`demo net`，逐项验证四大 Agent 契约、统一文件映射、能力 FD 传递 IPC 与单端点网络隔离。
+4. **量化基准与掉电验证**：运行 `bench-all`、`bench-agent` 与 `bench-crash` 复现核心微基准、5 组单因素消融与 65 点块层掉电恢复。
+5. **白盒实时教学 HUD**：任意时刻按 `F1`–`F4` 切入开中断四面板图形遥测界面，按 `Esc`、`F5` 或 `q` 瞬时返回控制台并释放全部临时缓冲。
+
+## 四大核心架构设计
+
+### 1. 内存态页级 CAS LayerFS 与 JBD2 持久底座
+
+LayerFS 按严格无环四层组织，在会话期内将工作区修改与不可变扁平 Manifest 驻留于纯 32 位整型 SHA-256 内容寻址页池，配合五级单调路径策略硬拦截凭据文件，探索阶段彻底消除磁盘写放大。仅当协调者审阅通过并执行显式三路合并时，净变更才经由 ext4 Extent 与 JBD2 WAL 事务原子落盘，并通过 65 点整块与跨扇区撕裂掉电测试。
+
+### 2. 零拷贝共享映射、2M→4K 写时裂变与双路统一配额
+
+内存子系统由 Buddy、SLUB 与确定性释放清零底座构成，支持 VMM 与 Page Cache 物理帧融合的文件映射及可睡眠缺页读盘。并发 Worker 共享只读 2 MiB 大页模板并在首次写入时在线裂变为 4 KiB CoW 页，用户态虚拟内存与 LayerFS 工作区页统一记入 Session 至 ToolCall 两级硬配额账本，并借助两级延迟退费不变量消除紧配额假阳性，防止失控任务连坐父会话。
+
+### 3. 四大 Agent 执行契约、72B 回执与 Capsicum 能力沙箱
+
+系统通过 `SYS_AGENT_DOMAIN` 提供进程树级不可逃逸分支路径路由、跨 4 核 `IPI_RESCHED` 双层 `fork` 孤儿原子收割、72 字节不可伪造 `ExecutionReceipt` 回执与单调纪元乐观并发控制。结合 38 项精简正交系统调用、不可逆 `SYS_CAP_ENTER` 能力模式及裸机 Intel e1000 TCP/IP 栈，实现单端点白名单网络隔离与即时连接熔断。
+
+### 4. 4 核 EEVDF 调度、传递性 PIP 与白盒教学 HUD
+
+硬件层坚持零 VirtIO 规范，覆盖 BIOS/UEFI 双模引导、4 核 SMP 两阶段跨核栈交接、防死锁 IPI TLB Shootdown、PCI AHCI SATA DMA 与 PAT WC 脏矩形双缓冲控制台。调度器支持 EEVDF、MLFQ 与 RR 在线热切换及跨核传递性 `RtMutex` 优先级继承，并内置开中断四面板 GOP 教学 HUD 实时呈现底层状态。
+
+## 核心实测对比速览
+
+以下数据均采集自 4 核 SMP + UEFI/OVMF + KVM + PCI AHCI SATA DMA 环境下的序列化 `RDTSC` 实测，完整消融曲线、实验负载参数与原始串口日志见 [docs/BENCHMARKS.md](./docs/BENCHMARKS.md)。
+
+| 评测维度 | 传统基线 | VexelOS 原语 | 核心收益 |
 | :--- | :--- | :--- | :--- |
-| **消融组 1 · 工作区存储 4 级递进** (`N=9`, 32 层提交深度) | `ext4_full_copy` → `naive_file_cow` → `ovnfs_class_memtier` → **`layerfs_cas_manifest`** | Create：`625.08M` → **`1.56M cyc`**（**400×** 加速）；物理 4K 页：`546p` / `542p` → **`26p`**（**21×** 物理页节省，CAS 去重省 **`36p`**）；`ext4` 盘回写：`741` → **`0`**；Rewind 中位数 **`30,275 cyc`**（P95 `32,525`） | 会话期内存态 CAS + 扁平 `Manifest` 消除深层遍历与磁盘写放大，显式 `merge` 才经 JBD2 WAL 落盘 |
-| **消融组 2 · 路径路由机制** (`288` ops) | 跨任务 IPC 文件服务 vs **Ring 0 `PCB BranchContext` 直接 VFS 路由** | Med / P95：`17,659 / 19,403` vs **`5,814 / 7,253 cyc/op`**（**3.03×** 加速） | 消除跨地址空间消息拷贝与上下文往返开销，同时保持进程树级不可逃逸隔离 |
-| **消融组 3 · 4 Worker 大页裂变与层次配额** (`N=9`) | 独立 4 KiB 私有拷贝 vs **共享 `2 MiB` 模板 (`2M→4K` CoW 裂变)** | 准备 + 单页写 Med / P95：`662,375 / 713,025` vs **`452,550 / 455,775 cyc`**；物理 4K 页：`2,048p` → **`516p`**（近 **4×** 节省） | `unified_quota_ok=true`、`parent_alive=true`、`leaked_pages=0`，失控子域零连坐 |
-| **消融组 4 · 4 核 SMP 协调者尾延迟 2×2 消融** (`N=15`) | 1. `RR` → 2. `EEVDF` → 3. `EEVDF + QoS` → 4. **`EEVDF + QoS + 传递性 RtMutex PIP`** | Med / P95：`299.41M / 598.83M` → `74.88M / 149.71M` → `74.89M / 124.78M` → **`36,700 / 25.01M cyc`**（中位数降延 **8,158×**，`pip_inherits=23`） | 传递性跨核 PIP 根治多锁链优先级反转，显著压低 4 核并发下协调者唤醒延迟 |
-| **消融组 5 · 4 核双层 `fork` 孤儿收割与分层安全开销** (`N=9`) | 无域基线 vs **`AgentDomain` 原子收割**；4 层叠加安全路径开销 | 孤儿存活数：`1` → **`0`**（总计收割 `9` 个，回执 **`72 B`**，收割中位数 **`242,400 cyc`**）；`bare` `14,249` → `+cap` `13,889` → `+fence` `40,885` → `+occ` **`43,143 cyc`** | 跨核 `IPI_RESCHED` 彻底清除脱管孤儿进程，如实量化每层安全检查成本 |
-| **65 点块层掉电恢复与基础底座** (`bench-crash` + 核心基准) | 41 整块掉电 + 24 跨扇区 4K 撕裂；核心分页/调度/Ring 3 微基准 | 65 点掉电：`jbd2_replays=26`、`torn_rollbacks=4`、平均恢复 `3.34M cyc`、**`corruptions=0`**、`e2fsck -fn == 0`；4K vs 2M 指针追逐 **1.16×**；PIP 20t 试验 **`22t → 2t`（11.0×）**；`SYS_GETPID` **`118 cyc/call`** | 全流程 `buddy_leaked=0`、`slub_leaked=0`、`cas_leaked=0`、`domains_leaked=0` |
+| 工作区分支创建（G1） | ext4 全量目录拷贝：625.08M cyc | LayerFS 内存态分支：1.56M cyc | **400×** 加速，会话期盘回写归零 |
+| 32 层历史物理页占用（G1） | 无去重文件 CoW：546 页 | SHA-256 CAS + 扁平 Manifest：26 页 | **21×** 内存压缩，回滚 30,275 cyc |
+| 分支路径访问路由（G2） | 跨任务 IPC 文件服务：17,659 cyc/op | Ring 0 `BranchContext` 直查：5,814 cyc/op | **3.03×** 路径访问提速 |
+| 4 Worker 模板内存扩展（G3） | 独立 4 KiB 私有拷贝：2,048 页 | 共享 2 MiB 模板写时裂变：516 页 | 近 **4×** 省页，失控子域零连坐 |
+| 4 核协调者唤醒延迟（G4） | RR 基线中位数：299.41M cyc | EEVDF + QoS + 传递性 PIP：36,700 cyc | 中位数降延 **8,158×** |
+| 跨核孤儿收割与掉电恢复（G5 / WAL） | 无域基线残留 1 个脱管孤儿 | `AgentDomain` 围剿 + JBD2 65 点掉电 | 孤儿存活归 **0**，65/65 掉电 **0 损坏** |
 
----
+## 白盒教学 HUD 与四实验自动判分
 
-## 4 面板 GOP 实时教学 HUD 截图（4 核 SMP `1280×800` 实机采集）
+在 4 核 SMP 1280×800 环境下按 `F1`–`F4` 可实时观察内核各子系统状态，所有遥测快照均在获取显示锁前锁外采集，渲染全程保持开中断零丢键：
 
-以下 4 张 `1280×800 @ 32bpp` 截图由 `make screenshot`（`scripts/capture-screenshot.sh`）驱动冻结生产镜像 `build/vexel-os.iso` 在 **4 核 SMP + UEFI/OVMF + KVM + PCI AHCI SATA DMA + Intel `e1000`** 环境下依次执行 `demo contracts`、`demo agent`、`net info`、`demo net` 与 `/bin/sh.elf` `wt` 工作流后实时采集：
-
-| `F1:Memory` — Buddy / SLUB 与配额 / Zero-on-Free / 2M→4K 遥测 | `F2:VMM/PT` — 3 级 `2M HugeDemo` 页表遍历与 AHCI/APIC/`e1000` VMA |
+| `F1:Memory` — Buddy / SLUB / 配额与裂变遥测 | `F2:VMM/PT` — 4K/2M 页表遍历与内核 VMA |
 | :---: | :---: |
 | ![F1 Memory HUD](./docs/images/hud-f1-memory.png) | ![F2 VMM/PT HUD](./docs/images/hud-f2-vmm.png) |
-| **`F3:Sched/PIP` — 4 核 SMP 负载条、TSC 甘特图与 11.0× PIP 实测** | **`F4:FS/Audit` — 4 大挂载点、LayerFS CAS 去重与安全审计环** |
+| `F3:Sched/PIP` — 4 核负载、TSC 甘特图与 11.0× PIP | `F4:FS/Audit` — 挂载点、LayerFS CAS 与审计环 |
 | ![F3 Sched/PIP HUD](./docs/images/hud-f3-sched-pip.png) | ![F4 FS/Audit HUD](./docs/images/hud-f4-fs-audit.png) |
 
----
+项目内置 4 套与主干代码零侵入解耦的补丁式原理实验，每题 25 分，满分 100 分。执行 `python3 scripts/grade-labs.py --prepare lab1` 下发题目桩代码，完成后运行 `make iso-smoke && make grade` 自动重编判分，最后用 `--restore lab1` 一键还原：
 
-## 四实验零核心侵入教学体系与自动判分（`make grade`）
-
-VexelOS 内置 **4 套完全独立于内核主线的零侵入补丁教学实验**（每个实验 25 分，合计 **100 分**），学生无需手工配置复杂环境即可完成从题目下发、源码填空、4 核自动重编判分到一键还原的完整实验闭环（详见 [`docs/TEACHING_MANUAL.md`](./docs/TEACHING_MANUAL.md)）：
-
-| 实验目录 | 分值 | 核心内核原理与源码锚点 | HUD 对照观测 |
+| 实验目录 | 分值 | 核心内核原理与源码锚点 | 观测界面 |
 | :--- | :---: | :--- | :--- |
-| [`labs/lab1_hugepage_cow`](./labs/lab1_hugepage_cow/README.md) | 25 | `2 MiB → 4 KiB` 共享模板写时在线 CoW 裂变与 `SandboxMemAccount` 配额守恒（`kernel/src/mm/address_space.rs`） | `F1` / `F2` |
-| [`labs/lab2_smp_pip`](./labs/lab2_smp_pip/README.md) | 25 | 4 核 SMP 优先级反转复现与传递性 `RtMutex` 优先级继承 PIP（`kernel/src/sync/rt_mutex.rs`） | `F3` |
-| [`labs/lab3_ext4_jbd2_recovery`](./labs/lab3_ext4_jbd2_recovery/README.md) | 25 | `ext4` JBD2 WAL 两趟崩溃恢复、`REVOKE` 支配与 65 点掉电一致性（`kernel/src/fs/ext4/jbd2.rs`） | `F4` + `bench-crash` |
-| [`labs/lab4_layerfs_cas_sandbox`](./labs/lab4_layerfs_cas_sandbox/README.md) | 25 | 4 层 `LayerFS` 页级 SHA-256 CAS 去重与 `local(secret)` 零信任拦截（`kernel/src/fs/layerfs/{cas,policy}.rs`） | `F4` + `sh` `wt` |
+| [labs/lab1_hugepage_cow](./labs/lab1_hugepage_cow/README.md) | 25 | 2 MiB 至 4 KiB 写时 CoW 裂变与配额预扣回滚（`kernel/src/mm/address_space.rs`） | `F1` / `F2` |
+| [labs/lab2_smp_pip](./labs/lab2_smp_pip/README.md) | 25 | 4 核优先级反转复现与传递性 `RtMutex` 优先级继承（`kernel/src/sync/rt_mutex.rs`） | `F3` |
+| [labs/lab3_ext4_jbd2_recovery](./labs/lab3_ext4_jbd2_recovery/README.md) | 25 | ext4 JBD2 WAL 两趟崩溃恢复、撤销支配与 65 点掉电检验（`kernel/src/fs/ext4/jbd2.rs`） | `F4` / `bench-crash` |
+| [labs/lab4_layerfs_cas_sandbox](./labs/lab4_layerfs_cas_sandbox/README.md) | 25 | LayerFS 页级 SHA-256 CAS 去重与 Secret 零信任拦截（`kernel/src/fs/layerfs/{cas,policy}.rs`） | `F4` / `sh` |
 
-```bash
-python3 scripts/grade-labs.py --verify-exercises  # 校验 4 份 exercise.patch 均可干净应用
-python3 scripts/grade-labs.py --prepare lab1      # 注入 Lab 1 题目 TODO 桩代码
-make iso-smoke && make grade                      # 4 核无头 QEMU 自动判分（100 分制）
-python3 scripts/grade-labs.py --restore lab1      # 还原参考实现（或 git checkout -- <file>）
-```
+## 文档导航、工程规模与许可
 
----
-
-## 快速构建、运行与全栈验证命令
-
-```bash
-make docker-image               # 首次构建锁定工具链 (nightly-2026-12-08 / Limine v9.6.7) 与 QEMU/OVMF 容器
-make all                        # 100% 离线编译 8 个静态 W^X Ring 3 ELF 与生产内核 -> build/vexel-os.iso
-make verify-iso                 # 校验 BIOS+UEFI El Torito、/notices/ 及内核与 8/8 ELF 页级 W^X / 零 SIMD 洁净度
-make test-smoke                 # 8 模式全栈冒烟（含 4 核 SMP、双口 AHCI DMA、e1000 IRQ、65 点掉电与 e2fsck -fn == 0）
-make bench                      # 驱动生产 ISO 在 4 核 AHCI DMA 下重跑微基准 + 5 组消融 + 65 点掉电 -> docs/BENCHMARKS.md
-make screenshot                 # 采集 4 核 1280×800 F1–F4 实机 HUD 截图 -> docs/assets/ & docs/images/
-make grade                      # 运行四实验 4 核无头 100 分制自动判分器（别名 make check-labs）
-make run                        # 默认 UEFI/OVMF + 4 核 + e1000 启动（make run-bios 走 Legacy BIOS，NET=0 关闭网卡）
-bash scripts/build-docs-pdf.sh  # 离线生成纯开源嵌入字体设计文档 PDF -> docs/VexelOS-系统设计文档.pdf
-```
-
-### 交互式快速体验路径（进入 `vexel>` 后）
-
-1. **`sysinfo` / `smp` / `disk` / `mem`** — 查看 4 核 SMP 上线状态、PCI AHCI SATA DMA 与 4 大 VFS 挂载点（`/`、`/proc`、`/mnt/ext4`、`/wt`）、Buddy/SLUB 与 PAT WC 帧缓冲状态。
-2. **`sh`** — 进入 Ring 3 `/bin/sh.elf`，体验管道（`cat /etc/motd | grep VexelOS | wc`）、`<`/`>`/`>>` 重定向、文件变更（`cp`/`mv`/`rm`/`touch`）、原生 `wt` 时间线（`wt create` / `write` / `commit` / `log` / `rewind` / `branch` / `merge` / `discard`）以及 `domrun` 72 字节回执隔离执行。
-3. **`demo contracts` / `demo agent` / `demo mmap` / `demo swarm` / `demo net`** — 逐一验证四大 AI Agent 内核契约、统一文件 `mmap`、多进程 Cap-FD IPC/`epoll` 与 `CAP_NET` 单端点隔离。
-4. **`bench-all` / `bench-agent` / `bench-crash`** — 复现序列化 `RDTSC` 全套微基准、5 组单因素消融与 65 点掉电故障注入恢复。
-5. **按 `F1`–`F4`** — 实时进入开中断 (`IF=1`) 4 面板白盒教学 HUD（`Esc`/`F5`/`q` 瞬时返回 `vexel>`）。
-
----
-
-## 工程约束、跨平台兼容与文档导航
-
-- **源码与依赖洁净度**：`kernel/`（129 文件 / `78,067` 行）+ `user/`（13 文件 / `6,201` 行）合计 **142 个 `.rs` 文件 / 84,268 行**（`kernel/src/` + `user/src/` 共 140 源码文件 `84,252` 行 + 2 个 `build.rs` 16 行），强制 `cargo build --locked` 零警告通过；**仅 1 个直接外部 Crate（`limine 0.5.0`，传递依赖 `bitflags 2.13.2`）**；全部内核与 8/8 用户态 ELF 经 `make verify-iso` 核验满足**零 XMM/AVX、零 x87、零硬件 `crc32`、生产核零 `0xf4` 与 4 KiB 页级 `W^X`**。
-- **验证与 VMware 兼容状态**：已在 QEMU 完成全套 8 模式自动化冒烟（BIOS/UEFI、4 核 SMP、PCI AHCI SATA DMA、`e1000` 硬件中断、无串口安全降级、65 点掉电恢复与 `e2fsck -fn == 0`）、4 核 KVM 量化评测与 4 实验 100/100 判分；默认生产 ISO 已针对 VMware Workstation / Intel x86_64 宿主 Fusion 完成零 VirtIO 硬件兼容设计，提供 [`docs/VMWARE_CHECKLIST.md`](./docs/VMWARE_CHECKLIST.md) 8 项实机验收清单供实机点验。
-
-| 文档 | 说明 |
+| 文档 | 内容说明 |
 | :--- | :--- |
-| [`docs/DESIGN.md`](./docs/DESIGN.md) | **《VexelOS 系统设计文档》**（完整架构设计、4 层 `LayerFS`、四大 Agent 执行契约、5 组消融分析、四实验教学体系与 AI 合规披露专章） |
-| [`docs/VexelOS-系统设计文档.pdf`](./docs/VexelOS-系统设计文档.pdf) | **《VexelOS 系统设计文档》正式排版 A4 PDF**（100% 纯开源字体嵌入、零 Poppler 告警、零 `file://` URI） |
-| [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md) | **4 核 AHCI DMA 量化微基准、5 组单因素消融与 65 点掉电恢复实测报告**（机器可读原始串口输出原样归档） |
-| [`docs/TEACHING_MANUAL.md`](./docs/TEACHING_MANUAL.md) | **《VexelOS 操作系统原理教学实验指导书》**（4 套零侵入补丁实验原理、HUD 观测指南与 `make grade` 100 分判分工作流） |
-| [`docs/VMWARE_CHECKLIST.md`](./docs/VMWARE_CHECKLIST.md) | **VMware Workstation / Intel x86_64 宿主 Fusion 8 项实机验收清单与希冀 GitLab 交付核查手册** |
-| [`docs/AI_USAGE.md`](./docs/AI_USAGE.md) | **AI 辅助开发合规披露台账**（严格遵循大赛章程第八条，按内核子系统与验证维度完整披露协作边界与验证记录） |
-| [`docs/THIRD_PARTY.md`](./docs/THIRD_PARTY.md) | **第三方组件台账与完整许可证全文**（Limine `v9.6.7`、Spleen `8×16`、`Cargo.lock` 校验和、理念启发致谢与 PDF 纯开源字体清单） |
+| [docs/DESIGN.md](./docs/DESIGN.md) | 《VexelOS 系统设计文档》，涵盖架构权衡、数据结构布局、并发协议、消融剖析与参考文献 |
+| [docs/VexelOS-系统设计文档.pdf](./docs/VexelOS-系统设计文档.pdf) | 《VexelOS 系统设计文档》离线排版 A4 正式交付版 |
+| [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) | 4 核 AHCI DMA 核心微基准、5 组单因素消融、65 点掉电恢复报告与原始串口日志 |
+| [docs/TEACHING_MANUAL.md](./docs/TEACHING_MANUAL.md) | 《VexelOS 操作系统原理教学实验指导书》，含函数签名走读、内核 API 速查与排障指南 |
+| [docs/VMWARE_CHECKLIST.md](./docs/VMWARE_CHECKLIST.md) | VMware Workstation 与 Intel x86_64 宿主 Fusion 实机配置与 8 项复验清单 |
+| [docs/AI_USAGE.md](./docs/AI_USAGE.md) | AI 辅助开发合规披露台账与跨模型独立对抗审查记录 |
+| [docs/THIRD_PARTY.md](./docs/THIRD_PARTY.md) | 第三方组件台账、`Cargo.lock` 校验和、架构理念致谢与完整上游许可证全文 |
 
-- **开源许可协议**：源代码与构建工程采用 [MIT License](./LICENSE)；全部文档、矢量架构图、截图与 PDF 采用 [CC BY-SA 4.0](./docs/LICENSE-DOCS.md)；提交历史遵循 [`.gitmessage`](./.gitmessage) 三行标准 AI 合规 Trailer。
+- **代码规模与依赖**：全仓包含 `kernel/` 78,067 行与 `user/` 6,201 行，合计 142 个 Rust 源文件、84,268 行自主实现的 `no_std` Rust 代码，仅保留单一直接外部依赖 `limine 0.5.0`。所有内核与 8 个静态 Ring 3 ELF 均通过 `make verify-iso` 页级 W^X 与零浮点/向量指令审计。
+- **赛事归属与开源许可**：面向 2026 全国大学生计算机系统能力大赛操作系统设计赛华东区域赛 OS 原理赛道（`26OS_HDK`，队伍 ID：`T2026102699913644`）。源代码与构建脚本采用 [MIT License](./LICENSE)，全部文档与插图采用 [CC BY-SA 4.0](./docs/LICENSE-DOCS.md)。

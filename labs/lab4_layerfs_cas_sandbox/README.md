@@ -1,39 +1,26 @@
-# Lab 4: `LayerFS` Page-Backed SHA-256 CAS Deduplication & `Secret` Path Sandbox
+# Lab 4：LayerFS 页级 SHA-256 CAS 去重与 Secret 零信任拦截（LayerFS CAS & Sandbox）
 
-## Learning Objectives
+## 实验目标
 
-1. Implement content-addressed storage (CAS) deduplication for immutable page-backed WriteBuffer blobs indexed by pure-integer FIPS 180-4 SHA-256 digests.
-2. Respect kernel lock ordering by releasing duplicate Buddy frames strictly *outside* the leaf `CAS_STORE` spinlock.
-3. Enforce kernel-level `Secret` path classification (`PathClass::Local { is_secret: true }`) so sandboxed workspaces deterministically block credential reads with `EACCES`.
+1. 实现基于纯 32 位整型 FIPS 180-4 SHA-256 摘要的 4 KiB 页级内容寻址存储（CAS）去重。
+2. 恪守全内核 14 级锁序，将重复物理页的 Buddy 释放与 `PG_ZERO_ON_FREE` 清零严格放在 `CAS_STORE` 叶级自旋锁之外。
+3. 在 Layer 0 路径策略层实现零信任 `Secret` 分类，确保受限工作区内对凭据目录与敏感文件的读取确定性返回 `EACCES`。
 
-## Source Code Anchors
+## 源码锚点与上下文
 
-- CAS store: [`kernel/src/fs/layerfs/cas.rs`](../../kernel/src/fs/layerfs/cas.rs) (`put_write_buffer`)
-- Path policy: [`kernel/src/fs/layerfs/policy.rs`](../../kernel/src/fs/layerfs/policy.rs) (`is_secret_segment`)
+- **目标文件 1（Lab 4A）**：[`kernel/src/fs/layerfs/cas.rs`](../../kernel/src/fs/layerfs/cas.rs) 中的 `put_write_buffer`
+  - 短持 `CAS_STORE.lock()` 查表命中时递增 `existing.refcount`、`CAS_DEDUP_HITS` 与 `CAS_DEDUP_SAVED_PAGES`，返回 `Some(pages)` 并在**释放锁后**调用 `free_pages_outside_lock(dups)`。
+- **目标文件 2（Lab 4B）**：[`kernel/src/fs/layerfs/policy.rs`](../../kernel/src/fs/layerfs/policy.rs) 中的 `is_secret_segment`
+  - 识别 `.ssh`、`.gnupg`、`.aws`、`.kube`、`.docker` 以及 `is_secret_basename(seg)` 覆盖的 `.env`、`*.pem`、`*.key`、`credentials*` 等凭据路径（放行 `.env.example` 等公开模板）。
 
-## Core Invariants
+## 实验步骤与判分命令
 
-- **Content deduplication**: When `put_write_buffer` encounters an existing `BlobHash` in `CAS_STORE`, it must increment `existing.refcount`, record `CAS_DEDUP_HITS` and `CAS_DEDUP_SAVED_PAGES`, and free the redundant `WriteBuffer` pages *after* releasing `CAS_STORE`.
-- **Zero-leak reference counting**: Dropping all `CasBlobRef` handles to a hash must drop `CAS_ACTIVE_BLOBS` and `CAS_ACTIVE_PAGES` cleanly back to `0`.
-- **Mandatory Secret blocking**: Sensitive paths (`.env`, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `*.pem`, `*.key`, `credentials*`, excluding `.env.example`/`.env.sample`/`.env.template`/`.env.dist`) must classify as `Secret` and be rejected with `EACCES` inside confined workspaces.
+```bash
+python3 scripts/grade-labs.py --prepare lab4   # 下发 Lab 4 题目 TODO 桩
+make iso-smoke && make grade                   # 确认 Lab 4 CAS 去重与凭据拦截 FAIL
+# 编辑 kernel/src/fs/layerfs/cas.rs 与 policy.rs 完成 TODO(Lab 4A/4B)
+make iso-smoke && make grade                   # 验证 Lab 4 25/25 与 TOTAL: 100/100 PASS
+python3 scripts/grade-labs.py --restore lab4   # 还原参考实现（已编辑 TODO 时用 git checkout -- kernel/src/fs/layerfs/cas.rs kernel/src/fs/layerfs/policy.rs）
+```
 
-## Student Workflow
-
-1. Apply the starter exercise patch:
-   ```bash
-   python3 scripts/grade-labs.py --prepare lab4
-   ```
-2. Build and confirm Lab 4 fails on CAS deduplication and Secret path blocking:
-   ```bash
-   make iso-smoke && make grade
-   ```
-3. Complete `// TODO(Lab 4A)` in `kernel/src/fs/layerfs/cas.rs` and `// TODO(Lab 4B)` in `kernel/src/fs/layerfs/policy.rs`.
-4. Rebuild and verify `Lab 4 (25/25)` and `TOTAL: 100/100 PASS`:
-   ```bash
-   make iso-smoke && make grade
-   ```
-5. To restore the reference solution at any time:
-   ```bash
-   python3 scripts/grade-labs.py --restore lab4
-   ```
-   *(If you already edited the `TODO` lines and `git apply -R` rejects the reverse patch, discard local edits with `git checkout -- kernel/src/fs/layerfs/cas.rs kernel/src/fs/layerfs/policy.rs`.)*
+> 详细函数走读、`/bin/sh.elf` 实操命令与 F4 HUD 观测说明见 [`docs/TEACHING_MANUAL.md`](../../docs/TEACHING_MANUAL.md)。

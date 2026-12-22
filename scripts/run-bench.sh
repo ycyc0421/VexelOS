@@ -409,119 +409,119 @@ def fmt_pm(val_str):
 now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 bench_lines = [l for l in raw_lines if l.startswith("[BENCH]") or l.startswith("[BENCH-CRASH]")]
 
-md = f"""# VexelOS v0.7.0 Quantitative Microbenchmarks, 5-Group Ablation & Crash-Recovery Report
+md = f"""# VexelOS v0.7.0 定量微基准、5 组单因素消融与 65 点掉电恢复实测报告
 
-> Generated automatically by `make bench` (`scripts/run-bench.sh`) executing `bench-all` (core microbenchmarks + 5-group single-factor ablation suite) and 65-point `bench-crash` inside the production VexelOS ISO (`{iso_path}`) under QEMU (`-M q35 -smp {smp_cores}`, PCI AHCI SATA DMA). All timing values are measured directly via serialized `lfence; rdtsc; lfence` with pure integer arithmetic.
+> 本报告由 `make bench`（`scripts/run-bench.sh`）自动驱动冻结生产镜像 `{iso_path}`，在 QEMU（`-M q35 -smp {smp_cores}`，UEFI/OVMF，PCI AHCI SATA DMA）环境下运行全栈微基准、5 组单因素消融（`bench-all`）与 65 点块层掉电恢复矩阵（`bench-crash`）生成。全部时间开销均通过全序列化 `lfence; rdtsc; lfence` 指令与纯整数运算直接采集，测试后突变 ext4 镜像经宿主机 `e2fsck -fn` 验证退出码为 0。
 
-## 1. Benchmark Environment & Reproducibility
+## 1. 测试环境指纹与复现口径
 
-| Parameter | Value |
+| 环境参数 | 实测配置值 |
 | :--- | :--- |
-| **Timestamp** | `{now_utc}` |
-| **QEMU Version** | `{qemu_ver}` |
-| **Machine / SMP / RAM / Video** | `q35` / `{smp_cores} vCPUs` (`online={smp_online or smp_cores}`) / `256 MiB` / `-vga std` (GOP 1280×800) |
-| **Firmware** | `UEFI (OVMF: {ovmf_code})` |
-| **Acceleration** | `{accel_mode}` |
-| **Storage Backend** | `ext4={ext4_mode}({ext4_backend})` (AHCI disks=`{ahci_kv.get('disks', '1')}`, post-bench `e2fsck -fn` exit `0`) |
-| **Guest CPU Telemetry** | `vendor={begin.get('cpu_vendor', '?')}`, `pit_cal={begin.get('pit_cal', '?')}`, `est_mhz={begin.get('est_mhz', '?')} MHz`, `tsc_hz={begin.get('tsc_hz', '?')} Hz` |
-| **Hardware Protections** | `NXE={begin.get('nx', '?')}`, `CPUID.PCID={begin.get('pcid_cap', '?')}`, `CR4.PCIDE={begin.get('pcide_active', '?')}`, `SMEP={begin.get('smep', '?')}` |
-| **Production ISO** | `{iso_path}` (`sha256={iso_sha}`) |
-| **Reproducible Command** | `make bench` |
+| 采集时间戳（UTC） | `{now_utc}` |
+| QEMU 版本 | `{qemu_ver}` |
+| 机型 / 核数 / 内存 / 显卡 | `q35` / {smp_cores} vCPUs（`online={smp_online or smp_cores}`） / 256 MiB / `-vga std`（GOP 1280×800） |
+| 引导固件 | UEFI（OVMF `{ovmf_code}`） |
+| 虚拟化加速 | `{accel_mode}` |
+| 持久化存储后端 | `ext4={ext4_mode}({ext4_backend})`（AHCI 磁盘数 {ahci_kv.get('disks', '1')}，测后 `e2fsck -fn` 退出码 0） |
+| 客户机 CPU 遥测 | `vendor={begin.get('cpu_vendor', '?')}`，`pit_cal={begin.get('pit_cal', '?')}`，`est_mhz={begin.get('est_mhz', '?')} MHz`，`tsc_hz={begin.get('tsc_hz', '?')} Hz` |
+| 硬件安全特性 | `NXE={begin.get('nx', '?')}`，`CPUID.PCID={begin.get('pcid_cap', '?')}`，`CR4.PCIDE={begin.get('pcide_active', '?')}`，`SMEP={begin.get('smep', '?')}` |
+| 冻结生产 ISO | `{iso_path}`（SHA-256 `{iso_sha}`） |
+| 一键复现命令 | `make bench` |
 
----
+## 2. 核心内核子系统微基准
 
-## 2. Core Subsystem Microbenchmarks
+### 2.1 内存管理子系统（4 KiB 对比 2 MiB 指针追逐、Buddy 与 SLUB）
 
-### 2.1 Memory Subsystem (4 KiB vs 2 MiB Pointer-Chase, Buddy & SLUB)
+- **负载定义**：4 KiB 与 2 MiB 分页测试采用 {mem['rounds']} 轮交替配对指针追逐，每轮冷 TLB 遍历 {mem['pages']} 页；Buddy Order 0 与 Order 9 分别执行 512 次与 64 次分配释放闭环；SLUB 对 `kmalloc-64` 与 `kmalloc-512` 预热后各执行 1024 次热路径分配释放。
 
-| Workload | Sample Size | Median (`TSC ticks`) | Spread (`min .. max`, `IQR`) | Latency (`cyc/op`) | Notes |
+| 测试负载 | 样本规模 | 中位数（TSC 周期） | 分布范围（min .. max，IQR） | 单次延迟（cyc/op） | 说明 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **4 KiB Paging Pointer-Chase** | {mem['rounds']} × {mem['pages']} pages | {mem['cyc4k_med']} | {mem['cyc4k_min']} .. {mem['cyc4k_max']} (IQR {mem['cyc4k_iqr']}) | {mem['cyc4k_op']} | Baseline 4-level PT |
-| **2 MiB Huge-Page Pointer-Chase** | {mem['rounds']} × {mem['pages']} pages | {mem['cyc2m_med']} | {mem['cyc2m_min']} .. {mem['cyc2m_max']} (IQR {mem['cyc2m_iqr']}) | {mem['cyc2m_op']} | **{fmt_x100(mem['speedup_x100'])}** vs 4 KiB |
-| **Buddy Order 0 / Order 9** | 512 / 64 ops | — | — | {mem['buddy_o0_cyc']} / {mem['buddy_o9_cyc']} | `buddy_leaked={mem['buddy_leaked']}` |
-| **SLUB `kmalloc-64` / `kmalloc-512`** | 1024 / 1024 ops | — | — | {mem['slub64_cyc']} / {mem['slub512_cyc']} | Fast-path slab freelist |
+| 4 KiB 分页指针追逐 | {mem['rounds']} × {mem['pages']} 页 | {int(mem['cyc4k_med']):,} | {int(mem['cyc4k_min']):,} .. {int(mem['cyc4k_max']):,}（IQR {mem['cyc4k_iqr']}） | {mem['cyc4k_op']} | 4 级页表基线 |
+| 2 MiB 大页指针追逐 | {mem['rounds']} × {mem['pages']} 页 | {int(mem['cyc2m_med']):,} | {int(mem['cyc2m_min']):,} .. {int(mem['cyc2m_max']):,}（IQR {mem['cyc2m_iqr']}） | {mem['cyc2m_op']} | 较 4 KiB 加速 **{fmt_x100(mem['speedup_x100'])}** |
+| Buddy Order 0 / Order 9 | 512 / 64 次 | — | — | {mem['buddy_o0_cyc']} / {mem['buddy_o9_cyc']} | `buddy_leaked={mem['buddy_leaked']}` |
+| SLUB `kmalloc-64` / `kmalloc-512` | 1024 / 1024 次 | — | — | {mem['slub64_cyc']} / {mem['slub512_cyc']} | 无锁外扩容快速路径 |
 
-### 2.2 Scheduler (`RR` / `MLFQ` / `EEVDF`) & Bounded 20-Tick Mars Pathfinder PIP
+### 2.2 调度策略对比（RR / MLFQ / EEVDF）与 20-Tick 火星探路者 PIP
 
-| Policy | Steady Switches | Switch Latency (`cyc/sw`) | `IRQ0 Wake` Avg (`cyc`) | `SemWake2Dispatch` Avg (`cyc`) | `SemWake` Wait (`ticks`) |
+- **负载定义**：稳态切换统计连续 200 次上下文切换均摊周期；`SemWake2Dispatch` 在 CPU 0 上由后台计算任务 `sem-hog` 在任务态连续 5 轮调用 `Semaphore::up()` 唤醒交互任务 `sem-inter` 并继续占用 CPU；火星探路者试验在 20-tick 有界窗口内对比开启与关闭 PIP 的等待延迟。
+
+| 调度策略 | 稳态切换次数 | 切换延迟（cyc/sw） | IRQ0 唤醒均值（cyc） | `SemWake2Dispatch` 均值（cyc） | 信号量累计等待（ticks） |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **RR** | {sched_pols['RR']['steady_sw']} | {sched_pols['RR']['cyc_per_sw']} | {sched_pols['RR']['wake_avg_cyc']} | {sched_pols['RR']['sem_wake_avg_cyc']} | {sched_pols['RR']['sem_wake_ticks']} |
-| **MLFQ** | {sched_pols['MLFQ']['steady_sw']} | {sched_pols['MLFQ']['cyc_per_sw']} | {sched_pols['MLFQ']['wake_avg_cyc']} | **{sched_pols['MLFQ']['sem_wake_avg_cyc']}** | {sched_pols['MLFQ']['sem_wake_ticks']} |
-| **EEVDF** | {sched_pols['EEVDF']['steady_sw']} | {sched_pols['EEVDF']['cyc_per_sw']} | {sched_pols['EEVDF']['wake_avg_cyc']} | **{sched_pols['EEVDF']['sem_wake_avg_cyc']}** | {sched_pols['EEVDF']['sem_wake_ticks']} |
+| RR | {sched_pols['RR']['steady_sw']} | {sched_pols['RR']['cyc_per_sw']} | {int(sched_pols['RR']['wake_avg_cyc']):,} | {int(sched_pols['RR']['sem_wake_avg_cyc']):,} | {sched_pols['RR']['sem_wake_ticks']} |
+| MLFQ | {sched_pols['MLFQ']['steady_sw']} | {sched_pols['MLFQ']['cyc_per_sw']} | {int(sched_pols['MLFQ']['wake_avg_cyc']):,} | **{int(sched_pols['MLFQ']['sem_wake_avg_cyc']):,}** | {sched_pols['MLFQ']['sem_wake_ticks']} |
+| EEVDF | {sched_pols['EEVDF']['steady_sw']} | {sched_pols['EEVDF']['cyc_per_sw']} | {int(sched_pols['EEVDF']['wake_avg_cyc']):,} | **{int(sched_pols['EEVDF']['sem_wake_avg_cyc']):,}** | {sched_pols['EEVDF']['sem_wake_ticks']} |
 
-- **Mars Pathfinder PIP (20-Tick Trial)**: `PIP OFF` = {pip['off_ticks']} ticks ({pip['off_cycles']} cyc) vs `PIP ON` = {pip['on_ticks']} ticks ({pip['on_cycles']} cyc, `inherits={pip['on_inherits']}`, `restores={pip['on_restores']}`, **{fmt_x10(pip['tick_speedup_x10'])}** ticks / **{fmt_x100(pip['cyc_speedup_x100'])}** cycles faster).
+- **火星探路者 PIP 对比（20-Tick 试验）**：PIP 关闭时等待 {pip['off_ticks']} ticks（{int(pip['off_cycles']):,} cyc），PIP 开启后降至 **{pip['on_ticks']} ticks（{int(pip['on_cycles']):,} cyc）**，`inherits={pip['on_inherits']}`、`restores={pip['on_restores']}`，节拍加速 **{fmt_x10(pip['tick_speedup_x10'])}**、周期加速 **{fmt_x100(pip['cyc_speedup_x100'])}**。
 
-### 2.3 Storage (`LRU` vs `Clock`, AHCI SATA DMA `ext4` Throughput & 65-Point JBD2 Crash Matrix)
+### 2.3 存储栈（LRU 对比 Clock、AHCI SATA DMA 吞吐与 65 点掉电矩阵）
 
-| Metric | Measured Result | Verification |
+- **负载定义**：Page Cache 在独立空白内存盘（容量 {cache['cap']} 页）上执行 {cache['ops']} 次相同工作集轨迹访问对比 LRU 与 Clock；ext4 测试经 PCI AHCI SATA DMA 顺序写入 {int(ext4['bytes']) // 1024} KiB 并刷盘，随后执行热缓存读回校验与删除；65 点掉电矩阵对两笔原子事务的整块与跨扇区撕裂切面逐一重启两趟 JBD2 恢复。
+
+| 评测指标 | 实测结果 | 核验状态 |
 | :--- | :--- | :--- |
-| **Page Cache LRU (`cap={cache['cap']}`, `{cache['ops']}` ops)** | hits={cache['lru_hits']}, misses={cache['lru_misses']}, hit rate=**{fmt_pm(cache['lru_pm'])}**, evictions={cache['lru_evict']} | Isolated empty baseline |
-| **Page Cache Clock (`cap={cache['cap']}`, `{cache['ops']}` ops)** | hits={cache['clock_hits']}, misses={cache['clock_misses']}, hit rate=**{fmt_pm(cache['clock_pm'])}**, evictions={cache['clock_evict']} | Isolated empty baseline |
-| **AHCI SATA DMA `ext4` Write + `sync_all` ({int(ext4['bytes']) // 1024} KiB)** | `{ext4['wr_cycles']}` cyc (`{ext4['wr_us']}` us, **{ext4['wr_kibs']} KiB/s**) | JBD2 WAL + AHCI DMA flush |
-| **Warm-Cache Read + Verify ({int(ext4['bytes']) // 1024} KiB)** | `{ext4['rd_cycles']}` cyc (`{ext4['rd_us']}` us, **{ext4['rd_kibs']} KiB/s**) | `verified={ext4['verified']}` |
-| **`ext4` Unlink + `sync_all`** | `{ext4['unlink_cycles']}` cyc (`{ext4['unlink_us']}` us) | `cleaned={ext4['cleaned']}` |
-| **65-Point JBD2 Power-Loss Fault Injection (`bench-crash`)** | `crash_points={crash_kv['crash_points']}` (`whole_block={crash_kv['whole_block']}`, `torn_4k_sector={crash_kv['torn_4k_sector']}`), `jbd2_replays={crash_kv['jbd2_replays']}`, `torn_rollbacks={crash_kv['torn_rollbacks']}`, `avg_recovery={crash_kv['avg_recovery']}` cyc | **`corruptions={crash_kv['corruptions']}`**, `buddy_leaked={crash_kv['buddy_leaked']}`, `slub_leaked={crash_kv['slub_leaked']}` |
+| Page Cache LRU（容量 {cache['cap']} 页、{cache['ops']} 次访问） | 命中 {cache['lru_hits']}、缺失 {cache['lru_misses']}、命中率 **{fmt_pm(cache['lru_pm'])}**、淘汰 {cache['lru_evict']} | 独立空白基线 |
+| Page Cache Clock（容量 {cache['cap']} 页、{cache['ops']} 次访问） | 命中 {cache['clock_hits']}、缺失 {cache['clock_misses']}、命中率 **{fmt_pm(cache['clock_pm'])}**、淘汰 {cache['clock_evict']} | 独立空白基线 |
+| AHCI SATA DMA ext4 写入并刷盘（{int(ext4['bytes']) // 1024} KiB） | {int(ext4['wr_cycles']):,} cyc（{int(ext4['wr_us']):,} us，**{int(ext4['wr_kibs']):,} KiB/s**） | JBD2 WAL 加 AHCI DMA 刷盘 |
+| 热缓存读回并逐字节校验（{int(ext4['bytes']) // 1024} KiB） | {int(ext4['rd_cycles']):,} cyc（{int(ext4['rd_us']):,} us，**{int(ext4['rd_kibs']):,} KiB/s**） | `verified={ext4['verified']}` |
+| ext4 删除文件并刷盘 | {int(ext4['unlink_cycles']):,} cyc（{int(ext4['unlink_us']):,} us） | `cleaned={ext4['cleaned']}` |
+| 65 点 JBD2 掉电与撕裂故障注入（`bench-crash`） | `crash_points={crash_kv['crash_points']}`（整块 {crash_kv['whole_block']}、跨扇区撕裂 {crash_kv['torn_4k_sector']}），`jbd2_replays={crash_kv['jbd2_replays']}`，`torn_rollbacks={crash_kv['torn_rollbacks']}`，平均恢复 {int(crash_kv['avg_recovery']):,} cyc | **`corruptions={crash_kv['corruptions']}`**，零泄漏，`e2fsck -fn == 0` |
 
-### 2.4 Ring 3 Isolation (`SYSCALL`), CoW `fork()` & Zero-Leak Accounting
+### 2.4 Ring 3 隔离（SYSCALL）、写时复制 fork 与零泄漏核算
 
-| Metric | Sample Size | Total Cycles | Average (`cyc/op`) | Status |
+| 评测指标 | 样本规模 | 总周期 | 均值（cyc/op） | 状态 |
 | :--- | ---: | ---: | ---: | :--- |
-| **Ring 3 `SYS_GETPID` Round-Trip** | {ring3_syscall['iters']} calls | {ring3_syscall['total_cycles']} | **{ring3_syscall['avg_cycles']} cyc/call** | `SYSCALL`/`SYSRET` |
-| **Ring 3 `fork()` Address-Space Clone** | 1 fork (4 shared pages) | {ring3_fork['cycles']} | {ring3_fork['cycles']} cyc | `isolated={ring3_fork.get('isolated', 'ok')}` |
-| **Ring 3 CoW Write `#PF` Fault** | {ring3_cow['pages']} pages | {ring3_cow['total_cycles']} | **{ring3_cow['avg_cycles']} cyc/page** | `cow_pf_delta=+{ring3['cow_pf_delta']}` |
-| **Zero-Leak Gate** | `syscalls=+{ring3['syscalls_delta']}` | {ring3['wall_cycles']} | — | `buddy_leaked={ring3['buddy_leaked']}`, `slub_leaked={ring3['slub_leaked']}` |
+| Ring 3 `SYS_GETPID` 往返 | {ring3_syscall['iters']} 次 | {int(ring3_syscall['total_cycles']):,} | **{ring3_syscall['avg_cycles']} cyc/call** | SYSCALL / SYSRET |
+| Ring 3 `fork` 地址空间克隆 | 1 次（4 共享页） | {int(ring3_fork['cycles']):,} | {int(ring3_fork['cycles']):,} cyc | `isolated={ring3_fork.get('isolated', 'ok')}` |
+| Ring 3 CoW 写保护缺页 | {ring3_cow['pages']} 页 | {int(ring3_cow['total_cycles']):,} | **{int(ring3_cow['avg_cycles']):,} cyc/page** | `cow_pf_delta=+{ring3['cow_pf_delta']}` |
+| 全路径零泄漏门禁 | `syscalls=+{ring3['syscalls_delta']}` | {int(ring3['wall_cycles']):,} | — | `buddy_leaked={ring3['buddy_leaked']}`，`slub_leaked={ring3['slub_leaked']}` |
 
----
+## 3. 五组单因素消融实验（`bench-agent`）
 
-## 3. Five-Group Single-Factor Ablation Suite (`bench-agent`)
+### 3.1 消融组 1：工作区存储 4 级递进对比（N={ab_g1['rounds']}，32 层提交深度）
 
-### 3.1 Group 1 — Workspace Storage 4-Level Progressive Ablation (`N={ab_g1['rounds']}`, 32-Layer Commit Depth)
-
-| Storage Level | Branch Create (`med cyc`) | 32-Layer Commit (`med` / `p95 cyc`) | Rewind (`med cyc`) | Physical 4K Pages | CAS Saved Pages | `ext4` Writebacks |
+| 存储层级 | 分支创建中位数（cyc） | 32 层提交（med / p95 cyc） | 回滚中位数（cyc） | 物理 4K 页 | CAS 省页 | ext4 盘回写 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1. `ext4_full_copy`** | {ab_g1['ext4_create_med']} | {ab_g1['ext4_commit_med']} (1 snap) | {ab_g1['ext4_rewind_med']} | — | 0 | {ab_g1['ext4_wb']} |
-| **2. `naive_file_cow`** | {ab_g1['naive_create_med']} | {ab_g1['naive_commit32_med']} / {ab_g1['naive_commit32_p95']} | {ab_g1['naive_rewind_med']} | {ab_g1['naive_pages']} | 0 | 0 |
-| **3. `ovnfs_class_memtier`** | {ab_g1['ovnfs_create_med']} | {ab_g1['ovnfs_commit32_med']} / {ab_g1['ovnfs_commit32_p95']} | {ab_g1['ovnfs_rewind_med']} | {ab_g1['ovnfs_pages']} | 0 | {ab_g1['ovnfs_wb']} |
-| **4. `layerfs_cas_manifest`** | **{ab_g1['lfs_create_med']}** | **{ab_g1['lfs_commit32_med']} / {ab_g1['lfs_commit32_p95']}** | **{ab_g1['lfs_rewind_med']}** (p95 {ab_g1['lfs_rewind_p95']}) | **{ab_g1['lfs_pages']}** | **{ab_g1['lfs_cas_saved']}** | **{ab_g1['lfs_wb']}** |
+| 1. `ext4_full_copy` | {int(ab_g1['ext4_create_med']):,} | {int(ab_g1['ext4_commit_med']):,}（单快照） | {int(ab_g1['ext4_rewind_med']):,} | — | 0 | {ab_g1['ext4_wb']} |
+| 2. `naive_file_cow` | {int(ab_g1['naive_create_med']):,} | {int(ab_g1['naive_commit32_med']):,} / {int(ab_g1['naive_commit32_p95']):,} | {int(ab_g1['naive_rewind_med']):,} | {ab_g1['naive_pages']} | 0 | 0 |
+| 3. `ovnfs_class_memtier` | {int(ab_g1['ovnfs_create_med']):,} | {int(ab_g1['ovnfs_commit32_med']):,} / {int(ab_g1['ovnfs_commit32_p95']):,} | {int(ab_g1['ovnfs_rewind_med']):,} | {ab_g1['ovnfs_pages']} | 0 | {ab_g1['ovnfs_wb']} |
+| 4. `layerfs_cas_manifest` | **{int(ab_g1['lfs_create_med']):,}** | **{int(ab_g1['lfs_commit32_med']):,} / {int(ab_g1['lfs_commit32_p95']):,}** | **{int(ab_g1['lfs_rewind_med']):,}**（p95 {int(ab_g1['lfs_rewind_p95']):,}） | **{ab_g1['lfs_pages']}** | **{ab_g1['lfs_cas_saved']}** | **{ab_g1['lfs_wb']}** |
 
-### 3.2 Group 2 — Ring 0 `PCB BranchContext` Direct VFS Routing vs. Cross-Task IPC File Service (`{ab_g2['ops']}` ops)
+### 3.2 消融组 2：Ring 0 `PCB BranchContext` 直接路由对比跨任务 IPC 文件服务（{ab_g2['ops']} 次操作）
 
-| Routing Path | Median (`cyc/op`) | P95 (`cyc/op`) | Speedup |
+| 路径路由方式 | 中位数（cyc/op） | P95（cyc/op） | 加速比 |
 | :--- | ---: | ---: | :--- |
-| **IPC File Service Daemon (cross-task round-trip)** | {ab_g2['ipc_med']} | {ab_g2['ipc_p95']} | 1.00x (baseline) |
-| **Ring 0 `PCB BranchContext` Direct VFS** | **{ab_g2['direct_med']}** | **{ab_g2['direct_p95']}** | **{fmt_x100(ab_g2['speedup_x100'])}** faster |
+| 跨任务 IPC 文件服务守护进程 | {int(ab_g2['ipc_med']):,} | {int(ab_g2['ipc_p95']):,} | 1.00×（基线） |
+| Ring 0 `PCB BranchContext` 直接 VFS 路由 | **{int(ab_g2['direct_med']):,}** | **{int(ab_g2['direct_p95']):,}** | **{fmt_x100(ab_g2['speedup_x100'])}** |
 
-### 3.3 Group 3 — Multi-Worker `2 MiB -> 4 KiB` Template Split & Unified `Session -> ToolCall` Quota Containment
+### 3.3 消融组 3：{ab_g3['workers']} Worker 共享 2 MiB 模板写时裂变与双路统一配额（N={ab_g3['rounds']}）
 
-| Configuration (`{ab_g3['workers']}` Workers, `N={ab_g3['rounds']}`) | Setup + 1-Page Write (`med` / `p95 cyc`) | Physical 4K Pages | Quota & Containment |
+| 内存配置（{ab_g3['workers']} Workers，N={ab_g3['rounds']}） | 准备与单页写（med / p95 cyc） | 物理 4K 页 | 配额与零连坐验证 |
 | :--- | ---: | ---: | :--- |
-| **Independent 4 KiB Private Copies** | {ab_g3['priv_setup_med']} / {ab_g3['priv_setup_p95']} | {ab_g3['priv_pages']} | Unshared full copies |
-| **Shared `2 MiB` Template (`2M->4K` CoW Split)** | **{ab_g3['tpl_setup_med']} / {ab_g3['tpl_setup_p95']}** | **{ab_g3['tpl_pages']}** | `unified_quota_ok={ab_g3['unified_quota_ok']}`, `parent_alive={ab_g3['parent_alive']}`, `leaked_pages={ab_g3['leaked_pages']}` |
+| 独立 4 KiB 私有拷贝 | {int(ab_g3['priv_setup_med']):,} / {int(ab_g3['priv_setup_p95']):,} | {int(ab_g3['priv_pages']):,} | 4 份全量副本 |
+| 共享 2 MiB 模板（2M→4K 写时裂变） | **{int(ab_g3['tpl_setup_med']):,} / {int(ab_g3['tpl_setup_p95']):,}** | **{int(ab_g3['tpl_pages']):,}** | `unified_quota_ok={ab_g3['unified_quota_ok']}`，`parent_alive={ab_g3['parent_alive']}`，`leaked_pages={ab_g3['leaked_pages']}` |
 
-### 3.4 Group 4 — {ab_g4['cpus']}-Core SMP Coordinator Wakeup Tail Latency 2×2 Ablation (`N={ab_g4['samples']}`)
+### 3.4 消融组 4：{ab_g4['cpus']} 核 SMP 协调者唤醒尾延迟 2×2 消融（N={ab_g4['samples']}）
 
-| Scheduler & Synchronization Configuration | Median (`cyc`) | P95 (`cyc`) | `PIP` Inherits |
+| 调度与同步配置 | 中位数（cyc） | P95（cyc） | PIP 继承次数 |
 | :--- | ---: | ---: | ---: |
-| **1. `RR`** (equal weight, PIP OFF) | {ab_g4['rr_med']} | {ab_g4['rr_p95']} | 0 |
-| **2. `EEVDF`** (equal weight, PIP OFF) | {ab_g4['eevdf_eq_med']} | {ab_g4['eevdf_eq_p95']} | 0 |
-| **3. `EEVDF + AgentRole QoS (no PIP)`** | {ab_g4['eevdf_qos_nopip_med']} | {ab_g4['eevdf_qos_nopip_p95']} | 0 |
-| **4. `EEVDF + AgentRole QoS + Transitive RtMutex PIP`** | **{ab_g4['eevdf_qos_pip_med']}** | **{ab_g4['eevdf_qos_pip_p95']}** | **{ab_g4['pip_inherits']}** |
+| 1. RR（等权，PIP 关闭） | {int(ab_g4['rr_med']):,} | {int(ab_g4['rr_p95']):,} | 0 |
+| 2. EEVDF（等权，PIP 关闭） | {int(ab_g4['eevdf_eq_med']):,} | {int(ab_g4['eevdf_eq_p95']):,} | 0 |
+| 3. EEVDF + AgentRole QoS（PIP 关闭） | {int(ab_g4['eevdf_qos_nopip_med']):,} | {int(ab_g4['eevdf_qos_nopip_p95']):,} | 0 |
+| 4. EEVDF + AgentRole QoS + 传递性 RtMutex PIP | **{int(ab_g4['eevdf_qos_pip_med']):,}** | **{int(ab_g4['eevdf_qos_pip_p95']):,}** | **{ab_g4['pip_inherits']}** |
 
-### 3.5 Group 5 — {ab_g5['cpus']}-Core `AgentDomain` Cross-Core Orphan Reap & Layered Security Overhead
+### 3.5 消融组 5：{ab_g5['cpus']} 核 `AgentDomain` 跨核孤儿收割与分层安全开销（N={ab_g5['rounds']} / N={ab_g5['sec_rounds']}）
 
-| Metric / Security Layer | Median (`cyc`) | P95 (`cyc`) | Verification |
+| 评测项 / 安全叠加层 | 中位数（cyc） | P95（cyc） | 核验结论 |
 | :--- | ---: | ---: | :--- |
-| **Cross-Core Double-Fork Orphan Atomic Reap (`N={ab_g5['rounds']}`)** | **{ab_g5['reap_med']}** | **{ab_g5['reap_p95']}** | `naive_survivors={ab_g5['naive_survivors']}` → `domain_survivors={ab_g5['domain_survivors']}`, `receipt={ab_g5['receipt_bytes']} B`, `reaped_total={ab_g5['orphans_reaped_total']}` |
-| **Layer 0: `bare_lookup`** | {ab_g5['bare_med']} | {ab_g5['bare_p95']} | Baseline direct VFS stat |
-| **Layer 1: `+capsicum_cap_mode`** | {ab_g5['cap_med']} | {ab_g5['cap_p95']} | + Capsicum rights verification |
-| **Layer 2: `+ovnfs_class_fence`** | {ab_g5['fence_med']} | {ab_g5['fence_p95']} | + BranchContext + PathClass + Fence |
-| **Layer 3: `+occ_epoch_check`** | {ab_g5['occ_med']} | {ab_g5['occ_p95']} | + Concord monotonic generation check |
+| 4 核双层 fork 孤儿原子收割（N={ab_g5['rounds']}） | **{int(ab_g5['reap_med']):,}** | **{int(ab_g5['reap_p95']):,}** | `naive_survivors={ab_g5['naive_survivors']}` → `domain_survivors={ab_g5['domain_survivors']}`，`receipt={ab_g5['receipt_bytes']} B`，`reaped_total={ab_g5['orphans_reaped_total']}` |
+| Layer 0：`bare_lookup`（直查基线） | {int(ab_g5['bare_med']):,} | {int(ab_g5['bare_p95']):,} | VFS 基础 `stat` |
+| Layer 1：`+capsicum_cap_mode` | {int(ab_g5['cap_med']):,} | {int(ab_g5['cap_p95']):,} | Capsicum 能力位核验（近似零开销） |
+| Layer 2：`+ovnfs_class_fence` | {int(ab_g5['fence_med']):,} | {int(ab_g5['fence_p95']):,} | 增加 BranchContext 规范化、路径分类与围栏校验 |
+| Layer 3：`+occ_epoch_check` | {int(ab_g5['occ_med']):,} | {int(ab_g5['occ_p95']):,} | 增加单调纪元 OCC 校验 |
 
-- **End-to-End Zero-Leak Verification**: `buddy_leaked={agent_b4['buddy_leaked']}`, `slub_leaked={agent_b4['slub_leaked']}`, `slub_large_leaked={agent_b4['slub_large_leaked']}`, `cas_leaked={ab_g5['cas_leaked']}`, `domains_leaked={ab_g5['domains_leaked']}` (`PASS`).
+- **全栈零泄漏门禁**：`buddy_leaked={agent_b4['buddy_leaked']}`、`slub_leaked={agent_b4['slub_leaked']}`、`slub_large_leaked={agent_b4['slub_large_leaked']}`、`cas_leaked={ab_g5['cas_leaked']}`、`domains_leaked={ab_g5['domains_leaked']}`（PASS）。
 
----
-
-## 4. Raw Machine-Readable Serial Output
+## 4. 机器可读原始串口输出归档
 
 ```text
 {chr(10).join(bench_lines)}

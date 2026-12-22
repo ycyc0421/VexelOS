@@ -1,40 +1,29 @@
-# Lab 1: Huge-Page Copy-on-Write (`2 MiB -> 4 KiB` Split)
+# Lab 1：2 MiB 大页写时 4 KiB 裂变 CoW 与配额守恒（Huge-Page CoW Split）
 
-## Learning Objectives
+## 实验目标
 
-1. Understand x86-64 4-level (`PML4 -> PDPT -> PD -> PT`) vs. 3-level (`PS=1` 2 MiB PDE) page-table translation and TLB reach.
-2. Implement online `2 MiB -> 4 KiB` copy-on-write (CoW) page splitting on Ring 3 write protection faults (`#PF`, `P=1, W=1`).
-3. Enforce unified memory quota pre-charging (`SandboxMemAccount`) and zero-leak rollback before allocating intermediate page-table frames.
+1. 理解 x86_64 四级分页（`PML4 -> PDPT -> PD -> PT`）与三级 2 MiB 大页（`PD.PS = 1`）的硬件转换与 TLB 覆盖差异。
+2. 在 Ring 3 写保护 `#PF` 异常路径中实现 2 MiB 共享只读大页模板向 512 个只读 4 KiB PTE 的在线裂变。
+3. 严格落实“先预扣配额、后分配裂变、失败精确回滚”的 `SandboxMemAccount` 守恒不变量。
 
-## Source Code Anchor
+## 源码锚点与上下文
 
-- Primary file: [`kernel/src/mm/address_space.rs`](../../kernel/src/mm/address_space.rs)
-- Target method: `AddressSpace::try_handle_user_page_fault` (2 MiB shared template CoW branch)
-- Supporting page-table helper: `vmm::try_split_user_2m_in_from_pf` in `kernel/src/mm/vmm/`
+- **目标文件**：[`kernel/src/mm/address_space.rs`](../../kernel/src/mm/address_space.rs)
+- **目标方法**：`AddressSpace::try_handle_user_page_fault` 中的 2 MiB 共享大页分支 `if walk.page_size == Some(PageSize::Size2M)`，对应 `TODO(Lab 1)` 桩代码
+- **持锁上下文**：持有单进程 `AddressSpace` 自旋锁（`IF=0`），严禁阻塞；遇锁争用或延迟退费队列非空须返回 `Ok(UserPfOutcome::Retry)`。
+- **关键辅助 API**：
+  - `self.mem_account.try_charge_vm_from_pf(1)` / `self.mem_account.release_vm(1)`
+  - `vmm::try_split_user_2m_in_from_pf(self.pml4_phys, page_va)`（自动保留 `USER | NO_EXECUTE` 并迁移 `PAT` 位）
+  - `vmm::try_walk_va_in(self.pml4_phys, page_va)`（裂变后刷新 `walk` 进入 4 KiB CoW 分支）
 
-## Core Invariants
+## 实验步骤与判分命令
 
-- **Attribute inheritance**: Splitting a read-only `2 MiB` PDE (`PRESENT | USER | NO_EXECUTE`) into 512 `4 KiB` PTEs must preserve `USER` and `NO_EXECUTE` on all 512 entries and keep every entry read-only until the faulting page is privatized.
-- **Quota before allocation**: Charge 1 VM page via `self.mem_account.try_charge_vm_from_pf(1)` *before* allocating a `4 KiB` PT frame; on any split failure (`LockContended`, `OutOfMemory`, or error), immediately call `self.mem_account.release_vm(1)`.
-- **Minimal physical expansion**: Writing a single byte inside a shared `2 MiB` template must privatize only **1 × 4 KiB page** (512× memory savings vs. copying the full 2 MiB region) with zero leaked frames on exit.
+```bash
+python3 scripts/grade-labs.py --prepare lab1   # 下发 Lab 1 题目 TODO 桩
+make iso-smoke && make grade                   # 确认 Lab 1 当前为 0/25 FAIL
+# 编辑 kernel/src/mm/address_space.rs 完成 TODO(Lab 1)
+make iso-smoke && make grade                   # 验证 Lab 1 25/25 与 TOTAL: 100/100 PASS
+python3 scripts/grade-labs.py --restore lab1   # 还原参考实现（已编辑 TODO 时用 git checkout -- kernel/src/mm/address_space.rs）
+```
 
-## Student Workflow
-
-1. Apply the starter exercise patch (zero-warning stub):
-   ```bash
-   python3 scripts/grade-labs.py --prepare lab1
-   ```
-2. Build and confirm Lab 1 fails before your implementation:
-   ```bash
-   make iso-smoke && make grade
-   ```
-3. Implement the `// TODO(Lab 1)` block in `kernel/src/mm/address_space.rs`.
-4. Rebuild and verify `Lab 1 (25/25)` and `TOTAL: 100/100 PASS`:
-   ```bash
-   make iso-smoke && make grade
-   ```
-5. To restore the reference solution at any time:
-   ```bash
-   python3 scripts/grade-labs.py --restore lab1
-   ```
-   *(If you already edited the `TODO` lines and `git apply -R` rejects the reverse patch, discard local edits with `git checkout -- kernel/src/mm/address_space.rs`.)*
+> 详细函数走读、排障指南与 F1/F2 HUD 观测说明见 [`docs/TEACHING_MANUAL.md`](../../docs/TEACHING_MANUAL.md)。
