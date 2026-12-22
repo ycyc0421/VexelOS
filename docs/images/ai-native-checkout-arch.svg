@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 510" width="880" height="510" role="img" aria-label="VexelOS 四层内核原生 LayerFS 数据流与统一内存配额拓扑图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 510" width="880" height="510" role="img" aria-label="内存态页级 CAS 事务工作区层（fs/layerfs）与统一资源容器配额拓扑图">
   <defs>
     <style>
       .t-title { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
@@ -28,14 +28,14 @@
   <rect x="0" y="0" width="880" height="510" fill="#ffffff"/>
 
   <!-- Header -->
-  <text x="20" y="28" class="t-title">LayerFS 四层数据流与 SandboxMemAccount 双路统一硬配额拓扑</text>
-  <text x="20" y="46" class="t-sub">左：会话内存态页级 CAS 与显式三路合并落盘边界 · 右：用户态 VM 与 LayerFS 物理页双路统一记账闭环</text>
+  <text x="20" y="28" class="t-title">内存态页级 CAS 事务工作区层 (fs/layerfs) 与双路统一硬配额拓扑</text>
+  <text x="20" y="46" class="t-sub">左：架于 ext4+JBD2 之上的纯内存态覆盖层与三路合并边界 · 右：用户态 VM 与工作区页统一资源容器</text>
   <line x1="20" y1="56" x2="860" y2="56" stroke="#cbd5e1" stroke-width="1"/>
 
   <!-- ===================== LEFT PANEL: 4-Layer LayerFS Dataflow ===================== -->
   <rect x="20" y="68" width="528" height="424" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="20" y="68" width="246" height="22" rx="2" fill="#0284c7"/>
-  <text x="29" y="83" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">A. LayerFS 严格向下无环四层数据流</text>
+  <rect x="20" y="68" width="286" height="22" rx="2" fill="#0284c7"/>
+  <text x="29" y="83" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">A. 内存态工作区层 (fs/layerfs) 四级无环数据流</text>
 
   <!-- Policy Classifier Gate -->
   <rect x="36" y="102" width="234" height="62" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.2"/>
@@ -123,9 +123,9 @@
   <text x="592" y="346" class="t-box-b">CoW 私有页</text>
   <text x="592" y="362" class="t-box-b">匿名/mmap 页</text>
 
-  <!-- Source 2: LayerFS Pages -->
+  <!-- Source 2: Workspace Overlay Pages -->
   <rect x="718" y="294" width="124" height="82" rx="3" fill="#ffffff" stroke="#0284c7" stroke-width="1.1"/>
-  <text x="728" y="313" class="t-sky">LayerFS 页</text>
+  <text x="728" y="313" class="t-sky">工作区层页</text>
   <text x="728" y="330" class="t-box-b">WriteBuffer</text>
   <text x="728" y="346" class="t-box-b">历史提交去重页</text>
   <text x="728" y="362" class="t-box-b">总账对账归零</text>

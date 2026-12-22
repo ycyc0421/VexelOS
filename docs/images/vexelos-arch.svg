@@ -29,7 +29,7 @@
 
   <!-- Header -->
   <text x="20" y="28" class="t-title">VexelOS 四层模块化多核内核总体架构与跨层控制/数据流</text>
-  <text x="20" y="46" class="t-sub">no_std Rust x86_64 · 4-Core SMP · Zero-VirtIO HAL · 4-Layer CAS LayerFS · 38 受控系统调用</text>
+  <text x="20" y="46" class="t-sub">no_std Rust x86_64 · 4-Core SMP · Zero-VirtIO HAL · ext4+JBD2 · 内存态 CAS 工作区 · 38 ABI</text>
   <line x1="20" y1="56" x2="860" y2="56" stroke="#cbd5e1" stroke-width="1"/>
 
   <!-- ===================== L4: Ring 3 User Space & Whitebox HUD ===================== -->
@@ -61,17 +61,17 @@
 
   <!-- ===================== L3: Agent Contracts, LayerFS, Storage & Network ===================== -->
   <rect x="20" y="198" width="840" height="114" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="20" y="198" width="198" height="22" rx="2" fill="#0284c7"/>
-  <text x="29" y="213" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">L3 · 契约、LayerFS、存储与网络</text>
+  <rect x="20" y="198" width="218" height="22" rx="2" fill="#0284c7"/>
+  <text x="29" y="213" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">L3 · 存储底座、工作区层、隔离与网络</text>
 
   <rect x="34" y="228" width="218" height="74" rx="3" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.2"/>
-  <text x="46" y="247" class="t-red">Agent 契约 &amp; Capsicum 沙箱</text>
-  <text x="46" y="264" class="t-box-b">BranchContext 透明路由 · 72B 回执</text>
+  <text x="46" y="247" class="t-red">沙箱隔离原语 &amp; 能力模式</text>
+  <text x="46" y="264" class="t-box-b">BranchContext 视图 · 72B 回执</text>
   <text x="46" y="280" class="t-box-b">AgentDomain 孤儿收割 · ECAPMODE</text>
   <text x="46" y="295" class="t-box-b">64 条审计环 · Cap-FD IPC / epoll</text>
 
   <rect x="272" y="228" width="214" height="74" rx="3" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.2"/>
-  <text x="284" y="247" class="t-tag">4 层内核原生 LayerFS (/wt)</text>
+  <text x="284" y="247" class="t-tag">内存态 CAS 工作区 (fs/layerfs)</text>
   <text x="284" y="264" class="t-box-b">纯整型 SHA-256 CAS · 四类路径策略</text>
   <text x="284" y="280" class="t-box-b">扁平 Manifest · 53-bit Slot+Gen</text>
   <text x="284" y="295" class="t-box-b">三路合并 · Change-Time Fence</text>
@@ -79,11 +79,11 @@
   <rect x="506" y="228" width="186" height="74" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
   <text x="518" y="247" class="t-teal">VFS · PageCache · ext4</text>
   <text x="518" y="264" class="t-box-b">1024 桶零堆 LRU/Clock 缓存</text>
-  <text x="518" y="280" class="t-box-b">ext4 Extent + JBD2 WAL</text>
+  <text x="518" y="280" class="t-box-b">ext4 Extent + 物理块 WAL 子集</text>
   <text x="518" y="295" class="t-box-b">65 点掉电零损坏 (e2fsck=0)</text>
 
   <rect x="708" y="228" width="138" height="74" rx="3" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1"/>
-  <text x="719" y="247" class="t-box-h">裸机 TCP/IP 栈</text>
+  <text x="719" y="247" class="t-box-h">精简裸机 TCP/IP</text>
   <text x="719" y="264" class="t-box-b">Eth/ARP/IPv4/UDP</text>
   <text x="719" y="280" class="t-box-b">16 槽 TCP · ChaCha20</text>
   <text x="719" y="295" class="t-box-b">CAP_NET 单端点隔离</text>
@@ -117,7 +117,7 @@
   <text x="336" y="419" class="t-box-b">PCID · 可睡眠 #PF · 同 Inode W^X 反别名</text>
 
   <rect x="594" y="382" width="234" height="54" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.1"/>
-  <text x="606" y="401" class="t-box-h">4 核 EEVDF / MLFQ / RR &amp; PIP</text>
+  <text x="606" y="401" class="t-box-h">4 核定长 EEVDF / MLFQ / RR</text>
   <text x="606" y="419" class="t-box-b">Switching 栈交接 · 传递性 PIP</text>
 
   <!-- Inter-layer arrows L2 <-> L1 (y=446..480) -->

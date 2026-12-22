@@ -1,10 +1,10 @@
 # VexelOS
 
-面向 AI Agent 并发沙箱执行的 x86_64 多核白盒教学操作系统内核（v0.7.0）
+基于 `no_std` Rust 的 x86_64 多核白盒教学操作系统内核（v0.7.0）
 
-`no_std Rust` · `x86_64 4-Core SMP` · `Zero-VirtIO Hardware Stack` · `4-Layer CAS LayerFS` · `Auto-Graded OS Labs`
+`no_std Rust` · `x86_64 4-Core SMP` · `Zero-VirtIO Hardware` · `ext4 + JBD2 WAL` · `Memory CAS Workspace` · `Auto-Graded Labs`
 
-现代 AI Agent 在并行代码探索与工具调用中，频繁触发分支快照、回滚与子进程派生。传统用户态方案依赖目录全量拷贝与容器外挂胶水，既造成严重磁盘写放大，又无法在单一内核边界内统一约束内存配额与跨核孤儿进程。VexelOS 将事务型工作区、统一层次配额、跨核进程域收割与不可逆能力沙箱原生下沉至 Ring 0，构建出一套可实测、可消融、可白盒观测的多核操作系统内核。
+VexelOS 是一套从零构建的 x86_64 多核通用教学操作系统内核，完整覆盖 BIOS/UEFI 双模引导、4 核 APIC SMP、零 VirtIO 真实硬件驱动栈（PCI AHCI SATA DMA、Intel e1000、PAT WC 2D 脏矩形 GOP）、4K/2M 混合分页与零拷贝文件映射、多核抢占调度与传递性优先级继承，以及与宿主机 `e2fsck` 互认的 ext4 Extent 与 JBD2 预写日志底座。在此多核 OS 底座之上，系统针对并发 AI Agent 沙箱执行中的目录拷贝放大、内存与脏页分账失控、跨核孤儿残留及越权访问四类典型开销，内建了内存态页级 CAS 事务工作区层、层次资源容器配额、跨核进程组孤儿收割与受 Capsicum 启发的能力隔离原语，形成一套可实测、可消融、可白盒观测的教学内核。
 
 ![VexelOS 四层模块化多核内核总体架构图](./docs/images/vexelos-arch.svg)
 
@@ -20,7 +20,7 @@ make test-smoke     # 运行 8 模式全栈冒烟测试与 65 点掉电恢复（
 make grade          # 运行 4 核无头 100 分制四实验自动判分器
 ```
 
-启动进入 `vexel>` 后键入 `sh`，即可在 Ring 3 `/bin/sh.elf` 中体验内存态分支提交、72 字节不可伪造执行回执、凭据读取拦截与微秒级回滚：
+启动进入 `vexel>` 后键入 `sh`，即可在 Ring 3 `/bin/sh.elf` 中体验内存态工作区分支提交、72 字节内核执行回执、敏感凭据读取拦截与微秒级回滚：
 
 ```text
 vexel-sh> wt create fix_bug /mnt/ext4/var
@@ -44,27 +44,27 @@ vexel-sh> wt discard fix_bug
 
 1. **硬件与存储巡检**：输入 `sysinfo`、`smp`、`disk`、`mem` 查看 4 核 SMP 上线状态、PCI AHCI SATA DMA、PAT WC 双缓冲帧缓冲与四大 VFS 挂载点。
 2. **Ring 3 交互式 Shell**：输入 `sh` 进入 `/bin/sh.elf`，测试多级管道、`<`/`>`/`>>` 重定向、13 个内建文件命令以及 `wt` 时间线与 `domrun` 沙箱执行器。
-3. **契约与隔离演练**：依次执行 `demo contracts`、`demo agent`、`demo mmap`、`demo swarm`、`demo net`，逐项验证四大 Agent 契约、统一文件映射、能力 FD 传递 IPC 与单端点网络隔离。
+3. **内核隔离原语演练**：依次执行 `demo contracts`、`demo agent`、`demo mmap`、`demo swarm`、`demo net`，逐项验证进程级工作区视图、统一文件映射、能力 FD 传递 IPC 与单端点网络隔离。
 4. **量化基准与掉电验证**：运行 `bench-all`、`bench-agent` 与 `bench-crash` 复现核心微基准、5 组单因素消融与 65 点块层掉电恢复。
 5. **白盒实时教学 HUD**：任意时刻按 `F1`–`F4` 切入开中断四面板图形遥测界面，按 `Esc`、`F5` 或 `q` 瞬时返回控制台并释放全部临时缓冲。
 
 ## 四大核心架构设计
 
-### 1. 内存态页级 CAS LayerFS 与 JBD2 持久底座
+### 1. 4 核 SMP 硬件底座、定长槽位 EEVDF 调度与传递性 PIP
 
-LayerFS 按严格无环四层组织，在会话期内将工作区修改与不可变扁平 Manifest 驻留于纯 32 位整型 SHA-256 内容寻址页池，配合五级单调路径策略硬拦截凭据文件，探索阶段彻底消除磁盘写放大。仅当协调者审阅通过并执行显式三路合并时，净变更才经由 ext4 Extent 与 JBD2 WAL 事务原子落盘，并通过 65 点整块与跨扇区撕裂掉电测试。
+硬件层坚持零 VirtIO 规范，覆盖 Limine BIOS/UEFI 双模引导、4 核 APIC SMP 两阶段跨核栈交接、内嵌刷页轮询的防死锁 Ticket 自旋锁、PCI AHCI SATA DMA、Intel e1000 硬件中断网卡与 PAT WC 2D 脏矩形双缓冲控制台。调度器支持 RR、MLFQ 与基于定长任务槽位的 EEVDF 虚拟截止期调度在线热切换，配套跨核传递性 `RtMutex` 优先级继承与开中断四面板 GOP 教学 HUD，让多核内核内部状态实时可见。
 
-### 2. 零拷贝共享映射、2M→4K 写时裂变与双路统一配额
+### 2. 混合分页、2M→4K 写时裂变与统一文件映射
 
-内存子系统由 Buddy、SLUB 与确定性释放清零底座构成，支持 VMM 与 Page Cache 物理帧融合的文件映射及可睡眠缺页读盘。并发 Worker 共享只读 2 MiB 大页模板并在首次写入时在线裂变为 4 KiB CoW 页，用户态虚拟内存与 LayerFS 工作区页统一记入 Session 至 ToolCall 两级硬配额账本，并借助两级延迟退费不变量消除紧配额假阳性，防止失控任务连坐父会话。
+内存子系统由 Buddy、SLUB 与确定性 `PG_ZERO_ON_FREE` 底座构成，支持 PCID 与 VMM ↔ Page Cache 物理帧零拷贝共享文件 `mmap`（含可睡眠缺页读盘与二次校验）。并发沙箱共享只读 2 MiB 大页模板并在首次写入时在线裂变为 4 KiB CoW 页，用户态虚拟内存与工作区写缓冲页统一归入 Session 至 ToolCall 两级层次资源容器账本 `SandboxMemAccount`，并借助两级延迟退费不变量消除紧配额假阳性。
 
-### 3. 四大 Agent 执行契约、72B 回执与 Capsicum 能力沙箱
+### 3. ext4 JBD2 持久底座与内存态页级 CAS 事务工作区（`fs/layerfs`）
 
-系统通过 `SYS_AGENT_DOMAIN` 提供进程树级不可逃逸分支路径路由、跨 4 核 `IPI_RESCHED` 双层 `fork` 孤儿原子收割、72 字节不可伪造 `ExecutionReceipt` 回执与单调纪元乐观并发控制。结合 38 项精简正交系统调用、不可逆 `SYS_CAP_ENTER` 能力模式及裸机 Intel e1000 TCP/IP 栈，实现单端点白名单网络隔离与即时连接熔断。
+持久层实现与宿主机 `e2fsck -fn` 互认的 ext4 Extent 与 JBD2 物理块 WAL 核心读写子集，并通过 65 点整块与跨扇区撕裂掉电测试（零损坏）。架于该持久底座之上的 `fs/layerfs` 模块（8 文件 3,877 行，约占全仓 4.6%）是纯内存态（RAM-backed）事务工作区覆盖层，不定义独立磁盘格式，重启即清空，持久化仅经三路合并原子落盘至 ext4。该层在 `no_std` Rust 中融合了四类路径分流与变更围栏（借鉴自 `stencil-hq/ovnfs`）及 4 KiB 页帧 SHA-256 CAS 去重与扁平不可变 Manifest（借鉴自 `Ephemeral-AI-Lab/layerfs`）。
 
-### 4. 4 核 EEVDF 调度、传递性 PIP 与白盒教学 HUD
+### 4. 并发沙箱隔离原语、跨核孤儿收割与受 Capsicum 启发的能力控制
 
-硬件层坚持零 VirtIO 规范，覆盖 BIOS/UEFI 双模引导、4 核 SMP 两阶段跨核栈交接、防死锁 IPI TLB Shootdown、PCI AHCI SATA DMA 与 PAT WC 脏矩形双缓冲控制台。调度器支持 EEVDF、MLFQ 与 RR 在线热切换及跨核传递性 `RtMutex` 优先级继承，并内置开中断四面板 GOP 教学 HUD 实时呈现底层状态。
+围绕经典操作系统隔离机制，内核经 `SYS_AGENT_DOMAIN` 提供进程级工作区挂载视图（`PCB BranchContext`）、跨 4 核 `IPI_RESCHED` 双层 `fork` 进程组孤儿强制收割（`AgentDomain`，类似内核 Job Object / `cgroup.kill`）、72 字节不可伪造内核资源审计回执（`ExecutionReceipt`，类似原子化 `getrusage`）以及 256 槽保守单调纪元乐观并发控制（OCC）与 `ESTALE` 代数句柄。配合受 Capsicum 启发的不可逆能力模式 `SYS_CAP_ENTER`、句柄权限单调收窄吊销与精简零依赖 e1000 TCP/IP 单端点白名单，将最小权限边界收敛在 38 项正交系统调用内。
 
 ## 核心实测对比速览
 
@@ -72,7 +72,7 @@ LayerFS 按严格无环四层组织，在会话期内将工作区修改与不可
 
 | 评测维度 | 传统基线 | VexelOS 原语 | 核心收益 |
 | :--- | :--- | :--- | :--- |
-| 工作区分支创建（G1） | ext4 全量目录拷贝：625.08M cyc | LayerFS 内存态分支：1.56M cyc | **400×** 加速，会话期盘回写归零 |
+| 工作区分支创建（G1） | ext4 全量目录拷贝：625.08M cyc | 内存态 CAS 工作区（`fs/layerfs`）：1.56M cyc | **400×** 加速，会话期盘回写归零 |
 | 32 层历史物理页占用（G1） | 无去重文件 CoW：546 页 | SHA-256 CAS + 扁平 Manifest：26 页 | **21×** 内存压缩，回滚 30,275 cyc |
 | 分支路径访问路由（G2） | 跨任务 IPC 文件服务：17,659 cyc/op | Ring 0 `BranchContext` 直查：5,814 cyc/op | **3.03×** 路径访问提速 |
 | 4 Worker 模板内存扩展（G3） | 独立 4 KiB 私有拷贝：2,048 页 | 共享 2 MiB 模板写时裂变：516 页 | 近 **4×** 省页，失控子域零连坐 |
@@ -86,7 +86,7 @@ LayerFS 按严格无环四层组织，在会话期内将工作区修改与不可
 | `F1:Memory` — Buddy / SLUB / 配额与裂变遥测 | `F2:VMM/PT` — 4K/2M 页表遍历与内核 VMA |
 | :---: | :---: |
 | ![F1 Memory HUD](./docs/images/hud-f1-memory.png) | ![F2 VMM/PT HUD](./docs/images/hud-f2-vmm.png) |
-| `F3:Sched/PIP` — 4 核负载、TSC 甘特图与 11.0× PIP | `F4:FS/Audit` — 挂载点、LayerFS CAS 与审计环 |
+| `F3:Sched/PIP` — 4 核负载、TSC 甘特图与 11.0× PIP | `F4:FS/Audit` — 挂载点、CAS 工作区与审计环 |
 | ![F3 Sched/PIP HUD](./docs/images/hud-f3-sched-pip.png) | ![F4 FS/Audit HUD](./docs/images/hud-f4-fs-audit.png) |
 
 项目内置 4 套与主干代码零侵入解耦的补丁式原理实验，每题 25 分，满分 100 分。执行 `python3 scripts/grade-labs.py --prepare lab1` 下发题目桩代码，完成后运行 `make iso-smoke && make grade` 自动重编判分，最后用 `--restore lab1` 一键还原：
@@ -96,13 +96,13 @@ LayerFS 按严格无环四层组织，在会话期内将工作区修改与不可
 | [labs/lab1_hugepage_cow](./labs/lab1_hugepage_cow/README.md) | 25 | 2 MiB 至 4 KiB 写时 CoW 裂变与配额预扣回滚（`kernel/src/mm/address_space.rs`） | `F1` / `F2` |
 | [labs/lab2_smp_pip](./labs/lab2_smp_pip/README.md) | 25 | 4 核优先级反转复现与传递性 `RtMutex` 优先级继承（`kernel/src/sync/rt_mutex.rs`） | `F3` |
 | [labs/lab3_ext4_jbd2_recovery](./labs/lab3_ext4_jbd2_recovery/README.md) | 25 | ext4 JBD2 WAL 两趟崩溃恢复、撤销支配与 65 点掉电检验（`kernel/src/fs/ext4/jbd2.rs`） | `F4` / `bench-crash` |
-| [labs/lab4_layerfs_cas_sandbox](./labs/lab4_layerfs_cas_sandbox/README.md) | 25 | LayerFS 页级 SHA-256 CAS 去重与 Secret 零信任拦截（`kernel/src/fs/layerfs/{cas,policy}.rs`） | `F4` / `sh` |
+| [labs/lab4_layerfs_cas_sandbox](./labs/lab4_layerfs_cas_sandbox/README.md) | 25 | 内存态 CAS 工作区去重与 Secret 零信任拦截（`kernel/src/fs/layerfs/{cas,policy}.rs`） | `F4` / `sh` |
 
 ## 文档导航、工程规模与许可
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [docs/DESIGN.md](./docs/DESIGN.md) | 《VexelOS 系统设计文档》，涵盖架构权衡、数据结构布局、并发协议、消融剖析与参考文献 |
+| [docs/DESIGN.md](./docs/DESIGN.md) | 《VexelOS 系统设计文档》，涵盖多核底座、架构权衡、数据结构布局、并发协议与消融剖析 |
 | [docs/VexelOS-系统设计文档.pdf](./docs/VexelOS-系统设计文档.pdf) | 《VexelOS 系统设计文档》离线排版 A4 正式交付版 |
 | [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) | 4 核 AHCI DMA 核心微基准、5 组单因素消融、65 点掉电恢复报告与原始串口日志 |
 | [docs/TEACHING_MANUAL.md](./docs/TEACHING_MANUAL.md) | 《VexelOS 操作系统原理教学实验指导书》，含函数签名走读、内核 API 速查与排障指南 |

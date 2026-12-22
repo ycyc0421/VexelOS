@@ -138,7 +138,7 @@ python3 scripts/grade-labs.py --restore lab1      # 还原参考实现（已改 
 - 在 `vexel>` 执行 `disk` 与 `bench-crash`，核对 65 点掉电结果：`state_S0=24 state_S1=32 state_S2=9`、`jbd2_replays=26`、`torn_rollbacks=4`、`corruptions=0`。
 - **自动判分硬断言**：`[PASS] ext4 JBD2 Recovery:`、`[PASS] ext4 TxGuard & Checkpoint Safety:`、`crash_points == 65`、`corruptions == 0`、`jbd2_replays >= 1`、`torn_rollbacks >= 1`。
 
-## 六、Lab 4（25 分）：LayerFS 页级 SHA-256 CAS 去重与 Secret 零信任拦截
+## 六、Lab 4（25 分）：内存态页级 CAS 工作区去重与 Secret 零信任拦截（`fs/layerfs`）
 
 ### 6.1 挖空目标与函数上下文走读
 
@@ -187,6 +187,6 @@ exit
 
 ## 七、拓展思考题
 
-1. **跨层配额协同（Lab 1 + Lab 4）**：若用户态虚拟内存与 LayerFS 工作区页分开记账，恶意 Agent 可以通过哪种写入模式绕过内存限制？两级延迟退费不变量 $I_{\text{pending}}$ 如何避免紧配额下的假阳性 `ENOMEM`？
+1. **跨层配额协同（Lab 1 + Lab 4）**：若用户态虚拟内存与内存态工作区层（`fs/layerfs`）物理页分开记账，失控进程可以通过哪种写入模式绕过内存限制？两级延迟退费不变量 $I_{\text{pending}}$ 如何避免紧配额下的假阳性 `ENOMEM`？
 2. **多核锁序设计（Lab 2 + Lab 4）**：为什么 `put_write_buffer` 必须先在锁外算哈希、释锁后再归还重复页？在 4 核高并发提交场景下，这对系统吞吐和中断延迟有何影响？
 3. **内存态快照与持久化边界（Lab 3 + Lab 4）**：结合消融组 1（400× 建分支、21× 省页、0 盘回写）与 65 点掉电矩阵（`corruptions=0`），分析将探索期工作树驻留内存态而仅在显式三路合并时经 JBD2 落盘的系统工程权衡。

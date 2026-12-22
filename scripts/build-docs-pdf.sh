@@ -1093,10 +1093,10 @@ for k, v in meta_rows:
     cover_table_rows.append(f'<tr><td class="cm-k">{html.escape(k)}</td><td class="cm-v">{v}</td></tr>')
 # Add architecture & verification summary rows cleanly
 cover_table_rows.extend([
-    '<tr><td class="cm-k">目标架构与硬件</td><td class="cm-v">x86_64 4 核 SMP（xAPIC/IOAPIC + IPI TLB Shootdown）· Limine v9.6.7 BIOS/UEFI 双模单 ISO · 零 VirtIO（PCI AHCI SATA DMA + Intel e1000）</td></tr>',
-    '<tr><td class="cm-k">源码与依赖规模</td><td class="cm-v">142 个 Rust 源文件 / 84,268 行自主 <code>no_std</code> 代码（内核 78,067 行 + 用户态 6,201 行）· 单一直接外部依赖 <code>limine 0.5.0</code></td></tr>',
-    '<tr><td class="cm-k">核心内核原语</td><td class="cm-v">4 层页级 CAS LayerFS · 统一 VMM/PageCache 文件映射 · 2M→4K 写时裂变与层次硬配额 · 跨核传递性 PIP · 四大 Agent 执行契约与 Capsicum 沙箱</td></tr>',
-    '<tr><td class="cm-k">教学与自动判分</td><td class="cm-v">开中断四面板 GOP 实时白盒 HUD（F1–F4）· 4 套零核心侵入补丁实验 · 4 核无头 100 分制一键自动判分器（<code>make grade</code>）</td></tr>',
+    '<tr><td class="cm-k">多核与硬件底座</td><td class="cm-v">x86_64 4 核 SMP（xAPIC/IOAPIC + IPI TLB Shootdown）· Limine v9.6.7 BIOS/UEFI 双模单 ISO · 零 VirtIO（PCI AHCI SATA DMA + Intel e1000 + PAT WC GOP）</td></tr>',
+    '<tr><td class="cm-k">内存调度与持久层</td><td class="cm-v">4K/2M 混合分页与 2M→4K 写时裂变 · VMM↔PageCache 零拷贝 mmap · 定长槽位 EEVDF/MLFQ/RR 与跨核传递性 PIP · ext4 Extent + JBD2 物理块 WAL 核心子集</td></tr>',
+    '<tr><td class="cm-k">沙箱隔离原语</td><td class="cm-v">内存态页级 CAS 事务工作区层（<code>fs/layerfs</code>）· 层次资源容器统一硬配额 · 跨 4 核孤儿收割与 72B 回执 · 受 Capsicum 启发的能力模式与单端点 <code>CAP_NET</code></td></tr>',
+    '<tr><td class="cm-k">代码规模与教学</td><td class="cm-v">142 个 Rust 源文件 / 84,268 行自主 <code>no_std</code> 代码（单一直接依赖 <code>limine 0.5.0</code>）· IF=1 四面板 HUD · 4 套零侵入自动判分实验（<code>make grade</code>）</td></tr>',
 ])
 
 cover_html = (
@@ -1104,15 +1104,15 @@ cover_html = (
     '<div class="cover-top-rule"></div>'
     '<div class="cover-kicker">2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（26OS_HDK）</div>'
     f'<h1 class="cover-title">{html.escape(doc_title_text)}</h1>'
-    '<p class="cover-subtitle">面向 AI Agent 并发沙箱执行的 <code>no_std</code> Rust x86_64 多核白盒教学操作系统内核</p>'
+    '<p class="cover-subtitle">基于 <code>no_std</code> Rust 的 x86_64 多核白盒教学操作系统内核</p>'
     '<div class="cover-accent-bar"></div>'
     '<div class="cover-summary-box">'
     '<div class="cover-summary-title">摘要 · ABSTRACT</div>'
     '本文档系统阐述 VexelOS v0.7.0 的内核架构权衡、核心数据结构布局、多核并发协议、存储持久化边界与定量消融分析。'
-    'VexelOS 针对并发 AI Agent 探索执行中的写放大、内存配额连坐、多锁链优先级反转与跨核孤儿进程泄露四大系统痛点，'
-    '将 4 层内存态页级 SHA-256 CAS 工作区文件系统（LayerFS）、Session 至 ToolCall 双路统一硬配额、2 MiB 至 4 KiB 写时裂变、'
-    '跨核传递性实时优先级继承以及 72 字节不可伪造执行回执原生下沉至 Ring 0，并基于零 VirtIO 硬件底座构建起 65 点掉电零损坏恢复、'
-    '开中断四面板白盒教学 HUD 与四套零侵入自动判分实验的完整工程闭环。'
+    'VexelOS 立足于从零构建的 x86_64 4 核 SMP 通用教学操作系统底座，涵盖零 VirtIO 真实硬件驱动栈（PCI AHCI SATA DMA、Intel e1000、PAT WC 脏矩形 GOP）、'
+    '2 MiB 至 4 KiB 写时裂变与统一文件映射、定长槽位 EEVDF/MLFQ/RR 与跨核传递性优先级继承，以及与宿主机 <code>e2fsck</code> 互认的 ext4 Extent 与 JBD2 预写日志及 65 点掉电恢复；'
+    '在此底座之上，针对并发 AI Agent 沙箱负载内建内存态页级 CAS 事务工作区层（<code>fs/layerfs</code>）、双路统一资源容器配额、跨核进程组孤儿收割、72 字节内核审计回执与受 Capsicum 启发的能力模式，'
+    '并配套开中断四面板白盒教学 HUD 与四套零侵入自动判分实验。'
     '</div>'
     '<table class="cover-meta-table"><tbody>' + "".join(cover_table_rows) + '</tbody></table>'
     '<div class="cover-spacer"></div>'

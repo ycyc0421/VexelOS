@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 500" width="880" height="500" role="img" aria-label="VexelOS 四大 AI Agent 执行契约、跨核孤儿收割与 72B 回执闭环拓扑图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 500" width="880" height="500" role="img" aria-label="并发沙箱四项内核隔离原语、跨核孤儿收割与 72B 回执闭环拓扑图">
   <defs>
     <style>
       .t-title { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
@@ -28,8 +28,8 @@
   <rect x="0" y="0" width="880" height="500" fill="#ffffff"/>
 
   <!-- Header -->
-  <text x="20" y="28" class="t-title">四大 AI Agent 内核执行契约、跨核孤儿收割与 72B 回执闭环</text>
-  <text x="20" y="46" class="t-sub">SYS_AGENT_DOMAIN (212) · 不可逃逸分支路由 · 4 核 IPI_RESCHED 围剿 · Capsicum &amp; CAP_NET 单端点隔离</text>
+  <text x="20" y="28" class="t-title">并发沙箱四项内核隔离原语、跨核孤儿收割与 72B 回执闭环</text>
+  <text x="20" y="46" class="t-sub">SYS_AGENT_DOMAIN (212) · 进程级工作区视图 · 4 核 IPI_RESCHED 围剿 · 受 Capsicum 启发能力模式</text>
   <line x1="20" y1="56" x2="860" y2="56" stroke="#cbd5e1" stroke-width="1"/>
 
   <!-- ===================== TOP ROW: Coordinator Control Plane ===================== -->
@@ -61,8 +61,8 @@
 
   <!-- Contract 1: BranchContext -->
   <rect x="36" y="210" width="246" height="68" rx="3" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.1"/>
-  <text x="48" y="229" class="t-sky">契约一 · BranchContext 透明路由</text>
-  <text x="48" y="246" class="t-box-b">跨 fork/execve 强制继承、不可脱离</text>
+  <text x="48" y="229" class="t-sky">原语一 · 进程级工作区挂载视图</text>
+  <text x="48" y="246" class="t-box-b">PCB BranchContext 跨 fork 强制继承</text>
   <text x="48" y="263" class="t-box-b">拦截 .. 越界与主树读取 (sec_denies++)</text>
 
   <!-- Contract 2: Process Tree across 4 SMP cores -->
@@ -74,7 +74,7 @@
 
   <!-- Reaping Protocol Box -->
   <rect x="36" y="294" width="516" height="70" rx="3" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.2"/>
-  <text x="48" y="313" class="t-red">契约二 · 跨 4 核原子封闭围剿收割协议 (DOMAIN_CLOSING)</text>
+  <text x="48" y="313" class="t-red">原语二 · 跨 4 核进程组孤儿强制收割 (DOMAIN_CLOSING)</text>
   <text x="48" y="331" class="t-box-b">① 状态置 Closing 封锁新 fork 入域，并发子进程直接入 reaping_pids[256] 并标 killed(-9)</text>
   <text x="48" y="349" class="t-box-b">② 广播 IPI_RESCHED 强杀全部存活成员 → join 离核屏障 → 排空延迟退费 (孤儿存活 1 → 0)</text>
   <line x1="428" y1="278" x2="428" y2="292" stroke="#b91c1c" stroke-width="1.4" marker-end="url(#c-red)"/>
@@ -82,7 +82,7 @@
   <!-- ===================== MIDDLE RIGHT: 72B ExecutionReceipt ===================== -->
   <rect x="586" y="176" width="274" height="202" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.3"/>
   <rect x="586" y="176" width="212" height="22" rx="2" fill="#0f766e"/>
-  <text x="595" y="191" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">契约三 · 72B 不可伪造回执</text>
+  <text x="595" y="191" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">原语三 · 72B 内核审计回执</text>
 
   <text x="600" y="216" class="t-edge">+00  domain_id / branch_id  (16B)</text>
   <text x="600" y="236" class="t-edge">+16  exit_code / flags      (12B)</text>
@@ -100,21 +100,21 @@
   <!-- ===================== BOTTOM ROW: Contract 4 & Security Boundaries ===================== -->
   <!-- Contract 4: OCC & First-Commit-Wins -->
   <rect x="20" y="398" width="276" height="86" rx="3" fill="#ffffff" stroke="#0284c7" stroke-width="1.2"/>
-  <text x="32" y="418" class="t-sky">契约四 · 单调纪元 OCC 与竞争裁决</text>
+  <text x="32" y="418" class="t-sky">原语四 · 单调纪元 OCC 与竞争裁决</text>
   <text x="32" y="436" class="t-box-b">GET_GEN / WRITE_IF_GEN / APPLY_IF_GEN</text>
   <text x="32" y="453" class="t-box-b">版本漂移返回 ECONFLICT (-117)</text>
   <text x="32" y="470" class="t-box-b">First-Commit-Wins 自动作废落败兄弟</text>
 
-  <!-- Capsicum Capability Sandbox -->
+  <!-- Capsicum-Inspired Capability Mode -->
   <rect x="312" y="398" width="268" height="86" rx="3" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.2"/>
-  <text x="324" y="418" class="t-red">Capsicum 不可逆能力沙箱</text>
+  <text x="324" y="418" class="t-red">受 Capsicum 启发能力模式</text>
   <text x="324" y="436" class="t-box-b">SYS_CAP_ENTER 永久封禁全局路径</text>
   <text x="324" y="453" class="t-box-b">令牌权限只减不增 · 跨进程级联吊销</text>
   <text x="324" y="470" class="t-box-b">越权返 ECAPMODE (-94) 入审计环</text>
 
   <!-- Bare-metal CAP_NET -->
   <rect x="596" y="398" width="264" height="86" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
-  <text x="608" y="418" class="t-teal">裸机 e1000 与 CAP_NET 单端点隔离</text>
+  <text x="608" y="418" class="t-teal">精简 e1000 与 CAP_NET 单端点隔离</text>
   <text x="608" y="436" class="t-box-b">能力模式下永久阻断 DNS 隧道外泄</text>
   <text x="608" y="453" class="t-box-b">仅放行授权单一 IP:Port 端点通信</text>
   <text x="608" y="470" class="t-box-b">CAP_REVOKE &lt; 20 ticks 熔断 TCP</text>

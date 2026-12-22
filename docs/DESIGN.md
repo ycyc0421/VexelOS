@@ -1,6 +1,6 @@
 # VexelOS 系统设计文档
 
-> **项目名称**：VexelOS v0.7.0 — 面向 AI Agent 并发沙箱执行的 x86_64 多核白盒教学操作系统内核  
+> **项目名称**：VexelOS v0.7.0 — 基于 `no_std` Rust 的 x86_64 多核白盒教学操作系统内核  
 > **参赛信息**：2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（26OS_HDK · 队伍 ID：T2026102699913644）  
 > **构建基线**：Rust Edition 2024（nightly-2026-12-08，强制 `cargo build --locked`，单一直接外部依赖 `limine 0.5.0`）  
 > **生产镜像**：`build/vexel-os.iso`（15,165,440 字节，SHA-256 e97b163074741b857525011a85ba1405f875f50072cb1ce4a656d30c3945ddb0）  
@@ -12,8 +12,8 @@
 - [第 2 章 多核启动、硬件抽象与零 VirtIO 驱动栈](#第-2-章-多核启动硬件抽象与零-virtio-驱动栈)
 - [第 3 章 物理与虚拟内存管理、大页裂变与统一文件映射](#第-3-章-物理与虚拟内存管理大页裂变与统一文件映射)
 - [第 4 章 多核并发调度与跨核传递性实时同步](#第-4-章-多核并发调度与跨核传递性实时同步)
-- [第 5 章 持久化存储底座与 4 层内核原生 LayerFS](#第-5-章-持久化存储底座与-4-层内核原生-layerfs)
-- [第 6 章 AI Agent 四大执行契约、能力沙箱与裸机网络栈](#第-6-章-ai-agent-四大执行契约能力沙箱与裸机网络栈)
+- [第 5 章 持久化存储底座与内存态页级 CAS 事务工作区（fs/layerfs）](#第-5-章-持久化存储底座与内存态页级-cas-事务工作区fslayerfs)
+- [第 6 章 并发沙箱内核隔离原语、能力控制与精简网络栈](#第-6-章-并发沙箱内核隔离原语能力控制与精简网络栈)
 - [第 7 章 Ring 3 用户态执行环境与白盒教学 HUD](#第-7-章-ring-3-用户态执行环境与白盒教学-hud)
 - [第 8 章 定量性能评测与 5 组单因素消融深度剖析](#第-8-章-定量性能评测与-5-组单因素消融深度剖析)
 - [第 9 章 零侵入四实验教学与自动判分体系](#第-9-章-零侵入四实验教学与自动判分体系)
@@ -23,16 +23,16 @@
 
 ### 1.1 问题背景与设计权衡
 
-随着大模型驱动的软件工程与自主工具调用普及，现代 AI Agent 工作流呈现出与传统通用服务器负载截然不同的系统行为特征。单个协调者会话往往会在数秒之内并行派生多个探索型工具子进程，反复执行代码修改、编译试错、快照回滚与差异合并。通用操作系统上的主流做法通常借助 git worktree、fuse-overlayfs、Linux cgroups 与容器脚本在外围拼接沙箱，但在内核边界上暴露出四类难以根治的结构性矛盾：
+VexelOS 首先是一套从零自主实现的 x86_64 多核通用教学操作系统内核（全仓 142 个 Rust 源文件、84,268 行 `no_std` 代码，单一直接外部依赖 `limine 0.5.0`），其主体工程量立足于扎实的操作系统核心底座：其一，BIOS/UEFI 双模引导、4 核 APIC SMP、两阶段跨核栈切换与零 VirtIO 真实硬件栈（PCI AHCI SATA DMA、Intel e1000、PAT WC 2D 脏矩形 GOP、加固 i8042）；其二，Buddy/SLUB 物理内存管理、4K/2M 混合分页、`2M→4K` 在线写时裂变、PCID 以及 VMM ↔ Page Cache 零拷贝共享文件 `mmap`；其三，多核抢占调度与跨核传递性 `RtMutex` 优先级继承；其四，与宿主机 `e2fsck -fn` 互认的 ext4 Extent 与 JBD2 物理块预写日志及 65 点掉电撕裂恢复。
 
-1. **文件系统视图与安全隔离割裂**：基于目录全量拷贝的工作区方案在高频建分支与回滚时会引发严重的磁盘写放大；基于 FUSE 的用户态叠加文件系统则需要为每次元数据查找与文件读写付出多次跨地址空间切换与数据拷贝，而且难以在单一强制策略边界内区分可合并源码、可共享编译缓存与不可外泄的敏感凭据。
-2. **虚拟内存与文件写缓冲分账诱发连坐 OOM**：在受限内存虚拟机内同时运行多个探索型 Worker 时，用户态虚拟内存与工作区写缓冲往往归属不同子系统独立记账。单个失控或恶意的工具进程既可以通过申请匿名页，也可以通过高频写入临时文件挤占全部物理页帧，进而连累父会话协调者与兄弟沙箱崩溃。
-3. **多核控制面尾延迟与孤儿进程逃逸**：交互型控制面协调者、计算密集型探索 Worker 与后台垃圾回收线程共享多核处理器与内核同步锁。缺少跨核传递性优先级继承时，低优先级持锁者一旦被中优先级 Worker 抢占，控制面便陷入长达数十个时钟节拍的无界反转；而工具子进程经双层 fork 派生的脱管孙进程在传统 POSIX 语义下会重新挂靠至初始进程，长期滞留后台消耗算力与句柄。
-4. **内核教学的黑盒与脱节困境**：多数操作系统课程内核停留在单核内存盘与纯串口文本日志阶段，学生难以在真实多核环境中直观观察物理帧分配、大页裂变、JBD2 日志崩溃恢复与能力沙箱的动态协同。
+在此扎实的多核 OS 底座之上，VexelOS 选择并发 AI Agent 沙箱执行作为核心系统负载场景。现代 Agent 工作流在数秒内高频派生并行探索子进程，反复执行代码修改、编译试错、快照回滚与差异合并。通用系统上借助 git worktree、fuse-overlayfs、cgroups 与容器脚本在外围拼接的方案，在内核边界上暴露出四类结构性开销与治理痛点：
 
-在架构原型定型阶段，我们在两条工程路线之间进行了审慎权衡。路线 A 是在内核中实现重型 Linux ABI 兼容层并在用户态运行 FUSE 文件服务，优点是可直接复用既有用户态工具链，但代价是文件系统、进程生命周期与内存配额的治理语义仍被切碎在用户态胶水层中，且庞大的兼容层会显著膨胀内核攻击面。路线 B 则是定义一套精简正交的 38 项受控系统调用 ABI，并将事务型工作区、统一层次配额、跨核进程域收割与不可逆能力沙箱原生下沉至 Ring 0。
+1. **目录全量拷贝放大与用户态 FUSE 切换开销**：基于目录拷贝的工作区在高频建分支与回滚时引发严重磁盘写放大；用户态 FUSE 叠加层则为每次元数据查找与读写付出多次跨地址空间切换，且难以在单一强制边界内区分源码、可共享编译缓存与敏感凭据。
+2. **虚拟内存与文件写缓冲分账诱发连坐 OOM**：受限内存虚拟机内并行运行多个工具进程时，若用户态虚拟内存与工作区写缓冲各自独立记账，单个失控子进程可通过任一通道挤爆物理页帧并连累父会话崩溃。
+3. **多核控制面尾延迟与跨核孤儿进程逃逸**：交互型控制面、计算型 Worker 与后台回收线程共享多核与内核锁。缺乏跨核传递性优先级继承时，多锁链反转会令控制面停顿数十个时钟节拍；而工具子进程经双层 fork 派生的脱管孙进程会脱离直系父进程监管长期滞留远端核心。
+4. **内核教学的黑盒与脱节困境**：传统课程内核多停留在单核内存盘与串口日志阶段，学生难以在真实多核平台上直观观察大页裂变、JBD2 崩溃恢复与能力隔离的动态协同。
 
-VexelOS 坚定选择了路线 B，基于三项实证理由：第一，Ring 0 分支路由直接内嵌于进程控制块并直通内核 VFS，消融实验表明单次路径访问比跨任务 IPC 文件服务快 3.03 倍；第二，只有在内核态才能将进程页表缺页、2 MiB 至 4 KiB 写时裂变与 LayerFS 工作区物理帧原子纳入同一份无锁层次账本，从根本上堵住跨子系统配额绕过；第三，精简正交的 38 项系统调用将整个系统的可信计算基收敛在 142 个 Rust 源文件、84,268 行自主可控代码之内，全仓仅保留单一直接外部依赖 `limine 0.5.0`，使每一条并发锁序与安全不变量均可人工审阅并固化为自动化回归门禁。
+在架构定型阶段，我们在两条工程路线间做了明确权衡：路线 A 是实现重型 Linux ABI 兼容层并在用户态运行 FUSE 文件服务，虽便于复用既有工具链，却会把文件系统视图、资源配额与进程收割治理重新切碎在用户态胶水层并大幅膨胀内核攻击面；路线 B 则是定义 38 项精简正交受控系统调用，在既有 x86_64 多核底座之上将四项经典操作系统机制——**进程级工作区挂载视图、层次化内存与脏页联合资源容器、跨核进程组强制孤儿收割与审计回执、单调纪元乐观并发控制**——直接内建于 Ring 0。消融实测表明，Ring 0 分支直达路由比跨任务 IPC 文件服务快 3.03 倍，且全部并发锁序与安全不变量均可人工审阅并由自动化门禁闭环核验。
 
 ### 1.2 多租户 Agent 沙箱威胁模型与信任边界
 
@@ -83,9 +83,9 @@ VexelOS 自底向上划分为严格无环的四层模块化架构。上层模块
 | `kernel/src/mm/` | 9 | 8,774 | Buddy、SLUB、`PG_ZERO_ON_FREE`、4K/2M VMM、VMA、`AddressSpace`、统一配额与文件 mmap |
 | `kernel/src/sched/` 与 `sync/` | 15 | 6,694 | 4 核两阶段切换、EEVDF/MLFQ/RR、三级 `AgentRole` QoS、Ticket `IrqSpinLock`、传递性 PIP |
 | `kernel/src/drivers/` | 8 | 5,342 | PCI、AHCI SATA DMA、ATA PIO、块设备层、Intel e1000、加固 i8042 PS/2、交互式 TTY |
-| `kernel/src/fs/` | 20 | 12,953 | 统一 VFS、1024 桶零堆 Page Cache、InitRD、`/proc`、ext4+JBD2（5,166 行）、4 层 LayerFS（3,877 行） |
-| `kernel/src/agent/` 与 `user/` | 18 | 9,672 | 四大 Agent 契约、38 项系统调用、静态 W^X ELF64 加载器、Capsicum、Cap-FD IPC 与 epoll |
-| `kernel/src/net/` | 9 | 3,202 | 裸机 L2–L4 TCP/IP、RFC 6528 ChaCha20 ISN、`NET_POLL_LOCK` PIP 与 `CAP_NET` 单端点隔离 |
+| `kernel/src/fs/` | 20 | 12,953 | 统一 VFS、1024 桶零堆 Page Cache、InitRD、`/proc`、ext4+JBD2 核心子集（5,166 行）、内存态工作区层 `fs/layerfs`（3,877 行） |
+| `kernel/src/agent/` 与 `user/` | 18 | 9,672 | 沙箱隔离原语、38 项系统调用、静态 W^X ELF64 加载器、受 Capsicum 启发能力控制、Cap-FD IPC 与 epoll |
+| `kernel/src/net/` | 9 | 3,202 | 精简零依赖 L2–L4 TCP/IP、ChaCha20 ISN、`NET_POLL_LOCK` PIP 与 `CAP_NET` 单端点隔离 |
 | `kernel/src/hud/` 与顶层 | 12 | 7,760 | IF=1 四面板 GOP 教学 HUD（2,812 行）、引导入口、GOP 双缓冲控制台、串口与内核运维命令台 |
 | `kernel/src/verify/` | 25 | 18,390 | 全栈内核自检回归、序列化 RDTSC 核心微基准、5 组单因素消融与子系统演示驱动 |
 | `user/src/` 与 `build.rs` | 14 | 6,209 | 零依赖 Ring 3 系统调用库（1,207 行）、8 个静态 W^X ELF（含 `/bin/sh.elf` 2,330 行）与构建脚本 |
@@ -316,7 +316,7 @@ VexelOS 借鉴 Linux `finish_task_switch` 锁交接思路，在 `kernel/src/sche
 
 ### 4.2 EEVDF / MLFQ / RR 在线热切换与单调 `AgentRole` QoS
 
-调度器支持运行时无堆分配热切换三种策略：时间片轮转（RR）、4 级多级反馈队列（MLFQ，含周期防饥饿 Boost）与 Linux 6.6+ 风格的**最早合格虚拟截止时间优先（EEVDF）**。为严守内核零浮点约束，EEVDF 全程基于 u64 与 u128 定点整数实现（虚拟时间比例尺 `VTIME_SCALE = 1024`，基准权重 `NICE_0_WEIGHT = 1024`），并借助每任务余数累加器 `vtime_rem` 消除多权重切片截断误差：
+调度器支持运行时无堆分配热切换三种策略：时间片轮转（RR）、4 级多级反馈队列（MLFQ，含周期防饥饿 Boost）与**基于定长任务槽位的最早合格虚拟截止时间优先（EEVDF）虚拟截止期调度实现**。该实现忠实落实 Stoica & Abdel-Wahab 1995 论文的 `vruntime`/`vlag` 资格判定、最早虚拟截止期 $vd$ 选取与 `RtMutex` 权重继承，并采用零锁内堆分配的定长槽位扫描（而非 Linux 6.6 的增强红黑树与 PELT 负载衰减）。为严守内核零浮点约束，EEVDF 全程基于 u64 与 u128 定点整数实现（虚拟时间比例尺 `VTIME_SCALE = 1024`，基准权重 `NICE_0_WEIGHT = 1024`），并借助每任务余数累加器 `vtime_rem` 消除多权重切片截断误差：
 
 - **加权平均虚拟时钟**：仅由公平（非 RT/PIP、非 idle）可运行任务集合 $\mathcal{R}$ 实时计算
   $$V = v_0 + \left\lfloor \frac{\sum_{i \in \mathcal{R}} w_i (v_i - v_0)}{\sum_{i \in \mathcal{R}} w_i} \right\rfloor, \qquad v_0 = \min_{i \in \mathcal{R}} v_i$$
@@ -381,14 +381,14 @@ if has_input() {                                   // 2. 再复核 PS/2 环形�
 
 借助 SeqCst 全局修改顺序，生产者与消费者之间至少有一方必然观察到另一方的写操作：要么消费者看到新字节取消休眠，要么中断处理程序看到有效 `INPUT_WAITER_TID` 并经 `IPI_RESCHED` 即时唤醒消费者。
 
-## 第 5 章 持久化存储底座与 4 层内核原生 LayerFS
+## 第 5 章 持久化存储底座与内存态页级 CAS 事务工作区（`fs/layerfs`）
 
 ### 5.1 统一 VFS、零堆 Page Cache 与 ext4 JBD2 WAL 掉电恢复
 
-VexelOS 统一 VFS 维护四大挂载点：`/` 挂载只读 InitRD，`/proc` 提供实时内核遥测伪文件系统，`/mnt/ext4` 挂载可读写标准 Linux ext4，`/wt` 挂载 4 层内核原生 LayerFS 工作区。
+VexelOS 统一 VFS 维护四大挂载点：`/` 挂载只读 InitRD，`/proc` 提供实时内核遥测伪文件系统，`/mnt/ext4` 挂载可读写 Linux ext4 核心子集，`/wt` 挂载内存态页级 CAS 事务工作区覆盖层（模块 `fs/layerfs`，挂载类型 `layerfs`）。
 
 - **1024 桶开放寻址零堆 Page Cache（`fs/page_cache.rs`）**：相比基于红黑树或动态链式桶的通用块缓存，VexelOS 采用静态 1024 桶开放寻址线性探测哈希表定位 4 KiB 块缓存槽位，结合 `dev_id + block_no` 复合键彻底消除高频读写路径上的堆分配与指针追踪缓存缺失。缓存条目内置 `io_pinned`、`wal_pinned` 与 `mmap_pinned` 三类引用钉扎计数，任何处于 DMA 在途读写、未提交日志事务或活跃文件映射中的物理页均禁止被淘汰。系统支持 LRU 与 Clock 两种替换算法在线热切换，当 `mmap` 映射区解除映射时通过 `PAGE_CACHE -> DEFERRED_MMAP_UNPINS` 单向延迟队列安全解钉，避免反向嵌套锁序冲突。
-- **标准 ext4 Extent 树与 RAII `Ext4TxGuard`（`fs/ext4/`）**：完整实现标准 Linux ext4 超级块、块组描述符、块与 Inode 位图、目录项、多级 Extent 树（支持满叶分裂与稀疏块解析）及 JBD2 预写日志子系统。所有磁盘元数据修改均包裹在 RAII 守卫 `Ext4TxGuard` 事务中，遵循 `data=ordered` 一致性顺序：先将新分配的数据块落盘刷出，再将受影响的元数据块副本顺序写入 JBD2 日志并刷写提交块，最后执行主区 checkpoint 并推进日志序列号；若事务中途遭遇错误需要回滚，内核先通过堆中转缓冲还原受污染缓存块，避免半写全零块落盘破坏盘上镜像。
+- **ext4 Extent + JBD2 物理块 WAL 核心读写子集与 RAII `Ext4TxGuard`（`fs/ext4/`）**：实现与宿主机 `e2fsck -fn` 互认的 ext4 Extent 与 JBD2 物理块预写日志核心读写子集，涵盖超级块、块组描述符、块与 Inode 位图、目录项、多级 Extent 树（支持满叶分裂与稀疏块解析）及物理块日志重放；作为教学与沙箱持久底座的明确取舍，不包含延迟分配 `delalloc`、哈希目录树 `htree` 分裂与 `xattr` 扩展属性。所有磁盘元数据修改均包裹在 RAII 守卫 `Ext4TxGuard` 事务中，遵循 `data=ordered` 一致性顺序：先将新分配的数据块落盘刷出，再将受影响的元数据块副本顺序写入 JBD2 日志并刷写提交块，最后执行主区 checkpoint 并推进日志序列号；若事务中途遭遇错误需要回滚，内核先通过堆中转缓冲还原受污染缓存块，避免半写全零块落盘破坏盘上镜像。
 - **JBD2 两趟崩溃恢复核心逻辑（`fs/ext4/jbd2.rs`）**：挂载时若发现盘上超级块 `EXT4_INCOMPAT_RECOVER` 置位或日志 `s_start != 0`，内核立即执行严格两趟日志重放。Pass 1 顺序扫描日志，仅将同时具备完整描述符块与匹配提交块的事务记入已提交列表，并收集 `JBD2_REVOKE_BLOCK` 撤销映射表；Pass 2 按序列号重放已提交块，严格遵守撤销支配与魔数反转义两条核心不变量：
 
 ```rust
@@ -422,13 +422,16 @@ for txn in &committed_txns {
 
 在 24 个跨扇区撕裂点中，一旦撕裂落在未提交事务的日志描述符块、载荷块或提交块上，Pass 1 会因魔数或序列号校验失败截断该未提交事务，触发 `torn_rollbacks = 4` 次撕裂回滚；而此前已提交的事务则经 `jbd2_replays = 26` 次日志重放无损恢复，实现 65/65 掉电点 **`corruptions = 0`** 且宿主机 `e2fsck -fn` 退出码严格为 0。
 
-### 5.2 LayerFS 总体架构与空间/时间正交融合
+### 5.2 内存态页级 CAS 事务工作区（`fs/layerfs`）定位与边界声明
 
 并发 AI Agent 工作区同时面临空间与时间两个正交维度的治理挑战：在**空间维度**上，项目目录混杂源码、可共享编译缓存、本地敏感凭据与宿主隐藏环境，必须按语义施以差异化读写与掩蔽策略；在**时间维度**上，Agent 高频执行建分支、试错提交与瞬时回滚，必须以极低内存与时间开销维护数十层快照历史。
 
-VexelOS 将空间维度的四类路径策略（受 `stencil-hq/ovnfs` 架构启发）与时间维度的页级内容寻址扁平快照（受 `Ephemeral-AI-Lab/layerfs` 架构启发）深度融合，在内核态构建出严格向下无环的 **4 层原生 LayerFS**（`kernel/src/fs/layerfs/`，8 个源文件共 3,877 行），并明确划定**内存态历史与持久化存储边界**：会话探索期间的全部脏写缓冲、CAS 去重页池与提交历史均驻留于内存态实现零磁盘写放大；当且仅当协调者审阅确认并显式执行三路合并时，源码净变更才经由 ext4 JBD2 WAL 原子落盘。
+在展开具体分层协议之前，有必要对工作区模块 `kernel/src/fs/layerfs/`（挂载类型 `layerfs`，挂载点 `/wt`）作出两项清晰的技术界定：
 
-![LayerFS 四层数据流与 SandboxMemAccount 双路统一硬配额拓扑](./images/ai-native-checkout-arch.svg)
+1. **纯内存态（RAM-backed）事务覆盖层定位**：`fs/layerfs` 共 8 个源文件、3,877 行代码，约占全仓代码量的 4.6%。它并非独立的磁盘文件系统，也不定义自定义盘上格式，而是架设在底层 `ext4 + JBD2` 持久底座之上的纯内存态事务暂存覆盖层——会话探索期的全部脏写缓冲、CAS 去重页池与提交历史均驻留物理内存并受 `SandboxMemAccount` 配额约束，系统重启即清空，持久化严格经由显式三路合并原子落盘至底层 ext4。
+2. **双源设计思想独立融合**：该层在 `no_std` Rust 中零代码复制地融合了两项开源项目的设计思路——空间维度的四类路径分流与 `Change-Time Fence` 借鉴自 `stencil-hq/ovnfs`，时间维度的 4 KiB 页帧 SHA-256 CAS 去重与扁平不可变 `Manifest`（支持常量级 `branch`/`commit`/`rewind`）借鉴自 `Ephemeral-AI-Lab/layerfs`。
+
+![内存态页级 CAS 事务工作区层（fs/layerfs）与 SandboxMemAccount 双路统一硬配额拓扑](./images/ai-native-checkout-arch.svg)
 
 ### 5.3 Layer 0：五级单调路径分类与纯整型 SHA-256 CAS
 
@@ -529,15 +532,15 @@ Layer 2（`fence.rs`、`overlay.rs`）将不可变历史与脏写层编织为对
 
 落盘容错方面，阶段一在 **4 MiB 有界预算（`MAX_APPLY_SNAPSHOT_BYTES`）** 内读取所有待覆写宿主文件旧内容至 `BeforeImage`；若阶段二多文件写入或 `vfs::sync_all()` 中途因 I/O 错误或回读哈希失配失败，内核逆序删除新建文件与目录、重建被替换目录并写回全部 `BeforeImage` 后再次刷盘，保证宿主机 ext4 原子回退至合并前一致状态。若当前分支属于 `First-Commit-Wins` 兄弟探索组，合并成功后系统立即作废所有落败兄弟并交由低优后台线程 `wt-trash-gc`（运行于 IdleGc 角色）异步释放页帧。
 
-## 第 6 章 AI Agent 四大执行契约、能力沙箱与裸机网络栈
+## 第 6 章 并发沙箱内核隔离原语、能力控制与精简网络栈
 
-### 6.1 四大内核原生 AI Agent 执行契约
+### 6.1 面向并发沙箱的四项内核隔离原语
 
-VexelOS 通过系统调用 `SYS_AGENT_DOMAIN (212)` 将并发工具调用治理的四大不变式固化为不可绕过的内核对象契约，其端到端派发、围剿收割与回执闭环如下图所示：
+VexelOS 通过系统调用 `SYS_AGENT_DOMAIN (212)` 为并发工具调用提供四项可组合的内核隔离与审计原语（在验证命令中也称四大执行契约）。从经典操作系统原理视角，这四项原语本质上对应四类成熟的内核抽象：其一为**进程级工作区挂载视图**（`PCB BranchContext`）；其二为**层次化内存与脏页联合资源容器**（`SandboxMemAccount`，源承 *Resource Containers*）叠加跨核进程组强制孤儿收割（`AgentDomain`，机制类似内核 Job Object 或 `cgroup.kill`）；其三为 **72 字节内核态不可伪造资源审计回执**（`ExecutionReceipt`，类似原子化的 `getrusage` 与文件系统变更统计快照）；其四为**基于 256 槽保守单调纪元摘要的乐观并发控制**与 `ESTALE` 代数句柄（源承 Kung & Robinson *OCC*，内核内部 `concord_*` 仅作函数命名前缀）。其端到端派发、围剿收割与回执闭环如下图所示：
 
-![四大 AI Agent 内核执行契约、跨核孤儿收割与 72B 回执闭环](./images/layerfs-contracts-arch.svg)
+![并发沙箱四项内核隔离原语、跨核孤儿收割与 72B 回执闭环](./images/layerfs-contracts-arch.svg)
 
-1. **契约一：`BranchContext` 透明路径路由与竞争裁决（`agent/branch.rs`）**：进程入域后绑定不可脱离的 `BranchContext`，跨 `fork`、`execve` 与 `fexecve` 强制由全部子孙继承。`route_posix_path` 将分支域内普通 POSIX 程序发起的相对路径、`base_root/...` 与 `/wt/<self>/...` 请求在 Ring 0 透明重定向至绑定工作区，并仅允许只读执行系统 `/bin/*.elf` 镜像；任何企图用 `..` 弹出分支根、探测宿主机主树或其他 `/wt/<other>` 分支的请求一律判为 `EscapeDenied`，返回权限错误并递增 `sec_denies`：
+1. **原语一：进程级工作区挂载视图与竞争裁决（`agent/branch.rs`）**：进程入域后绑定不可脱离的 `BranchContext`，跨 `fork`、`execve` 与 `fexecve` 强制由全部子孙继承。`route_posix_path` 将分支域内普通 POSIX 程序发起的相对路径、`base_root/...` 与 `/wt/<self>/...` 请求在 Ring 0 透明重定向至绑定工作区，并仅允许只读执行系统 `/bin/*.elf` 镜像；任何企图用 `..` 弹出分支根、探测宿主机主树或其他 `/wt/<other>` 分支的请求一律判为 `EscapeDenied`，返回权限错误并递增 `sec_denies`：
 
 ```rust
 pub fn route_posix_path(ctx: &BranchContext, raw_path: &str, allow_ro_sys_bin: bool) -> BranchRoute {
@@ -550,7 +553,7 @@ pub fn route_posix_path(ctx: &BranchContext, raw_path: &str, allow_ro_sys_bin: b
 
 多路并发探索分支可通过 `alloc_branch_group` 加入同一兄弟组，遵循 `First-Commit-Wins` 语义：首个通过三路合并提交的分支胜出，其余落败分支自动置位 `RECEIPT_FLAG_CONFLICT_LOST` 并触发关联自治域收割。
 
-2. **契约二：统一层次配额与跨 4 核双层 fork 孤儿封闭围剿（`agent/domain.rs`、`quota.rs`）**：全局 `DOMAIN_REGISTRY` 采用纯静态零堆槽位管理最多 64 个自治域，单域内联维护 64 槽活跃成员数组 `members` 与 256 槽析构收割数组 `reaping_pids`。针对工具进程执行双层 fork 后直系子进程立即退出、脱管孙进程迁移至远端核心继续运行的逃逸难题，`close_and_reap_domain` 执行严格的四步封闭围剿状态机：
+2. **原语二：联合资源容器配额与跨 4 核进程组孤儿强制收割（`agent/domain.rs`、`quota.rs`）**：全局 `DOMAIN_REGISTRY` 采用纯静态零堆槽位管理最多 64 个自治域，单域内联维护 64 槽活跃成员数组 `members` 与 256 槽析构收割数组 `reaping_pids`。针对工具进程执行双层 fork 后直系子进程立即退出、脱管孙进程迁移至远端核心继续运行的逃逸难题，`close_and_reap_domain` 执行严格的四步封闭围剿状态机：
 
 ```text
 Step 1 [封闭入口]: 短持 DOMAIN_REGISTRY，将域状态由 Active 置为 Closing。
@@ -566,7 +569,7 @@ Step 4 [零残排空]: 调用 sched::reap_exited()、buddy::drain_deferred_refco
                    双层配额账本在关域返回瞬间 100% 归零。
 ```
 
-3. **契约三：72 字节不可伪造 `ExecutionReceipt`（`agent/receipt.rs`）**：工具子域退出或收割完毕后，协调者通过 `DOMAIN_OP_CLOSE` 或 `DOMAIN_OP_RECEIPT` 直接从内核拉取固定 72 字节、零隐式填充的 `#[repr(C)]` 回执结构。所有计数均由内核独占维护，子域进程无法伪造或清零自身副作用统计：
+3. **原语三：72 字节内核态不可伪造资源审计回执 `ExecutionReceipt`（`agent/receipt.rs`）**：工具子域退出或收割完毕后，协调者通过 `DOMAIN_OP_CLOSE` 或 `DOMAIN_OP_RECEIPT` 直接从内核拉取固定 72 字节、零隐式填充的 `#[repr(C)]` 回执结构。所有计数均由内核独占维护，子域进程无法伪造或清零自身副作用统计：
 
 ```rust
 #[repr(C)]
@@ -588,18 +591,18 @@ pub struct ExecutionReceipt {
 const _: () = assert!(core::mem::size_of::<ExecutionReceipt>() == 72);
 ```
 
-4. **契约四：单调纪元乐观并发防盲写**：内核向上层暴露 `DOMAIN_OP_GET_GEN`、`DOMAIN_OP_WRITE_IF_GEN` 与 `DOMAIN_OP_APPLY_IF_GEN` 三个原子原语。协调者读取分支或宿主路径当前纪元后发起条件写或条件合并，若期间发生并发修改导致纪元漂移则立即拒绝并返回 ECONFLICT，防止多 Agent 覆盖彼此刚通过测试的补丁。
+4. **原语四：单调纪元乐观并发控制防盲写**：内核向上层暴露 `DOMAIN_OP_GET_GEN`、`DOMAIN_OP_WRITE_IF_GEN` 与 `DOMAIN_OP_APPLY_IF_GEN` 三个原子原语。协调者读取分支或宿主路径当前纪元后发起条件写或条件合并，若期间发生并发修改导致纪元漂移则立即拒绝并返回 ECONFLICT，防止多 Agent 覆盖彼此刚通过测试的补丁。
 
-### 6.2 Capsicum 不可逆能力模式与安全审计环
+### 6.2 受 Capsicum 启发的不可逆能力模式与安全审计环
 
-受 FreeBSD Capsicum 论文启发，`kernel/src/user/cap.rs` 在内核原生构建了对象级能力安全子系统，为多租户 Agent 沙箱提供细粒度最小权限控制：
+受 FreeBSD Capsicum 论文启发，`kernel/src/user/cap.rs` 实现了面向沙箱隔离的核心能力子集——涵盖不可逆能力模式 `SYS_CAP_ENTER`、文件/工作区/网络句柄权限位单调收窄 `SYS_CAP_DERIVE`、显式级联吊销 `SYS_CAP_REVOKE` 与单端点网络白名单 `CAP_NET`。与完整 FreeBSD Capsicum 不同，VexelOS 的子进程树生命周期由 `AgentDomain` 统一管辖，未实现 `openat(dirfd)` 目录能力树与 `pdfork` 进程描述符。具体核心机制如下：
 - **不可逆能力模式**：进程调用 `SYS_CAP_ENTER (203)` 后，自身及通过 fork/execve 派生的全部后代永久进入能力模式，任何依赖全局路径命名空间的打开、创建或删除请求一律拒绝并返回 ECAPMODE (-94)。为防止沙箱子进程通过残留的终端控制权伪造用户输入或窃听交互会话，内核在进程进入能力模式或加入 `AgentDomain` 时自动剥离其前台 TTY 控制权。
-- **权限单调派生、跨进程传递与级联吊销**：进程可通过 `SYS_CAP_DERIVE (200)` 将既有文件、工作区或网络描述符派生为权限更窄的子集令牌（严格遵循只减不增单调性），并通过能力描述符 IPC 管道 `SYS_IPC_SEND (231)` 与 `SYS_IPC_RECV (232)` 安全传递至兄弟沙箱进程，配合 `epoll` 事件多路复用构建低延迟多进程协作流。全局 `CAP_TREE` 维护令牌父子派生树；一旦父进程调用 `SYS_CAP_REVOKE (201)` 吊销上游令牌，内核立即沿派生树级联作废其全部后代令牌，并在释锁后完成底层资源析构以严格遵守第 1 章锁序。
+- **句柄权限单调派生、跨进程传递与级联吊销**：进程可通过 `SYS_CAP_DERIVE (200)` 将既有文件、工作区或网络描述符派生为权限更窄的子集令牌（严格遵循只减不增单调性），并通过能力描述符 IPC 管道 `SYS_IPC_SEND (231)` 与 `SYS_IPC_RECV (232)` 安全传递至兄弟沙箱进程，配合 `epoll` 事件多路复用构建低延迟多进程协作流。全局 `CAP_TREE` 维护令牌父子派生树；一旦父进程调用 `SYS_CAP_REVOKE (201)` 吊销上游令牌，内核立即沿派生树级联作废其全部后代令牌，并在释锁后完成底层资源析构以严格遵守第 1 章锁序。
 - **64 条零堆安全审计环**：所有 `SECRET_DENY`、`CAPMODE_DENY`、`ROLE_DENY`、`QUOTA_DENY`、`WT_CONFLICT` 与 `NET_DENY` 拦截事件均实时写入静态 64 槽环形审计缓冲，记录触发进程 TID、事件类别、目标描述符与原因摘要；为避免与 `DOMAIN_REGISTRY` 产生锁序冲突，审计函数严格在释放 `AUDIT_RING` 叶锁之后再递增所属域的 `sec_denies`，供 `audit` 命令与 F4 HUD 实时审计。
 
-### 6.3 裸机 TCP/IP 协议栈与 `CAP_NET` 单端点白名单
+### 6.3 精简零依赖裸机 TCP/IP 协议栈与 `CAP_NET` 单端点白名单
 
-`kernel/src/net/` 在零第三方库条件下自主实现完整 L2–L4 网络协议栈，涵盖 Ethernet 帧收发、ARP 地址解析缓存、IPv4 分组处理、ICMP 回显探测、UDP 报文学与 DHCP 自动地址配置、DNS 递归查询客户端以及符合 RFC 9293 规范的 16 槽 TCP 状态机。在安全与多核并发方面，协议栈落实了四项关键机制：
+`kernel/src/net/`（3,202 行）面向受控沙箱的单连接流式通信场景，在零第三方库条件下自主实现精简 L2–L4 网络协议栈，覆盖 Ethernet 帧收发、ARP 地址解析缓存、IPv4 单包收发、ICMP 回显探测、UDP 与 DHCP 自动地址配置、DNS 递归查询客户端以及符合 RFC 9293 核心状态迁移的 16 槽 TCP 状态机（不含滑动窗口拥塞控制算法与 IP 分片重组）。在安全与多核并发方面，协议栈落实了四项关键机制：
 - **密码学安全初始序列号**：为抵御 TCP 序列号预测与会话劫持攻击，每次发起连接前严格在获取 `TCP_TABLE` 锁之前从内核纯整数 ChaCha20 CSPRNG（`arch/random.rs`，对外同步提供 `SYS_GETRANDOM = 223`）采样 32 位初始序列号（遵循 RFC 6528 原则）。
 - **4 核 PIP 串行化轮询**：多核并发收发统一受支持传递性优先级继承的 `NET_POLL_LOCK` 保护，防止低优先级后台连接任务持锁期间被高负载 Worker 抢占，进而拖累高优先级协调者网络响应。
 - **能力模式单端点白名单与 DNS 封锁**：进程进入 Capsicum 能力模式后，网络栈永久封禁 `SYS_NET_RESOLVE` 彻底阻断 DNS 隧道外泄通道，并强制校验目标连接对应的 `CAP_NET` 能力令牌，仅放行授权的单一目标 IP 与端口端点，任何未授权外连立即返回权限拒绝并写入安全审计环。
@@ -773,15 +776,15 @@ VexelOS 通过 SYSCALL/SYSRET 快速入口（配合 `swapgs` 切换 `PerCpu` 基
 
 VexelOS 坚持高内聚、可验证与零外部算法依赖的内核原则，以下边界属于明确的工程取舍并指向后续演进方向：
 
-1. **会话期内存态边界与持久化 CAS 演进**：当前 LayerFS 的工作区历史与 CAS 页池定位为会话内存态以消除探索阶段磁盘写放大，仅显式 `merge` 经 ext4 JBD2 WAL 落盘。后续可扩展 WAL 支撑的持久化 CAS 引用计数日志，使未合并分支历史支持跨重启恢复。
-2. **多核规模、高精度定时与双 ABI 演进**：当前以 4 核 SMP 与 38 项精简正交 ABI 为主验证基线，硬件不支持 PCID 时自动回落标准 CR3 切换。未来可在现有 `PerCpu` 预留 16 核容量基础上扩展 x2APIC、Tickless 单次触发高精度 LAPIC 定时器（进一步消除消融组 4 的 1-tick P95 尾边界）以及面向标准静态 Linux musl 二进制的双 ABI Personality 兼容层。
-3. **裸机网络安全边界**：裸机 TCP/IP 协议栈聚焦受控沙箱明文通信与 `CAP_NET` 单端点白名单隔离，未引入重型外部加密库以维持纯整型零依赖基线。
+1. **存储与工作区层实现边界**：持久底座实现与 `e2fsck -fn` 互认的 ext4 Extent 与 JBD2 物理块 WAL 核心读写子集（不含 `delalloc`、`htree` 分裂与 `xattr`）；工作区层 `fs/layerfs` 定位为架于 ext4 之上的纯内存态事务覆盖层，无自定义磁盘格式，重启即清空，仅显式 `merge` 经 ext4 JBD2 WAL 落盘。后续可扩展 WAL 支撑的持久化 CAS 引用计数日志，使未合并分支历史支持跨重启恢复。
+2. **调度、多核规模与双 ABI 边界**：EEVDF 采用零锁内堆分配的定长任务槽位实现（不含 Linux 6.6 增强红黑树与 PELT 负载衰减）；当前以 4 核 SMP 与 38 项精简正交 ABI 为主验证基线，硬件不支持 PCID 时自动回落标准 CR3 切换。未来可在现有 `PerCpu` 预留 16 核容量基础上扩展 x2APIC、Tickless 单次触发高精度 LAPIC 定时器（进一步消除消融组 4 的 1-tick P95 尾边界）以及面向标准静态 Linux musl 二进制的双 ABI Personality 兼容层。
+3. **能力子集与精简网络安全边界**：能力隔离实现了受 Capsicum 启发的不可逆 `cap_enter`、FD 权限单调收窄吊销与单端点 `CAP_NET`（子进程树由 `AgentDomain` 管辖，未实现 `openat(dirfd)` 目录能力树与 `pdfork`）；精简零依赖 TCP/IP 协议栈聚焦受控沙箱单连接明文流式通信，不包含拥塞控制、IP 分片重组与重型外部加密库以维持纯整型零依赖基线。
 4. **VMware 实机兼容性状态**：默认生产混合 ISO 全程零 VirtIO 依赖且不含调试退出指令，已面向 VMware Workstation 与 Intel x86_64 宿主 Fusion 完成双模引导、4 核 APIC、PCI AHCI SATA DMA、Intel e1000（82545EM）、PAT WC 分片双缓冲与无串口降级设计，并在 QEMU 8 模式自动化冒烟与 4 核 KVM 评测中全部通过；8 项实机复验步骤归档于 [docs/VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)。
 
 ### 10.2 开源许可、架构启发致谢与 AI 合规治理摘要
 
 - **许可与第三方洁净度**：源代码与构建脚本采用 [MIT License](../LICENSE)，文档与插图采用 [CC BY-SA 4.0](./LICENSE-DOCS.md)。全部第三方组件（Limine v9.6.7、Spleen 8×16 点阵字库、`limine 0.5.0` 与 `bitflags 2.13.2`）的校验和与上游完整版权声明均登记于 [docs/THIRD_PARTY.md](./THIRD_PARTY.md) 并随生产 ISO 打包至 `/notices/` 目录。
-- **架构理念启发致谢**：VexelOS 内核原生 4 层 LayerFS 的空间路径四分类与变更围栏语义受开源项目 `stencil-hq/ovnfs`（MIT License）架构启发，时间维度的页级内容寻址不可变扁平快照模型受 `Ephemeral-AI-Lab/layerfs` 架构启发；全部内核实现均为 100% 自主原创 `no_std` Rust 代码（零代码复制），并与统一层次内存配额、四大 Agent 执行契约及多核实时调度深度融合。
+- **架构理念启发致谢**：内存态页级 CAS 事务工作区层（`fs/layerfs`）的空间四类路径分流与变更围栏语义借鉴自 `stencil-hq/ovnfs`（MIT License），时间维度的 4 KiB 页帧内容寻址去重与不可变扁平快照模型借鉴自 `Ephemeral-AI-Lab/layerfs`；能力模式借鉴自 FreeBSD Capsicum 论文。全部内核实现均为 100% 自主原创 `no_std` Rust 代码（零代码复制），并与统一层次资源容器配额、跨核进程组孤儿收割及多核实时调度深度融合。
 - **AI 辅助研发四重门禁摘要**：遵循大赛章程第八条，本项目由参赛团队人工主导核心命题、架构分层、14 级锁序与安全边界定型，使用 `Antigravity Agent (Gemini)` 辅助编码与文档编排，并引入跨模型独立只读对抗审查（Carbon、Astra）查堵并发与安全缺陷。全部产出均经由静态洁净审计（`make verify-iso`）、8 模式动态冒烟（`make test-smoke`）、4 核定量消融（`make bench`）与四实验自动判分（`make grade`）四重自动化门禁核验，完整协作与人工否决记录见 [docs/AI_USAGE.md](./AI_USAGE.md)。正式排版 PDF 由离线 Pandoc 与无头 Chromium 仅嵌入开源字体构建。
 
 ### 10.3 参考文献
