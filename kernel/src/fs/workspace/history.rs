@@ -6,9 +6,39 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::cas::{BlobHash, CasBlobRef, Sha256, WriteBuffer, put_write_buffer};
 use super::policy::{CheckoutError, MAX_COMMITS_PER_BRANCH};
+
+/// 历史唯一 blob 页数全量 `BTreeSet` 扫描原子计数器（稳态写入期间启用缓存时应恒为 0 增量）。
+static HISTORY_FULL_SCAN_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 历史唯一 blob 页数缓存 A/B 开关（默认开启 `true`；关闭时每次回退至慢速全量重扫以便 Exp B 对照）。
+static HISTORY_PAGE_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// 读取累计历史唯一页数全量扫描次数。
+#[inline]
+pub fn history_full_scan_count() -> u64 {
+    HISTORY_FULL_SCAN_COUNT.load(Ordering::Acquire)
+}
+
+/// 重置历史唯一页数全量扫描计数（供基准/自检分段计数）。
+#[inline]
+pub fn reset_history_full_scan_count() {
+    HISTORY_FULL_SCAN_COUNT.store(0, Ordering::Release);
+}
+
+/// 查询历史唯一页数缓存是否启用。
+#[inline]
+pub fn history_page_cache_enabled() -> bool {
+    HISTORY_PAGE_CACHE_ENABLED.load(Ordering::Acquire)
+}
+
+/// 切换历史唯一页数缓存 A/B 开关。
+#[inline]
+pub fn set_history_page_cache_enabled(enabled: bool) {
+    HISTORY_PAGE_CACHE_ENABLED.store(enabled, Ordering::Release);
+}
 
 pub type CommitId = u64;
 
@@ -309,14 +339,26 @@ impl Commit {
 
 pub(super) struct CommitHistory {
     commits: Vec<Arc<Commit>>,
+    cached_history_unique_pages: usize,
 }
 
 impl CommitHistory {
-    pub(super) const fn new() -> Self { Self { commits: Vec::new() } }
+    pub(super) const fn new() -> Self {
+        Self {
+            commits: Vec::new(),
+            cached_history_unique_pages: 0,
+        }
+    }
     #[inline] pub(super) fn len(&self) -> usize { self.commits.len() }
     #[inline] pub(super) fn head_manifest(&self) -> Option<&Manifest> { self.commits.last().map(|c| &c.manifest) }
 
-    pub(super) fn unique_cas_pages(&self) -> usize {
+    /// 慢速全量遍历所有历史提交的 `Manifest` 计算唯一 CAS blob 页数（黄金校验基准，递增 `HISTORY_FULL_SCAN_COUNT`）。
+    pub(super) fn recompute_history_unique_pages_slow(&self) -> usize {
+        HISTORY_FULL_SCAN_COUNT.fetch_add(1, Ordering::AcqRel);
+        self.compute_unique_cas_pages_raw()
+    }
+
+    fn compute_unique_cas_pages_raw(&self) -> usize {
         let mut seen: BTreeSet<BlobHash> = BTreeSet::new();
         let mut total = 0usize;
         for c in &self.commits {
@@ -327,6 +369,21 @@ impl CommitHistory {
             }
         }
         total
+    }
+
+    #[cfg(feature = "qemu-test")]
+    #[inline]
+    pub(super) fn cached_unique_pages(&self) -> usize {
+        self.cached_history_unique_pages
+    }
+
+    #[inline]
+    pub(super) fn unique_cas_pages(&self) -> usize {
+        if HISTORY_PAGE_CACHE_ENABLED.load(Ordering::Acquire) {
+            self.cached_history_unique_pages
+        } else {
+            self.recompute_history_unique_pages_slow()
+        }
     }
 
     pub(super) fn commit(
@@ -359,6 +416,7 @@ impl CommitHistory {
             None
         };
         self.commits.push(node);
+        self.cached_history_unique_pages = self.compute_unique_cas_pages_raw();
         Ok((entry, trimmed))
     }
 
@@ -374,18 +432,31 @@ impl CommitHistory {
         for c in slice {
             cloned.push(Arc::clone(c));
         }
-        Ok(Self { commits: cloned })
+        let mut forked = Self {
+            commits: cloned,
+            cached_history_unique_pages: 0,
+        };
+        forked.cached_history_unique_pages = if from_commit_id == 0 {
+            self.cached_history_unique_pages
+        } else {
+            forked.compute_unique_cas_pages_raw()
+        };
+        Ok(forked)
     }
 
     pub(super) fn rewind(&mut self, target_commit_id: CommitId) -> Result<Vec<Arc<Commit>>, CheckoutError> {
         if target_commit_id == 0 {
+            self.cached_history_unique_pages = 0;
             return Ok(core::mem::take(&mut self.commits));
         }
         let pos = self.commits.iter().position(|c| c.id == target_commit_id).ok_or(CheckoutError::NotFound)?;
-        Ok(self.commits.split_off(pos + 1))
+        let dropped = self.commits.split_off(pos + 1);
+        self.cached_history_unique_pages = self.compute_unique_cas_pages_raw();
+        Ok(dropped)
     }
 
     pub(super) fn take_all(&mut self) -> Vec<Arc<Commit>> {
+        self.cached_history_unique_pages = 0;
         core::mem::take(&mut self.commits)
     }
 

@@ -56,6 +56,8 @@ pub const SANDBOX_OP_BIND_WT: u64 = 7;
 pub const SANDBOX_OP_ALLOW_NET_ENDPOINT: u64 = 8;
 pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
 pub const SANDBOX_OP_TTY_FG: u64 = 10;
+pub const SANDBOX_OP_PERF_CTL: u64 = 11;
+pub const SANDBOX_OP_GET_MM_ACCT: u64 = 12;
 
 // `SYS_AGENT_DOMAIN` 子操作码
 pub const DOMAIN_OP_CREATE: u64 = 1;
@@ -194,6 +196,30 @@ pub struct UserSandboxMemStat {
     pub role: u32,
     pub _pad: u32,
 }
+
+/// 与内核 `UserMmAccountingStat` 严格对齐的 128 字节逻辑/物理内存与缓存遥测快照。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UserMmAccountingStat {
+    pub logical_charged_pages: u64,
+    pub logical_vm_pages: u64,
+    pub logical_wt_pages: u64,
+    pub buddy_used_frames: u64,
+    pub buddy_free_frames: u64,
+    pub buddy_slab_frames: u64,
+    pub slub_active_objs: u64,
+    pub elf_cache_entries: u64,
+    pub elf_cache_active_mappings: u64,
+    pub elf_cache_saved_frames: u64,
+    pub elf_cache_hits: u64,
+    pub elf_cache_misses: u64,
+    pub elf_cache_meta_bytes: u64,
+    pub elf_cache_meta_pages: u64,
+    pub history_full_scans: u64,
+    pub flags: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<UserMmAccountingStat>() == 128);
 
 /// 与内核 `UserWtStat` 严格对齐的 64 字节 Checkout 状态摘要。
 #[repr(C)]
@@ -932,6 +958,25 @@ pub fn sys_msync(addr: u64, len: u64, flags: u64) -> i64 {
 #[inline]
 pub fn sys_sandbox_tty_fg(mode: u64) -> i64 {
     unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_TTY_FG, mode, 0) }
+}
+
+/// 性能 A/B 开关与计数器查询（`target=0`: ELF 缓存，`target=1`: 历史页数缓存，`target=2`: 系统调用计数）。
+#[inline]
+pub fn sys_sandbox_perf_ctl(target: u64, action: u64) -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_PERF_CTL, target, action) }
+}
+
+/// 采集逻辑/物理内存分账、Buddy/SLUB 与 ELF 缓存实时快照（128 字节）。
+#[inline]
+pub fn sys_sandbox_get_mm_acct(out: &mut UserMmAccountingStat) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_SANDBOX_CTL,
+            SANDBOX_OP_GET_MM_ACCT,
+            (out as *mut UserMmAccountingStat) as u64,
+            0,
+        )
+    }
 }
 
 #[inline]

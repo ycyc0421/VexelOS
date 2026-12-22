@@ -447,15 +447,8 @@ impl HudController {
         match panel {
             HudPanel::Memory => {
                 let slub_snap = slub::snapshot();
-                let (zpages, _) = buddy::zero_on_free_stats();
-                let wt_tel = checkout::telemetry();
-                let ai_mm = AiMemSnap {
-                    active_quotas: address_space::active_quota_sandboxes(),
-                    quota_hits: address_space::sandbox_quota_enforced_count(),
-                    zero_on_free_pages: zpages,
-                    cow_2m_splits: vmm::cow_2m_split_count(),
-                    wt_mem_pages: wt_tel.mem_tier_pages,
-                };
+                let acct = crate::mm::accounting_snapshot();
+                let ai_mm = AiMemSnap { acct };
                 console::render_hud(|fb| {
                     draw_frame_chrome(fb, &header);
                     f1_mm::draw_panel_memory(fb, &buddy_st, &slub_snap, &ai_mm);
@@ -549,11 +542,7 @@ struct VmmSnap {
 }
 
 struct AiMemSnap {
-    active_quotas: u64,
-    quota_hits: u64,
-    zero_on_free_pages: u64,
-    cow_2m_splits: u64,
-    wt_mem_pages: usize,
+    acct: crate::mm::MmAccountingSnapshot,
 }
 
 struct FsSecSnap {

@@ -24,7 +24,7 @@ use crate::user::{UserProcess, uaccess};
 use super::{
     DOMAIN_OP_APPLY_IF_GEN, DOMAIN_OP_BRANCH_GROUP_CREATE, DOMAIN_OP_BRANCH_JOIN_GROUP,
     DOMAIN_OP_CLOSE, DOMAIN_OP_CREATE, DOMAIN_OP_DESTROY, DOMAIN_OP_ENTER, DOMAIN_OP_GET_GEN,
-    DOMAIN_OP_RECEIPT, DOMAIN_OP_WRITE_IF_GEN, EACCES, ECAPMODE, ECONFLICT, EINVAL, ENOENT,
+    DOMAIN_OP_RECEIPT, DOMAIN_OP_WRITE_IF_GEN, EACCES, EBUSY, ECAPMODE, ECONFLICT, EINVAL, ENOENT,
     ENOMEM, EPERM, GenWriteReq, MAX_IO_CHUNK, checkout_err_to_errno,
 };
 
@@ -36,6 +36,7 @@ fn domain_err_to_errno(e: DomainError) -> i64 {
         DomainError::PermissionDenied | DomainError::AlreadyBound => EACCES,
         DomainError::InvalidArg => EINVAL,
         DomainError::Closing | DomainError::Conflict => ECONFLICT,
+        DomainError::Busy => EBUSY,
     }
 }
 

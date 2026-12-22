@@ -96,11 +96,12 @@ pub(super) fn draw_panel_memory(
         ACCENT_VIOLET,
     );
 
-    // 2. 中部卡片：Linux Buddy Order 0..10 水平柱状图 + 1 行紧凑 AI-Native 内存摘要
+    // 2. 中部卡片：Linux Buddy Order 0..10 水平柱状图 + 逻辑/物理内存分账与 ELF 共享缓存遥测
     let y_buddy = content_top + kpi_h + 10;
     let compact = avail_h < 640;
-    let buddy_row_h = if compact { 16 } else { 24 };
-    let buddy_h = 34 + NUM_ORDERS * buddy_row_h + if compact { 22 } else { 26 };
+    let buddy_row_h = if compact { 15 } else { 22 };
+    let ai_rows_h = if compact { 36 } else { 42 };
+    let buddy_h = 34 + NUM_ORDERS * buddy_row_h + ai_rows_h;
 
     draw_card(
         fb,
@@ -194,7 +195,9 @@ pub(super) fn draw_panel_memory(
         }
     }
 
-    // M7 紧凑 AI-Native 内存遥测摘要行（兼容 1280x800 与 640x480 窄屏）
+    // 逻辑 vs 物理分账 + 父子配额 + 不可变 ELF 只读共享缓存遥测（兼容 1280x800 与 640x480 窄屏）
+    let acct = &ai.acct;
+    let ec = &acct.elf_cache;
     let ai_y = y_buddy + 32 + NUM_ORDERS * buddy_row_h + 2;
     if ai_y + 16 <= y_buddy.saturating_add(buddy_h) {
         if content_w >= 860 {
@@ -205,12 +208,17 @@ pub(super) fn draw_panel_memory(
                 ACCENT_TEAL,
                 Some(BG_CARD),
                 format_args!(
-                    "AI-Native MM: Quota(act={} hits={}) | Zero-on-Free={}p | 2M->4K Splits={} | WT-MemTier={}p",
-                    ai.active_quotas,
-                    ai.quota_hits,
-                    ai.zero_on_free_pages,
-                    ai.cow_2m_splits,
-                    ai.wt_mem_pages
+                    "Logical={}p (VM={}p WT={}p) | Phys: Priv={}p SharedMap={}p Unique={}p | Accts(R/C)={}/{} Qta={}/{}",
+                    acct.logical_charged_pages,
+                    acct.logical_vm_pages,
+                    acct.logical_wt_pages,
+                    acct.private_phys_frames,
+                    acct.shared_mapped_pages,
+                    acct.unique_phys_frames,
+                    acct.root_accounts,
+                    acct.child_accounts,
+                    acct.active_quotas,
+                    acct.quota_hits,
                 ),
             );
         } else {
@@ -221,12 +229,58 @@ pub(super) fn draw_panel_memory(
                 ACCENT_TEAL,
                 Some(BG_CARD),
                 format_args!(
-                    "AI-MM: Qta={}/{} | ZFree={}p | 2M->4K={} | WT={}p",
-                    ai.active_quotas,
-                    ai.quota_hits,
-                    ai.zero_on_free_pages,
-                    ai.cow_2m_splits,
-                    ai.wt_mem_pages
+                    "Log={}p(V={} W={}) | Phy(P={} S={} U={}) | Q={}/{}",
+                    acct.logical_charged_pages,
+                    acct.logical_vm_pages,
+                    acct.logical_wt_pages,
+                    acct.private_phys_frames,
+                    acct.shared_mapped_pages,
+                    acct.unique_phys_frames,
+                    acct.active_quotas,
+                    acct.quota_hits,
+                ),
+            );
+        }
+    }
+    let ai_y2 = ai_y + if compact { 16 } else { 18 };
+    if ai_y2 + 16 <= y_buddy.saturating_add(buddy_h) {
+        let ec_state = if ec.enabled { "on" } else { "off" };
+        if content_w >= 860 {
+            fb.draw_fmt_clipped(
+                content_x + 12,
+                ai_y2,
+                content_w.saturating_sub(24),
+                ACCENT_BLUE,
+                Some(BG_CARD),
+                format_args!(
+                    "ELF-ROCache[{}]: frames={}/{} saved={}p hits={} meta={}B | ZFree={}p | 2M->4K={} | WT-CAS={}p(save={}p)",
+                    ec_state,
+                    ec.cached_frames,
+                    ec.max_frames,
+                    ec.active_saved_frames,
+                    ec.hits,
+                    ec.meta_bytes,
+                    acct.zero_on_free_pages,
+                    acct.cow_2m_splits,
+                    acct.wt_cas_phys_pages,
+                    acct.wt_dedup_saved_pages,
+                ),
+            );
+        } else {
+            fb.draw_fmt_clipped(
+                content_x + 12,
+                ai_y2,
+                content_w.saturating_sub(24),
+                ACCENT_BLUE,
+                Some(BG_CARD),
+                format_args!(
+                    "ELF[{}]: {}p save={}p meta={}B | ZF={}p | WT={}p",
+                    ec_state,
+                    ec.cached_frames,
+                    ec.active_saved_frames,
+                    ec.meta_bytes,
+                    acct.zero_on_free_pages,
+                    acct.wt_mem_pages,
                 ),
             );
         }

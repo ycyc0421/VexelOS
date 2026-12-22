@@ -477,14 +477,16 @@ fn finish_exec_image(
     raw_bytes: &[u8],
     argv: &[String],
     envp: &[String],
+    image_identity: Option<elf::ElfImageIdentity>,
 ) -> i64 {
     let zero_on_free = proc.address_space.lock().zero_on_free_enabled();
-    let loaded = match elf::load_elf64_into(
+    let loaded = match elf::load_elf64_into_with_identity(
         raw_bytes,
         proc.mem_account(),
         zero_on_free,
         argv,
         envp,
+        image_identity,
     ) {
         Ok(l) => l,
         Err(ElfError::QuotaExceeded) => {
@@ -608,8 +610,16 @@ pub(super) fn sys_execve(
         Ok(b) => b,
         Err(e) => return e,
     };
+    let image_identity = if resolved.fs.fs_type() == "initrd" && meta.ino != 0 {
+        Some(elf::ElfImageIdentity {
+            image_generation: crate::mm::elf_cache::INITRD_IMAGE_GENERATION,
+            object_id: meta.ino,
+        })
+    } else {
+        None
+    };
 
-    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp)
+    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity)
 }
 
 /// M12 `SYS_FEXECVE(elf_fd, argv_ptr, envp_ptr) -> 0 (不返旧映像) | -errno`（支持 `cap_mode`，要求持有 `CapRights::EXEC`）。
@@ -634,7 +644,7 @@ pub(super) fn sys_fexecve(
         Err(e) => return e,
     };
 
-    let raw_bytes = {
+    let (raw_bytes, image_identity) = {
         let f = file_arc.lock();
         if proc.has_branch_ctx() && f.fs.fs_type() == "checkout" {
             cap::record_cap_event(
@@ -648,13 +658,22 @@ pub(super) fn sys_fexecve(
             );
             return EACCES;
         }
-        match read_elf_from_bound_fs(&f.fs, &f.rel_path, f.ino) {
+        let bytes = match read_elf_from_bound_fs(&f.fs, &f.rel_path, f.ino) {
             Ok(b) => b,
             Err(e) => return e,
-        }
+        };
+        let identity = if f.fs.fs_type() == "initrd" && f.ino != 0 {
+            Some(elf::ElfImageIdentity {
+                image_generation: crate::mm::elf_cache::INITRD_IMAGE_GENERATION,
+                object_id: f.ino,
+            })
+        } else {
+            None
+        };
+        (bytes, identity)
     };
 
-    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp)
+    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity)
 }
 
 /// M12 `SYS_IPC_PAIR(fds_out_ptr) -> 0 | -errno`（创建双向能力传递 IPC 通道对，允许在 `cap_mode` 下调用）。

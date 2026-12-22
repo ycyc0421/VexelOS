@@ -20,7 +20,10 @@ pub use fence::{
 };
 #[cfg(feature = "qemu-test")]
 pub use fence::{bump_fence_for_path, decode_file_id};
-pub use history::{CommitId, CommitLogEntry};
+pub use history::{
+    CommitId, CommitLogEntry, history_full_scan_count, history_page_cache_enabled,
+    reset_history_full_scan_count, set_history_page_cache_enabled,
+};
 pub use merge::{
     apply_checkout, apply_checkout_checked, compute_diff_summary_by_id, diff_checkout,
     lock_apply_gate,
@@ -55,10 +58,10 @@ use crate::user::cap::{self, AuditEventKind, CapRights};
 
 use cas::{MEM_TIER_USED_PAGES, vfs_file_sha256_streaming};
 use fence::{
-    ACTIVE_CHECKOUT_COUNT, STAT_CONFLICT_DENIALS, STAT_TOTAL_CREATED, STAT_TOTAL_FORKS,
-    STAT_TOTAL_REWINDS, STAT_TOTAL_SNAPS, STAT_TRASH_PENDING, STAT_TRASH_RECLAIMED_ITEMS,
-    STAT_TRASH_RECLAIMED_PAGES, WorkspaceQuotaLedger, bump_norm_host_path, current_change_epoch,
-    next_generation,
+    ACTIVE_CHECKOUT_COUNT, NEXT_WRITE_LEASE_GEN, STAT_CONFLICT_DENIALS, STAT_TOTAL_CREATED,
+    STAT_TOTAL_FORKS, STAT_TOTAL_REWINDS, STAT_TOTAL_SNAPS, STAT_TRASH_PENDING,
+    STAT_TRASH_RECLAIMED_ITEMS, STAT_TRASH_RECLAIMED_PAGES, WorkspaceQuotaLedger,
+    bump_norm_host_path, current_change_epoch, next_generation,
 };
 use history::{Commit, CommitHistory, DirtyOverlay};
 use overlay::{BaseCapture, CapturedSourceEntry, Checkout};
@@ -288,7 +291,8 @@ pub fn create_checkout_owned(
         touched_seq: 1, next_synth_id: 1000, branch_group_id: 0, status: BranchStatus::Active,
         branch_gen: fence_epoch, file_gen_floor: fence_epoch, file_gens: BTreeMap::new(),
         base: capture, history: CommitHistory::new(), dirty: DirtyOverlay::new(),
-        ledger: WorkspaceQuotaLedger::new(owner_account), cache_fence_masks: 0, secret_denials: 0,
+        ledger: WorkspaceQuotaLedger::new(owner_account), write_lease_domain: 0, write_lease_gen: 0,
+        cache_fence_masks: 0, secret_denials: 0,
     });
     reg.by_name.insert(String::from(name), slot);
     guard.disarm();
@@ -318,6 +322,80 @@ pub fn bind_account(wt_id: u64, account: Arc<SandboxMemAccount>) -> Result<(), C
     let wt = reg.get_by_id_mut(wt_id)?;
     let pages = wt.logical_pages();
     wt.ledger.rebind_and_optionally_tighten(account, pages, None, wt_id).map(|_| ())
+}
+
+/// 为目标工作空间分支申请带代次的独占写租约（同一分支第二个并发写域返回 `CheckoutError::Busy`）。
+pub fn acquire_write_lease(wt_id: u64, domain_id: u64) -> Result<u64, CheckoutError> {
+    if domain_id == 0 {
+        return Err(CheckoutError::InvalidPath);
+    }
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    if wt.status == BranchStatus::ConflictLost || wt.status == BranchStatus::Aborted {
+        return Err(CheckoutError::Conflict);
+    }
+    if wt.write_lease_domain != 0 && wt.write_lease_domain != domain_id {
+        return Err(CheckoutError::Busy);
+    }
+    let lease_gen = NEXT_WRITE_LEASE_GEN.fetch_add(1, Ordering::AcqRel);
+    wt.write_lease_domain = domain_id;
+    wt.write_lease_gen = lease_gen;
+    Ok(lease_gen)
+}
+
+/// 释放目标分支由 `(domain_id, lease_gen)` 持有的独占写租约（分支已丢弃或代次不符时安全幂等忽略）。
+pub fn release_write_lease(wt_id: u64, domain_id: u64, lease_gen: u64) {
+    if wt_id == 0 || domain_id == 0 || lease_gen == 0 {
+        return;
+    }
+    let mut reg = REGISTRY.lock();
+    if let Ok(wt) = reg.get_by_id_mut(wt_id)
+        && wt.write_lease_domain == domain_id
+        && wt.write_lease_gen == lease_gen
+    {
+        wt.write_lease_domain = 0;
+        wt.write_lease_gen = 0;
+    }
+}
+
+/// 事务化改绑工作空间账本至 `new_account`，返回先前的账本句柄供失败逆序回滚。
+pub fn bind_account_transactional(
+    wt_id: u64,
+    new_account: Arc<SandboxMemAccount>,
+) -> Result<Option<Arc<SandboxMemAccount>>, CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    let pages = wt.logical_pages();
+    wt.ledger.bind_transactional(new_account, pages, wt_id)
+}
+
+/// 将工作空间账本从 `expected_current` 归还至 `target_account`（域创建失败回滚或关闭排空后归属转回父 Session）。
+pub fn restore_account_transactional(
+    wt_id: u64,
+    expected_current: &Arc<SandboxMemAccount>,
+    target_account: Option<Arc<SandboxMemAccount>>,
+) {
+    if wt_id == 0 {
+        return;
+    }
+    let mut reg = REGISTRY.lock();
+    if let Ok(wt) = reg.get_by_id_mut(wt_id) {
+        let pages = wt.logical_pages();
+        wt.ledger
+            .restore_or_transfer_from(expected_current, target_account, pages);
+    }
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_write_lease_and_account_id(wt_id: u64) -> Result<(u64, u64, Option<u32>, u32), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    Ok((
+        wt.write_lease_domain,
+        wt.write_lease_gen,
+        wt.ledger.account.as_ref().map(|a| a.id()),
+        wt.ledger.charged_pages,
+    ))
 }
 
 pub fn commit_checkout(wt_id: u64, trim_oldest: bool) -> Result<CommitLogEntry, CheckoutError> {
@@ -439,7 +517,7 @@ pub fn branch_checkout_owned(
         touched_seq: 1, next_synth_id: src_synth, branch_group_id: src_group, status: BranchStatus::Active,
         branch_gen: init_gen, file_gen_floor: init_gen, file_gens: BTreeMap::new(),
         base, history: child_history, dirty: DirtyOverlay::new(), ledger: child_ledger,
-        cache_fence_masks: 0, secret_denials: 0,
+        write_lease_domain: 0, write_lease_gen: 0, cache_fence_masks: 0, secret_denials: 0,
     });
     reg.by_name.insert(String::from(new_name), slot);
     ACTIVE_CHECKOUT_COUNT.fetch_add(1, Ordering::SeqCst);
@@ -578,4 +656,14 @@ pub fn debug_ledger_and_logical_pages(wt_id: u64) -> Result<(u32, usize), Checko
     let mut reg = REGISTRY.lock();
     let wt = reg.get_by_id_mut(wt_id)?;
     Ok((wt.ledger.charged_pages, wt.logical_pages()))
+}
+
+#[cfg(feature = "qemu-test")]
+pub fn debug_verify_history_cache_consistency(wt_id: u64) -> Result<(usize, usize, u32, usize), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    let cached = wt.history.cached_unique_pages();
+    let slow = wt.history.recompute_history_unique_pages_slow();
+    let dirty = wt.dirty.dirty_pages();
+    Ok((cached, slow, wt.ledger.charged_pages, cached.saturating_add(dirty)))
 }

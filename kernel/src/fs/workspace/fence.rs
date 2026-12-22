@@ -207,6 +207,7 @@ pub(super) static STAT_FENCE_MASKS: AtomicU64 = AtomicU64::new(0);
 pub(super) static STAT_TRASH_PENDING: AtomicUsize = AtomicUsize::new(0);
 pub(super) static STAT_TRASH_RECLAIMED_ITEMS: AtomicU64 = AtomicU64::new(0);
 pub(super) static STAT_TRASH_RECLAIMED_PAGES: AtomicU64 = AtomicU64::new(0);
+pub(super) static NEXT_WRITE_LEASE_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn record_host_change_bounded(norm: String, epoch: u64) {
     let mut log = HOST_CHANGE_LOG.lock();
@@ -390,6 +391,53 @@ impl WorkspaceQuotaLedger {
         }
         let desired = u32::try_from(actual_logical_pages).unwrap_or(u32::MAX);
         let same = self.account.as_ref().is_some_and(|old| Arc::ptr_eq(old, &new_account));
+
+        // 共同父级净额转移：若旧账本即新账本的父 Session，或两者共享同一父 Session，
+        // 则 `covered = min(old_charged, desired)` 已在父级扣过费，仅需在子账本层平移记账，绝不双倍扣费父级。
+        let old_is_parent = !same
+            && self
+                .account
+                .as_ref()
+                .is_some_and(|old| new_account.parent().is_some_and(|p| Arc::ptr_eq(p, old)));
+        let shared_parent = !same
+            && !old_is_parent
+            && self.account.as_ref().is_some_and(|old| {
+                old.parent().is_some_and(|op| {
+                    new_account.parent().is_some_and(|np| Arc::ptr_eq(op, np))
+                })
+            });
+
+        if (old_is_parent || shared_parent) && tighten_limit.is_none() {
+            let covered = self.charged_pages.min(desired);
+            let extra = desired.saturating_sub(self.charged_pages);
+            let excess = self.charged_pages.saturating_sub(desired);
+            if covered > 0 && new_account.try_charge_wt_self_only(covered).is_err() {
+                Self::audit_denied(wt_id, "wt_bind_account child quota exceeded");
+                return Err(CheckoutError::QuotaExceeded);
+            }
+            if extra > 0 && new_account.try_charge_wt(extra).is_err() {
+                if covered > 0 {
+                    new_account.release_wt_self_only(covered);
+                }
+                Self::audit_denied(wt_id, "wt_bind_account net quota exceeded");
+                return Err(CheckoutError::QuotaExceeded);
+            }
+            if let Some(ref old_acc) = self.account {
+                if shared_parent {
+                    old_acc.release_wt_self_only(self.charged_pages);
+                    if excess > 0 && let Some(p) = old_acc.parent() {
+                        p.release_wt(excess);
+                    }
+                } else if excess > 0 {
+                    old_acc.release_wt(excess);
+                }
+            }
+            let final_limit = new_account.quota_pages().unwrap_or(MEM_QUOTA_UNLIMITED);
+            self.account = Some(new_account);
+            self.charged_pages = desired;
+            return Ok(final_limit);
+        }
+
         let net = if same { desired.saturating_sub(self.charged_pages) } else { desired };
 
         let final_limit = if let Some(limit) = tighten_limit {
@@ -419,6 +467,84 @@ impl WorkspaceQuotaLedger {
         }
         self.charged_pages = desired;
         Ok(final_limit)
+    }
+
+    /// 事务化改绑工作空间账本，成功时返回改绑前的原账本句柄（供域创建失败逆序回滚）。
+    pub(super) fn bind_transactional(
+        &mut self,
+        new_account: Arc<SandboxMemAccount>,
+        actual_logical_pages: usize,
+        wt_id: u64,
+    ) -> Result<Option<Arc<SandboxMemAccount>>, CheckoutError> {
+        let prev = self.account.clone();
+        self.rebind_and_optionally_tighten(new_account, actual_logical_pages, None, wt_id)?;
+        Ok(prev)
+    }
+
+    /// 将工作空间账本从 `expected_current` 安全归还至 `target_account`（用于域创建失败逆序回滚或域关闭后归属转回父 Session）。
+    ///
+    /// 若 `target_account` 为 `expected_current` 的父 `Session`，仅在子账本层扣减 `charged_pages` 而不扣父级，
+    /// 保留的工作空间存量页继续由父 `Session` 承接，直至显式 `discard` 时退回。
+    pub(super) fn restore_or_transfer_from(
+        &mut self,
+        expected_current: &Arc<SandboxMemAccount>,
+        target_account: Option<Arc<SandboxMemAccount>>,
+        actual_logical_pages: usize,
+    ) {
+        if !self
+            .account
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected_current))
+        {
+            return;
+        }
+        let Some(old_acc) = self.account.take() else {
+            return;
+        };
+        let old_charged = self.charged_pages;
+        let desired = u32::try_from(actual_logical_pages).unwrap_or(u32::MAX);
+
+        match target_account {
+            None => {
+                if old_charged > 0 {
+                    old_acc.release_wt(old_charged);
+                }
+                self.charged_pages = 0;
+                self.account = None;
+            }
+            Some(target) if Arc::ptr_eq(&old_acc, &target) => {
+                self.account = Some(old_acc);
+                self.reconcile(actual_logical_pages);
+            }
+            Some(target)
+                if old_acc
+                    .parent()
+                    .is_some_and(|p| Arc::ptr_eq(p, &target)) =>
+            {
+                // 子 ToolCall -> 父 Session：父级已承担 old_charged，仅清退子层并按需对齐净差
+                if desired > old_charged {
+                    let _ = target.try_charge_wt(desired - old_charged);
+                }
+                if old_charged > 0 {
+                    old_acc.release_wt_self_only(old_charged);
+                }
+                if old_charged > desired {
+                    target.release_wt(old_charged - desired);
+                }
+                self.account = Some(target);
+                self.charged_pages = desired;
+            }
+            Some(target) => {
+                if old_charged > 0 {
+                    old_acc.release_wt(old_charged);
+                }
+                if desired > 0 {
+                    let _ = target.try_charge_wt(desired);
+                }
+                self.account = Some(target);
+                self.charged_pages = desired;
+            }
+        }
     }
 
     pub(super) fn release_and_clear(&mut self) {
