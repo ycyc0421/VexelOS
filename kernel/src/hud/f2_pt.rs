@@ -50,6 +50,7 @@ pub(super) fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
         px += bw + 6;
     }
 
+    #[cfg(target_arch = "x86_64")]
     fb.draw_fmt_clipped(
         cx + 10,
         top + 32,
@@ -67,18 +68,47 @@ pub(super) fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
             if v.smep_on { "ON" } else { "OFF" },
         ),
     );
+    #[cfg(target_arch = "riscv64")]
+    fb.draw_fmt_clipped(
+        cx + 10,
+        top + 32,
+        cw.saturating_sub(20),
+        FG_PRIMARY,
+        Some(BG_CARD),
+        format_args!(
+            "Demand #PF: {}   |   CoW #PF: {}   |   2M->4K Splits: {}   |   satp Sv39 L2: {:#014x}   |   X:ON ASID:{} SUM:0",
+            v.demand_pf,
+            v.cow_pf,
+            v.splits_2m,
+            v.pml4_phys,
+            if v.pcid_on { "ON" } else { "OFF" },
+        ),
+    );
 
-    // 2. 中部卡片：4-Level / 3-Level `walk_va` 硬件页表可视化框图
+    // 2. 中部卡片：硬件页表可视化框图
     let diag_y = top + sel_h + 10;
     let diag_h = if bottom.saturating_sub(diag_y) >= 480 { 244 } else { 216 };
     let sel = v.presets[v.sel_idx];
     let walk = v.walk;
+    #[cfg(target_arch = "x86_64")]
     let mode_tag = match walk.page_size {
         Some(PageSize::Size4K) => "4-Level Walk (4 KiB Page)",
         Some(PageSize::Size2M) => "3-Level Walk (2 MiB Huge Page)",
         Some(PageSize::Size1G) => "2-Level Walk (1 GiB Huge Page)",
         None => "Unmapped / Guard Trap",
     };
+    #[cfg(target_arch = "riscv64")]
+    let mode_tag = match walk.page_size {
+        Some(PageSize::Size4K) => "Sv39 3-Level Walk (4 KiB Page)",
+        Some(PageSize::Size2M) => "Sv39 2-Level Walk (2 MiB Megapage)",
+        Some(PageSize::Size1G) => "Sv39 1-Level Walk (1 GiB Gigapage)",
+        None => "Unmapped / Guard Trap",
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let card_title = "x86_64 Hardware Page Table Walk (walk_va)";
+    #[cfg(target_arch = "riscv64")]
+    let card_title = "RISC-V 64 Sv39 Hardware Page Table Walk (walk_va)";
 
     draw_card(
         fb,
@@ -86,7 +116,7 @@ pub(super) fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
         diag_y,
         cw,
         diag_h,
-        "x86_64 Hardware Page Table Walk (walk_va)",
+        card_title,
         Some(format_args!("{} | {}", sel.full_label, mode_tag)),
     );
 
@@ -97,6 +127,7 @@ pub(super) fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
         Some(PageSize::Size1G) => va_u64 & 0x3FFF_FFFF,
         _ => va_u64 & 0xFFF,
     };
+    #[cfg(target_arch = "x86_64")]
     fb.draw_fmt_clipped(
         cx + 12,
         diag_y + 32,
@@ -108,16 +139,31 @@ pub(super) fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
             va_u64, walk.pml4_idx, walk.pdpt_idx, walk.pd_idx, walk.pt_idx, off_val
         ),
     );
+    #[cfg(target_arch = "riscv64")]
+    fb.draw_fmt_clipped(
+        cx + 12,
+        diag_y + 32,
+        cw.saturating_sub(24),
+        FG_BRIGHT,
+        Some(BG_CARD),
+        format_args!(
+            "Target VA: {:#018x}   =>   L2/VPN[2][{:3}]  |  L1/VPN[1][{:3}]  |  L0/VPN[0][{:3}]  |  Off={:#x}",
+            va_u64, walk.pdpt_idx, walk.pd_idx, walk.pt_idx, off_val
+        ),
+    );
 
-    // 绘制 5 级横向流水框图：PML4 -> PDPT -> PD -> PT -> PHYS
     let box_y = diag_y + 56;
     let box_h = 88usize;
     let arrow_w = if cw < 760 { 12usize } else { 24usize };
-    let total_arrows = arrow_w * 4;
-    let stage_w = cw.saturating_sub(24 + total_arrows) / 5;
 
     let is_2m = walk.page_size == Some(PageSize::Size2M);
     let is_1g = walk.page_size == Some(PageSize::Size1G);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+    // 绘制 5 级横向流水框图：PML4 -> PDPT -> PD -> PT -> PHYS
+    let total_arrows = arrow_w * 4;
+    let stage_w = cw.saturating_sub(24 + total_arrows) / 5;
 
     let stages: [(&str, Option<usize>, Option<u64>, &str, Color); 5] = [
         (
@@ -263,32 +309,202 @@ pub(super) fn draw_panel_vmm(fb: &mut HudSurface<'_>, v: &VmmSnap) {
             fb.draw_str_clipped(ax + arrow_w.saturating_sub(10), ay.saturating_sub(8), 10, ">", arrow_col, None);
         }
     }
+    }
 
-    // 架构级标志位徽章行：P / W / U / NX / PS / PAT / G / A / D
+    #[cfg(target_arch = "riscv64")]
+    {
+    // 绘制 Sv39 4 级横向流水框图：L2(VPN2) -> L1(2M) -> L0(4K) -> PHYS
+    let total_arrows = arrow_w * 3;
+    let stage_w = cw.saturating_sub(24 + total_arrows) / 4;
+
+    let stages: [(&str, Option<usize>, Option<u64>, &str, Color); 4] = [
+        (
+            "1. L2 (VPN[2])",
+            Some(walk.pdpt_idx),
+            walk.pdpt_entry,
+            if is_1g {
+                "1 GiB LEAF"
+            } else if walk.pdpt_entry.is_some_and(|e| (e & 1) != 0) {
+                "V=1 -> L1 TABLE"
+            } else {
+                "INVALID (V=0)"
+            },
+            if is_1g {
+                ACCENT_AMBER
+            } else if walk.pdpt_entry.is_some_and(|e| (e & 1) != 0) {
+                ACCENT_CYAN
+            } else {
+                ACCENT_RED
+            },
+        ),
+        (
+            "2. L1 (2M / VPN[1])",
+            Some(walk.pd_idx),
+            walk.pd_entry,
+            if is_1g {
+                "BYPASSED (1G)"
+            } else if is_2m {
+                "2 MiB MEGAPAGE"
+            } else if walk.pd_entry.is_some_and(|e| (e & 1) != 0) {
+                "V=1 -> L0 TABLE"
+            } else {
+                "INVALID (V=0)"
+            },
+            if is_1g {
+                FG_DIM
+            } else if is_2m {
+                ACCENT_AMBER
+            } else if walk.pd_entry.is_some_and(|e| (e & 1) != 0) {
+                ACCENT_CYAN
+            } else {
+                ACCENT_RED
+            },
+        ),
+        (
+            "3. L0 (4K / VPN[0])",
+            Some(walk.pt_idx),
+            walk.pt_entry,
+            if is_2m || is_1g {
+                "BYPASSED (HUGE)"
+            } else if walk.pt_entry.is_some_and(|e| (e & 1) != 0) {
+                "4 KiB LEAF PTE"
+            } else {
+                "UNMAPPED / GUARD"
+            },
+            if is_2m || is_1g {
+                ACCENT_AMBER
+            } else if walk.pt_entry.is_some_and(|e| (e & 1) != 0) {
+                ACCENT_GREEN
+            } else {
+                ACCENT_RED
+            },
+        ),
+        (
+            "4. PHYS FRAME",
+            None,
+            walk.phys_addr.map(|p| p.as_u64()),
+            if walk.mapped {
+                match walk.page_size {
+                    Some(PageSize::Size4K) => "MAPPED (4 KiB)",
+                    Some(PageSize::Size2M) => "MAPPED (2 MiB)",
+                    Some(PageSize::Size1G) => "MAPPED (1 GiB)",
+                    None => "MAPPED",
+                }
+            } else {
+                "FAULT (PAGE TRAP)"
+            },
+            if walk.mapped { ACCENT_GREEN } else { ACCENT_RED },
+        ),
+    ];
+
+    for (i, (title, idx_opt, val_opt, status, col)) in stages.iter().enumerate() {
+        let sx = cx + 12 + i * (stage_w + arrow_w);
+        let stage_text_w = stage_w.saturating_sub(14);
+        fb.fill_rect(sx, box_y, stage_w, box_h, BG_HEADER);
+        fb.draw_rect_outline(sx, box_y, stage_w, box_h, *col);
+        fb.fill_rect(sx, box_y, stage_w, 3, *col);
+
+        fb.draw_str_clipped(sx + 8, box_y + 8, stage_text_w, title, *col, Some(BG_HEADER));
+        if let Some(idx) = idx_opt {
+            fb.draw_fmt_clipped(
+                sx + 8,
+                box_y + 27,
+                stage_text_w,
+                FG_MUTED,
+                Some(BG_HEADER),
+                format_args!("index = {}", idx),
+            );
+        } else {
+            fb.draw_str_clipped(
+                sx + 8,
+                box_y + 27,
+                stage_text_w,
+                "translated PA:",
+                FG_MUTED,
+                Some(BG_HEADER),
+            );
+        }
+        if let Some(raw) = val_opt {
+            fb.draw_fmt_clipped(
+                sx + 8,
+                box_y + 45,
+                stage_text_w,
+                FG_BRIGHT,
+                Some(BG_HEADER),
+                format_args!("{:#018x}", raw),
+            );
+        } else {
+            fb.draw_str_clipped(
+                sx + 8,
+                box_y + 45,
+                stage_text_w,
+                "------------------",
+                FG_DIM,
+                Some(BG_HEADER),
+            );
+        }
+        fb.draw_str_clipped(sx + 8, box_y + 65, stage_text_w, status, *col, Some(BG_HEADER));
+
+        if i < 3 {
+            let ax = sx + stage_w;
+            let ay = box_y + box_h / 2;
+            let arrow_col = if walk.mapped || i == 0 { ACCENT_CYAN } else { FG_DIM };
+            fb.draw_hline(ax + 2, ay, arrow_w.saturating_sub(6), arrow_col);
+            fb.draw_str_clipped(
+                ax + arrow_w.saturating_sub(10),
+                ay.saturating_sub(8),
+                10,
+                ">",
+                arrow_col,
+                None,
+            );
+        }
+    }
+    }
+
+    // 架构级标志位徽章行
     let flags_y = box_y + box_h + 14;
     fb.draw_str_clipped(cx + 12, flags_y + 3, 148, "Decoded PTE Flags:", FG_MUTED, Some(BG_CARD));
 
     let f = walk.flags;
-    let is_4k = walk.page_size == Some(PageSize::Size4K);
-    let ps_on = matches!(walk.page_size, Some(PageSize::Size2M | PageSize::Size1G))
-        && f.contains(PageFlags::HUGE_PAGE);
-    let pat_on = if is_4k {
-        (f.bits() & (1 << 7)) != 0
-    } else {
-        (f.bits() & (1 << 12)) != 0
+    #[cfg(target_arch = "x86_64")]
+    let badges: [(&str, bool, Color); 9] = {
+        let is_4k = walk.page_size == Some(PageSize::Size4K);
+        let ps_on = matches!(walk.page_size, Some(PageSize::Size2M | PageSize::Size1G))
+            && f.contains(PageFlags::HUGE_PAGE);
+        let pat_on = if is_4k {
+            (f.bits() & (1 << 7)) != 0
+        } else {
+            (f.bits() & (1 << 12)) != 0
+        };
+        [
+            ("P", f.contains(PageFlags::PRESENT), ACCENT_GREEN),
+            ("W", f.contains(PageFlags::WRITABLE), ACCENT_CYAN),
+            ("U", f.contains(PageFlags::USER), ACCENT_VIOLET),
+            ("NX", f.contains(PageFlags::NO_EXECUTE), ACCENT_AMBER),
+            ("PS", ps_on, ACCENT_AMBER),
+            ("PAT", pat_on, ACCENT_BLUE),
+            ("G", f.contains(PageFlags::GLOBAL), ACCENT_TEAL),
+            ("A", f.contains(PageFlags::ACCESSED), FG_PRIMARY),
+            ("D", f.contains(PageFlags::DIRTY), FG_PRIMARY),
+        ]
     };
-
-    let badges: [(&str, bool, Color); 9] = [
-        ("P", f.contains(PageFlags::PRESENT), ACCENT_GREEN),
-        ("W", f.contains(PageFlags::WRITABLE), ACCENT_CYAN),
-        ("U", f.contains(PageFlags::USER), ACCENT_VIOLET),
-        ("NX", f.contains(PageFlags::NO_EXECUTE), ACCENT_AMBER),
-        ("PS", ps_on, ACCENT_AMBER),
-        ("PAT", pat_on, ACCENT_BLUE),
-        ("G", f.contains(PageFlags::GLOBAL), ACCENT_TEAL),
-        ("A", f.contains(PageFlags::ACCESSED), FG_PRIMARY),
-        ("D", f.contains(PageFlags::DIRTY), FG_PRIMARY),
-    ];
+    #[cfg(target_arch = "riscv64")]
+    let badges: [(&str, bool, Color); 9] = {
+        let valid = f.contains(PageFlags::PRESENT);
+        let huge_on = matches!(walk.page_size, Some(PageSize::Size2M | PageSize::Size1G));
+        [
+            ("V", valid, ACCENT_GREEN),
+            ("R", valid, ACCENT_GREEN),
+            ("W", f.contains(PageFlags::WRITABLE), ACCENT_CYAN),
+            ("X", valid && !f.contains(PageFlags::NO_EXECUTE), ACCENT_AMBER),
+            ("U", f.contains(PageFlags::USER), ACCENT_VIOLET),
+            ("G", f.contains(PageFlags::GLOBAL), ACCENT_TEAL),
+            ("A", f.contains(PageFlags::ACCESSED), FG_PRIMARY),
+            ("D", f.contains(PageFlags::DIRTY), FG_PRIMARY),
+            ("2M", huge_on, ACCENT_BLUE),
+        ]
+    };
 
     let mut bx = cx + 166;
     for &(name, on, col) in &badges {

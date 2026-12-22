@@ -9,6 +9,7 @@
 
 /// 解码后的键盘逻辑事件（跨架构共用，供 TTY / Shell / HUD 统一消费）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum KeyEvent {
     Char(char),
     Ctrl(char),

@@ -34,7 +34,7 @@ use crate::user::cap::{self, CapRights, CapTable, FdTarget};
 use crate::user::ipc::PipeEnd;
 use crate::user::{self, UserProcess, elf, syscall, uaccess};
 
-use super::build_synthetic_elf64;
+use super::{probe_fork_loop_elf, probe_yield_loop_elf};
 
 #[inline(never)]
 fn box_stdio_caps() -> alloc::boxed::Box<CapTable> {
@@ -127,10 +127,7 @@ fn build_pinned_domain_user_proc(
     assert!(mapped_va > 0, "slice_d test_sys_mmap_file failed: {}", mapped_va);
     assert_eq!(syscall::test_sys_close(&proc, fd as u64), 0);
 
-    let mut frame = UserEntryFrame::default();
-    frame.rcx = entry_rip;
-    frame.r11 = 0x0202;
-    frame.user_rsp = user_rsp;
+    let frame = UserEntryFrame::new_user_entry(entry_rip, user_rsp, 0, 0, 0);
 
     (proc, pml4, pcid, frame)
 }
@@ -144,7 +141,7 @@ fn build_pinned_domain_user_proc(
 #[inline(never)]
 fn slice_d_test_p1_1_closing_window_rejected_child_reap() {
     // spin_elf: 循环执行 SYS_YIELD(24)
-    let spin_elf = build_synthetic_elf64(&[0xb8, 0x18, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xf7]);
+    let spin_elf = probe_yield_loop_elf();
     let mmap_path = "/mnt/ext4/.slice_d_p11_closing.bin";
     let mmap_path_nul = b"/mnt/ext4/.slice_d_p11_closing.bin\0";
     let seed = alloc::vec![0x5Au8; 4096];
@@ -299,7 +296,7 @@ fn slice_d_test_p1_1_closing_window_rejected_child_reap() {
 /// 依然完整等待第 65/66 个被拒子进程析构并使全部资源在返回瞬间归零。
 #[inline(never)]
 fn slice_d_test_p1_1_full64_and_256_reaping_batch_close() {
-    let spin_elf = build_synthetic_elf64(&[0xb8, 0x18, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xf7]);
+    let spin_elf = probe_yield_loop_elf();
     let mmap_path = "/mnt/ext4/.slice_d_p11_full64.bin";
     let mmap_path_nul = b"/mnt/ext4/.slice_d_p11_full64.bin\0";
     let seed = alloc::vec![0xC3u8; 4096];
@@ -459,11 +456,7 @@ fn slice_d_test_p1_1_smp_real_ring3_fork_race() {
     // 1c: b8 3c 00 00 00    mov eax, 60 (SYS_EXIT)
     // 21: 31 ff             xor edi, edi
     // 23: 0f 05             syscall
-    let fork_loop_elf = build_synthetic_elf64(&[
-        0xb8, 0x39, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x74, 0x09, 0xb8, 0x18, 0x00,
-        0x00, 0x00, 0x0f, 0x05, 0xeb, 0xeb, 0xb8, 0x18, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xb8, 0x3c,
-        0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05,
-    ]);
+    let fork_loop_elf = probe_fork_loop_elf();
 
     let mmap_path = "/mnt/ext4/.slice_d_p11_forkrace.bin";
     let mmap_path_nul = b"/mnt/ext4/.slice_d_p11_forkrace.bin\0";

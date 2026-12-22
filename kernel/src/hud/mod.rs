@@ -543,8 +543,10 @@ struct VmmSnap {
     cow_pf: u64,
     splits_2m: u64,
     pml4_phys: u64,
+    #[allow(dead_code)]
     nx_on: bool,
     pcid_on: bool,
+    #[allow(dead_code)]
     smep_on: bool,
 }
 

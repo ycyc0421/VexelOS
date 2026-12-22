@@ -527,10 +527,11 @@ mod stub {
     impl BlockDevice for AtaPioDevice {
         fn name(&self) -> &str { "ata-none" }
         fn sector_count(&self) -> u64 { 0 }
-        fn read_sectors(&self, _lba: u64, _count: u64, _buf: &mut [u8]) -> Result<(), BlockError> {
+        fn read_only(&self) -> bool { true }
+        fn read_sectors(&self, _lba: u64, _buf: &mut [u8]) -> Result<(), BlockError> {
             Err(BlockError::IoError)
         }
-        fn write_sectors(&self, _lba: u64, _count: u64, _buf: &[u8]) -> Result<(), BlockError> {
+        fn write_sectors(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlockError> {
             Err(BlockError::IoError)
         }
         fn flush(&self) -> Result<(), BlockError> { Ok(()) }

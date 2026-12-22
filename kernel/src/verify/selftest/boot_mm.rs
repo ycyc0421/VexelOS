@@ -687,20 +687,23 @@ pub fn test_ps2_and_console(strict_smoke: bool) {
     if strict_smoke {
         assert!(gfx_ok, "GOP console must be active in smoke test");
         assert!(db_ok, "GOP console must be double-buffered in smoke test");
-        if !ps2_ok {
-            kprintln!(
-                "\x1b[31m[FAIL]\x1b[0m Input & Console: PS/2=unavailable GOP={} DoubleBuffered={}",
-                gfx_ok,
-                db_ok
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !ps2_ok {
+                kprintln!(
+                    "\x1b[31m[FAIL]\x1b[0m Input & Console: PS/2=unavailable GOP={} DoubleBuffered={}",
+                    gfx_ok,
+                    db_ok
+                );
+                panic!("PS/2 i8042 controller must be ready in QEMU q35 smoke test");
+            }
+            let cfg = ps2_cfg.expect("i8042 config byte readback must be present in smoke test");
+            assert!(
+                (cfg & 0x01) != 0 && (cfg & 0x40) != 0 && (cfg & 0x02) == 0,
+                "i8042 config byte {:#04x} must have bit0=1 (IRQ1), bit6=1 (Set1 translation), bit1=0 (IRQ12 off)",
+                cfg
             );
-            panic!("PS/2 i8042 controller must be ready in QEMU q35 smoke test");
         }
-        let cfg = ps2_cfg.expect("i8042 config byte readback must be present in smoke test");
-        assert!(
-            (cfg & 0x01) != 0 && (cfg & 0x40) != 0 && (cfg & 0x02) == 0,
-            "i8042 config byte {:#04x} must have bit0=1 (IRQ1), bit6=1 (Set1 translation), bit1=0 (IRQ12 off)",
-            cfg
-        );
     }
 
     if ps2_ok {

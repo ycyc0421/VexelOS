@@ -78,6 +78,9 @@ pub(super) fn run_m14_audit_regressions(ext4: &Arc<Ext4Fs>) {
         vfs::unlink(wx_path).expect("M14 cleanup wx probe");
     }
 
+    // 2.5b..2.5f: x86_64 专用内联机器码探针（RV64 上由同源 `/bin/mmap_demo.elf`、`/bin/contract_demo.elf`、`/bin/swarm_demo.elf` 及下方内核回归全覆盖）
+    #[cfg(target_arch = "x86_64")]
+    {
     // 2.5b [P0-2]: 紧配额沙箱 (mem_quota_pages=2) 映射 16 KiB MAP_SHARED 熔断 -12 + FilePrivate CoW 1:1 账本转移
     {
         let q_path = "/mnt/ext4/.m14_probe_quota.bin";
@@ -437,6 +440,7 @@ pub(super) fn run_m14_audit_regressions(ext4: &Arc<Ext4Fs>) {
         assert!(cap::audit_stats().total_events > audit_before_p13.total_events);
         vfs::unlink(big_elf_path).expect("M14 P1-03 cleanup big_elf");
     }
+    }
 
     // 2.5g [P2-02]: 多打开句柄交错分块读取 /proc/* 且中途提前关闭时无串流撕裂且内核堆零滞留
     {
@@ -444,37 +448,40 @@ pub(super) fn run_m14_audit_regressions(ext4: &Arc<Ext4Fs>) {
         buddy::drain_deferred_refcount_releases();
         let slub_p22_before = slub::snapshot();
 
-        let mut b = AsmProbeBuilder::new();
-        let s_slab = b.intern(b"/proc/slabinfo\0");
-        let s_sched = b.intern(b"/proc/schedstat\0");
-        b.sub_rsp(128);
-        for (s, dst, step) in [(s_slab, Reg::R12, 1u8), (s_slab, Reg::R13, 2), (s_sched, Reg::R14, 3)] {
-            b.syscall(2, &[Arg::Str(s), Arg::Imm(0), Arg::Imm(0)]);
-            b.expect_nonneg(step);
-            b.save_rax(dst);
-        }
-        b.syscall(0, &[Arg::Reg(Reg::R12), Arg::Reg(Reg::Rsp), Arg::Imm(23)]);
-        b.expect_eq(23, 4);
-        b.syscall(0, &[Arg::Reg(Reg::R13), Arg::RspOff(0x20), Arg::Imm(19)]);
-        b.expect_eq(19, 5);
-        b.syscall(0, &[Arg::Reg(Reg::R14), Arg::RspOff(0x40), Arg::Imm(31)]);
-        b.expect_eq(31, 6);
-        b.syscall(3, &[Arg::Reg(Reg::R13)]);
-        b.expect_eq(0, 7);
-        b.syscall(3, &[Arg::Reg(Reg::R14)]);
-        b.expect_eq(0, 8);
-        b.syscall(0, &[Arg::Reg(Reg::R12), Arg::RspOff(23), Arg::Imm(9)]);
-        b.expect_eq(9, 9);
-        b.raw(&[0x81, 0x7C, 0x24, 24, b'(', b'V', b'e', b'x']);
-        b.fail_if_ne(10);
-        b.syscall(3, &[Arg::Reg(Reg::R12)]);
-        b.exit(0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut b = AsmProbeBuilder::new();
+            let s_slab = b.intern(b"/proc/slabinfo\0");
+            let s_sched = b.intern(b"/proc/schedstat\0");
+            b.sub_rsp(128);
+            for (s, dst, step) in [(s_slab, Reg::R12, 1u8), (s_slab, Reg::R13, 2), (s_sched, Reg::R14, 3)] {
+                b.syscall(2, &[Arg::Str(s), Arg::Imm(0), Arg::Imm(0)]);
+                b.expect_nonneg(step);
+                b.save_rax(dst);
+            }
+            b.syscall(0, &[Arg::Reg(Reg::R12), Arg::Reg(Reg::Rsp), Arg::Imm(23)]);
+            b.expect_eq(23, 4);
+            b.syscall(0, &[Arg::Reg(Reg::R13), Arg::RspOff(0x20), Arg::Imm(19)]);
+            b.expect_eq(19, 5);
+            b.syscall(0, &[Arg::Reg(Reg::R14), Arg::RspOff(0x40), Arg::Imm(31)]);
+            b.expect_eq(31, 6);
+            b.syscall(3, &[Arg::Reg(Reg::R13)]);
+            b.expect_eq(0, 7);
+            b.syscall(3, &[Arg::Reg(Reg::R14)]);
+            b.expect_eq(0, 8);
+            b.syscall(0, &[Arg::Reg(Reg::R12), Arg::RspOff(23), Arg::Imm(9)]);
+            b.expect_eq(9, 9);
+            b.raw(&[0x81, 0x7C, 0x24, 24, b'(', b'V', b'e', b'x']);
+            b.fail_if_ne(10);
+            b.syscall(3, &[Arg::Reg(Reg::R12)]);
+            b.exit(0);
 
-        let p22_elf = b.finish_elf();
-        let (_, p22_rc) = user::run_elf_bytes_and_wait("m14-p22-procfs", &p22_elf)
-            .expect("M14 P2-02 run m14-p22-procfs");
-        drop(p22_elf);
-        assert_eq!(p22_rc, 0, "M14 P2-02 Ring 3 multi-FD /proc read failed at step {}", p22_rc);
+            let p22_elf = b.finish_elf();
+            let (_, p22_rc) = user::run_elf_bytes_and_wait("m14-p22-procfs", &p22_elf)
+                .expect("M14 P2-02 run m14-p22-procfs");
+            drop(p22_elf);
+            assert_eq!(p22_rc, 0, "M14 P2-02 Ring 3 multi-FD /proc read failed at step {}", p22_rc);
+        }
 
         // 内核侧双 OpenFileInner 交错逐 17 字节分块读完整 /proc/schedstat + 提前 drop 句柄 B，校验全流零撕裂
         {

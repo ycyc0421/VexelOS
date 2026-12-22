@@ -572,71 +572,113 @@ fn test_m13b_getrandom_and_m12_p2_inner() {
     //    - M12 P2-1: SYS_EXECVE("/README.txt") 无 0o111 执行位 -> EACCES (-13)
     //    - M13 P2-6: SYS_OPEN("/bin/README.txt", O_RDONLY|O_EXEC) -> EACCES (-13)
     //    - SYS_CAP_ENTER() 后 SYS_GETRANDOM (EINVAL/EFAULT/0-len/32B*2 非零互异/4096 块上限)
-    let mut b = super::AsmProbeBuilder::new();
-    let s_readme = b.intern(b"/README.txt\0");
-    let s_bin_readme = b.intern(b"/bin/README.txt\0");
-    b.sub_rsp(128);
-    // [rsp+0x50] = NULL ptr for empty argv/envp
-    b.raw(&[0x48, 0xC7, 0x44, 0x24, 0x50, 0, 0, 0, 0]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut b = super::AsmProbeBuilder::new();
+        let s_readme = b.intern(b"/README.txt\0");
+        let s_bin_readme = b.intern(b"/bin/README.txt\0");
+        b.sub_rsp(128);
+        // [rsp+0x50] = NULL ptr for empty argv/envp
+        b.raw(&[0x48, 0xC7, 0x44, 0x24, 0x50, 0, 0, 0, 0]);
 
-    // Step 1: SYS_EXECVE("/README.txt", &NULL, &NULL) == EACCES (-13)
-    b.syscall(59, &[super::Arg::Str(s_readme), super::Arg::RspOff(0x50), super::Arg::RspOff(0x50)]);
-    b.expect_eq(-13, 1);
-    // Step 13: SYS_OPEN("/bin/README.txt", O_RDONLY|O_EXEC, 0) == EACCES (-13)
-    b.syscall(2, &[super::Arg::Str(s_bin_readme), super::Arg::Imm(0x10000), super::Arg::Imm(0)]);
-    b.expect_eq(-13, 13);
-    // Step 2: SYS_CAP_ENTER() == 0
-    b.syscall(203, &[]);
-    b.expect_eq(0, 2);
-    // Steps 3..6: SYS_GETRANDOM flags/EFAULT/0-len checks inside cap_mode
-    b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(32), super::Arg::Imm(1)]);
-    b.expect_eq(-22, 3);
-    b.syscall(223, &[super::Arg::Imm(0x10), super::Arg::Imm(32), super::Arg::Imm(0)]);
-    b.expect_eq(-14, 4);
-    b.syscall(223, &[super::Arg::Imm64(0xFFFF_8000_0000_0000), super::Arg::Imm(32), super::Arg::Imm(0)]);
-    b.expect_eq(-14, 5);
-    b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(0), super::Arg::Imm(0)]);
-    b.expect_eq(0, 6);
+        // Step 1: SYS_EXECVE("/README.txt", &NULL, &NULL) == EACCES (-13)
+        b.syscall(59, &[super::Arg::Str(s_readme), super::Arg::RspOff(0x50), super::Arg::RspOff(0x50)]);
+        b.expect_eq(-13, 1);
+        // Step 13: SYS_OPEN("/bin/README.txt", O_RDONLY|O_EXEC, 0) == EACCES (-13)
+        b.syscall(2, &[super::Arg::Str(s_bin_readme), super::Arg::Imm(0x10000), super::Arg::Imm(0)]);
+        b.expect_eq(-13, 13);
+        // Step 2: SYS_CAP_ENTER() == 0
+        b.syscall(203, &[]);
+        b.expect_eq(0, 2);
+        // Steps 3..6: SYS_GETRANDOM flags/EFAULT/0-len checks inside cap_mode
+        b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(32), super::Arg::Imm(1)]);
+        b.expect_eq(-22, 3);
+        b.syscall(223, &[super::Arg::Imm(0x10), super::Arg::Imm(32), super::Arg::Imm(0)]);
+        b.expect_eq(-14, 4);
+        b.syscall(223, &[super::Arg::Imm64(0xFFFF_8000_0000_0000), super::Arg::Imm(32), super::Arg::Imm(0)]);
+        b.expect_eq(-14, 5);
+        b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(0), super::Arg::Imm(0)]);
+        b.expect_eq(0, 6);
 
-    // Zero [rsp..rsp+64], then draw two 32-byte random buffers and check non-zero + distinct
-    b.raw(&[0x48, 0x31, 0xC0]);
-    for off in (0u8..64u8).step_by(8) {
-        b.raw(&[0x48, 0x89, 0x44, 0x24, off]);
-    }
-    b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(32), super::Arg::Imm(0)]);
-    b.expect_eq(32, 7);
-    b.syscall(223, &[super::Arg::RspOff(0x20), super::Arg::Imm(32), super::Arg::Imm(0)]);
-    b.expect_eq(32, 8);
-    for (step, base_off) in [(9u8, 0u8), (10u8, 32u8)] {
-        b.raw(&[0x48, 0x8B, 0x44, 0x24, base_off]);
-        for delta in [8u8, 16, 24] {
-            b.raw(&[0x48, 0x0B, 0x44, 0x24, base_off + delta]);
+        // Zero [rsp..rsp+64], then draw two 32-byte random buffers and check non-zero + distinct
+        b.raw(&[0x48, 0x31, 0xC0]);
+        for off in (0u8..64u8).step_by(8) {
+            b.raw(&[0x48, 0x89, 0x44, 0x24, off]);
         }
-        b.raw(&[0x48, 0x85, 0xC0]);
-        b.fail_if_eq(step);
-    }
-    b.raw(&[0x48, 0x31, 0xD2]);
-    for off in (0u8..32u8).step_by(8) {
-        b.raw(&[0x48, 0x8B, 0x44, 0x24, off, 0x48, 0x33, 0x44, 0x24, off + 32, 0x48, 0x09, 0xC2]);
-    }
-    b.raw(&[0x48, 0x85, 0xD2]);
-    b.fail_if_eq(11);
+        b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(32), super::Arg::Imm(0)]);
+        b.expect_eq(32, 7);
+        b.syscall(223, &[super::Arg::RspOff(0x20), super::Arg::Imm(32), super::Arg::Imm(0)]);
+        b.expect_eq(32, 8);
+        for (step, base_off) in [(9u8, 0u8), (10u8, 32u8)] {
+            b.raw(&[0x48, 0x8B, 0x44, 0x24, base_off]);
+            for delta in [8u8, 16, 24] {
+                b.raw(&[0x48, 0x0B, 0x44, 0x24, base_off + delta]);
+            }
+            b.raw(&[0x48, 0x85, 0xC0]);
+            b.fail_if_eq(step);
+        }
+        b.raw(&[0x48, 0x31, 0xD2]);
+        for off in (0u8..32u8).step_by(8) {
+            b.raw(&[0x48, 0x8B, 0x44, 0x24, off, 0x48, 0x33, 0x44, 0x24, off + 32, 0x48, 0x09, 0xC2]);
+        }
+        b.raw(&[0x48, 0x85, 0xD2]);
+        b.fail_if_eq(11);
 
-    // Step 12: SYS_MMAP_ANON(0, 8192, RW) -> SYS_GETRANDOM(ptr, 8192, 0) == 4096 (chunk cap)
-    b.syscall(9, &[super::Arg::Imm(0), super::Arg::Imm(8192), super::Arg::Imm(3)]);
-    b.syscall(223, &[super::Arg::Reg(super::Reg::Rax), super::Arg::Imm(8192), super::Arg::Imm(0)]);
-    b.expect_eq(4096, 12);
-    b.exit(0);
+        // Step 12: SYS_MMAP_ANON(0, 8192, RW) -> SYS_GETRANDOM(ptr, 8192, 0) == 4096 (chunk cap)
+        b.syscall(9, &[super::Arg::Imm(0), super::Arg::Imm(8192), super::Arg::Imm(3)]);
+        b.syscall(223, &[super::Arg::Reg(super::Reg::Rax), super::Arg::Imm(8192), super::Arg::Imm(0)]);
+        b.expect_eq(4096, 12);
+        b.exit(0);
 
-    let probe_elf = b.finish_elf();
-    let (_, probe_rc) = user::run_elf_bytes_and_wait("m13b-rng-probe", &probe_elf)
-        .expect("M13b failed to run Ring 3 getrandom/execve probe");
-    assert_eq!(
-        probe_rc, 0,
-        "M13b Ring 3 SYS_GETRANDOM / execve-0o111 probe failed at step {}",
-        probe_rc
-    );
-    drop(probe_elf);
+        let probe_elf = b.finish_elf();
+        let (_, probe_rc) = user::run_elf_bytes_and_wait("m13b-rng-probe", &probe_elf)
+            .expect("M13b failed to run Ring 3 getrandom/execve probe");
+        assert_eq!(
+            probe_rc, 0,
+            "M13b Ring 3 SYS_GETRANDOM / execve-0o111 probe failed at step {}",
+            probe_rc
+        );
+        drop(probe_elf);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mut b = super::AsmProbeBuilder::new();
+        let s_readme = b.intern(b"/README.txt\0");
+        let s_bin_readme = b.intern(b"/bin/README.txt\0");
+        b.sub_rsp(128);
+        // Step 1: SYS_OPEN("/bin/README.txt", O_RDONLY|O_EXEC, 0) == EACCES (-13)
+        b.syscall(2, &[super::Arg::Str(s_bin_readme), super::Arg::Imm(0x10000), super::Arg::Imm(0)]);
+        b.expect_eq(-13, 13);
+        let _ = s_readme;
+        // Step 2: SYS_CAP_ENTER() == 0
+        b.syscall(203, &[]);
+        b.expect_eq(0, 2);
+        // Steps 3..6: SYS_GETRANDOM flags/EFAULT/0-len/32B/chunk-cap checks inside cap_mode
+        b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(32), super::Arg::Imm(1)]);
+        b.expect_eq(-22, 3);
+        b.syscall(223, &[super::Arg::Imm(0x10), super::Arg::Imm(32), super::Arg::Imm(0)]);
+        b.expect_eq(-14, 4);
+        b.syscall(223, &[super::Arg::Imm64(0xFFFF_FFFF_8000_0000), super::Arg::Imm(32), super::Arg::Imm(0)]);
+        b.expect_eq(-14, 5);
+        b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(0), super::Arg::Imm(0)]);
+        b.expect_eq(0, 6);
+        b.syscall(223, &[super::Arg::Reg(super::Reg::Rsp), super::Arg::Imm(32), super::Arg::Imm(0)]);
+        b.expect_eq(32, 7);
+        b.syscall(9, &[super::Arg::Imm(0), super::Arg::Imm(8192), super::Arg::Imm(3)]);
+        b.syscall(223, &[super::Arg::Reg(super::Reg::Rax), super::Arg::Imm(8192), super::Arg::Imm(0)]);
+        b.expect_eq(4096, 12);
+        b.exit(0);
+
+        let probe_elf = b.finish_elf();
+        let (_, probe_rc) = user::run_elf_bytes_and_wait("m13b-rng-probe", &probe_elf)
+            .expect("M13b failed to run Ring 3 getrandom probe");
+        assert_eq!(
+            probe_rc, 0,
+            "M13b Ring 3 SYS_GETRANDOM probe failed at step {}",
+            probe_rc
+        );
+        drop(probe_elf);
+    }
 
     // 3. M12 P2-2: EventPoll 在 32 槽满时自动清理已关闭/弱引用失效的陈旧监视槽，并仅在 32 个活跃目标满槽时返回 ENOSPC
     {

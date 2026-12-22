@@ -27,12 +27,20 @@ pub fn test_m9a_audit_regressions() {
     let b_before = buddy::stats();
     let s_before = slub::snapshot();
 
-    // 1. P0-2: 验证 AGENT_B2_VA 位于启动钉扎的 PML4[480]，映射/解映射后高半核 PDPT 绝不被摘除或泄漏
+    // 1. P0-2: 验证 AGENT_B2_VA 位于启动钉扎的高半核动态槽（x86_64 PML4[480] / RV64 Sv39 L2[496]），
+    //    映射/解映射后高半核页目录绝不被摘除或泄漏
     {
+        #[cfg(target_arch = "x86_64")]
         assert_eq!(
             VirtAddr::new(AGENT_B2_VA).pml4_index(),
             VirtAddr::new(KERNEL_VMALLOC_BASE).pml4_index(),
             "AGENT_B2_VA must reside in pinned PML4[480]"
+        );
+        #[cfg(target_arch = "riscv64")]
+        assert_eq!(
+            VirtAddr::new(AGENT_B2_VA).pdpt_index(),
+            VirtAddr::new(KERNEL_VMALLOC_BASE).pdpt_index(),
+            "AGENT_B2_VA must reside in pinned Sv39 L2[496]"
         );
         let pml4_entry_before = vmm::walk_va(VirtAddr::new(AGENT_B2_VA)).pml4_entry;
         assert_ne!(

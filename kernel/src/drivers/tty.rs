@@ -309,6 +309,7 @@ fn bump_and_wake() {
 
 /// 供 `arch/idt.rs` 在 PS/2 IRQ1 发送 EOI 后调用：
 /// 若当前有 Ring 3 进程占用前台交互 TTY，零锁唤醒 TTY 读者与 `EventPoll` 等待者（不在 IRQ 中做回显）。
+#[allow(dead_code)]
 pub fn on_ps2_irq() {
     if has_foreground() {
         bump_and_wake();

@@ -40,7 +40,7 @@ use crate::user::syscall::{
 };
 use crate::user::{UserProcess, uaccess};
 
-use super::build_synthetic_elf64;
+use super::{probe_exit_elf, probe_yield_loop_elf};
 
 fn read_vfs_bytes(path: &str) -> Vec<u8> {
     let mut out = alloc::vec![0u8; 256];
@@ -221,8 +221,8 @@ fn slice_b_test_p1_2_smp_domain_atomic_reap() {
     // 构造两份最小纯标量 Ring 3 ELF：
     // 1. exit_elf: 立即调用 SYS_EXIT(0)，在多核 AP 上触发 on_process_exit -> finish_user_exit 并发退出窗口；
     // 2. spin_elf: 循环调用 SYS_YIELD，保持活跃成员供 close_and_reap_domain 跨核 IPI 强杀。
-    let exit_elf = build_synthetic_elf64(&[0xb8, 0x3c, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05]);
-    let spin_elf = build_synthetic_elf64(&[0xb8, 0x18, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xf7]);
+    let exit_elf = probe_exit_elf(0);
+    let spin_elf = probe_yield_loop_elf();
 
     let mmap_path = "/mnt/ext4/.slice_b_p12_mmap.bin";
     let me = sched::current_tid();
@@ -302,10 +302,7 @@ fn slice_b_test_p1_2_smp_domain_atomic_reap() {
                 );
             }
 
-            let mut frame = UserEntryFrame::default();
-            frame.rcx = loaded.entry_rip;
-            frame.r11 = 0x0202;
-            frame.user_rsp = loaded.user_rsp;
+            let frame = UserEntryFrame::new_user_entry(loaded.entry_rip, loaded.user_rsp, 0, 0, 0);
 
             let proc_for_hook = Arc::clone(&proc);
             sched::spawn_user_task_with_role_and_hook(

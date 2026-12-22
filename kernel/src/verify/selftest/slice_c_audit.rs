@@ -35,7 +35,7 @@ use crate::sched;
 use crate::sync::IrqSpinLock;
 use crate::user::{self, cap};
 
-use super::build_synthetic_elf64;
+use super::{Arg, AsmProbeBuilder};
 use super::slice_c_r2_audit::{
     pin_mmap_pt_anchor, slice_c_test_r2_p1_1_smp_irq_disabled_spin_and_stress,
     slice_c_test_r2_p1_1_stage1_tail_window, slice_c_test_r2_p1_1_stage2_tail_window,
@@ -121,25 +121,14 @@ fn slice_c_test_p1_1_atomic_mmap_pin_and_rollback() {
         "P1-1 concurrent MAP_SHARED|PROT_WRITE against pre-pinned PROT_EXEC must fail W^X"
     );
 
-    // Ring 3 并发 SYS_OPEN(path, O_RDWR=2) 在 VMA 分配前窗口亦必须返回 EBUSY (-16 = 0xF0)
+    // Ring 3 并发 SYS_OPEN(path, O_RDWR=2) 在 VMA 分配前窗口亦必须返回 EBUSY (-16)
     {
-        let mut code = Vec::new();
-        code.push(0xBF); // mov edi, path_va
-        let patch_off = code.len();
-        code.extend_from_slice(&[0, 0, 0, 0]);
-        code.extend_from_slice(&[0xBE, 2, 0, 0, 0]); // mov esi, O_RDWR (2)
-        code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
-        code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]); // SYS_OPEN
-        code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xF0]); // cmp rax, -16 (EBUSY)
-        code.extend_from_slice(&[0x74, 0x07]); // je +7
-        code.extend_from_slice(&[0xBF, 1, 0, 0, 0, 0xEB, 0x02]); // mov edi, 1; jmp +2
-        code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
-        code.extend_from_slice(&[0xB8, 60, 0, 0, 0, 0x0F, 0x05]); // SYS_EXIT
-        let path_va = 0x0040_0000u32 + (code.len() as u32);
-        code.extend_from_slice(b"/mnt/ext4/.slice_c_p11.bin\0");
-        code[patch_off..patch_off + 4].copy_from_slice(&path_va.to_le_bytes());
-
-        let elf = build_synthetic_elf64(&code);
+        let mut b = AsmProbeBuilder::new();
+        let s_path = b.intern(b"/mnt/ext4/.slice_c_p11.bin\0");
+        b.syscall(2, &[Arg::Str(s_path), Arg::Imm(2), Arg::Imm(0)]);
+        b.expect_eq(-16, 1);
+        b.exit(0);
+        let elf = b.finish_elf();
         let (_, rc) = user::run_elf_bytes_and_wait("sc-p11-open-ebusy", &elf)
             .expect("P1-1 run sc-p11-open-ebusy");
         assert_eq!(rc, 0, "P1-1 Ring 3 SYS_OPEN(O_RDWR) must see EBUSY in pre-VMA window");

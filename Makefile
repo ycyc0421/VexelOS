@@ -41,6 +41,8 @@ OVMF_DOCKER := /usr/share/OVMF/OVMF_CODE_4M.fd
 
 DEFAULT_ISO := build/vexel-os.iso
 SMOKE_ISO := build/vexel-os-smoke.iso
+DEFAULT_ISO_RV64 := build/vexel-os-riscv64.iso
+SMOKE_ISO_RV64 := build/vexel-os-smoke-riscv64.iso
 BENCH_OUT ?= $(if $(filter 1 true yes on,$(BENCH_UPDATE_DOCS)),docs/BENCHMARKS.md,build/bench-report.md)
 
 DEFAULT_ISO_DEPS := \
@@ -58,7 +60,7 @@ DEFAULT_ISO_DEPS := \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker-*.ld kernel/src/*.rs kernel/src/*/*.rs kernel/src/*/*/*.rs kernel/src/*/*/*/*.rs) \
 	$(wildcard user/Cargo.toml user/build.rs user/linker-*.ld user/src/*.rs user/src/bin/*.rs user/src/bin/*/*.rs)
 
-.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot grade check-labs clean
+.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot grade check-labs iso-rv64 iso-smoke-rv64 verify-iso-rv64 test-smoke-rv64 clean
 
 help:
 	@echo "VexelOS v0.7.0 Makefile targets:"
@@ -76,6 +78,10 @@ help:
 	@echo "  make screenshot    Capture all 4 1280x800 4-core HUD screenshots -> docs/assets/*.png"
 	@echo "  make grade         Run headless 4-core QEMU auto-grader for Labs 1-4 (100 points)"
 	@echo "  make check-labs    Alias for 'make grade'"
+	@echo "  make iso-rv64      Build RV64 (riscv64imac Sv39) UEFI ISO (build/vexel-os-riscv64.iso)"
+	@echo "  make iso-smoke-rv64 Build RV64 headless smoke-test ISO (isolated target/smoke-rv64)"
+	@echo "  make verify-iso-rv64 Verify RV64 UEFI BOOTRISCV64.EFI, 8/8 EM_RISCV W^X ELFs, 0 FP/SIMD & /notices/"
+	@echo "  make test-smoke-rv64 Run RV64 4-core SMP + PCIe AHCI ext4 + e1000 + ramfb automated smoke tests"
 	@echo "  make clean         Remove build/ and target/ artifacts"
 
 docker-image:
@@ -135,6 +141,24 @@ grade: $(SMOKE_ISO)
 	$(DOCKER_RUN_KVM) python3 scripts/grade-labs.py --iso $(SMOKE_ISO) --no-build
 
 check-labs: grade
+
+$(DEFAULT_ISO_RV64): $(DEFAULT_ISO_DEPS) scripts/build-iso-rv64.sh
+	$(DOCKER_RUN) bash scripts/build-iso-rv64.sh --mode default
+
+$(SMOKE_ISO_RV64): $(DEFAULT_ISO_DEPS) scripts/build-iso-rv64.sh
+	$(DOCKER_RUN) bash scripts/build-iso-rv64.sh --mode smoke
+
+iso-rv64:
+	$(DOCKER_RUN) bash scripts/build-iso-rv64.sh --mode default
+
+iso-smoke-rv64:
+	$(DOCKER_RUN) bash scripts/build-iso-rv64.sh --mode smoke
+
+verify-iso-rv64: $(DEFAULT_ISO_RV64)
+	$(DOCKER_RUN) bash scripts/verify-iso-rv64.sh $(DEFAULT_ISO_RV64) $(SMOKE_ISO_RV64)
+
+test-smoke-rv64: $(SMOKE_ISO_RV64)
+	$(DOCKER_RUN) bash scripts/smoke-test-rv64.sh $(SMOKE_ISO_RV64)
 
 clean:
 	rm -rf build target

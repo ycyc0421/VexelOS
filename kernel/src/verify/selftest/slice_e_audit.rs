@@ -531,7 +531,7 @@ fn slice_e_test_e3_ipc_rollback_wakes_shared_reader_and_epoll() {
     }
 
     // 2. 传入未映射用户区间地址触发 copy_to_user EFAULT 回滚，断言预留 FD 无泄漏且 event_seq 再次递增
-    let unmapped_user_va: u64 = 0x0000_7000_0000_0000;
+    let unmapped_user_va: u64 = 0x0000_0010_0000_0000;
     let seq_before_efault = rx_end_a.event_seq();
     let rc_efault = rx_end_a.recv_msg(&proc_a, rx_tok_a, unmapped_user_va, 64, fd_out_a_va, 0);
     assert_eq!(

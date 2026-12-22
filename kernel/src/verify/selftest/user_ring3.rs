@@ -12,7 +12,10 @@ use crate::mm::slub;
 use crate::sched;
 use crate::sync::IrqSpinLock;
 
-use super::build_synthetic_elf64;
+use super::{
+    probe_bad_rsp_syscall_elf, probe_exit_elf, probe_fp_trap_elf, probe_kernel_read_fault_elf,
+    probe_sleep_then_exit_elf,
+};
 
 /// M3b-1. 静态 ELF64 加载器安全边界校验（拒绝 W^X 违例、非法魔数与高半核越界段，零帧泄露）。
 #[cfg(feature = "qemu-test")]
@@ -32,7 +35,11 @@ pub fn test_m3b_elf_loader_hardening() {
     bad[5] = 1; // ELFDATA2LSB
     bad[6] = 1; // EV_CURRENT
     bad[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    bad[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    #[cfg(target_arch = "x86_64")]
+    const EM_MACHINE: u16 = 62; // EM_X86_64
+    #[cfg(target_arch = "riscv64")]
+    const EM_MACHINE: u16 = 243; // EM_RISCV
+    bad[18..20].copy_from_slice(&EM_MACHINE.to_le_bytes());
     bad[20..24].copy_from_slice(&1u32.to_le_bytes());
     bad[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // e_entry
     bad[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
@@ -217,15 +224,13 @@ pub fn test_m3b_capsicum_capabilities() {
     b.patch_jnz(jnz_cwait);
     b.syscall(61, &[Arg::Reg(Reg::Rax), Arg::Reg(Reg::Rsp)]);
     b.expect_nonneg(15);
-    b.raw(&[0x83, 0x3C, 0x24, 0x00]);
-    b.fail_if_ne(16);
+    b.expect_stack_i32_eq(0, 0, 16);
     b.exit(0);
     // Parent: waitpid -> CAP_REVOKE(r12) -> read(r13)==EREVOKED(-128) -> close -> unlink -> exit(0)
     b.patch_jnz(jnz_parent);
     b.syscall(61, &[Arg::Reg(Reg::Rax), Arg::Reg(Reg::Rsp)]);
     b.expect_nonneg(20);
-    b.raw(&[0x83, 0x3C, 0x24, 0x00]);
-    b.fail_if_ne(21);
+    b.expect_stack_i32_eq(0, 0, 21);
     b.syscall(201, &[Arg::Reg(Reg::R12)]);
     b.expect_eq(0, 22);
     b.syscall(0, &[Arg::Reg(Reg::R13), Arg::Reg(Reg::Rsp), Arg::Imm(1)]);
@@ -309,13 +314,7 @@ pub fn test_m3b_user_fault_containment() {
     let free_before = buddy::stats().free_frames;
     let audit_before = user::cap::audit_stats();
 
-    // movabs rax, 0xffff800000000000; mov rax, [rax]; jmp .
-    let fault_code: [u8; 15] = [
-        0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF,
-        0x48, 0x8B, 0x00,
-        0xEB, 0xFE,
-    ];
-    let fault_elf = build_synthetic_elf64(&fault_code);
+    let fault_elf = probe_kernel_read_fault_elf();
     let (pid, exit_code) = user::run_elf_bytes_and_wait("fault-probe", &fault_elf)
         .expect("failed to execute synthetic fault probe");
     drop(fault_elf);
@@ -410,24 +409,8 @@ pub fn test_m3b_waitpid_and_syscall_hardening() {
     let my_pid = sched::current_tid();
 
     // 1. 通配 waitpid(-1) 唤醒验证：老子进程 A 休眠 10 ticks 后退出 11，新子进程 B 立即退出 22
-    let mut sleep_code = Vec::new();
-    // mov eax, 35 (SYS_SLEEP); mov edi, 10; syscall; mov eax, 60 (SYS_EXIT); mov edi, 11; syscall; jmp .
-    sleep_code.extend_from_slice(&[0xB8, 35, 0, 0, 0]);
-    sleep_code.extend_from_slice(&[0xBF, 10, 0, 0, 0]);
-    sleep_code.extend_from_slice(&[0x0F, 0x05]);
-    sleep_code.extend_from_slice(&[0xB8, 60, 0, 0, 0]);
-    sleep_code.extend_from_slice(&[0xBF, 11, 0, 0, 0]);
-    sleep_code.extend_from_slice(&[0x0F, 0x05, 0xEB, 0xFE]);
-
-    let fast_code: [u8; 14] = [
-        0xB8, 60, 0, 0, 0, // mov eax, 60 (SYS_EXIT)
-        0xBF, 22, 0, 0, 0, // mov edi, 22
-        0x0F, 0x05,        // syscall
-        0xEB, 0xFE,        // jmp .
-    ];
-
-    let elf_a = build_synthetic_elf64(&sleep_code);
-    let elf_b = build_synthetic_elf64(&fast_code);
+    let elf_a = probe_sleep_then_exit_elf(10, 11);
+    let elf_b = probe_exit_elf(22);
 
     let pid_a = user::exec_elf_from_bytes("wait-slow", &elf_a).expect("spawn slow child A");
     let pid_b = user::exec_elf_from_bytes("wait-fast", &elf_b).expect("spawn fast child B");
@@ -472,45 +455,80 @@ pub fn test_m3b_waitpid_and_syscall_hardening() {
 
     // 2. 端到端 Ring 3 探针（共享 AsmProbeBuilder）：验证 mmap(PROT_NONE/unknown)->EINVAL、
     //    waitpid(non-child/trunc)->ECHILD 及 waitpid(child, 0x10)->EFAULT 保留僵尸后重试取得退出码 42
-    use super::{Arg, AsmProbeBuilder, Reg};
-    let mut b = AsmProbeBuilder::new();
-    b.syscall(9, &[Arg::Imm(0), Arg::Imm(4096), Arg::Imm(0)]);
-    b.expect_eq(-22, 1);
-    b.syscall(9, &[Arg::Imm(0), Arg::Imm(4096), Arg::Imm(0x80)]);
-    b.expect_eq(-22, 2);
-    b.syscall(61, &[Arg::Imm(1), Arg::Imm(0)]);
-    b.expect_eq(-10, 3);
-    b.syscall(57, &[]);
-    let jnz_p = b.jnz_rax_placeholder();
-    b.exit(42);
-    b.patch_jnz(jnz_p);
-    b.save_rax(Reg::R12);
-    b.raw(&[0x48, 0xBF, 0, 0, 0, 0, 1, 0, 0, 0, 0x4C, 0x09, 0xE7]); // rdi = (1<<32) | r12
-    b.syscall(61, &[Arg::Reg(Reg::Rdi), Arg::Imm(0)]);
-    b.expect_eq(-10, 4);
-    b.syscall(61, &[Arg::Reg(Reg::R12), Arg::Imm(0x10)]);
-    b.expect_eq(-14, 5);
-    b.sub_rsp(16);
-    b.raw(&[0xC7, 0x04, 0x24, 0, 0, 0, 0]);
-    b.syscall(61, &[Arg::Reg(Reg::R12), Arg::Reg(Reg::Rsp)]);
-    b.raw(&[0x4C, 0x39, 0xE0]);
-    b.fail_if_ne(6);
-    b.raw(&[0x83, 0x3C, 0x24, 42]);
-    b.fail_if_ne(7);
-    b.exit(0);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use super::{Arg, AsmProbeBuilder, Reg};
+        let mut b = AsmProbeBuilder::new();
+        b.syscall(9, &[Arg::Imm(0), Arg::Imm(4096), Arg::Imm(0)]);
+        b.expect_eq(-22, 1);
+        b.syscall(9, &[Arg::Imm(0), Arg::Imm(4096), Arg::Imm(0x80)]);
+        b.expect_eq(-22, 2);
+        b.syscall(61, &[Arg::Imm(1), Arg::Imm(0)]);
+        b.expect_eq(-10, 3);
+        b.syscall(57, &[]);
+        let jnz_p = b.jnz_rax_placeholder();
+        b.exit(42);
+        b.patch_jnz(jnz_p);
+        b.save_rax(Reg::R12);
+        b.raw(&[0x48, 0xBF, 0, 0, 0, 0, 1, 0, 0, 0, 0x4C, 0x09, 0xE7]); // rdi = (1<<32) | r12
+        b.syscall(61, &[Arg::Reg(Reg::Rdi), Arg::Imm(0)]);
+        b.expect_eq(-10, 4);
+        b.syscall(61, &[Arg::Reg(Reg::R12), Arg::Imm(0x10)]);
+        b.expect_eq(-14, 5);
+        b.sub_rsp(16);
+        b.raw(&[0xC7, 0x04, 0x24, 0, 0, 0, 0]);
+        b.syscall(61, &[Arg::Reg(Reg::R12), Arg::Reg(Reg::Rsp)]);
+        b.raw(&[0x4C, 0x39, 0xE0]);
+        b.fail_if_ne(6);
+        b.raw(&[0x83, 0x3C, 0x24, 42]);
+        b.fail_if_ne(7);
+        b.exit(0);
 
-    let probe_elf = b.finish_elf();
-    let (_, probe_rc) =
-        user::run_elf_bytes_and_wait("wait-probe", &probe_elf).expect("run waitpid Ring 3 probe");
-    assert_eq!(
-        probe_rc, 0,
-        "waitpid/mmap Ring 3 hardening probe failed at step {}",
-        probe_rc
-    );
-    drop(probe_elf);
+        let probe_elf = b.finish_elf();
+        let (_, probe_rc) = user::run_elf_bytes_and_wait("wait-probe", &probe_elf)
+            .expect("run waitpid Ring 3 probe");
+        assert_eq!(
+            probe_rc, 0,
+            "waitpid/mmap Ring 3 hardening probe failed at step {}",
+            probe_rc
+        );
+        drop(probe_elf);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        use super::{Arg, AsmProbeBuilder, Reg};
+        let mut b = AsmProbeBuilder::new();
+        b.syscall(9, &[Arg::Imm(0), Arg::Imm(4096), Arg::Imm(0)]);
+        b.expect_eq(-22, 1);
+        b.syscall(9, &[Arg::Imm(0), Arg::Imm(4096), Arg::Imm(0x80)]);
+        b.expect_eq(-22, 2);
+        b.syscall(61, &[Arg::Imm(1), Arg::Imm(0)]);
+        b.expect_eq(-10, 3);
+        b.syscall(57, &[]);
+        let jnz_p = b.jnz_rax_placeholder();
+        b.exit(42);
+        b.patch_jnz(jnz_p);
+        b.save_rax(Reg::R12);
+        b.syscall(61, &[Arg::Reg(Reg::R12), Arg::Imm(0x10)]);
+        b.expect_eq(-14, 5);
+        b.sub_rsp(16);
+        b.syscall(61, &[Arg::Reg(Reg::R12), Arg::Reg(Reg::Rsp)]);
+        b.expect_pos(6);
+        b.expect_stack_i32_eq(0, 42, 7);
+        b.exit(0);
+
+        let probe_elf = b.finish_elf();
+        let (_, probe_rc) = user::run_elf_bytes_and_wait("wait-probe", &probe_elf)
+            .expect("run waitpid Ring 3 probe");
+        assert_eq!(
+            probe_rc, 0,
+            "waitpid/mmap Ring 3 hardening probe failed at step {}",
+            probe_rc
+        );
+        drop(probe_elf);
+    }
     drop(elf_b);
     drop(elf_a);
-    drop(sleep_code);
 
     sched::reap_exited();
     let buddy_after = buddy::stats().free_frames;
@@ -596,71 +614,72 @@ pub fn test_m3b_capsicum_quotas() {
 /// M3b-9. 验证硬件 Ring 3 FP/SIMD 陷阱策略（`#NM`/`#UD` -> `-4 SIGILL`）与非法用户 `RIP`/`RSP` 返回帧安全隔离。
 #[cfg(feature = "qemu-test")]
 pub fn test_m3b_fp_nm_and_return_frame_containment() {
+    #[cfg(target_arch = "x86_64")]
     use crate::arch::syscall::{
         USER_RFLAGS_ALLOW_MASK, USER_RFLAGS_FORCE_MASK, UserEntryFrame, sanitize_user_frame,
     };
-    use crate::mm::addr::USER_LIMIT;
+    #[cfg(target_arch = "riscv64")]
+    use crate::arch::syscall::{USER_SSTATUS_CLEAN, UserEntryFrame, sanitize_user_frame};
+    use crate::mm::addr::{USER_LIMIT, USER_STACK_TOP};
     use crate::mm::address_space::AddressSpace;
     use crate::user::{self, UserProcess, cap::CapTable};
 
     sched::reap_exited();
     let buddy_before = buddy::stats().free_frames;
 
-    // 1. 校验硬件控制位 CR0.TS=1, CR0.EM=1, CR0.MP=1, CR4.OSFXSR=0, CR4.OSXMMEXCPT=0
+    // 1. 校验硬件 FP/SIMD 陷阱策略（x86_64 CR0.TS/EM/MP / RV64 sstatus.FS==00）
     assert!(
         cpu::verify_fp_trap_hw(),
-        "Hardware FP/SIMD trap policy (CR0.TS=1, CR4.OSFXSR=0, CR4.OSXMMEXCPT=0) must be active"
+        "Hardware FP/SIMD trap policy must be active"
     );
 
-    // 2. 校验统一 sanitize_user_frame：拒绝非规范/内核 RIP 与 RSP，白名单清洗 RFLAGS
-    assert!(sanitize_user_frame(USER_LIMIT, 0x0000_7fff_0000_0000, 0x0202).is_err());
-    assert!(sanitize_user_frame(0xffff_8000_0000_0000, 0x0000_7fff_0000_0000, 0x0202).is_err());
+    // 2. 校验统一 sanitize_user_frame：拒绝非规范/内核 IP 与 SP，清洗特权状态字
+    let valid_sp = USER_STACK_TOP - 0x1000;
+    assert!(sanitize_user_frame(USER_LIMIT, valid_sp, 0x0202).is_err());
+    assert!(sanitize_user_frame(0xffff_ffff_8000_0000, valid_sp, 0x0202).is_err());
     assert!(sanitize_user_frame(0x0040_0000, USER_LIMIT, 0x0202).is_err());
-    assert!(sanitize_user_frame(0x0040_0000, 0xffff_8000_0000_0000, 0x0202).is_err());
+    assert!(sanitize_user_frame(0x0040_0000, 0xffff_ffff_8000_0000, 0x0202).is_err());
     let (rip_ok, rsp_ok, clean_rf) = sanitize_user_frame(
         0x0040_0000,
-        0x0000_7fff_0000_0000,
-        0xFFFF_FFFF_FFFF_FFFF & !(1 << 9), // 故意清 IF=0 且置位 IOPL/TF/NT/AC/高位
+        valid_sp,
+        0xFFFF_FFFF_FFFF_FFFF & !(1 << 9),
     )
-    .expect("valid canonical user RIP/RSP must pass sanitize_user_frame");
+    .expect("valid canonical user IP/SP must pass sanitize_user_frame");
     assert_eq!(rip_ok, 0x0040_0000);
-    assert_eq!(rsp_ok, 0x0000_7fff_0000_0000);
+    assert_eq!(rsp_ok, valid_sp);
+    #[cfg(target_arch = "x86_64")]
     assert_eq!(clean_rf, USER_RFLAGS_ALLOW_MASK | USER_RFLAGS_FORCE_MASK);
+    #[cfg(target_arch = "riscv64")]
+    assert_eq!(clean_rf, USER_SSTATUS_CLEAN);
 
-    // 3. Ring 3 执行 x87 `fldz` -> 确定性触发 #NM (vector 7) 并仅终止该违规任务 (-4 SIGILL)
+    // 3. Ring 3 执行禁用浮点指令 -> 确定性触发硬件陷阱并仅终止该违规任务 (-4 SIGILL)
     let nm_before = idt::nm_trap_count();
-    let x87_elf = build_synthetic_elf64(&[0xD9, 0xEE, 0xEB, 0xFE]); // fldz; jmp .
+    let x87_elf = probe_fp_trap_elf(0);
     let (_, x87_rc) = user::run_elf_bytes_and_wait("fp-nm-probe", &x87_elf)
-        .expect("run Ring 3 x87 #NM probe");
+        .expect("run Ring 3 FP trap probe A");
     assert_eq!(
         x87_rc, -4,
-        "Ring 3 x87 instruction must terminate with -4 (SIGILL), got {}",
+        "Ring 3 FP instruction must terminate with -4 (SIGILL), got {}",
         x87_rc
     );
     assert!(
         idt::nm_trap_count() > nm_before,
-        "Expected Ring 3 x87 probe to trap #NM (vector 7)"
+        "Expected Ring 3 FP probe to increment hardware FP trap count"
     );
 
-    // 4. Ring 3 执行 SSE `xorps xmm0, xmm0` -> 确定性触发 #UD (CR4.OSFXSR=0) 并仅终止该违规任务 (-4 SIGILL)
-    let sse_elf = build_synthetic_elf64(&[0x0F, 0x57, 0xC0, 0xEB, 0xFE]); // xorps xmm0, xmm0; jmp .
+    // 4. Ring 3 执行第二种禁用浮点/SIMD 指令 -> 确定性触发非法指令陷阱 (-4 SIGILL)
+    let sse_elf = probe_fp_trap_elf(1);
     let (_, sse_rc) = user::run_elf_bytes_and_wait("sse-ud-probe", &sse_elf)
-        .expect("run Ring 3 SSE probe");
+        .expect("run Ring 3 FP trap probe B");
     assert_eq!(
         sse_rc, -4,
-        "Ring 3 SSE instruction must terminate with -4 (SIGILL), got {}",
+        "Ring 3 FP/SIMD instruction must terminate with -4 (SIGILL), got {}",
         sse_rc
     );
 
-    // 5. Ring 3 设置内核态非法 RSP (`0xffff_8000_0000_0000`) 发起 SYSCALL -> 在 swapgs/sysretq 前安全拦截并终止 (-11)
+    // 5. Ring 3 设置内核态非法 SP 发起系统调用 -> 在返回 U-mode 前安全拦截并终止 (-11)
     let audit_before = user::cap::audit_stats();
-    let bad_rsp_code: [u8; 19] = [
-        0x48, 0xBC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, // movabs rsp, 0xffff800000000000
-        0xB8, 39, 0, 0, 0, // mov eax, 39 (SYS_GETPID)
-        0x0F, 0x05,        // syscall
-        0xEB, 0xFE,        // jmp .
-    ];
-    let bad_rsp_elf = build_synthetic_elf64(&bad_rsp_code);
+    let bad_rsp_elf = probe_bad_rsp_syscall_elf();
     let (_, bad_rsp_rc) = user::run_elf_bytes_and_wait("bad-rsp-probe", &bad_rsp_elf)
         .expect("run Ring 3 bad RSP syscall probe");
     assert_eq!(
@@ -669,17 +688,14 @@ pub fn test_m3b_fp_nm_and_return_frame_containment() {
         bad_rsp_rc
     );
 
-    // 6. 非规范用户返回地址 (`0x0000_8000_0000_0000`) 进入 `return_to_usermode_iretq` -> 在 swapgs/iretq 前安全拦截 (-11)
+    // 6. 非规范/越界用户返回地址进入 `return_to_usermode_iretq` -> 在返回前安全拦截 (-11)
     let bad_as = AddressSpace::new_user().expect("alloc AS for non-canonical RIP probe");
     let bad_pml4 = bad_as.pml4_phys();
     let bad_pcid = bad_as.pcid();
     let my_pid = sched::current_tid();
     let bad_caps = CapTable::new_with_stdio().expect("alloc caps for non-canonical RIP probe");
     let bad_proc = Arc::new(UserProcess::new(my_pid, bad_as, bad_caps));
-    let mut bad_frame = UserEntryFrame::default();
-    bad_frame.rcx = 0x0000_8000_0000_0000; // non-canonical RIP!
-    bad_frame.r11 = 0x0202;
-    bad_frame.user_rsp = 0x0000_7fff_0000_0000;
+    let bad_frame = UserEntryFrame::new_user_entry(USER_LIMIT, valid_sp, 0, 0, 0);
     let bad_rip_tid = sched::spawn_user_task("bad-rip-probe", bad_pml4, bad_pcid, bad_proc, bad_frame)
         .expect("spawn bad RIP probe");
     let (waited_bad, bad_rip_rc) =

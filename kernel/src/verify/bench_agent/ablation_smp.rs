@@ -297,6 +297,7 @@ pub(super) fn run_g4_smp_pip_ablation() -> Result<AblationG4Report, &'static str
 /// orphan survives naive direct-child reap), times `DOMAIN_OP_CLOSE` atomic reaping with
 /// serialized `lfence; rdtsc; lfence`, verifies the 72-byte `ExecutionReceipt`, and writes
 /// `(reap_cycles: u64, orphans_reaped: u64)` to `/wt/ab_g5_out/r.bin`.
+#[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn build_g5_orphan_elf() -> Vec<u8> {
     const OUT_PATH: &[u8] = b"/mnt/ext4/var/.ab_g5_r\0";
@@ -431,6 +432,216 @@ fn build_g5_orphan_elf() -> Vec<u8> {
     img[6] = 1;
     img[16..18].copy_from_slice(&2u16.to_le_bytes());
     img[18..20].copy_from_slice(&62u16.to_le_bytes());
+    img[20..24].copy_from_slice(&1u32.to_le_bytes());
+    img[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes());
+    img[32..40].copy_from_slice(&64u64.to_le_bytes());
+    img[52..54].copy_from_slice(&64u16.to_le_bytes());
+    img[54..56].copy_from_slice(&56u16.to_le_bytes());
+    img[56..58].copy_from_slice(&1u16.to_le_bytes());
+    img[64..68].copy_from_slice(&1u32.to_le_bytes());
+    img[68..72].copy_from_slice(&5u32.to_le_bytes());
+    img[72..80].copy_from_slice(&0x1000u64.to_le_bytes());
+    img[80..88].copy_from_slice(&0x0040_0000u64.to_le_bytes());
+    img[88..96].copy_from_slice(&0x0040_0000u64.to_le_bytes());
+    img[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    img[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    img[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    img[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    img
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+fn build_g5_orphan_elf() -> Vec<u8> {
+    const OUT_PATH: &[u8] = b"/mnt/ext4/var/.ab_g5_r\0";
+    let mut code = Vec::with_capacity(384);
+    let emit = |buf: &mut Vec<u8>, insn: u32| buf.extend_from_slice(&insn.to_le_bytes());
+    let addi = |rd: u32, rs1: u32, imm: i32| (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13;
+    let br = |funct3: u32, rs1: u32, rs2: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 12) & 1) << 31)
+            | (((u >> 5) & 0x3F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (funct3 << 12)
+            | (((u >> 1) & 0xF) << 8)
+            | (((u >> 11) & 1) << 7)
+            | 0x63
+    };
+    let jal_enc = |imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 20) & 1) << 31)
+            | (((u >> 1) & 0x3FF) << 21)
+            | (((u >> 11) & 1) << 20)
+            | (((u >> 12) & 0xFF) << 12)
+            | 0x6F
+    };
+    let mut fail_jals: Vec<usize> = Vec::with_capacity(8);
+    let push_fail_if = |buf: &mut Vec<u8>, patches: &mut Vec<usize>, ok_funct3: u32, rs1: u32, rs2: u32| {
+        // if (ok) skip jal fail
+        emit(buf, br(ok_funct3, rs1, rs2, 8));
+        patches.push(buf.len());
+        emit(buf, 0x0000_006F);
+    };
+
+    // sub sp, 96
+    emit(&mut code, addi(2, 2, -96));
+
+    // 1. SYS_AGENT_DOMAIN(CREATE=1, branch=0, quota=16, flags=0, 0) -> s2(18) = dom_id
+    emit(&mut code, addi(10, 0, 1));
+    emit(&mut code, addi(11, 0, 0));
+    emit(&mut code, addi(12, 0, 16));
+    emit(&mut code, addi(13, 0, 0));
+    emit(&mut code, addi(14, 0, 0));
+    emit(&mut code, addi(17, 0, 212));
+    emit(&mut code, 0x0000_0073);
+    push_fail_if(&mut code, &mut fail_jals, 0b100, 0, 10); // ok if 0 < a0
+    emit(&mut code, addi(18, 10, 0)); // s2 = dom_id
+
+    // 2. SYS_FORK()
+    emit(&mut code, addi(17, 0, 57));
+    emit(&mut code, 0x0000_0073);
+    push_fail_if(&mut code, &mut fail_jals, 0b101, 10, 0); // ok if a0 >= 0
+    emit(&mut code, br(0b000, 10, 0, 8)); // beq a0, x0, +8 (child)
+    let parent_jal = code.len();
+    emit(&mut code, 0x0000_006F);
+
+    // --- Direct child ---
+    emit(&mut code, addi(10, 0, 2)); // ENTER
+    emit(&mut code, addi(11, 18, 0)); // dom_id
+    emit(&mut code, addi(12, 0, 0));
+    emit(&mut code, addi(13, 0, 0));
+    emit(&mut code, addi(14, 0, 0));
+    emit(&mut code, addi(17, 0, 212));
+    emit(&mut code, 0x0000_0073);
+    push_fail_if(&mut code, &mut fail_jals, 0b000, 10, 0); // ok if a0 == 0
+    // Second fork -> grandchild
+    emit(&mut code, addi(17, 0, 57));
+    emit(&mut code, 0x0000_0073);
+    push_fail_if(&mut code, &mut fail_jals, 0b101, 10, 0);
+    emit(&mut code, br(0b000, 10, 0, 20)); // beq a0, x0, +20 -> grandchild
+    // Direct child exits 0
+    emit(&mut code, addi(10, 0, 0));
+    emit(&mut code, addi(17, 0, 60));
+    emit(&mut code, 0x0000_0073);
+    emit(&mut code, 0x0000_006F);
+    // Grandchild loops SYS_YIELD(24) forever
+    emit(&mut code, addi(17, 0, 24));
+    emit(&mut code, 0x0000_0073);
+    emit(&mut code, jal_enc(-8));
+
+    // --- Parent ---
+    let parent_off = code.len();
+    let j_parent = jal_enc((parent_off as i32) - (parent_jal as i32));
+    code[parent_jal..parent_jal + 4].copy_from_slice(&j_parent.to_le_bytes());
+
+    // waitpid(child_pid=a0, NULL)
+    emit(&mut code, addi(11, 0, 0));
+    emit(&mut code, addi(17, 0, 61));
+    emit(&mut code, 0x0000_0073);
+    // yield once
+    emit(&mut code, addi(17, 0, 24));
+    emit(&mut code, 0x0000_0073);
+
+    // s4(20) = rdcycle
+    emit(&mut code, 0x0330_000F); // fence rw, rw
+    emit(&mut code, 0xC000_2A73); // csrr s4(20), cycle
+    emit(&mut code, 0x0330_000F);
+
+    // SYS_AGENT_DOMAIN(CLOSE=3, s2, flags=0, sp, 0)
+    emit(&mut code, addi(10, 0, 3));
+    emit(&mut code, addi(11, 18, 0));
+    emit(&mut code, addi(12, 0, 0));
+    emit(&mut code, addi(13, 2, 0));
+    emit(&mut code, addi(14, 0, 0));
+    emit(&mut code, addi(17, 0, 212));
+    emit(&mut code, 0x0000_0073);
+    emit(&mut code, addi(19, 10, 0)); // s3(19) = close_rc
+
+    // s5(21) = rdcycle - s4
+    emit(&mut code, 0x0330_000F);
+    emit(&mut code, 0xC000_2AF3); // csrr s5(21), cycle
+    emit(&mut code, 0x0330_000F);
+    emit(&mut code, (0x20u32 << 25) | (20u32 << 20) | (21u32 << 15) | (21u32 << 7) | 0x33); // sub s5, s5, s4
+
+    // SYS_AGENT_DOMAIN(DESTROY=5, s2, 0, 0, 0)
+    emit(&mut code, addi(10, 0, 5));
+    emit(&mut code, addi(11, 18, 0));
+    emit(&mut code, addi(12, 0, 0));
+    emit(&mut code, addi(13, 0, 0));
+    emit(&mut code, addi(14, 0, 0));
+    emit(&mut code, addi(17, 0, 212));
+    emit(&mut code, 0x0000_0073);
+
+    // Verify close_rc (s3) == 0 and orphans_reaped (lwu a0, 60(sp)) > 0
+    push_fail_if(&mut code, &mut fail_jals, 0b000, 19, 0);
+    emit(&mut code, (60u32 << 20) | (2u32 << 15) | (0b110 << 12) | (10u32 << 7) | 0x03); // lwu a0, 60(sp)
+    push_fail_if(&mut code, &mut fail_jals, 0b001, 10, 0); // ok if a0 != 0
+
+    // sd s5(21), 72(sp); sd a0(10), 80(sp)
+    let sd = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | (0b011 << 12) | ((u & 0x1F) << 7) | 0x23
+    };
+    emit(&mut code, sd(21, 2, 72));
+    emit(&mut code, sd(10, 2, 80));
+
+    // SYS_OPEN(OUT_PATH, 0x241, 0x1A4)
+    let path_patch = code.len();
+    emit(&mut code, (10u32 << 7) | 0x37); // lui a0, hi
+    emit(&mut code, addi(10, 10, 0));     // addi a0, a0, lo
+    emit(&mut code, addi(11, 0, 0x241));
+    emit(&mut code, addi(12, 0, 0x1A4));
+    emit(&mut code, addi(17, 0, 2));
+    emit(&mut code, 0x0000_0073);
+    push_fail_if(&mut code, &mut fail_jals, 0b101, 10, 0);
+    emit(&mut code, addi(19, 10, 0)); // s3 = fd
+
+    // SYS_WRITE(s3, sp+72, 16)
+    emit(&mut code, addi(10, 19, 0));
+    emit(&mut code, addi(11, 2, 72));
+    emit(&mut code, addi(12, 0, 16));
+    emit(&mut code, addi(17, 0, 1));
+    emit(&mut code, 0x0000_0073);
+
+    // SYS_CLOSE(s3)
+    emit(&mut code, addi(10, 19, 0));
+    emit(&mut code, addi(17, 0, 3));
+    emit(&mut code, 0x0000_0073);
+
+    // SYS_EXIT(0)
+    emit(&mut code, addi(10, 0, 0));
+    emit(&mut code, addi(17, 0, 60));
+    emit(&mut code, 0x0000_0073);
+    emit(&mut code, 0x0000_006F);
+
+    // fail: SYS_EXIT(10)
+    let fail_off = code.len();
+    emit(&mut code, addi(10, 0, 10));
+    emit(&mut code, addi(17, 0, 60));
+    emit(&mut code, 0x0000_0073);
+    emit(&mut code, 0x0000_006F);
+
+    for p in fail_jals {
+        let j = jal_enc((fail_off as i32) - (p as i32));
+        code[p..p + 4].copy_from_slice(&j.to_le_bytes());
+    }
+    let path_va = (0x0040_0000u32 + (code.len() as u32)) as i32;
+    let lo = (path_va << 20) >> 20;
+    let hi = (path_va - lo) as u32;
+    let lui = (hi & 0xFFFF_F000) | (10u32 << 7) | 0x37;
+    let add_lo = addi(10, 10, lo);
+    code[path_patch..path_patch + 4].copy_from_slice(&lui.to_le_bytes());
+    code[path_patch + 4..path_patch + 8].copy_from_slice(&add_lo.to_le_bytes());
+    code.extend_from_slice(OUT_PATH);
+
+    let mut img = vec![0u8; 0x1000 + code.len()];
+    img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    img[4] = 2;
+    img[5] = 1;
+    img[6] = 1;
+    img[16..18].copy_from_slice(&2u16.to_le_bytes());
+    img[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
     img[20..24].copy_from_slice(&1u32.to_le_bytes());
     img[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes());
     img[32..40].copy_from_slice(&64u64.to_le_bytes());

@@ -50,7 +50,7 @@ pub(super) fn slice_c_test_r2_p1_1_stage1_tail_window() {
         let my_tid = sched::current_tid_lockfree();
         SandboxMemAccount::test_arm_stage1_inflight_pause(acct_dr.id(), my_tid, true);
         loop {
-            if acct_dr.try_charge_vm(1).is_ok() {
+            if !buddy::has_pending_deferred_ref_releases() && acct_dr.try_charge_vm(1).is_ok() {
                 let pa = buddy::alloc_user_frame_for_account(
                     KERNEL_BUDDY_HEADROOM_FRAMES,
                     false,
@@ -157,7 +157,9 @@ pub(super) fn slice_c_test_r2_p1_1_stage2_tail_window() {
             let my_tid = sched::current_tid_lockfree();
             SandboxMemAccount::test_arm_stage2_inflight_pause(acct_bg.id(), my_tid, true);
             loop {
-                if acct_bg.try_charge_vm(1).is_ok() {
+                if !SandboxMemAccount::has_pending_deferred_vm_refunds()
+                    && acct_bg.try_charge_vm(1).is_ok()
+                {
                     assert!(SandboxMemAccount::try_reserve_deferred_vm_refund());
                     SandboxMemAccount::commit_deferred_vm_refund_from_pf(acct_bg.id(), 1);
                 }

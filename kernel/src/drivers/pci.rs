@@ -9,12 +9,35 @@
 //! - 双模硬件中断配置：优先扫描 PCI Capability List 启用 **PCI MSI (`cap_id == 0x05`)**，
 //!   缺失 MSI 时优雅回退至 **IOAPIC Level-Triggered Active-Low Legacy INTx**。
 
+#[cfg(target_arch = "x86_64")]
 use crate::arch::{apic, inl, inw, outl, outw};
+#[cfg(target_arch = "riscv64")]
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_arch = "riscv64")]
+use crate::arch::plic;
 use crate::mm::buddy;
 use crate::sync::IrqSpinLock;
 
+#[cfg(target_arch = "x86_64")]
 const PCI_CONFIG_ADDRESS: u16 = 0x0CF8;
+#[cfg(target_arch = "x86_64")]
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
+
+/// QEMU `virt` PCIe ECAM 物理基址 (`0x3000_0000`) 与 32-bit MMIO BAR 兜底分配窗口 (`0x4000_0000..0x8000_0000`)。
+#[cfg(target_arch = "riscv64")]
+const RV64_ECAM_PHYS_BASE: u64 = 0x3000_0000;
+#[cfg(target_arch = "riscv64")]
+const RV64_ECAM_MAPPED_BUSES: u8 = 16;
+#[cfg(target_arch = "riscv64")]
+const RV64_PCI_MMIO32_BASE: u64 = 0x4000_0000;
+#[cfg(target_arch = "riscv64")]
+const RV64_PCI_MMIO32_LIMIT: u64 = 0x8000_0000;
+#[cfg(target_arch = "riscv64")]
+static ECAM_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "riscv64")]
+static ECAM_INIT_DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "riscv64")]
+static RV64_MMIO32_CURSOR: AtomicU64 = AtomicU64::new(RV64_PCI_MMIO32_BASE);
 
 /// Intel PCI Vendor ID。
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
@@ -34,19 +57,27 @@ const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
 
 /// PCI Status 寄存器 Capabilities List 标志位（偏移 `0x06`, bit 4）。
+#[cfg(target_arch = "x86_64")]
 const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
 /// PCI MSI Capability ID。
+#[cfg(target_arch = "x86_64")]
 const PCI_CAP_ID_MSI: u8 = 0x05;
 /// PCI Capability 链表遍历最大跳数上限（256B 配置空间内 4B 对齐最多 48 项）。
+#[cfg(target_arch = "x86_64")]
 const MAX_PCI_CAP_HOPS: usize = 48;
 
 /// MSI Message Control 位定义（`cap_offset + 2`）。
+#[cfg(target_arch = "x86_64")]
 const MSI_CTRL_ENABLE: u16 = 1 << 0;
+#[cfg(target_arch = "x86_64")]
 const MSI_CTRL_MME_MASK: u16 = 0b111 << 4;
+#[cfg(target_arch = "x86_64")]
 const MSI_CTRL_64BIT: u16 = 1 << 7;
+#[cfg(target_arch = "x86_64")]
 const MSI_CTRL_PER_VECTOR_MASK: u16 = 1 << 8;
 
 /// x86 xAPIC MSI Message Address 固定物理基址。
+#[cfg(target_arch = "x86_64")]
 const LAPIC_MSI_ADDR_BASE: u32 = 0xFEE0_0000;
 
 /// Intel e1000 BAR0 最小合法 MMIO 窗口大小（128 KiB，覆盖全部寄存器）及合理上限（64 MiB）。
@@ -80,6 +111,7 @@ pub struct PciDevice {
 
 /// PCI 设备中断投递模式（MSI 优先 -> IOAPIC Level-Triggered INTx 回退 -> Poll 降级）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum PciIrqMode {
     Poll,
     Msi { vector: u8, cap_offset: u8 },
@@ -102,6 +134,48 @@ impl PciIrqMode {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+fn ensure_ecam_mapped() -> bool {
+    if ECAM_INIT_DONE.load(Ordering::Acquire) {
+        return ECAM_READY.load(Ordering::Acquire);
+    }
+    let flags = crate::mm::vmm::PageFlags::PRESENT
+        | crate::mm::vmm::PageFlags::WRITABLE
+        | crate::mm::vmm::PageFlags::NO_CACHE
+        | crate::mm::vmm::PageFlags::NO_EXECUTE;
+    let mut ok = true;
+    // 16 MiB (Bus 0..15) = 8 × 2 MiB Sv39 大页，无需分配额外 L0 页表
+    for i in 0..8u64 {
+        let va = crate::mm::addr::VirtAddr::new(
+            crate::mm::addr::RV64_PCIE_ECAM_MMIO_VA + i * crate::mm::addr::PAGE_SIZE_2M,
+        );
+        let pa = crate::mm::addr::PhysAddr::new(
+            RV64_ECAM_PHYS_BASE + i * crate::mm::addr::PAGE_SIZE_2M,
+        );
+        if crate::mm::vmm::map_2m(va, pa, flags).is_err() {
+            ok = false;
+            break;
+        }
+    }
+    ECAM_READY.store(ok, Ordering::Release);
+    ECAM_INIT_DONE.store(true, Ordering::Release);
+    ok
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline]
+fn ecam_addr(bus: u8, dev: u8, func: u8, offset: u8) -> Option<u64> {
+    if bus >= RV64_ECAM_MAPPED_BUSES || !ensure_ecam_mapped() {
+        return None;
+    }
+    let off = ((bus as u64) << 20)
+        | (((dev as u64) & 0x1F) << 15)
+        | (((func as u64) & 0x07) << 12)
+        | (offset as u64);
+    Some(crate::mm::addr::RV64_PCIE_ECAM_MMIO_VA + off)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 const fn config_addr(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     0x8000_0000
@@ -113,34 +187,74 @@ const fn config_addr(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
 
 #[inline]
 unsafe fn read_u32_unlocked(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         outl(PCI_CONFIG_ADDRESS, config_addr(bus, dev, func, offset));
         inl(PCI_CONFIG_DATA)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let Some(addr) = ecam_addr(bus, dev, func, offset & !3) else {
+            return 0xFFFF_FFFF;
+        };
+        let v = unsafe { core::ptr::read_volatile(addr as *const u32) };
+        crate::arch::mmio_fence();
+        v
     }
 }
 
 #[inline]
 unsafe fn write_u32_unlocked(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         outl(PCI_CONFIG_ADDRESS, config_addr(bus, dev, func, offset));
         outl(PCI_CONFIG_DATA, val);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if let Some(addr) = ecam_addr(bus, dev, func, offset & !3) {
+            unsafe {
+                core::ptr::write_volatile(addr as *mut u32, val);
+            }
+            crate::arch::mmio_fence();
+        }
     }
 }
 
 #[inline]
 unsafe fn read_u16_unlocked(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         outl(PCI_CONFIG_ADDRESS, config_addr(bus, dev, func, offset));
         inw(PCI_CONFIG_DATA + ((offset & 2) as u16))
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let Some(addr) = ecam_addr(bus, dev, func, offset & !1) else {
+            return 0xFFFF;
+        };
+        let v = unsafe { core::ptr::read_volatile(addr as *const u16) };
+        crate::arch::mmio_fence();
+        v
+    }
 }
 
-/// 真正的 16-bit PCI Configuration Space 写入（使用 `outw` 直写目标半字，绝不误清相邻 16-bit Status W1C 位）。
+/// 真正的 16-bit PCI Configuration Space 写入（绝不误清相邻 16-bit Status W1C 位）。
 #[inline]
 unsafe fn write_u16_unlocked(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         outl(PCI_CONFIG_ADDRESS, config_addr(bus, dev, func, offset));
         outw(PCI_CONFIG_DATA + ((offset & 2) as u16), val);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if let Some(addr) = ecam_addr(bus, dev, func, offset & !1) {
+            unsafe {
+                core::ptr::write_volatile(addr as *mut u16, val);
+            }
+            crate::arch::mmio_fence();
+        }
     }
 }
 
@@ -250,13 +364,21 @@ fn probe_mmio_bar_bdf(
             };
 
             let base_lo = (bar_lo & !0xFu32) as u64;
-            let base_phys = if is_64bit {
+            #[cfg_attr(not(target_arch = "riscv64"), allow(unused_mut))]
+            let mut base_phys = if is_64bit {
                 base_lo | ((bar_hi as u64) << 32)
             } else {
                 base_lo
             };
-            // 拒绝 0 基址与低 1 MiB 常规内存/BIOS 区间
+            // x86_64 拒绝固件未分配的 0 基址与低 1 MiB 常规内存；
+            // RV64 若固件未分配 (base_phys == 0)，允许在探测大小后从 0x4000_0000..0x8000_0000 兜底分配。
+            #[cfg(target_arch = "x86_64")]
             if base_phys < 0x10_0000 {
+                disable_mem_and_bus_master_unlocked(bus, dev, func);
+                return None;
+            }
+            #[cfg(target_arch = "riscv64")]
+            if base_phys != 0 && base_phys < 0x10_0000 {
                 disable_mem_and_bus_master_unlocked(bus, dev, func);
                 return None;
             }
@@ -300,6 +422,50 @@ fn probe_mmio_bar_bdf(
                 }
             };
 
+            let Some(size) = size_opt else {
+                write_u16_unlocked(
+                    bus,
+                    dev,
+                    func,
+                    0x04,
+                    cmd_orig & !(PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER),
+                );
+                return None;
+            };
+
+            // RV64 兜底 32-bit MMIO BAR 分配器（0x4000_0000..0x8000_0000）
+            #[cfg(target_arch = "riscv64")]
+            if base_phys == 0 {
+                let cur = RV64_MMIO32_CURSOR.load(Ordering::Acquire);
+                let aligned = (cur.saturating_add(size - 1)) & !(size - 1);
+                let Some(next) = aligned.checked_add(size) else {
+                    write_u16_unlocked(
+                        bus,
+                        dev,
+                        func,
+                        0x04,
+                        cmd_orig & !(PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER),
+                    );
+                    return None;
+                };
+                if next > RV64_PCI_MMIO32_LIMIT {
+                    write_u16_unlocked(
+                        bus,
+                        dev,
+                        func,
+                        0x04,
+                        cmd_orig & !(PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER),
+                    );
+                    return None;
+                }
+                RV64_MMIO32_CURSOR.store(next, Ordering::Release);
+                base_phys = aligned;
+                write_u32_unlocked(bus, dev, func, bar_off, (base_phys as u32) | (bar_lo & 0xF));
+                if is_64bit {
+                    write_u32_unlocked(bus, dev, func, bar_off + 4, 0);
+                }
+            }
+
             // 校验未完全通过前绝不恢复 MEM_SPACE 或 BUS_MASTER（仅保留其他 Command 控制位）
             write_u16_unlocked(
                 bus,
@@ -309,7 +475,6 @@ fn probe_mmio_bar_bdf(
                 cmd_orig & !(PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER),
             );
 
-            let size = size_opt?;
             (base_phys, size)
         }
     };
@@ -508,6 +673,7 @@ pub fn find_ahci_controller() -> Option<PciDevice> {
 }
 
 /// 在 PCI Capability 链表中查找指定 `target_cap_id`（带 `CAP_LIST` 校验、<=48 跳上限与防环位图）。
+#[cfg(target_arch = "x86_64")]
 fn find_capability(dev: &PciDevice, target_cap_id: u8) -> Option<u8> {
     let status = read_u16(dev.bus, dev.dev, dev.func, 0x06);
     if (status & PCI_STATUS_CAP_LIST) == 0 {
@@ -537,11 +703,10 @@ fn find_capability(dev: &PciDevice, target_cap_id: u8) -> Option<u8> {
     None
 }
 
-/// 为指定 PCI 设备配置硬件中断投递至 IDT `vector`：
-/// 1. 优先扫描 Capability List 并启用 **PCI MSI (`cap_id == 0x05`)**（目标 BSP LAPIC ID、边沿触发、并置位 `INTx Disable`）；
-/// 2. 设备无 MSI 能力时，若存在合法 Legacy `Interrupt Pin`/`Interrupt Line` 且 IOAPIC 已启用，
-///    清除 `INTx Disable` 并通过 [`apic::ioapic_route_pci_irq`] 编程 Active-Low Level-Triggered 路由；
-/// 3. 均不可用时返回 [`PciIrqMode::Poll`] 优雅降级。
+/// 为指定 PCI 设备配置硬件中断投递：
+/// - `x86_64`：优先 PCI MSI (`0x05`) -> IOAPIC Level-Triggered Legacy INTx -> Poll；
+/// - `riscv64`：跳过 LAPIC MSI，按 QEMU `virt` 路由公式 `32 + ((slot + pin - 1) & 3)` 绑定 PLIC Level-Triggered INTx。
+#[cfg(target_arch = "x86_64")]
 pub fn setup_device_irq(dev: &PciDevice, vector: u8) -> PciIrqMode {
     if !apic::is_enabled() {
         return PciIrqMode::Poll;
@@ -629,27 +794,62 @@ pub fn setup_device_irq(dev: &PciDevice, vector: u8) -> PciIrqMode {
     PciIrqMode::Poll
 }
 
-/// 关闭已配置的 PCI MSI 或 IOAPIC Legacy INTx（供驱动回滚或无磁盘时干净卸载使用）。
+#[cfg(target_arch = "riscv64")]
+pub fn setup_device_irq(dev: &PciDevice, vector: u8) -> PciIrqMode {
+    if !plic::is_enabled() {
+        return PciIrqMode::Poll;
+    }
+    if dev.irq_pin == 0 || dev.irq_pin > 4 {
+        return PciIrqMode::Poll;
+    }
+    // QEMU virt PCIe interrupt-map: (slot + pin - 1) % 4 -> PLIC IRQ 32..35
+    let plic_irq = plic::IRQ_PCI_BASE + (((dev.dev as u32) + (dev.irq_pin as u32) - 1) & 3);
+    if plic::enable_irq_on_bsp(plic_irq) {
+        let cmd = read_u16(dev.bus, dev.dev, dev.func, 0x04);
+        write_u16(
+            dev.bus,
+            dev.dev,
+            dev.func,
+            0x04,
+            cmd & !PCI_CMD_INTX_DISABLE,
+        );
+        return PciIrqMode::IoapicIntx {
+            gsi: plic_irq,
+            vector,
+        };
+    }
+    PciIrqMode::Poll
+}
+
+/// 关闭已配置的 PCI MSI 或 IOAPIC/PLIC Legacy INTx（供驱动回滚或无磁盘时干净卸载使用）。
 pub fn teardown_device_irq(dev: &PciDevice, mode: PciIrqMode) {
     match mode {
         PciIrqMode::Poll => {}
         PciIrqMode::Msi { cap_offset, .. } => {
-            let _g = PCI_LOCK.lock();
-            unsafe {
-                let ctrl = read_u16_unlocked(dev.bus, dev.dev, dev.func, cap_offset + 2);
-                write_u16_unlocked(
-                    dev.bus,
-                    dev.dev,
-                    dev.func,
-                    cap_offset + 2,
-                    ctrl & !MSI_CTRL_ENABLE,
-                );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let _g = PCI_LOCK.lock();
+                unsafe {
+                    let ctrl = read_u16_unlocked(dev.bus, dev.dev, dev.func, cap_offset + 2);
+                    write_u16_unlocked(
+                        dev.bus,
+                        dev.dev,
+                        dev.func,
+                        cap_offset + 2,
+                        ctrl & !MSI_CTRL_ENABLE,
+                    );
+                }
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (dev, cap_offset);
         }
         PciIrqMode::IoapicIntx { gsi, .. } => {
             let cmd = read_u16(dev.bus, dev.dev, dev.func, 0x04);
             write_u16(dev.bus, dev.dev, dev.func, 0x04, cmd | PCI_CMD_INTX_DISABLE);
+            #[cfg(target_arch = "x86_64")]
             apic::ioapic_mask_gsi(gsi);
+            #[cfg(target_arch = "riscv64")]
+            plic::disable_irq_on_bsp(gsi);
         }
     }
 }
