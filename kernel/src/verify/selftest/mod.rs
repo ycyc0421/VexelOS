@@ -18,6 +18,7 @@ mod audit_m9;
 mod boot_mm;
 #[cfg(feature = "qemu-test")]
 mod contracts_tty;
+mod domain_cpu_sched;
 #[cfg(feature = "qemu-test")]
 mod fs_crash;
 #[cfg(feature = "qemu-test")]
@@ -39,6 +40,9 @@ mod user_ring3;
 pub use boot_mm::run_all_boot_selftests;
 #[cfg(feature = "qemu-test")]
 pub use contracts_tty::test_stage2a_contracts_and_tty;
+pub use domain_cpu_sched::run_exp_c_suite;
+#[cfg(feature = "qemu-test")]
+pub use domain_cpu_sched::test_domain_cpu_accounting_and_sched;
 #[cfg(feature = "qemu-test")]
 pub use shell_repl::test_stage2b_shell_repl;
 #[cfg(feature = "qemu-test")]

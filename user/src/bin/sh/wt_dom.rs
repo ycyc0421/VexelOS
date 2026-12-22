@@ -1,11 +1,12 @@
 //! Workspace `wt` CLI and `domrun` isolated `AgentDomain` receipt runner for `/bin/sh.elf`.
 
 use vexel_user::{
-    ExecutionReceipt, O_CREAT, O_RDWR, O_TRUNC, RECEIPT_FLAG_OOM_HIT, UserSandboxMemStat,
-    UserWtLogEntry, WT_DISCARD_SYNC_FREE, sys_close, sys_domain_close, sys_domain_create,
-    sys_domain_destroy, sys_domain_enter, sys_execve, sys_exit, sys_fork, sys_sandbox_get_mem_stat,
-    sys_waitpid, sys_write, sys_wt_apply, sys_wt_commit, sys_wt_create, sys_wt_diff,
-    sys_wt_discard, sys_wt_fork_at, sys_wt_gc_drain, sys_wt_log, sys_wt_open, sys_wt_rewind,
+    DomainCpuStats, ExecutionReceipt, O_CREAT, O_RDWR, O_TRUNC, RECEIPT_FLAG_OOM_HIT,
+    UserSandboxMemStat, UserWtLogEntry, WT_DISCARD_SYNC_FREE, sys_close, sys_domain_close,
+    sys_domain_create, sys_domain_destroy, sys_domain_enter, sys_domain_stats_v1, sys_execve,
+    sys_exit, sys_fork, sys_sandbox_get_mem_stat, sys_waitpid, sys_write, sys_wt_apply,
+    sys_wt_commit, sys_wt_create, sys_wt_diff, sys_wt_discard, sys_wt_fork_at, sys_wt_gc_drain,
+    sys_wt_log, sys_wt_open, sys_wt_rewind,
 };
 
 use crate::builtins::{is_stream_builtin, run_stream_builtin};
@@ -532,10 +533,32 @@ pub fn builtin_domrun(pipe: &Pipeline, st_idx: usize, wts: &mut WtTable) -> i32 
     }
 
     let mut child_status = 0i32;
-    let _ = sys_waitpid(pid, &mut child_status);
+    let wait_rc = sys_waitpid(pid, &mut child_status);
+    if wait_rc < 0 {
+        write_all(2, b"domrun: waitpid failed (rc=");
+        write_i64(2, wait_rc);
+        write_all(2, b")\n");
+    }
     let mut rcpt = ExecutionReceipt::default();
     let close_rc = sys_domain_close(dom_id as u64, 0, Some(&mut rcpt));
-    let _ = sys_domain_destroy(dom_id as u64);
+    let mut cpu_stats = DomainCpuStats::default();
+    let stats_rc = if close_rc == 0 {
+        let rc = sys_domain_stats_v1(dom_id as u64, &mut cpu_stats);
+        if rc != 0 {
+            write_all(2, b"domrun: domain_stats failed (rc=");
+            write_i64(2, rc);
+            write_all(2, b")\n");
+        }
+        rc
+    } else {
+        close_rc
+    };
+    let destroy_rc = sys_domain_destroy(dom_id as u64);
+    if destroy_rc != 0 {
+        write_all(2, b"domrun: domain_destroy failed (rc=");
+        write_i64(2, destroy_rc);
+        write_all(2, b")\n");
+    }
     if close_rc != 0 {
         write_all(2, b"domrun: domain_close failed (rc=");
         write_i64(2, close_rc);
@@ -573,7 +596,18 @@ pub fn builtin_domrun(pipe: &Pipeline, st_idx: usize, wts: &mut WtTable) -> i32 
     write_u64(1, rcpt.branch_gen);
     write_all(1, b" cycles=");
     write_u64(1, rcpt.cpu_cycles);
+    if stats_rc == 0 {
+        write_all(1, b" on_cpu_cyc=");
+        write_u64(1, cpu_stats.runtime_cycles);
+        write_all(1, b" ctx_sw=");
+        write_u64(1, cpu_stats.context_switches);
+        write_all(1, b" weight=");
+        write_u64(1, cpu_stats.cpu_weight as u64);
+    }
     write_all(1, b"\n");
 
+    if wait_rc < 0 || destroy_rc != 0 {
+        return 1;
+    }
     child_status
 }

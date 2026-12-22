@@ -305,6 +305,7 @@ fn execute_command(cmdline: &str, ctx: &SysMeta<'_>, hud: &mut HudController) {
         "bench-all" | "bench" => cmd_bench_all(),
         "bench-agent" => cmd_bench_agent(),
         "bench-crash" | "crash" => cmd_bench_crash(),
+        "bench-exp-c" => crate::verify::selftest::run_exp_c_suite(),
         "net" => cmd_net(parts.next()),
         "hud" => cmd_hud(parts.next(), hud),
         "audit" => cmd_audit(),
