@@ -439,6 +439,7 @@ pub fn test_m12_exec_ipc_epoll() {
 
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
+    let _ = crate::mm::elf_cache::evict_unused();
 
     let b_after = buddy::stats();
     let s_after = slub::snapshot();
@@ -780,6 +781,7 @@ fn test_m13b_getrandom_and_m12_p2_inner() {
     // 4. 严格零泄漏校验
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
+    let _ = crate::mm::elf_cache::evict_unused();
     let b_after = buddy::stats();
     let s_after = slub::snapshot();
     let cap_after = cap::active_node_count();

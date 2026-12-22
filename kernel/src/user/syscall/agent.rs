@@ -16,11 +16,12 @@ use super::{
     EACCES, EBUSY, ECAPMODE, EFAULT, EINVAL, ENOMEM, ENOTDIR, EPERM, MAX_IO_CHUNK, O_ACCMODE,
     O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SANDBOX_OP_ALLOW_NET_ENDPOINT,
     SANDBOX_OP_BIND_WT, SANDBOX_OP_ENABLE_ZERO_ON_FREE, SANDBOX_OP_GET_MEM_STAT,
-    SANDBOX_OP_GET_PROMPT, SANDBOX_OP_GET_ROLE, SANDBOX_OP_MAP_TEMPLATE_2M,
-    SANDBOX_OP_SET_MEM_QUOTA, SANDBOX_OP_SET_ROLE, SANDBOX_OP_TTY_FG, UserSandboxMemStat,
-    UserWtStat, WT_COMMIT_TRIM_OLDEST, WT_OP_APPLY, WT_OP_COMMIT, WT_OP_DIFF, WT_OP_DISCARD,
-    WT_OP_FENCE_BUMP, WT_OP_FORK, WT_OP_GC_DRAIN, WT_OP_LIST, WT_OP_LOG, WT_OP_OPEN, WT_OP_RENAME,
-    WT_OP_REWIND, WT_OP_STAT, WT_OP_UNLINK, cap_err_to_errno, checkout_err_to_errno,
+    SANDBOX_OP_GET_MM_ACCT, SANDBOX_OP_GET_PROMPT, SANDBOX_OP_GET_ROLE, SANDBOX_OP_MAP_TEMPLATE_2M,
+    SANDBOX_OP_PERF_CTL, SANDBOX_OP_SET_MEM_QUOTA, SANDBOX_OP_SET_ROLE, SANDBOX_OP_TTY_FG,
+    UserMmAccountingStat, UserSandboxMemStat, UserWtStat, WT_COMMIT_TRIM_OLDEST, WT_OP_APPLY,
+    WT_OP_COMMIT, WT_OP_DIFF, WT_OP_DISCARD, WT_OP_FENCE_BUMP, WT_OP_FORK, WT_OP_GC_DRAIN,
+    WT_OP_LIST, WT_OP_LOG, WT_OP_OPEN, WT_OP_RENAME, WT_OP_REWIND, WT_OP_STAT, WT_OP_UNLINK,
+    cap_err_to_errno, checkout_err_to_errno, read_syscall_count, total_syscalls,
 };
 
 /// 将 `CommitLogEntry` 按显式小端字节序序列化为精确 64 字节切片（零对齐 UB、零栈填充泄漏）。
@@ -340,6 +341,109 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
             2 => crate::drivers::tty::foreground_pid() as i64,
             _ => EINVAL,
         },
+        SANDBOX_OP_PERF_CTL => {
+            if proc.in_cap_mode() || proc.domain_id() != 0 || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    arg1,
+                    CapRights::EMPTY,
+                    CapRights::EMPTY,
+                    "PERF_CTL_CONFINED",
+                );
+                return ECAPMODE;
+            }
+            match arg1 {
+                // 0: 不可变 ELF 只读页缓存控制（0=off, 1=on, 2=query, 3=evict_unused）
+                0 => match arg2 {
+                    0 => {
+                        crate::mm::elf_cache::set_enabled(false);
+                        0
+                    }
+                    1 => {
+                        crate::mm::elf_cache::set_enabled(true);
+                        1
+                    }
+                    2 => i64::from(crate::mm::elf_cache::is_enabled()),
+                    3 => crate::mm::elf_cache::evict_unused() as i64,
+                    _ => EINVAL,
+                },
+                // 1: 工作空间历史唯一页数缓存控制（0=off, 1=on, 2=query, 3=full_scan_count, 4=reset_scan_count）
+                1 => match arg2 {
+                    0 => {
+                        checkout::set_history_page_cache_enabled(false);
+                        0
+                    }
+                    1 => {
+                        checkout::set_history_page_cache_enabled(true);
+                        1
+                    }
+                    2 => i64::from(checkout::history_page_cache_enabled()),
+                    3 => checkout::history_full_scan_count() as i64,
+                    4 => {
+                        checkout::reset_history_full_scan_count();
+                        0
+                    }
+                    _ => EINVAL,
+                },
+                // 2: 系统调用统计查询（0=SYS_READ 次数, 1=总系统调用次数）
+                2 => match arg2 {
+                    0 => read_syscall_count() as i64,
+                    1 => total_syscalls() as i64,
+                    _ => EINVAL,
+                },
+                _ => EINVAL,
+            }
+        }
+        SANDBOX_OP_GET_MM_ACCT => {
+            if arg1 == 0 {
+                return EINVAL;
+            }
+            if let Err(e) =
+                uaccess::validate_user_range(arg1, core::mem::size_of::<UserMmAccountingStat>())
+            {
+                return e;
+            }
+            buddy::drain_deferred_refcount_releases();
+            address_space::SandboxMemAccount::drain_deferred_vm_refunds();
+            let snap = crate::mm::accounting_snapshot();
+            let mut flags = 0u64;
+            if snap.elf_cache.enabled {
+                flags |= 1 << 0;
+            }
+            if checkout::history_page_cache_enabled() {
+                flags |= 1 << 1;
+            }
+            let st = UserMmAccountingStat {
+                logical_charged_pages: snap.logical_charged_pages,
+                logical_vm_pages: snap.logical_vm_pages,
+                logical_wt_pages: snap.logical_wt_pages,
+                buddy_used_frames: snap.buddy_used_frames,
+                buddy_free_frames: snap.buddy_free_frames,
+                buddy_slab_frames: snap.buddy_slab_frames,
+                slub_active_objs: snap.slub_active_objs,
+                elf_cache_entries: snap.elf_cache.cached_frames as u64,
+                elf_cache_active_mappings: snap.elf_cache.active_mappings,
+                elf_cache_saved_frames: snap.elf_cache.active_saved_frames,
+                elf_cache_hits: snap.elf_cache.hits,
+                elf_cache_misses: snap.elf_cache.misses,
+                elf_cache_meta_bytes: snap.elf_cache.meta_bytes as u64,
+                elf_cache_meta_pages: snap.elf_cache.meta_pages as u64,
+                history_full_scans: checkout::history_full_scan_count(),
+                flags,
+            };
+            let raw = unsafe {
+                core::slice::from_raw_parts(
+                    (&st as *const UserMmAccountingStat) as *const u8,
+                    core::mem::size_of::<UserMmAccountingStat>(),
+                )
+            };
+            match uaccess::copy_to_user(&proc.address_space, arg1, raw) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
         _ => EINVAL,
     }
 }

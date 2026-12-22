@@ -66,6 +66,8 @@ pub(super) struct Checkout {
     pub(super) history: CommitHistory,
     pub(super) dirty: DirtyOverlay,
     pub(super) ledger: WorkspaceQuotaLedger,
+    pub(super) write_lease_domain: u64,
+    pub(super) write_lease_gen: u64,
     pub(super) cache_fence_masks: u64,
     pub(super) secret_denials: u64,
 }

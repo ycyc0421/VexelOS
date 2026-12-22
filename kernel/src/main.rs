@@ -177,6 +177,7 @@ pub extern "C" fn _start() -> ! {
             verify::selftest::test_stage2a_contracts_and_tty();
             verify::selftest::test_stage2b_shell_repl();
             verify::selftest::test_domain_cpu_accounting_and_sched();
+            verify::selftest::test_mem_perf_audit();
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });

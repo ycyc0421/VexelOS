@@ -20,6 +20,7 @@ use crate::mm::addr::{
 };
 use crate::mm::address_space::{AddressSpace, SandboxMemAccount, vma_to_page_flags};
 use crate::mm::buddy::{self, KERNEL_BUDDY_HEADROOM_FRAMES};
+use crate::mm::elf_cache::{self, ELF_PERM_EXEC, ELF_PERM_READ, ImagePageKey};
 use crate::mm::vma::{VmaArea, VmaFlags, VmaKind};
 use crate::mm::vmm::{self, PageFlags};
 
@@ -82,6 +83,13 @@ impl ElfError {
     }
 }
 
+/// 可信不可变镜像来源标识（仅由只读 InitRD `execve`/`fexecve` 传入，用于跨执行域共享只读页）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElfImageIdentity {
+    pub image_generation: u64,
+    pub object_id: u64,
+}
+
 /// 加载完毕的静态 ELF64 进程映像（持有隔离 `AddressSpace` 与 System V AMD64 初始入口上下文）。
 pub struct LoadedElf {
     pub address_space: AddressSpace,
@@ -94,6 +102,8 @@ pub struct LoadedElf {
     pub segments_loaded: usize,
     #[allow(dead_code)]
     pub pages_mapped: usize,
+    #[allow(dead_code)]
+    pub shared_ro_pages: usize,
 }
 
 #[inline]
@@ -228,6 +238,20 @@ pub fn load_elf64_into(
     argv: &[String],
     envp: &[String],
 ) -> Result<LoadedElf, ElfError> {
+    load_elf64_into_with_identity(bytes, mem_account, zero_on_free, argv, envp, None)
+}
+
+/// 带可选不可变镜像来源 [`ElfImageIdentity`] 的静态 ELF64 加载器：
+/// 当 `image_identity.is_some()` 且只读页共享缓存启用时，仅对对齐、完整覆盖、权限一致的 `RX`/`R` 整页
+/// 调用 [`elf_cache::get_or_load`] 共享映射；可写段、BSS、栈、非整页尾部及非 InitRD 来源一律保持严格私有。
+pub fn load_elf64_into_with_identity(
+    bytes: &[u8],
+    mem_account: Arc<SandboxMemAccount>,
+    zero_on_free: bool,
+    argv: &[String],
+    envp: &[String],
+    image_identity: Option<ElfImageIdentity>,
+) -> Result<LoadedElf, ElfError> {
     if bytes.len() < ELF64_EHDR_SIZE {
         return Err(ElfError::Truncated);
     }
@@ -279,6 +303,7 @@ pub fn load_elf64_into(
         .map_err(|_| ElfError::OutOfMemory)?;
     let mut segments_loaded = 0usize;
     let mut pages_mapped = 0usize;
+    let mut shared_ro_pages = 0usize;
     let mut total_budget_pages = 0usize;
     let mut entry_in_exec_segment = false;
 
@@ -400,11 +425,74 @@ pub fn load_elf64_into(
 
         let page_flags = vma_to_page_flags(vma_flags);
         let file_seg_end = p_vaddr + p_filesz;
+        let seg_is_ro = (p_flags & PF_W) == 0;
+        let cache_perms = if (p_flags & PF_X) != 0 {
+            ELF_PERM_READ | ELF_PERM_EXEC
+        } else {
+            ELF_PERM_READ
+        };
 
         let mut page_va = page_start;
         while page_va < page_end {
-            let frame_pa = alloc_elf_frame(&addr_space)?;
             let page_next = page_va + PAGE_SIZE_4K;
+
+            // 仅对不可变 InitRD 来源、严格只读（RX/R）、对齐且完整覆盖 4 KiB 文件内容的整页尝试共享缓存；
+            // 任何非整页头尾、RW/BSS 段、或缓存失败自动降级回私有分配，且保持逻辑配额拒绝点 100% 一致。
+            if seg_is_ro
+                && let Some(id) = image_identity
+                && elf_cache::is_enabled()
+                && page_va >= p_vaddr
+                && page_next <= file_seg_end
+            {
+                let file_off_u64 = p_offset + (page_va - p_vaddr);
+                let src_off = file_off_u64 as usize;
+                if file_off_u64.is_multiple_of(PAGE_SIZE_4K)
+                    && src_off + (PAGE_SIZE_4K as usize) <= bytes.len()
+                {
+                    if charge_quota {
+                        addr_space
+                            .mem_account()
+                            .try_charge_vm_blocking(1)
+                            .map_err(|_| ElfError::QuotaExceeded)?;
+                    }
+                    let key = ImagePageKey {
+                        image_generation: id.image_generation,
+                        object_id: id.object_id,
+                        page_offset: file_off_u64,
+                        permissions: cache_perms,
+                    };
+                    match elf_cache::get_or_load(
+                        key,
+                        &bytes[src_off..src_off + (PAGE_SIZE_4K as usize)],
+                    ) {
+                        Ok((shared_pa, _hit)) => {
+                            if addr_space
+                                .map_user_page(VirtAddr::new(page_va), shared_pa, page_flags)
+                                .is_err()
+                            {
+                                let _ = buddy::dec_page_refcount_and_free(shared_pa);
+                                if charge_quota {
+                                    addr_space.mem_account().release_vm(1);
+                                }
+                                return Err(ElfError::MapFailed);
+                            }
+                            addr_space.record_shared_elf_page(charge_quota);
+                            shared_ro_pages += 1;
+                            pages_mapped += 1;
+                            page_va = page_next;
+                            continue;
+                        }
+                        Err(()) => {
+                            // 缓存未命中/分配失败时自动降级回私有加载（先归还刚预扣的逻辑配额再由私有路径扣费）
+                            if charge_quota {
+                                addr_space.mem_account().release_vm(1);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let frame_pa = alloc_elf_frame(&addr_space)?;
 
             // 计算该页与文件初始化内容 `[p_vaddr, p_vaddr + p_filesz)` 的交集（其余自动保持全零，涵盖 .bss）
             let copy_start = page_va.max(p_vaddr);
@@ -517,5 +605,6 @@ pub fn load_elf64_into(
         envp_ptr,
         segments_loaded,
         pages_mapped,
+        shared_ro_pages,
     })
 }

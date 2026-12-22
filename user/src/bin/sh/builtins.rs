@@ -15,6 +15,76 @@ use crate::wt_dom::WtTable;
 const SAVE_FD_IN: u64 = 30;
 const SAVE_FD_OUT: u64 = 31;
 
+/// 普通文件读块大小（4 KiB）与管道/TTY 低延迟小块大小（256 B / 512 B）。
+const READ_BUF_REG_4K: usize = 4096;
+const READ_BUF_STREAM_256: usize = 256;
+const READ_BUF_CAT_STREAM_512: usize = 512;
+const GREP_LINE_CAP: usize = 8192;
+
+/// `sh.elf` 单线程进程 `.bss` 静态 4 KiB I/O 缓冲与 8 KiB 长行缓冲（零 16 KiB 用户栈压力）。
+static mut SH_IO_BUF: [u8; READ_BUF_REG_4K] = [0u8; READ_BUF_REG_4K];
+static mut SH_GREP_LINE_BUF: [u8; GREP_LINE_CAP] = [0u8; GREP_LINE_CAP];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadChunkPref {
+    Auto,
+    Force256,
+    Force4k,
+}
+
+#[inline]
+unsafe fn io_buf_mut(len: usize) -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(SH_IO_BUF) as *mut u8, len) }
+}
+
+#[inline]
+unsafe fn grep_line_buf_mut() -> &'static mut [u8] {
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(SH_GREP_LINE_BUF) as *mut u8,
+            GREP_LINE_CAP,
+        )
+    }
+}
+
+#[inline]
+fn is_regular_file_fd(fd: u64) -> bool {
+    let mut st = UserStat::default();
+    sys_stat(fd, &mut st) == 0 && st.file_type == 1
+}
+
+#[inline]
+fn select_read_chunk_size(fd: u64, pref: ReadChunkPref, stream_default: usize) -> usize {
+    match pref {
+        ReadChunkPref::Force256 => READ_BUF_STREAM_256,
+        ReadChunkPref::Force4k => {
+            if is_regular_file_fd(fd) {
+                READ_BUF_REG_4K
+            } else {
+                stream_default
+            }
+        }
+        ReadChunkPref::Auto => {
+            if is_regular_file_fd(fd) {
+                READ_BUF_REG_4K
+            } else {
+                stream_default
+            }
+        }
+    }
+}
+
+#[inline]
+fn parse_buf_flag(arg: &[u8]) -> Option<ReadChunkPref> {
+    if arg == b"--buf256" {
+        Some(ReadChunkPref::Force256)
+    } else if arg == b"--buf4k" {
+        Some(ReadChunkPref::Force4k)
+    } else {
+        None
+    }
+}
+
 /// Restores saved parent `stdin`/`stdout` descriptors after an in-process built-in with redirections.
 pub struct SavedStdio {
     saved_in: bool,
@@ -280,7 +350,7 @@ fn builtin_help() -> i32 {
   wt <subcmd> ...     Workspace CLI (create|write|commit|log|rewind|diff|branch|merge|discard)\n\
   domrun <br> <kb> <cmd> [args...]  Run command in isolated AgentDomain and print 72B ExecutionReceipt\n\
   exit [code]         Release foreground TTY and exit shell\n\
-Ring 3 /bin/*.elf programs: hello, bench_syscall, agent_demo, net_demo, swarm_demo, mmap_demo, contract_demo, sh\n",
+Ring 3 /bin/*.elf programs: hello, bench_syscall, bench_concurrent, agent_demo, net_demo, swarm_demo, mmap_demo, contract_demo, sh\n",
     );
     0
 }
@@ -301,10 +371,11 @@ fn builtin_echo(pipe: &Pipeline, st_idx: usize) -> i32 {
     0
 }
 
-fn cat_fd(fd: u64) -> i32 {
-    let mut buf = [0u8; 512];
+fn cat_fd(fd: u64, pref: ReadChunkPref) -> i32 {
+    let chunk_sz = select_read_chunk_size(fd, pref, READ_BUF_CAT_STREAM_512);
     loop {
-        let n = sys_read(fd, &mut buf);
+        let buf = unsafe { io_buf_mut(chunk_sz) };
+        let n = sys_read(fd, buf);
         if n < 0 {
             return 1;
         }
@@ -317,12 +388,20 @@ fn cat_fd(fd: u64) -> i32 {
 
 fn builtin_cat(pipe: &Pipeline, st_idx: usize) -> i32 {
     let argc = pipe.stages[st_idx].argc;
-    if argc <= 1 {
-        return cat_fd(0);
+    let mut pref = ReadChunkPref::Auto;
+    let mut i = 1usize;
+    if i < argc
+        && let Some(arg) = pipe.arg(st_idx, i)
+        && let Some(p) = parse_buf_flag(arg)
+    {
+        pref = p;
+        i += 1;
+    }
+    if i >= argc {
+        return cat_fd(0, pref);
     }
     let mut rc = 0i32;
     let mut path_buf = [0u8; MAX_PATH];
-    let mut i = 1usize;
     while i < argc {
         if let Some(arg) = pipe.arg(st_idx, i) {
             if let Some(n) = make_nul_path(arg, &mut path_buf) {
@@ -335,7 +414,7 @@ fn builtin_cat(pipe: &Pipeline, st_idx: usize) -> i32 {
                     write_all(2, b")\n");
                     rc = 1;
                 } else {
-                    if cat_fd(fd as u64) != 0 {
+                    if cat_fd(fd as u64, pref) != 0 {
                         rc = 1;
                     }
                     let _ = sys_close(fd as u64);
@@ -349,14 +428,15 @@ fn builtin_cat(pipe: &Pipeline, st_idx: usize) -> i32 {
     rc
 }
 
-fn grep_fd(fd: u64, pattern: &[u8]) -> i32 {
-    let mut chunk = [0u8; 256];
-    let mut line = [0u8; 512];
+fn grep_fd(fd: u64, pattern: &[u8], pref: ReadChunkPref) -> i32 {
+    let chunk_sz = select_read_chunk_size(fd, pref, READ_BUF_STREAM_256);
     let mut line_len = 0usize;
     let mut matched = false;
 
     loop {
-        let n = sys_read(fd, &mut chunk);
+        let chunk = unsafe { io_buf_mut(chunk_sz) };
+        let line = unsafe { grep_line_buf_mut() };
+        let n = sys_read(fd, chunk);
         if n < 0 {
             return 2;
         }
@@ -368,32 +448,50 @@ fn grep_fd(fd: u64, pattern: &[u8]) -> i32 {
             }
             break;
         }
-        let mut i = 0usize;
-        while i < n as usize {
-            let b = chunk[i];
-            if b == b'\n' {
+        let mut pos = 0usize;
+        let total = n as usize;
+        while pos < total {
+            // 扫描当前 4 KiB 块内下一个 '\n'，按段批量拷入行缓冲，避免逐字节分支开销
+            let mut nl = pos;
+            while nl < total && chunk[nl] != b'\n' {
+                nl += 1;
+            }
+            let seg_len = nl - pos;
+            if seg_len > 0 && line_len < line.len() {
+                let copy_len = seg_len.min(line.len() - line_len);
+                line[line_len..line_len + copy_len].copy_from_slice(&chunk[pos..pos + copy_len]);
+                line_len += copy_len;
+            }
+            if nl < total {
                 if contains_subslice(&line[..line_len], pattern) {
                     write_all(1, &line[..line_len]);
                     write_all(1, b"\n");
                     matched = true;
                 }
                 line_len = 0;
-            } else if line_len < line.len() {
-                line[line_len] = b;
-                line_len += 1;
+                pos = nl + 1;
+            } else {
+                pos = total;
             }
-            i += 1;
         }
     }
     if matched { 0 } else { 1 }
 }
 
 fn builtin_grep(pipe: &Pipeline, st_idx: usize) -> i32 {
-    let Some(pattern) = pipe.arg(st_idx, 1) else {
-        write_all(2, b"Usage: grep <pattern> [path]\n");
+    let mut pref = ReadChunkPref::Auto;
+    let mut idx = 1usize;
+    if let Some(arg) = pipe.arg(st_idx, idx)
+        && let Some(p) = parse_buf_flag(arg)
+    {
+        pref = p;
+        idx += 1;
+    }
+    let Some(pattern) = pipe.arg(st_idx, idx) else {
+        write_all(2, b"Usage: grep [--buf256|--buf4k] <pattern> [path]\n");
         return 2;
     };
-    if let Some(path) = pipe.arg(st_idx, 2) {
+    if let Some(path) = pipe.arg(st_idx, idx + 1) {
         let mut path_buf = [0u8; MAX_PATH];
         let Some(n) = make_nul_path(path, &mut path_buf) else {
             return 2;
@@ -405,23 +503,24 @@ fn builtin_grep(pipe: &Pipeline, st_idx: usize) -> i32 {
             write_all(2, b"\n");
             return 2;
         }
-        let rc = grep_fd(fd as u64, pattern);
+        let rc = grep_fd(fd as u64, pattern, pref);
         let _ = sys_close(fd as u64);
         rc
     } else {
-        grep_fd(0, pattern)
+        grep_fd(0, pattern, pref)
     }
 }
 
-fn wc_fd(fd: u64) -> i32 {
-    let mut chunk = [0u8; 256];
+fn wc_fd(fd: u64, pref: ReadChunkPref) -> i32 {
+    let chunk_sz = select_read_chunk_size(fd, pref, READ_BUF_STREAM_256);
     let mut lines: u64 = 0;
     let mut words: u64 = 0;
     let mut bytes: u64 = 0;
     let mut in_word = false;
 
     loop {
-        let n = sys_read(fd, &mut chunk);
+        let chunk = unsafe { io_buf_mut(chunk_sz) };
+        let n = sys_read(fd, chunk);
         if n < 0 {
             return 1;
         }
@@ -454,7 +553,15 @@ fn wc_fd(fd: u64) -> i32 {
 }
 
 fn builtin_wc(pipe: &Pipeline, st_idx: usize) -> i32 {
-    if let Some(path) = pipe.arg(st_idx, 1) {
+    let mut pref = ReadChunkPref::Auto;
+    let mut idx = 1usize;
+    if let Some(arg) = pipe.arg(st_idx, idx)
+        && let Some(p) = parse_buf_flag(arg)
+    {
+        pref = p;
+        idx += 1;
+    }
+    if let Some(path) = pipe.arg(st_idx, idx) {
         let mut path_buf = [0u8; MAX_PATH];
         let Some(n) = make_nul_path(path, &mut path_buf) else {
             return 1;
@@ -466,11 +573,11 @@ fn builtin_wc(pipe: &Pipeline, st_idx: usize) -> i32 {
             write_all(2, b"\n");
             return 1;
         }
-        let rc = wc_fd(fd as u64);
+        let rc = wc_fd(fd as u64, pref);
         let _ = sys_close(fd as u64);
         rc
     } else {
-        wc_fd(0)
+        wc_fd(0, pref)
     }
 }
 
@@ -546,7 +653,7 @@ fn is_same_file(src: &[u8], dst: &[u8], sfd: u64, dst_nul: &[u8]) -> bool {
 }
 
 #[inline(never)]
-fn copy_file_paths(src: &[u8], dst: &[u8]) -> i32 {
+fn copy_file_paths(src: &[u8], dst: &[u8], pref: ReadChunkPref) -> i32 {
     let mut src_buf = [0u8; MAX_PATH];
     let mut dst_buf = [0u8; MAX_PATH];
     let (Some(sn), Some(dn)) = (make_nul_path(src, &mut src_buf), make_nul_path(dst, &mut dst_buf)) else {
@@ -577,10 +684,11 @@ fn copy_file_paths(src: &[u8], dst: &[u8]) -> i32 {
         write_all(2, b")\n");
         return 1;
     }
-    let mut buf = [0u8; 512];
+    let chunk_sz = select_read_chunk_size(sfd as u64, pref, READ_BUF_CAT_STREAM_512);
     let mut rc = 0i32;
     loop {
-        let n = sys_read(sfd as u64, &mut buf);
+        let buf = unsafe { io_buf_mut(chunk_sz) };
+        let n = sys_read(sfd as u64, buf);
         if n < 0 {
             write_all(2, b"cp: read failed (rc=");
             write_i64(2, n);
@@ -613,11 +721,19 @@ fn copy_file_paths(src: &[u8], dst: &[u8]) -> i32 {
 }
 
 fn builtin_cp(pipe: &Pipeline, st_idx: usize) -> i32 {
-    let (Some(src), Some(dst)) = (pipe.arg(st_idx, 1), pipe.arg(st_idx, 2)) else {
-        write_all(2, b"Usage: cp <src> <dst>\n");
+    let mut pref = ReadChunkPref::Auto;
+    let mut idx = 1usize;
+    if let Some(arg) = pipe.arg(st_idx, idx)
+        && let Some(p) = parse_buf_flag(arg)
+    {
+        pref = p;
+        idx += 1;
+    }
+    let (Some(src), Some(dst)) = (pipe.arg(st_idx, idx), pipe.arg(st_idx, idx + 1)) else {
+        write_all(2, b"Usage: cp [--buf256|--buf4k] <src> <dst>\n");
         return 2;
     };
-    copy_file_paths(src, dst)
+    copy_file_paths(src, dst, pref)
 }
 
 fn builtin_touch(pipe: &Pipeline, st_idx: usize) -> i32 {
@@ -724,7 +840,7 @@ fn builtin_mv(pipe: &Pipeline, st_idx: usize, wts: Option<&WtTable>) -> i32 {
     {
         return rc;
     }
-    if copy_file_paths(src, dst) != 0 {
+    if copy_file_paths(src, dst, ReadChunkPref::Auto) != 0 {
         return 1;
     }
     let ret = sys_unlink(&src_buf[..sn], 0);
@@ -781,6 +897,7 @@ fn builtin_ls(pipe: &Pipeline, st_idx: usize) -> i32 {
             const BIN_ENTRIES: &[(&[u8], &[u8])] = &[
                 (b"hello.elf", b"/bin/hello.elf\0"),
                 (b"bench_syscall.elf", b"/bin/bench_syscall.elf\0"),
+                (b"bench_concurrent.elf", b"/bin/bench_concurrent.elf\0"),
                 (b"agent_demo.elf", b"/bin/agent_demo.elf\0"),
                 (b"net_demo.elf", b"/bin/net_demo.elf\0"),
                 (b"swarm_demo.elf", b"/bin/swarm_demo.elf\0"),

@@ -10,6 +10,7 @@
 pub mod addr;
 pub mod address_space;
 pub mod buddy;
+pub mod elf_cache;
 pub mod slub;
 pub mod vma;
 pub mod vmm;
@@ -158,6 +159,80 @@ fn register_ist1_vmas(ist1_guard_va: VirtAddr) {
         name: "ist1.stack",
     })
     .expect("Failed to register ist1.stack VMA");
+}
+
+/// 统一逻辑 vs 物理内存分账快照（供 F1 HUD、Ring 3 `SYS_SANDBOX_CTL` 与自检消费，全程 `IF=1` 锁外采样安全）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MmAccountingSnapshot {
+    /// 逻辑总计费页数（活跃根账本私有 VM + 工作空间逻辑页）。
+    pub logical_charged_pages: u64,
+    /// 活跃根账本逻辑 VM 计费页数。
+    pub logical_vm_pages: u64,
+    /// 活跃根账本工作空间逻辑计费页数。
+    pub logical_wt_pages: u64,
+    /// 活跃根账本与子账本数量及有限配额计数。
+    pub active_quotas: u64,
+    pub root_accounts: u64,
+    pub child_accounts: u64,
+    pub quota_hits: u64,
+    /// 物理帧分账：私有物理帧（估算 = 逻辑 VM - 共享映射页）、共享映射页数、唯一物理帧总数。
+    pub private_phys_frames: u64,
+    pub shared_mapped_pages: u64,
+    pub unique_phys_frames: u64,
+    /// Buddy 物理分配器实时统计。
+    pub buddy_used_frames: u64,
+    pub buddy_free_frames: u64,
+    pub buddy_slab_frames: u64,
+    pub slub_active_objs: u64,
+    /// 工作空间 CAS 物理去重统计。
+    pub wt_mem_pages: usize,
+    pub wt_cas_phys_pages: u64,
+    pub wt_dedup_saved_pages: u64,
+    /// 不可变 InitRD ELF 只读页共享缓存统计。
+    pub elf_cache: elf_cache::ElfCacheStats,
+    /// Zero-on-Free 与 2M->4K CoW 裂变统计。
+    pub zero_on_free_pages: u64,
+    pub cow_2m_splits: u64,
+}
+
+/// 采集全系统逻辑 vs 物理内存统一分账快照（绝不嵌套持锁，可在 `IF=1` 下安全供 HUD/Syscall 调用）。
+pub fn accounting_snapshot() -> MmAccountingSnapshot {
+    let (logical_charged_pages, logical_vm_pages, logical_wt_pages, root_accounts, child_accounts) =
+        address_space::SandboxMemAccount::logical_accounting_summary();
+    let b = buddy::stats();
+    let s = slub::snapshot();
+    let (zpages, _) = buddy::zero_on_free_stats();
+    let ec = elf_cache::stats();
+    let wt = crate::agent::checkout::telemetry();
+
+    let shared_mapped_pages = ec.active_mappings;
+    let private_phys_frames = logical_vm_pages.saturating_sub(shared_mapped_pages);
+    let unique_phys_frames = private_phys_frames
+        .saturating_add(ec.active_unique_frames)
+        .saturating_add(wt.mem_tier_pages as u64);
+
+    MmAccountingSnapshot {
+        logical_charged_pages,
+        logical_vm_pages,
+        logical_wt_pages,
+        active_quotas: address_space::active_quota_sandboxes(),
+        root_accounts,
+        child_accounts,
+        quota_hits: address_space::sandbox_quota_enforced_count(),
+        private_phys_frames,
+        shared_mapped_pages,
+        unique_phys_frames,
+        buddy_used_frames: b.used_frames as u64,
+        buddy_free_frames: b.free_frames as u64,
+        buddy_slab_frames: b.slab_frames as u64,
+        slub_active_objs: s.total_active_objects as u64,
+        wt_mem_pages: wt.mem_tier_pages,
+        wt_cas_phys_pages: wt.cas_pages as u64,
+        wt_dedup_saved_pages: wt.cas_dedup_saved_pages,
+        elf_cache: ec,
+        zero_on_free_pages: zpages,
+        cow_2m_splits: vmm::cow_2m_split_count(),
+    }
 }
 
 /// 供 `#PF` 异常处理程序调用：严格校验权限并非阻塞执行匿名按需调页（Demand Paging）。

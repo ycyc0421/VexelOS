@@ -24,6 +24,8 @@ mod fs_crash;
 #[cfg(feature = "qemu-test")]
 mod hud_m7;
 #[cfg(feature = "qemu-test")]
+mod mem_perf_audit;
+#[cfg(feature = "qemu-test")]
 mod mmap_audit;
 #[cfg(feature = "qemu-test")]
 mod net_ipc;
@@ -51,6 +53,8 @@ pub use fs_crash::{
 };
 #[cfg(feature = "qemu-test")]
 pub use hud_m7::run_all_m4_selftests;
+#[cfg(feature = "qemu-test")]
+pub use mem_perf_audit::test_mem_perf_audit;
 #[cfg(feature = "qemu-test")]
 pub use net_ipc::{
     run_all_m8a_selftests, test_m12_exec_ipc_epoll, test_m13b_getrandom_and_m12_p2,

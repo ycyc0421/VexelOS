@@ -171,6 +171,28 @@ impl AccountRegistry {
             .filter(|s| matches!(s, Some((_, w)) if w.strong_count() > 0))
             .count()
     }
+
+    /// 汇总全局活跃账本的逻辑计费与父子账本数量（仅累加根账本避免双计子->父）。
+    fn logical_summary(&self) -> (u64, u64, u64, u64, u64) {
+        let mut total_used = 0u64;
+        let mut total_vm = 0u64;
+        let mut total_wt = 0u64;
+        let mut roots = 0u64;
+        let mut children = 0u64;
+        for (_, weak) in self.slots.iter().flatten() {
+            if let Some(acct) = weak.upgrade() {
+                if acct.parent.is_none() {
+                    roots = roots.saturating_add(1);
+                    total_used = total_used.saturating_add(acct.used_pages.load(Ordering::Acquire) as u64);
+                    total_vm = total_vm.saturating_add(acct.vm_pages.load(Ordering::Acquire) as u64);
+                    total_wt = total_wt.saturating_add(acct.wt_mem_pages.load(Ordering::Acquire) as u64);
+                } else {
+                    children = children.saturating_add(1);
+                }
+            }
+        }
+        (total_used, total_vm, total_wt, roots, children)
+    }
 }
 
 static ACCOUNT_REGISTRY: IrqSpinLock<AccountRegistry> = IrqSpinLock::new(AccountRegistry::new());
@@ -784,6 +806,11 @@ impl SandboxMemAccount {
         ACCOUNT_REGISTRY.lock().active_count()
     }
 
+    /// 无阻塞快照全系统活跃根账本的逻辑总计费、VM 页数、工作空间逻辑页数以及根/子账本计数。
+    pub fn logical_accounting_summary() -> (u64, u64, u64, u64, u64) {
+        ACCOUNT_REGISTRY.lock().logical_summary()
+    }
+
     /// 同步递增本账本与全局沙箱硬配额拦截计数（用于预检拦截路径保持账本/全局遥测一致）。
     #[inline]
     pub fn record_quota_hit(&self) {
@@ -1161,6 +1188,40 @@ impl SandboxMemAccount {
         Ok(())
     }
 
+    /// 仅在当前子账本层记入已由共同父 `Session` 账本承担的存量 Checkout 页（避免父级双倍扣费）。
+    #[inline]
+    pub fn try_charge_wt_self_only(&self, pages: u32) -> Result<(), ()> {
+        if pages == 0 {
+            return Ok(());
+        }
+        buddy::try_drain_deferred_ref_releases_nonblocking();
+        Self::try_drain_deferred_vm_refunds_nonblocking();
+        let next_self = self.try_charge_self_only(pages, true)?;
+        self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
+        self.wt_mem_pages.fetch_add(pages, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// 仅在当前子账本层归还 Checkout 页记账（不递减父 `Session` 账本，供保留工作空间归属转回父级时使用）。
+    #[inline]
+    pub fn release_wt_self_only(&self, pages: u32) {
+        if pages == 0 {
+            return;
+        }
+        let mut actual = 0u32;
+        let _ = self
+            .wt_mem_pages
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                actual = v.min(pages);
+                Some(v - actual)
+            });
+        if actual > 0 {
+            let _ = self.used_pages.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(actual))
+            });
+        }
+    }
+
     /// 归还 Checkout Memory Tier 页记账（文件删除 / Checkout 销毁 / `trash` GC 回收；严格按实际可扣减量向本层与父层对称归还）。
     #[inline]
     pub fn release_wt(&self, pages: u32) {
@@ -1292,6 +1353,47 @@ pub struct FileVmaMeta {
     pub pinned_blocks: BTreeMap<u64, u64>,
 }
 
+/// 共享不可变 ELF 只读页的逻辑配额租约：
+/// 跨 `fork()` 经 `Arc` 共享，仅在最后一个引用地址空间销毁时向原 `SandboxMemAccount` 对称归还逻辑 VM 计费，
+/// 确保 `elf_cache=on` 与 `elf_cache=off` 拥有 100% 一致的配额拒绝点与零漂移退费语义。
+struct SharedElfChargeLease {
+    account: Arc<SandboxMemAccount>,
+    pages: AtomicU32,
+}
+
+impl SharedElfChargeLease {
+    fn new(account: Arc<SandboxMemAccount>, initial_pages: u32) -> Self {
+        Self {
+            account,
+            pages: AtomicU32::new(initial_pages),
+        }
+    }
+
+    #[inline]
+    fn pages(&self) -> u32 {
+        self.pages.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn add_page(&self) {
+        self.pages.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn take_pages(&self) -> u32 {
+        self.pages.swap(0, Ordering::AcqRel)
+    }
+}
+
+impl Drop for SharedElfChargeLease {
+    fn drop(&mut self) {
+        let p = self.pages.swap(0, Ordering::AcqRel);
+        if p > 0 {
+            self.account.release_vm(p);
+        }
+    }
+}
+
 /// 单进程隔离用户地址空间（独占用户半区 PML4 + PCID + 进程私有 VMA 表 + 统一沙箱内存配额账本）。
 pub struct AddressSpace {
     pml4_phys: PhysAddr,
@@ -1302,6 +1404,8 @@ pub struct AddressSpace {
     resident_pages: usize,
     mem_account: Arc<SandboxMemAccount>,
     charged_vm_pages: u32,
+    shared_elf_pages: u32,
+    shared_elf_charge: Option<Arc<SharedElfChargeLease>>,
     zero_on_free: bool,
     template_bases: [u64; MAX_USER_TEMPLATE_VMAS],
 }
@@ -1335,6 +1439,8 @@ impl AddressSpace {
             resident_pages: 0,
             mem_account,
             charged_vm_pages: 0,
+            shared_elf_pages: 0,
+            shared_elf_charge: None,
             zero_on_free,
             template_bases: [0; MAX_USER_TEMPLATE_VMAS],
         })
@@ -1376,14 +1482,25 @@ impl AddressSpace {
             .parent()
             .is_some_and(|p| Arc::ptr_eq(p, &self.mem_account));
 
+        let exclusive_shared_elf = match self.shared_elf_charge {
+            Some(ref lease)
+                if Arc::strong_count(lease) == 1
+                    && Arc::ptr_eq(&lease.account, &self.mem_account) =>
+            {
+                lease.pages()
+            }
+            _ => 0,
+        };
+        let extra_fixed_pages = pinned_file_pages
+            .checked_add(exclusive_shared_elf)
+            .ok_or(VmmError::OutOfMemory)?;
+
         let exclusive_pages = vmm::transfer_exclusive_account_pages(
             self.pml4_phys,
             old_id,
             new_id,
             |excl| {
-                let total = excl
-                    .checked_add(pinned_file_pages)
-                    .ok_or(())?;
+                let total = excl.checked_add(extra_fixed_pages).ok_or(())?;
                 if total == 0 {
                     return Ok(());
                 }
@@ -1396,9 +1513,18 @@ impl AddressSpace {
         )
         .map_err(|_| VmmError::OutOfMemory)?;
 
-        let total_transferred = exclusive_pages.saturating_add(pinned_file_pages);
+        let total_transferred = exclusive_pages.saturating_add(extra_fixed_pages);
         if !old_is_parent && total_transferred > 0 {
             self.mem_account.release_vm(total_transferred);
+        }
+        if exclusive_shared_elf > 0 {
+            if let Some(lease) = self.shared_elf_charge.take() {
+                let _ = lease.take_pages();
+            }
+            self.shared_elf_charge = Some(Arc::new(SharedElfChargeLease::new(
+                Arc::clone(&new_account),
+                exclusive_shared_elf,
+            )));
         }
         self.mem_account = new_account;
         self.charged_vm_pages = total_transferred;
@@ -1592,6 +1718,30 @@ impl AddressSpace {
     #[inline]
     pub fn record_charged_vm_page(&mut self) {
         self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+    }
+
+    /// 记录一页来自 `mm::elf_cache` 的不可变共享只读 ELF 页；若已扣逻辑配额则绑定至 `SharedElfChargeLease`。
+    #[inline]
+    pub fn record_shared_elf_page(&mut self, charged_quota: bool) {
+        self.shared_elf_pages = self.shared_elf_pages.saturating_add(1);
+        if charged_quota {
+            self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+            if let Some(ref lease) = self.shared_elf_charge {
+                lease.add_page();
+            } else {
+                self.shared_elf_charge = Some(Arc::new(SharedElfChargeLease::new(
+                    Arc::clone(&self.mem_account),
+                    1,
+                )));
+            }
+        }
+    }
+
+    /// 返回当前地址空间映射的不可变 ELF 只读共享页数。
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn shared_elf_pages(&self) -> u32 {
+        self.shared_elf_pages
     }
 
     /// 为 `SYS_MMAP_ANON` 注册按需调页匿名用户 VMA（懒分配物理页，首次访问触发 `#PF`）。
@@ -2195,6 +2345,8 @@ impl AddressSpace {
             .collect();
         child.next_mmap_va = self.next_mmap_va;
         child.resident_pages = self.resident_pages;
+        child.shared_elf_pages = self.shared_elf_pages;
+        child.shared_elf_charge = self.shared_elf_charge.clone();
         child.template_bases = self.template_bases;
         if let Err(e) =
             vmm::clone_user_pages_cow_with_shared(self.pml4_phys, child.pml4_phys, &shared_ranges)
@@ -2838,6 +2990,8 @@ impl Drop for AddressSpace {
         if pinned_released > 0 {
             self.mem_account.release_vm(pinned_released);
         }
+        // 释放本地址空间对不可变 ELF 共享页的逻辑配额租约（若未 fork 共享则立即归还逻辑 VM 计费）
+        let _ = self.shared_elf_charge.take();
         // 将 VM 配额释放严格绑定到物理页帧 refcount 真正归零释放之时（杜绝 fork() + 父退出绕过共享配额）
         let freed_charged = vmm::destroy_user_address_space(
             self.pml4_phys,
@@ -2846,6 +3000,7 @@ impl Drop for AddressSpace {
         );
         self.mem_account.release_vm(freed_charged);
         self.charged_vm_pages = 0;
+        self.shared_elf_pages = 0;
         PCID_ALLOC.lock().free(self.pcid);
     }
 }

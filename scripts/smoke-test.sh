@@ -270,6 +270,8 @@ run_case() {
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
         "[PASS] Domain CPU Accounting & Hierarchical Stride+EEVDF Scheduler:"
+        "[BENCH_CONCURRENT] SMOKE PASS"
+        "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -408,6 +410,8 @@ run_net_case() {
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
         "[PASS] Domain CPU Accounting & Hierarchical Stride+EEVDF Scheduler:"
+        "[BENCH_CONCURRENT] SMOKE PASS"
+        "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -555,6 +559,8 @@ run_ahci_smp4_net_case() {
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
         "[PASS] Domain CPU Accounting & Hierarchical Stride+EEVDF Scheduler:"
+        "[BENCH_CONCURRENT] SMOKE PASS"
+        "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 

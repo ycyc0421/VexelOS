@@ -51,22 +51,29 @@ pub enum DomainError {
     Closing,
     QuotaExceeded,
     Conflict,
+    Busy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DomainState {
+    Creating,
     Active,
     Closing,
+    Draining,
     Closed,
 }
 
 struct AgentDomain {
     domain_id: u64,
+    slot_gen: u64,
     creator_pid: Tid,
     branch_id: u64,
     flags_cfg: u64,
     state: DomainState,
+    session_account: Option<Arc<SandboxMemAccount>>,
     mem_account: Option<Arc<SandboxMemAccount>>,
+    write_lease_gen: u64,
+    wt_transferred_back: bool,
     start_tsc: u64,
     end_tsc: Option<u64>,
     root_pid: Option<Tid>,
@@ -90,11 +97,15 @@ impl AgentDomain {
     const fn empty() -> Self {
         Self {
             domain_id: 0,
+            slot_gen: 0,
             creator_pid: 0,
             branch_id: 0,
             flags_cfg: 0,
             state: DomainState::Closed,
+            session_account: None,
             mem_account: None,
+            write_lease_gen: 0,
+            wt_transferred_back: false,
             start_tsc: 0,
             end_tsc: None,
             root_pid: None,
@@ -199,6 +210,7 @@ impl AgentDomain {
 
 struct DomainRegistry {
     domains: [Option<AgentDomain>; MAX_AGENT_DOMAINS],
+    slot_gens: [u64; MAX_AGENT_DOMAINS],
     pid_to_domain: [(Tid, u64); PID_MAP_CAP],
 }
 
@@ -206,6 +218,7 @@ impl DomainRegistry {
     const fn new() -> Self {
         Self {
             domains: [const { None }; MAX_AGENT_DOMAINS],
+            slot_gens: [0; MAX_AGENT_DOMAINS],
             pid_to_domain: [(0, 0); PID_MAP_CAP],
         }
     }
@@ -214,29 +227,73 @@ impl DomainRegistry {
         self.domains
             .iter()
             .filter_map(|s| s.as_ref())
-            .find(|d| d.domain_id == id)
+            .find(|d| d.domain_id == id && d.state != DomainState::Creating)
     }
 
     fn get_mut(&mut self, id: u64) -> Option<&mut AgentDomain> {
         self.domains
             .iter_mut()
             .filter_map(|s| s.as_mut())
-            .find(|d| d.domain_id == id)
+            .find(|d| d.domain_id == id && d.state != DomainState::Creating)
     }
 
-    fn alloc_empty_domain(&mut self) -> Result<&mut AgentDomain, DomainError> {
-        for slot in &mut self.domains {
+    fn get_creating_mut(&mut self, id: u64, slot_gen: u64) -> Option<&mut AgentDomain> {
+        self.domains
+            .iter_mut()
+            .filter_map(|s| s.as_mut())
+            .find(|d| d.domain_id == id && d.slot_gen == slot_gen && d.state == DomainState::Creating)
+    }
+
+    fn reserve_creating_slot(
+        &mut self,
+        domain_id: u64,
+        creator_pid: Tid,
+        branch_id: u64,
+        flags_cfg: u64,
+        session_account: Arc<SandboxMemAccount>,
+    ) -> Result<u64, DomainError> {
+        for (idx, slot) in self.domains.iter_mut().enumerate() {
             if slot.is_none() {
-                return Ok(slot.insert(AgentDomain::empty()));
+                let next_gen = self.slot_gens[idx].wrapping_add(1).max(1);
+                self.slot_gens[idx] = next_gen;
+                let dom = slot.insert(AgentDomain::empty());
+                dom.domain_id = domain_id;
+                dom.slot_gen = next_gen;
+                dom.creator_pid = creator_pid;
+                dom.branch_id = branch_id;
+                dom.flags_cfg = flags_cfg;
+                dom.state = DomainState::Creating;
+                dom.session_account = Some(session_account);
+                dom.start_tsc = cpu::rdtsc_ordered();
+                return Ok(next_gen);
             }
         }
         Err(DomainError::SlotsFull)
     }
 
+    fn clear_creating_slot(&mut self, domain_id: u64, slot_gen: u64) -> Option<Option<Arc<SandboxMemAccount>>> {
+        for slot in &mut self.domains {
+            if let Some(dom) = slot.as_mut()
+                && dom.domain_id == domain_id
+                && dom.slot_gen == slot_gen
+                && dom.state == DomainState::Creating
+            {
+                let sess = dom.session_account.take();
+                *slot = None;
+                return Some(sess);
+            }
+        }
+        None
+    }
+
     fn remove_domain_and_unmap(
         &mut self,
         id: u64,
-    ) -> Option<(Option<Arc<SandboxMemAccount>>, Option<(u16, u32)>)> {
+    ) -> Option<(
+        Option<Arc<SandboxMemAccount>>,
+        Option<Arc<SandboxMemAccount>>,
+        Option<(u16, u32)>,
+    )> {
         let mut unmap_buf = [0u32; MAX_DOMAIN_MEMBERS];
         let mut unmap_len = 0usize;
         let mut found = None;
@@ -246,9 +303,11 @@ impl DomainRegistry {
             {
                 unmap_len = dom.member_len.min(MAX_DOMAIN_MEMBERS);
                 unmap_buf[..unmap_len].copy_from_slice(&dom.members[..unmap_len]);
-                let acct = dom.mem_account.take();
-                let cpu_slot = dom.cpu_stats_slot.take();
-                found = Some((acct, cpu_slot));
+                found = Some((
+                    dom.mem_account.take(),
+                    dom.session_account.take(),
+                    dom.cpu_stats_slot.take(),
+                ));
                 *slot = None;
                 break;
             }
@@ -310,7 +369,71 @@ impl DomainRegistry {
 static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
 static DOMAIN_REGISTRY: IrqSpinLock<DomainRegistry> = IrqSpinLock::new(DomainRegistry::new());
 
-/// 创建一个新的 `AgentDomain`（绑定可选 `branch_id` 与可选 `ToolCall` 子内存配额账本）。
+/// `create_domain` 事务 RAII 守卫：任意中间步骤失败时严格按逆序撤销：
+/// 1) 释放已分配的 `SCHED` 执行域 CPU 记账槽位；
+/// 2) 回退工作空间账本改绑至原账本；
+/// 3) 释放分支独占写租约；
+/// 4) 清空 `Creating` 预留槽位（锁外安全析构 `Arc`）。
+struct DomainCreateTx {
+    domain_id: u64,
+    slot_gen: u64,
+    branch_id: u64,
+    lease_gen: u64,
+    cpu_stats_slot: Option<(u16, u32)>,
+    bound_child: Option<Arc<SandboxMemAccount>>,
+    prev_wt_account: Option<Option<Arc<SandboxMemAccount>>>,
+    committed: bool,
+}
+
+impl DomainCreateTx {
+    fn new(domain_id: u64, slot_gen: u64, branch_id: u64) -> Self {
+        Self {
+            domain_id,
+            slot_gen,
+            branch_id,
+            lease_gen: 0,
+            cpu_stats_slot: None,
+            bound_child: None,
+            prev_wt_account: None,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for DomainCreateTx {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // 严格逆序撤销：先释放 CPU 记账槽 -> 再恢复账本 -> 再释放写租约 -> 最后清空 Creating 域槽
+        if let Some(cpu_slot) = self.cpu_stats_slot.take() {
+            sched::free_domain_sched_slot(cpu_slot);
+        }
+        if let Some(child_acct) = self.bound_child.take()
+            && let Some(prev_acct) = self.prev_wt_account.take()
+        {
+            checkout::restore_account_transactional(self.branch_id, &child_acct, prev_acct);
+        }
+        if self.lease_gen != 0 {
+            checkout::release_write_lease(self.branch_id, self.domain_id, self.lease_gen);
+            self.lease_gen = 0;
+        }
+        let dropped_sess = DOMAIN_REGISTRY
+            .lock()
+            .clear_creating_slot(self.domain_id, self.slot_gen);
+        drop(dropped_sess);
+    }
+}
+
+/// 事务化创建一个新的 `AgentDomain`（绑定可选 `branch_id` 独占写租约与可选 `ToolCall` 子内存配额账本）：
+/// 1. 先预留带代次的 `Creating` 域槽（槽满时立即失败且绝不触碰任何分支租约或账本）；
+/// 2. 锁外为目标分支申请带代次的独占写租约（同分支第二个并发写域返回 `DomainError::Busy` -> `EBUSY`）；
+/// 3. 锁外派生子账本并按共同父级净额语义改绑工作空间存量；
+/// 4. 全部成功才发布为 `Active`，任意中间失败由 [`DomainCreateTx`] 严格按逆序撤销。
 pub fn create_domain(
     creator_pid: Tid,
     session_account: &Arc<SandboxMemAccount>,
@@ -322,6 +445,28 @@ pub fn create_domain(
         return Err(DomainError::InvalidArg);
     }
 
+    // Step 1: 预留带代次的 Creating 域槽
+    let domain_id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::AcqRel);
+    let slot_gen = DOMAIN_REGISTRY.lock().reserve_creating_slot(
+        domain_id,
+        creator_pid,
+        branch_id,
+        flags_cfg,
+        Arc::clone(session_account),
+    )?;
+    let mut tx = DomainCreateTx::new(domain_id, slot_gen, branch_id);
+
+    // Step 2: 锁外为目标分支申请独占写租约（检查分支存在/活跃且无并发写者）
+    if branch_id != 0 {
+        let lease_gen = checkout::acquire_write_lease(branch_id, domain_id).map_err(|e| match e {
+            checkout::CheckoutError::Conflict => DomainError::Conflict,
+            checkout::CheckoutError::Busy => DomainError::Busy,
+            _ => DomainError::NotFound,
+        })?;
+        tx.lease_gen = lease_gen;
+    }
+
+    // Step 3: 锁外派生 ToolCall 子账本并按净额事务改绑工作空间存量
     let child_account = if tool_quota_pages > 0 {
         let acct = quota::derive_tool_account(session_account, tool_quota_pages)
             .map_err(|_| DomainError::PermissionDenied)?;
@@ -330,51 +475,40 @@ pub fn create_domain(
         None
     };
 
-    if branch_id != 0 {
-        // 核验 Checkout 存在且活跃；若派生了 ToolCall 子账本，将 Checkout Memory Tier 同步记账至子/父双层账本
-        let (_, _, _, _, status) = checkout::checkout_branch_meta(branch_id).map_err(|e| match e {
-            checkout::CheckoutError::Conflict => DomainError::Conflict,
-            _ => DomainError::NotFound,
-        })?;
-        if status == checkout::BranchStatus::ConflictLost
-            || status == checkout::BranchStatus::Aborted
-        {
-            return Err(DomainError::Conflict);
-        }
-        if let Some(ref acct) = child_account {
-            checkout::bind_account(branch_id, Arc::clone(acct)).map_err(|e| match e {
-                checkout::CheckoutError::QuotaExceeded => DomainError::QuotaExceeded,
-                checkout::CheckoutError::AccessDenied => DomainError::PermissionDenied,
-                _ => DomainError::NotFound,
+    if branch_id != 0
+        && let Some(ref acct) = child_account
+    {
+        let prev_acct =
+            checkout::bind_account_transactional(branch_id, Arc::clone(acct)).map_err(|e| {
+                match e {
+                    checkout::CheckoutError::QuotaExceeded => DomainError::QuotaExceeded,
+                    checkout::CheckoutError::AccessDenied => DomainError::PermissionDenied,
+                    checkout::CheckoutError::Busy => DomainError::Busy,
+                    _ => DomainError::NotFound,
+                }
             })?;
-        }
+        tx.bound_child = Some(Arc::clone(acct));
+        tx.prev_wt_account = Some(prev_acct);
     }
 
+    // Step 4: 锁外分配并绑定 SCHED 执行域 CPU 记账与两层 Stride 槽位（纳入 DomainCreateTx 逆序回滚）
     let cpu_slot = sched::alloc_domain_sched_slot(DOMAIN_CPU_WEIGHT_DEFAULT)
         .ok_or(DomainError::SlotsFull)?;
-
-    let domain_id = {
-        let mut reg = DOMAIN_REGISTRY.lock();
-        let dom = match reg.alloc_empty_domain() {
-            Ok(d) => d,
-            Err(e) => {
-                drop(reg);
-                sched::free_domain_sched_slot(cpu_slot);
-                return Err(e);
-            }
-        };
-        let domain_id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::AcqRel);
-        dom.domain_id = domain_id;
-        dom.creator_pid = creator_pid;
-        dom.branch_id = branch_id;
-        dom.flags_cfg = flags_cfg;
-        dom.state = DomainState::Active;
-        dom.mem_account = child_account;
-        dom.start_tsc = cpu::rdtsc_ordered();
-        dom.cpu_stats_slot = Some(cpu_slot);
-        domain_id
-    };
     sched::bind_domain_slot_id(cpu_slot, domain_id);
+    tx.cpu_stats_slot = Some(cpu_slot);
+
+    // Step 5: 发布 Active 状态并解除回滚守卫
+    {
+        let mut reg = DOMAIN_REGISTRY.lock();
+        let Some(dom) = reg.get_creating_mut(domain_id, slot_gen) else {
+            return Err(DomainError::Conflict);
+        };
+        dom.mem_account = child_account;
+        dom.write_lease_gen = tx.lease_gen;
+        dom.cpu_stats_slot = tx.cpu_stats_slot.take();
+        dom.state = DomainState::Active;
+    }
+    tx.commit();
     Ok(domain_id)
 }
 
@@ -726,10 +860,39 @@ fn reap_domain_internal(
         sched::yield_now();
     }
 
-    // 强制排空所有延迟页帧引用与跨账本配额退费，确保返回瞬间 1:1 归零
+    // 进入 Draining 状态并强制排空所有延迟页帧引用与跨账本配额退费，确保返回瞬间 1:1 归零
+    let (lease_gen, child_acct_opt, session_acct_opt) = {
+        let mut reg = DOMAIN_REGISTRY.lock();
+        let Some(dom) = reg.get_mut(domain_id) else {
+            return Err(DomainError::NotFound);
+        };
+        if dom.state != DomainState::Closed {
+            dom.state = DomainState::Draining;
+        }
+        let lg = dom.write_lease_gen;
+        dom.write_lease_gen = 0;
+        let need_transfer = !dom.wt_transferred_back;
+        dom.wt_transferred_back = true;
+        if need_transfer {
+            (lg, dom.mem_account.clone(), dom.session_account.clone())
+        } else {
+            (lg, None, None)
+        }
+    };
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
     SandboxMemAccount::drain_deferred_vm_refunds();
+
+    // 排空延迟引用后，在锁外将保留的工作空间归属安全转回父 Session 并释放写租约（discard 时才退回实际历史页）
+    if branch_id != 0 {
+        if let Some(ref child_acct) = child_acct_opt {
+            checkout::restore_account_transactional(branch_id, child_acct, session_acct_opt);
+        }
+        if lease_gen != 0 {
+            checkout::release_write_lease(branch_id, domain_id, lease_gen);
+        }
+    }
+    drop(child_acct_opt);
 
     // 若分支仍活跃，在锁外计算最新 diff 统计（严格避免 DOMAIN_REGISTRY -> REGISTRY 嵌套锁）
     let live_diff = if branch_id != 0 {
@@ -814,11 +977,12 @@ pub fn destroy_domain(domain_id: u64, caller_pid: Tid) -> Result<(), DomainError
         let mut reg = DOMAIN_REGISTRY.lock();
         reg.remove_domain_and_unmap(domain_id)
     };
-    if let Some((removed_acct, removed_cpu_slot)) = removed {
+    if let Some((removed_acct, removed_sess, removed_cpu_slot)) = removed {
         if let Some(slot) = removed_cpu_slot {
             sched::free_domain_sched_slot(slot);
         }
         drop(removed_acct);
+        drop(removed_sess);
     }
     SandboxMemAccount::drain_deferred_vm_refunds();
     Ok(())

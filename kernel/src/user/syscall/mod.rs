@@ -123,6 +123,8 @@ pub const SANDBOX_OP_BIND_WT: u64 = 7;
 pub const SANDBOX_OP_ALLOW_NET_ENDPOINT: u64 = 8;
 pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
 pub const SANDBOX_OP_TTY_FG: u64 = 10;
+pub const SANDBOX_OP_PERF_CTL: u64 = 11;
+pub const SANDBOX_OP_GET_MM_ACCT: u64 = 12;
 
 // `SYS_AGENT_DOMAIN` 子操作码
 pub const DOMAIN_OP_CREATE: u64 = 1;
@@ -323,13 +325,44 @@ pub struct GenWriteReq {
 
 const _: () = assert!(core::mem::size_of::<GenWriteReq>() == 32);
 
+/// 暴露给用户态 `SYS_SANDBOX_CTL(SANDBOX_OP_GET_MM_ACCT)` 的逻辑/物理内存与缓存遥测快照（严格 128 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserMmAccountingStat {
+    pub logical_charged_pages: u64,
+    pub logical_vm_pages: u64,
+    pub logical_wt_pages: u64,
+    pub buddy_used_frames: u64,
+    pub buddy_free_frames: u64,
+    pub buddy_slab_frames: u64,
+    pub slub_active_objs: u64,
+    pub elf_cache_entries: u64,
+    pub elf_cache_active_mappings: u64,
+    pub elf_cache_saved_frames: u64,
+    pub elf_cache_hits: u64,
+    pub elf_cache_misses: u64,
+    pub elf_cache_meta_bytes: u64,
+    pub elf_cache_meta_pages: u64,
+    pub history_full_scans: u64,
+    pub flags: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<UserMmAccountingStat>() == 128);
+
 static TOTAL_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+static READ_SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// 返回累计完成的 Ring 3 系统调用总数。
 #[inline]
 #[allow(dead_code)]
 pub fn total_syscalls() -> u64 {
     TOTAL_SYSCALLS.load(Ordering::Acquire)
+}
+
+/// 返回累计 Ring 3 `SYS_READ` 系统调用次数（供 Exp A 精确核验读块扩容后系统调用降幅）。
+#[inline]
+pub fn read_syscall_count() -> u64 {
+    READ_SYSCALL_COUNT.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -422,7 +455,10 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     let _a6 = frame.arg6();
 
     let ret: i64 = match nr {
-        SYS_READ => fs::sys_read(&proc, a1, a2, a3),
+        SYS_READ => {
+            READ_SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
+            fs::sys_read(&proc, a1, a2, a3)
+        }
         SYS_WRITE => fs::sys_write(&proc, a1, a2, a3),
         SYS_OPEN => {
             let Ok(flags) = u32::try_from(a2) else {
