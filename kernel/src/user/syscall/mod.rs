@@ -457,7 +457,14 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         }
         SYS_GETPID => proc.pid() as i64,
         SYS_FORK => proc_ipc::sys_fork(&proc, frame),
-        SYS_EXECVE => proc_ipc::sys_execve(&proc, frame, a1, a2, a3),
+        SYS_EXECVE => {
+            let rc = proc_ipc::sys_execve(&proc, frame, a1, a2, a3);
+            if rc == 0 {
+                // execve 已将新映像入口帧完整写入 frame（含 RV64 a0=argc），绝不可再用 set_ret(0) 覆写！
+                return;
+            }
+            rc
+        }
         SYS_EXIT => {
             let status = a1 as i32;
             // 必须在永不返回的 terminate_current_user_task 之前显式释放栈上的 Arc<UserProcess> 引用，
@@ -478,7 +485,13 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_CAP_RIGHTS => proc_ipc::sys_cap_rights(&proc, a1),
         SYS_CAP_ENTER => proc_ipc::sys_cap_enter(&proc),
         SYS_SANDBOX_CTL => agent::sys_sandbox_ctl(&proc, a1, a2, a3),
-        SYS_FEXECVE => proc_ipc::sys_fexecve(&proc, frame, a1, a2, a3),
+        SYS_FEXECVE => {
+            let rc = proc_ipc::sys_fexecve(&proc, frame, a1, a2, a3);
+            if rc == 0 {
+                return;
+            }
+            rc
+        }
         SYS_MMAP_FILE => mm::sys_mmap_file(&proc, a1, a2, a3, a4, a5),
         SYS_WT_CREATE => agent::sys_wt_create(&proc, a1, a2, a3),
         SYS_WT_CTL => agent::sys_wt_ctl(&proc, a1, a2, a3, a4, a5),

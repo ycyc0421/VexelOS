@@ -104,6 +104,7 @@ fn cleanup_host_files() {
     let _ = sys_unlink(HOST_ENV, 0);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
@@ -113,6 +114,20 @@ pub unsafe extern "C" fn _start() -> ! {
         "xor rbp, rbp",
         "call {main}",
         "ud2",
+        main = sym rust_main,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!(
+        "andi sp, sp, -16",
+        "mv s0, zero",
+        "call {main}",
+        "unimp",
         main = sym rust_main,
     );
 }
@@ -680,7 +695,7 @@ extern "C" fn rust_main() -> ! {
         let _ = sys_close(ready_pipe[0]);
         // 孙进程已确定入域并持有管道写端：故意触发 Ring 3 #PF (IF=0 异常退出 -11)
         unsafe {
-            let _ = core::ptr::read_volatile(0xffff_8000_0000_0000u64 as *const u64);
+            let _ = core::ptr::read_volatile(0xffff_ffff_8000_0000u64 as *const u64);
         }
         sys_exit(73);
     }

@@ -290,6 +290,7 @@ pub struct GenWriteReq {
 
 const _: () = assert!(core::mem::size_of::<GenWriteReq>() == 32);
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn syscall0(nr: u64) -> i64 {
     let ret: i64;
@@ -305,6 +306,22 @@ pub unsafe fn syscall0(nr: u64) -> i64 {
     ret
 }
 
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub unsafe fn syscall0(nr: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") nr,
+            out("a0") ret,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn syscall1(nr: u64, a1: u64) -> i64 {
     let ret: i64;
@@ -321,6 +338,22 @@ pub unsafe fn syscall1(nr: u64, a1: u64) -> i64 {
     ret
 }
 
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub unsafe fn syscall1(nr: u64, a1: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") nr,
+            inlateout("a0") a1 => ret,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn syscall2(nr: u64, a1: u64, a2: u64) -> i64 {
     let ret: i64;
@@ -338,6 +371,23 @@ pub unsafe fn syscall2(nr: u64, a1: u64, a2: u64) -> i64 {
     ret
 }
 
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub unsafe fn syscall2(nr: u64, a1: u64, a2: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") nr,
+            inlateout("a0") a1 => ret,
+            in("a1") a2,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let ret: i64;
@@ -356,6 +406,24 @@ pub unsafe fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     ret
 }
 
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub unsafe fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") nr,
+            inlateout("a0") a1 => ret,
+            in("a1") a2,
+            in("a2") a3,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     let ret: i64;
@@ -375,6 +443,25 @@ pub unsafe fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     ret
 }
 
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub unsafe fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") nr,
+            inlateout("a0") a1 => ret,
+            in("a1") a2,
+            in("a2") a3,
+            in("a3") a4,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     let ret: i64;
@@ -389,6 +476,25 @@ pub unsafe fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> 
             in("r8") a5,
             out("rcx") _,
             out("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub unsafe fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") nr,
+            inlateout("a0") a1 => ret,
+            in("a1") a2,
+            in("a2") a3,
+            in("a3") a4,
+            in("a4") a5,
             options(nostack)
         );
     }
@@ -1113,40 +1219,45 @@ pub unsafe fn get_env<'a>(envp: *const *const u8, key: &[u8]) -> Option<&'a [u8]
     None
 }
 
-/// 在 Ring 3 读取串行化硬件时间戳起始边界 (`lfence; rdtsc; lfence`，无 `nomem`，零 XMM/x87)。
+/// 在 Ring 3 读取串行化硬件时间戳起始边界（x86_64 `rdtsc` / RV64 `rdcycle`，无 `nomem`，零 FP/SIMD）。
 #[inline(always)]
 pub fn rdtsc_start() -> u64 {
-    let low: u32;
-    let high: u32;
-    unsafe {
-        asm!(
-            "lfence",
-            "rdtsc",
-            "lfence",
-            out("eax") low,
-            out("edx") high,
-            options(nostack, preserves_flags)
-        );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let low: u32;
+        let high: u32;
+        unsafe {
+            asm!(
+                "lfence",
+                "rdtsc",
+                "lfence",
+                out("eax") low,
+                out("edx") high,
+                options(nostack, preserves_flags)
+            );
+        }
+        ((high as u64) << 32) | (low as u64)
     }
-    ((high as u64) << 32) | (low as u64)
+    #[cfg(target_arch = "riscv64")]
+    {
+        let val: u64;
+        unsafe {
+            asm!(
+                "fence rw, rw",
+                "rdcycle {}",
+                "fence rw, rw",
+                out(reg) val,
+                options(nostack)
+            );
+        }
+        val
+    }
 }
 
-/// 在 Ring 3 读取串行化硬件时间戳结束边界 (`lfence; rdtsc; lfence`，无 `nomem`，零 XMM/x87)。
+/// 在 Ring 3 读取串行化硬件时间戳结束边界（x86_64 `rdtsc` / RV64 `rdcycle`，无 `nomem`，零 FP/SIMD）。
 #[inline(always)]
 pub fn rdtsc_end() -> u64 {
-    let low: u32;
-    let high: u32;
-    unsafe {
-        asm!(
-            "lfence",
-            "rdtsc",
-            "lfence",
-            out("eax") low,
-            out("edx") high,
-            options(nostack, preserves_flags)
-        );
-    }
-    ((high as u64) << 32) | (low as u64)
+    rdtsc_start()
 }
 
 /// 在 Ring 3 读取串行化硬件时间戳计数器（兼容入口，等价于 [`rdtsc_start`]）。

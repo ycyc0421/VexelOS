@@ -18,6 +18,7 @@ use crate::sched::task::CpuContext;
 /// # Safety
 /// - `prev` 与 `next` 必须是有效且生命周期覆盖整个切换过程的 `CpuContext` 指针；
 /// - 必须在关中断且持有调度器锁的状态下调用。
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn switch_context(prev: *mut CpuContext, next: *const CpuContext) {
@@ -48,11 +49,50 @@ pub unsafe extern "C" fn switch_context(prev: *mut CpuContext, next: *const CpuC
     );
 }
 
+/// RISC-V 64 LP64 ABI 上下文切换（保存/恢复 `ra, sp, s0..s11` 共 14×8=112B，100% 复用两阶段 `TaskState::Switching`）。
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch_context(prev: *mut CpuContext, next: *const CpuContext) {
+    naked_asm!(
+        "sd ra,  0x00(a0)",
+        "sd sp,  0x08(a0)",
+        "sd s0,  0x10(a0)",
+        "sd s1,  0x18(a0)",
+        "sd s2,  0x20(a0)",
+        "sd s3,  0x28(a0)",
+        "sd s4,  0x30(a0)",
+        "sd s5,  0x38(a0)",
+        "sd s6,  0x40(a0)",
+        "sd s7,  0x48(a0)",
+        "sd s8,  0x50(a0)",
+        "sd s9,  0x58(a0)",
+        "sd s10, 0x60(a0)",
+        "sd s11, 0x68(a0)",
+        "ld ra,  0x00(a1)",
+        "ld sp,  0x08(a1)",
+        "ld s0,  0x10(a1)",
+        "ld s1,  0x18(a1)",
+        "ld s2,  0x20(a1)",
+        "ld s3,  0x28(a1)",
+        "ld s4,  0x30(a1)",
+        "ld s5,  0x38(a1)",
+        "ld s6,  0x40(a1)",
+        "ld s7,  0x48(a1)",
+        "ld s8,  0x50(a1)",
+        "ld s9,  0x58(a1)",
+        "ld s10, 0x60(a1)",
+        "ld s11, 0x68(a1)",
+        "ret",
+    );
+}
+
 /// 单向加载首个任务的硬件上下文（从引导栈永久切入多任务受保护内核栈，永不返回）。
 ///
 /// # Safety
-/// - `next` 必须指向已正确初始化的 `CpuContext`（`rsp % 16 == 8`，`rip` 指向 `task_entry_trampoline`）；
+/// - `next` 必须指向已正确初始化的 `CpuContext`；
 /// - 调用前必须已通过 `SCHED.lock_raw()` 关中断并持锁，以便目标任务在 `finish_task_switch` 中对称解锁。
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn enter_first_task(next: *const CpuContext) -> ! {
@@ -65,5 +105,28 @@ pub unsafe extern "C" fn enter_first_task(next: *const CpuContext) -> ! {
         "mov r15, [rdi + 0x28]",
         "mov rsp, [rdi + 0x30]",
         "jmp qword ptr [rdi + 0x38]",
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn enter_first_task(next: *const CpuContext) -> ! {
+    naked_asm!(
+        "ld ra,  0x00(a0)",
+        "ld sp,  0x08(a0)",
+        "ld s0,  0x10(a0)",
+        "ld s1,  0x18(a0)",
+        "ld s2,  0x20(a0)",
+        "ld s3,  0x28(a0)",
+        "ld s4,  0x30(a0)",
+        "ld s5,  0x38(a0)",
+        "ld s6,  0x40(a0)",
+        "ld s7,  0x48(a0)",
+        "ld s8,  0x50(a0)",
+        "ld s9,  0x58(a0)",
+        "ld s10, 0x60(a0)",
+        "ld s11, 0x68(a0)",
+        "ret",
     );
 }

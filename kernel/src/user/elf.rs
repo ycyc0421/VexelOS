@@ -28,7 +28,10 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u8 = 1;
 const ET_EXEC: u16 = 2;
-const EM_X86_64: u16 = 62;
+#[cfg(target_arch = "x86_64")]
+const EM_TARGET: u16 = 62; // EM_X86_64
+#[cfg(target_arch = "riscv64")]
+const EM_TARGET: u16 = 243; // EM_RISCV
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
@@ -244,7 +247,7 @@ pub fn load_elf64_into(
     let e_phentsize = read_u16_le(bytes, 54) as usize;
     let e_phnum = read_u16_le(bytes, 56) as usize;
 
-    if e_type != ET_EXEC || e_machine != EM_X86_64 || e_version != 1 {
+    if e_type != ET_EXEC || e_machine != EM_TARGET || e_version != 1 {
         return Err(ElfError::UnsupportedArchOrType);
     }
     if e_phentsize != ELF64_PHDR_SIZE || e_phnum == 0 || e_phnum > MAX_ELF_PHDRS {

@@ -96,6 +96,7 @@ impl TaskState {
 /// x86_64 System V AMD64 ABI callee-saved 上下文保存结构。
 ///
 /// 布局偏移与 `switch.rs` 中的 `naked_asm!` 严格一一对应，并通过编译期断言锁定。
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuContext {
@@ -109,6 +110,7 @@ pub struct CpuContext {
     pub rip: u64, // 0x38
 }
 
+#[cfg(target_arch = "x86_64")]
 const _: () = {
     assert!(offset_of!(CpuContext, rbx) == 0x00);
     assert!(offset_of!(CpuContext, rbp) == 0x08);
@@ -119,6 +121,83 @@ const _: () = {
     assert!(offset_of!(CpuContext, rsp) == 0x30);
     assert!(offset_of!(CpuContext, rip) == 0x38);
 };
+
+/// RISC-V 64 LP64 ABI callee-saved 上下文保存结构（`ra, sp, s0..s11`，14 × 8 = 112 字节）。
+///
+/// 布局偏移与 `switch.rs` 中的 RV64 `naked_asm!` 严格一一对应。
+#[cfg(target_arch = "riscv64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuContext {
+    pub ra: u64,  // 0x00
+    pub sp: u64,  // 0x08
+    pub s0: u64,  // 0x10
+    pub s1: u64,  // 0x18
+    pub s2: u64,  // 0x20
+    pub s3: u64,  // 0x28
+    pub s4: u64,  // 0x30
+    pub s5: u64,  // 0x38
+    pub s6: u64,  // 0x40
+    pub s7: u64,  // 0x48
+    pub s8: u64,  // 0x50
+    pub s9: u64,  // 0x58
+    pub s10: u64, // 0x60
+    pub s11: u64, // 0x68
+}
+
+#[cfg(target_arch = "riscv64")]
+const _: () = {
+    assert!(core::mem::size_of::<CpuContext>() == 112);
+    assert!(offset_of!(CpuContext, ra) == 0x00);
+    assert!(offset_of!(CpuContext, sp) == 0x08);
+    assert!(offset_of!(CpuContext, s0) == 0x10);
+    assert!(offset_of!(CpuContext, s1) == 0x18);
+    assert!(offset_of!(CpuContext, s2) == 0x20);
+    assert!(offset_of!(CpuContext, s3) == 0x28);
+    assert!(offset_of!(CpuContext, s4) == 0x30);
+    assert!(offset_of!(CpuContext, s5) == 0x38);
+    assert!(offset_of!(CpuContext, s6) == 0x40);
+    assert!(offset_of!(CpuContext, s7) == 0x48);
+    assert!(offset_of!(CpuContext, s8) == 0x50);
+    assert!(offset_of!(CpuContext, s9) == 0x58);
+    assert!(offset_of!(CpuContext, s10) == 0x60);
+    assert!(offset_of!(CpuContext, s11) == 0x68);
+};
+
+impl CpuContext {
+    /// 构造指向 `trampoline_addr` 与已映射内核栈顶 `stack_top` 的新任务初始硬件上下文。
+    #[inline]
+    pub unsafe fn new_trampoline(stack_top: u64, trampoline_addr: u64) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // System V AMD64 ABI：进入 `extern "C" fn` 入口时要求 `rsp % 16 == 8`
+            let initial_rsp = stack_top - 8;
+            unsafe {
+                (initial_rsp as *mut u64).write(0);
+            }
+            Self {
+                rbx: 0,
+                rbp: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
+                rsp: initial_rsp,
+                rip: trampoline_addr,
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            // RISC-V LP64 ABI：进入函数时要求 `sp % 16 == 0`
+            let initial_sp = stack_top & !0xFu64;
+            Self {
+                ra: trampoline_addr,
+                sp: initial_sp,
+                ..Self::default()
+            }
+        }
+    }
+}
 
 /// 256 槽位受保护任务栈虚地址位图管理器。
 struct StackSlotAllocator {
@@ -513,23 +592,8 @@ impl Task {
         let copy_len = bytes.len().min(TASK_NAME_CAP);
         name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
 
-        // System V AMD64 ABI：进入 `extern "C" fn` 入口时要求 `rsp % 16 == 8`
-        // stack_top_va 按 4096 字节对齐，向下预留 8 字节哨兵返回地址 (0) 恰好满足 rsp % 16 == 8。
-        let initial_rsp = stack.stack_top_va().as_u64() - 8;
-        unsafe {
-            (initial_rsp as *mut u64).write(0);
-        }
-
-        let ctx = CpuContext {
-            rbx: 0,
-            rbp: 0,
-            r12: 0,
-            r13: 0,
-            r14: 0,
-            r15: 0,
-            rsp: initial_rsp,
-            rip: trampoline_addr,
-        };
+        let ctx =
+            unsafe { CpuContext::new_trampoline(stack.stack_top_va().as_u64(), trampoline_addr) };
 
         let role = AgentRole::from_nice(cfg.nice);
         let init_mlfq_level = if role == AgentRole::IdleGc { 3 } else { 0 };
@@ -599,21 +663,8 @@ impl Task {
         let copy_len = bytes.len().min(TASK_NAME_CAP);
         name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
 
-        let initial_rsp = stack.stack_top_va().as_u64() - 8;
-        unsafe {
-            (initial_rsp as *mut u64).write(0);
-        }
-
-        let ctx = CpuContext {
-            rbx: 0,
-            rbp: 0,
-            r12: 0,
-            r13: 0,
-            r14: 0,
-            r15: 0,
-            rsp: initial_rsp,
-            rip: trampoline_addr,
-        };
+        let ctx =
+            unsafe { CpuContext::new_trampoline(stack.stack_top_va().as_u64(), trampoline_addr) };
 
         let role = AgentRole::from_nice(cfg.nice);
         let init_mlfq_level = if role == AgentRole::IdleGc { 3 } else { 0 };

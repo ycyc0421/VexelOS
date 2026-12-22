@@ -254,6 +254,7 @@ fn run_command_line(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
@@ -263,6 +264,20 @@ pub unsafe extern "C" fn _start() -> ! {
         "xor rbp, rbp",
         "call {main}",
         "ud2",
+        main = sym rust_main,
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub unsafe extern "C" fn _start() -> ! {
+    naked_asm!(
+        "andi sp, sp, -16",
+        "mv s0, zero",
+        "call {main}",
+        "unimp",
         main = sym rust_main,
     );
 }
