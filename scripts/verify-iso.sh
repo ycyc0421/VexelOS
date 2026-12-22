@@ -244,7 +244,7 @@ fi
 # 3. Verify all Ring 3 user ELFs inside /boot/initrd.tar
 tar -xf "${WORK_DIR}/boot/initrd.tar" -C "${WORK_DIR}/initrd"
 
-EXPECTED_ELFS=(hello.elf bench_syscall.elf agent_demo.elf net_demo.elf swarm_demo.elf mmap_demo.elf contract_demo.elf sh.elf)
+EXPECTED_ELFS=(hello.elf bench_syscall.elf bench_concurrent.elf agent_demo.elf net_demo.elf swarm_demo.elf mmap_demo.elf contract_demo.elf sh.elf)
 ACTUAL_ELF_COUNT="$(find "${WORK_DIR}/initrd/bin" -maxdepth 1 -type f -name '*.elf' | wc -l | tr -d '[:space:]')"
 if [[ "${ACTUAL_ELF_COUNT}" -ne "${#EXPECTED_ELFS[@]}" ]]; then
     echo "FAIL [verify-iso]: Expected exactly ${#EXPECTED_ELFS[@]} user ELFs in /bin/, found ${ACTUAL_ELF_COUNT}" >&2

@@ -18,6 +18,10 @@ name = "bench_syscall"
 path = "src/bin/bench_syscall.rs"
 
 [[bin]]
+name = "bench_concurrent"
+path = "src/bin/bench_concurrent.rs"
+
+[[bin]]
 name = "agent_demo"
 path = "src/bin/agent_demo.rs"
 

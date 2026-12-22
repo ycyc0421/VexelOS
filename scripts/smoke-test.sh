@@ -269,6 +269,8 @@ run_case() {
         "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
+        "[BENCH_CONCURRENT] SMOKE PASS"
+        "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -406,6 +408,8 @@ run_net_case() {
         "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
+        "[BENCH_CONCURRENT] SMOKE PASS"
+        "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -552,6 +556,8 @@ run_ahci_smp4_net_case() {
         "[wt] rewound sh_wt to #0"
         "[PASS] Stage 2B Ring 3 Shell REPL (/bin/sh.elf):"
         "[PASS] Slice F Interactive Shell 16KiB Guarded-Stack & Cold Bench-Crash Regressions (F-P0-1, F-P2-1):"
+        "[BENCH_CONCURRENT] SMOKE PASS"
+        "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 

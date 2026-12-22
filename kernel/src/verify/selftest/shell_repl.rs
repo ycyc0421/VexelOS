@@ -341,6 +341,7 @@ pub fn test_stage2b_shell_repl() {
     checkout::gc_drain();
     buddy::drain_deferred_refcount_releases();
     SandboxMemAccount::drain_deferred_vm_refunds();
+    let _ = crate::mm::elf_cache::evict_unused();
     tty::reset_for_test();
 
     let b0 = buddy::stats();
@@ -608,6 +609,7 @@ exit 0\n",
     checkout::gc_drain();
     buddy::drain_deferred_refcount_releases();
     SandboxMemAccount::drain_deferred_vm_refunds();
+    let _ = crate::mm::elf_cache::evict_unused();
     tty::reset_for_test();
 
     let b1 = buddy::stats();

@@ -965,6 +965,7 @@ pub fn test_stage2a_contracts_and_tty() {
         "/mnt/ext4/var scratch files must be completely cleaned up"
     );
 
+    let _ = crate::mm::elf_cache::evict_unused();
     let b1 = buddy::stats();
     let s1 = slub::snapshot();
     let pc1 = crate::fs::page_cache::stats().cached_pages;
