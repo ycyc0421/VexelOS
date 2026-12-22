@@ -614,6 +614,17 @@ fn dump_pf_and_halt(frame: &SyscallFrame, err: u64, reason: &str) -> ! {
         frame.sp,
         frame.sstatus
     );
+    let pcpu = percpu::current();
+    serial_println!(
+        "  CPU={} TID={} KRSP0={:#018x} RA={:#018x} S0={:#018x} T0={:#018x} T1={:#018x}",
+        pcpu.cpu_id,
+        pcpu.current_tid.load(Ordering::Relaxed),
+        pcpu.kernel_rsp0,
+        frame.ra,
+        frame.s0,
+        frame.t0,
+        frame.t1
+    );
     if let Some(walk) = mm::vmm::try_walk_va(VirtAddr::new(frame.stval)) {
         serial_println!(
             "  Page Walk: mapped={} size={:?} phys={:?} flags=[{}]",

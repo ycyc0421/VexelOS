@@ -334,6 +334,7 @@ pub fn verify_deterministic_200_slice_traces() {
 
 /// 实测纯睡眠任务在睡眠期的真实 `runtime_cycles` 远小于墙钟耗时（接近 0）。
 fn verify_real_kernel_sleep_accounting() -> (u64, u64) {
+    let _pin_cpu0 = sched::CpuPinGuard::pin_to_cpu(0);
     let slot = sched::alloc_domain_sched_slot(DOMAIN_CPU_WEIGHT_DEFAULT)
         .expect("alloc sleep test domain slot");
     let wall_t0 = arch::read_cycles_ordered();
@@ -959,6 +960,9 @@ pub fn test_domain_cpu_accounting_and_sched() {
 
     // 1. 确定性单核 200 片轨迹校验（1:1、1:3、B 阻塞 10 片、交换 TID、同刻无重计、时钟倒退、提前 yield、多核预留与迁移）
     verify_deterministic_200_slice_traces();
+    kprintln!(
+        "[LAB_CHK][L2_DET] eq_a=100 eq_b=100 w13_a=50 w13_b=150 swapped_tid=ok b8_fair=ok blk10_a=10 blk10_b=0 post_wake_a=10 post_wake_b=10 same_tsc_dup=0 back_clk=anom early_yield=ok smp_mig=ok"
+    );
 
     // 2. 真实内核纯睡眠任务 runtime_cycles ≈ 0 校验
     let (sleep_wall, sleep_rt) = verify_real_kernel_sleep_accounting();
@@ -1137,6 +1141,14 @@ pub fn test_domain_cpu_accounting_and_sched() {
             test_agent_domain(&proc_parent, DOMAIN_OP_DESTROY, dom2, 0, 0, 0),
             0
         );
+        kprintln!(
+            "[LAB_CHK][L2_ACCT] sleep_rt={} sleep_wall={} abi_rt={} abi_weight={} frozen={} gen_bump=ok",
+            sleep_rt,
+            sleep_wall,
+            stats.runtime_cycles,
+            stats.cpu_weight,
+            (stats.flags & DOMAIN_CPU_FLAG_FROZEN) != 0
+        );
         drop(proc_parent);
     }
 
@@ -1203,6 +1215,12 @@ pub fn test_domain_cpu_accounting_and_sched() {
         s0.total_active_objects, s1.total_active_objects
     );
 
+    kprintln!(
+        "[LAB_CHK][L2_LIVE] flat_a_x10={} hier_a_x10={} pip_boosts={} active_slots=0 active_domains=0 zero_leak=ok",
+        flat_a_x10,
+        hier_a_x10,
+        pip_boosts
+    );
     kprintln!(
         "\x1b[32m[PASS]\x1b[0m Domain CPU Accounting & Hierarchical Stride+EEVDF Scheduler: det200=100/100+50/150+blk10 sleep={}/{}cyc abi+gen=ok a1b8_flat={}.{}%_hier={}.{}% pip_boosts={} zero_leak=ok",
         sleep_rt,

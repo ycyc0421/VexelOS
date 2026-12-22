@@ -656,8 +656,8 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
         bg_tids.push(tid);
     }
 
-    let measure_start_tsc = Arc::new(AtomicU64::new(0));
-    let ms = Arc::clone(&measure_start_tsc);
+    let measure_start_tick = Arc::new(AtomicU64::new(0));
+    let ms = Arc::clone(&measure_start_tick);
     let interactive_tid = match sched::spawn_with_config_on_cpu(
         "interactive",
         SpawnConfig {
@@ -667,8 +667,8 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
         },
         1u16 << 0,
         move || {
-            // 记录进入首轮 sleep 前的基准 TSC，确保只统计真实 sleep->wake->dispatch 窗口
-            ms.store(cpu::rdtsc_start(), Ordering::Release);
+            // 记录进入首轮 sleep 前的全局单调 tick（跨核一致，避免 RV64 每核 rdcycle 偏斜过滤掉他核唤醒事件）
+            ms.store(pit::ticks(), Ordering::Release);
             for _ in 0..BURSTS {
                 sched::sleep_ticks(2);
                 // 模拟极短交互响应处理后再次休眠
@@ -692,6 +692,9 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
     };
 
     sched::join(interactive_tid);
+    // 紧接 interactive 退出后立即抓取跟踪环快照，避免后续 join(bg_tids) 的自愿切换冲刷掉首轮 Wake 事件
+    let start_tick = measure_start_tick.load(Ordering::Acquire);
+    let events = trace::snapshot_recent(TRACE_CAPACITY);
     stop_bg.store(true, Ordering::Release);
     for tid in bg_tids {
         sched::join(tid);
@@ -699,15 +702,13 @@ pub fn bench_one_policy(policy: SchedPolicy) -> Result<PolicyBenchResult, &'stat
     let _ = sched::set_policy(orig_policy);
 
     // 从调度器跟踪环精确配对 `Wake (!is_switch)` 与后续 `Dispatch (is_switch)`
-    let start_tsc = measure_start_tsc.load(Ordering::Acquire);
-    let events = trace::snapshot_recent(TRACE_CAPACITY);
     let mut pending_wake: Option<(u64, u64)> = None;
     let mut wake_samples: u64 = 0;
     let mut wake_cycles_sum: u64 = 0;
     let mut wake_ticks_sum: u64 = 0;
 
     for ev in &events {
-        if ev.tsc < start_tsc || ev.to_tid != interactive_tid {
+        if ev.tick < start_tick || ev.to_tid != interactive_tid {
             continue;
         }
         if !ev.is_switch && ev.reason == SchedReason::Wake {

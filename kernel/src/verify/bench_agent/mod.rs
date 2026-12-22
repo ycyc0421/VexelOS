@@ -11,6 +11,7 @@ mod suites;
 
 pub use suites::{AgentB1Report, AgentB2Report, AgentB3Report, AgentB4Report};
 
+use alloc::boxed::Box;
 use alloc::format;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -445,7 +446,7 @@ fn run_and_print_ablation(tsc_hz: u64) -> Result<bool, &'static str> {
 
 /// 运行完整 `bench-agent`（B1–B4 + 5 组单因素消融）定量基准并输出结构化串口标记。
 #[inline(never)]
-pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
+pub fn run_bench_agent() -> Result<Box<AgentBenchReport>, &'static str> {
     ensure_agent_infra_warmed();
     sched::reap_exited();
     buddy::drain_deferred_refcount_releases();
@@ -503,7 +504,7 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
         && slub_leaked_objs == 0
         && slub_leaked_large_pages == 0;
 
-    let rep = AgentBenchReport {
+    let rep = Box::new(AgentBenchReport {
         b1,
         b2,
         b3,
@@ -513,7 +514,7 @@ pub fn run_bench_agent() -> Result<AgentBenchReport, &'static str> {
         slub_leaked_objs,
         slub_leaked_large_pages,
         all_ok,
-    };
+    });
 
     print_bench_agent_report(&rep, tsc_hz);
     Ok(rep)

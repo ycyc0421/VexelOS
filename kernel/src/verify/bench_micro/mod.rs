@@ -9,6 +9,8 @@
 
 mod suites;
 
+use alloc::boxed::Box;
+
 use crate::arch::{cpu, pit};
 use crate::fs::page_cache::CacheBenchResult;
 use crate::kprintln;
@@ -95,7 +97,7 @@ pub struct Ring3SuiteReport {
 }
 
 /// `bench-all` 全套微基准报告。
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub struct BenchAllReport {
     #[allow(dead_code)]
@@ -109,13 +111,13 @@ pub struct BenchAllReport {
     pub storage: Option<StorageSuiteReport>,
     pub ring3: Option<Ring3SuiteReport>,
     pub agent_demo: Option<crate::verify::bench_agent::AgentDemoReport>,
-    pub agent_bench: Option<crate::verify::bench_agent::AgentBenchReport>,
+    pub agent_bench: Option<Box<crate::verify::bench_agent::AgentBenchReport>>,
     pub all_ok: bool,
 }
 
 /// 运行完整定量微基准套件（4 项单维微基准 + 旗舰端到端 `demo workload` 闭环）并输出自动化串口标记。
 #[inline(never)]
-pub fn run_all_benchmarks() -> BenchAllReport {
+pub fn run_all_benchmarks() -> Box<BenchAllReport> {
     let cpu_feat = cpu::features();
     let cpu_st = cpu::active_state();
     let pit_calibrated = pit::is_calibrated();
@@ -514,7 +516,7 @@ pub fn run_all_benchmarks() -> BenchAllReport {
             && r.slub_leaked_large_pages == 0
     });
     let agent_demo_ok = agent_demo.is_some_and(|d| d.passed);
-    let agent_bench_ok = agent_bench.is_some_and(|ab| ab.all_ok);
+    let agent_bench_ok = agent_bench.as_ref().is_some_and(|ab| ab.all_ok);
 
     let all_ok = mem_ok && sched_ok && storage_ok && ring3_ok && agent_demo_ok && agent_bench_ok;
     if all_ok {
@@ -526,7 +528,7 @@ pub fn run_all_benchmarks() -> BenchAllReport {
         );
     }
 
-    BenchAllReport {
+    Box::new(BenchAllReport {
         pit_calibrated,
         cpu_mhz,
         tsc_per_tick,
@@ -537,5 +539,5 @@ pub fn run_all_benchmarks() -> BenchAllReport {
         agent_demo,
         agent_bench,
         all_ok,
-    }
+    })
 }

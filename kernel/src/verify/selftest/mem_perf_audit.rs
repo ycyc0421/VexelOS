@@ -83,6 +83,9 @@ fn test_hierarchical_quota_parent_reject_rollback() {
     assert_eq!(a.used_pages(), 0);
     assert_eq!(b.used_pages(), 0);
     assert_eq!(sess.used_pages(), 0);
+    kprintln!(
+        "[LAB_CHK][L5_QUOTA] sess_limit=8 a_limit=6 b_limit=6 b_after_reject=3 sess_after_reject=8 retry_after_release=ok zero_drift=ok"
+    );
 }
 
 /// 2. 域槽耗尽逆序回滚、同分支并发写返回 `EBUSY`、`fork` 继承、共同父级净额转移与保留工作空间归属转回父 Session。
@@ -215,6 +218,9 @@ fn test_transactional_domain_ownership_and_write_lease() {
     let _ = vfs::unlink(&format!("{}/seed.txt", base));
     let _ = vfs::unlink(base);
     checkout::clear_host_change_log_prefix(base);
+    kprintln!(
+        "[LAB_CHK][L5_DOM_TX] slots_full_rollback=ok net_transfer=ok double_charge=0 busy_lease=ok fork_inherit=ok close_transfer=ok zero_drift=ok"
+    );
 }
 
 /// 3. 工作空间历史唯一页数缓存：每次 commit/trim/rewind/fork 与慢算黄金基准 0 误差，稳态写入期间全量扫描 == 0。
@@ -231,6 +237,7 @@ fn test_workspace_history_page_cache() {
         .expect("create mp_hist_wt");
 
     let mut commit_ids: Vec<u64> = Vec::new();
+    let mut steady_scan_total = 0u64;
     for c in 0..8usize {
         let path = format!("/wt/mp_hist_wt/file_{}.bin", c);
         // 稳态连续小块写入前重置/记录全量扫描计数，断言写入期间增量严格为 0
@@ -241,6 +248,7 @@ fn test_workspace_history_page_cache() {
             vfs::write_all(&path, &data).expect("steady write");
         }
         let scan_after = checkout::history_full_scan_count();
+        steady_scan_total = steady_scan_total.saturating_add(scan_after.saturating_sub(scan_before));
         assert_eq!(
             scan_after, scan_before,
             "steady-state writes with history cache ON must trigger 0 full scans (got {})",
@@ -282,6 +290,7 @@ fn test_workspace_history_page_cache() {
     let off_before = checkout::history_full_scan_count();
     vfs::write_all("/wt/mp_hist_wt/off_probe.bin", b"off-probe-data").expect("off write");
     let off_after = checkout::history_full_scan_count();
+    let off_scan_delta = off_after.saturating_sub(off_before);
     assert!(
         off_after > off_before,
         "history cache OFF must trigger slow full scan (reverse check)"
@@ -295,6 +304,11 @@ fn test_workspace_history_page_cache() {
     let _ = vfs::unlink(&format!("{}/init.txt", base));
     let _ = vfs::unlink(base);
     checkout::clear_host_change_log_prefix(base);
+    kprintln!(
+        "[LAB_CHK][L4_HIST_CACHE] golden_diff=0 steady_full_scans={} off_full_scans={} fork_ok=true rewind_ok=true zero_drift=ok",
+        steady_scan_total,
+        off_scan_delta
+    );
 }
 
 /// 4. 不可变 InitRD ELF 只读页共享缓存：共享命中、可写私有隔离、非 InitRD 跳过、配额拒绝点一致、逐出 0 泄漏。
@@ -331,6 +345,8 @@ fn test_elf_ro_page_cache_and_isolation() {
 
     // 4b. 两个并发 InitRD 实例同时存活：共享 H > 0 页、节约 H 帧、用户栈/RW 页物理地址完全独立
     let st_hits_before = elf_cache::stats().hits;
+    let shared_h: usize;
+    let saved_h: u64;
     {
         let acct1 = Arc::new(SandboxMemAccount::new_unlimited());
         let acct2 = Arc::new(SandboxMemAccount::new_unlimited());
@@ -338,6 +354,7 @@ fn test_elf_ro_page_cache_and_isolation() {
             .expect("load initrd elf #1");
         let h = e1.shared_ro_pages;
         assert!(h > 0, "contract_demo.elf must have >0 full 4KiB shareable RO/RX pages");
+        shared_h = h;
 
         let e2 = elf::load_elf64_into_with_identity(&raw, acct2, false, &[], &[], Some(initrd_id))
             .expect("load initrd elf #2");
@@ -347,6 +364,7 @@ fn test_elf_ro_page_cache_and_isolation() {
         assert_eq!(st.cached_frames, h, "cache must hold exactly H unique frames");
         assert_eq!(st.active_mappings, (2 * h) as u64, "2 live instances must map 2H PTEs");
         assert_eq!(st.active_saved_frames, h as u64, "2 instances must save (2-1)*H frames");
+        saved_h = st.active_saved_frames;
         assert!(
             st.hits >= st_hits_before + (h as u64),
             "2nd instance must hit all H cached pages"
@@ -420,6 +438,13 @@ fn test_elf_ro_page_cache_and_isolation() {
     let slub_leaked = (s1.total_active_objects as isize) - (s0.total_active_objects as isize);
     assert_eq!(buddy_leaked, 0, "elf_cache test leaked {} Buddy frames", buddy_leaked);
     assert_eq!(slub_leaked, 0, "elf_cache test leaked {} SLUB objects", slub_leaked);
+    kprintln!(
+        "[LAB_CHK][L5_ELF_SHARE] shared_ro_pages={} saved_frames={} q_off={} q_on={} buddy_leaked=0 slub_leaked=0",
+        shared_h,
+        saved_h,
+        q_off,
+        q_on
+    );
 }
 
 /// 5. 端到端运行 Ring 3 `/bin/bench_concurrent.elf smoke` 并校验全资源零泄漏。
