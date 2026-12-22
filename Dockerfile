@@ -7,9 +7,9 @@ ARG RUST_TOOLCHAIN=nightly-2026-12-08
 ARG LIMINE_TAG=v9.6.7-binary
 ARG LIMINE_COMMIT=ee5d29cd0a8034612dcd1df3f00052480db785c5
 
-# Install build tools, ISO creation tools, filesystem tools, QEMU (x86_64), OVMF (UEFI), and Python/PIL
+# Install build tools, ISO creation tools, filesystem tools, QEMU (x86_64 + riscv64), EDK2 UEFI, OpenSBI, and Python/PIL
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        btrfs-progs \
+        binutils-riscv64-linux-gnu \
         build-essential \
         ca-certificates \
         curl \
@@ -19,14 +19,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         make \
         mtools \
         nasm \
+        opensbi \
         ovmf \
         python3 \
         python3-pil \
+        qemu-efi-riscv64 \
+        qemu-system-misc \
         qemu-system-x86 \
         xorriso \
     && rm -rf /var/lib/apt/lists/*
 
-# Install pinned Rust nightly toolchain with no_std components and x86_64-unknown-none target
+# Install pinned Rust nightly toolchain with no_std components and x86_64 + riscv64imac targets
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/opt/cargo \
     PATH=/opt/cargo/bin:/opt/limine:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -36,6 +39,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
         --profile minimal \
         --component rust-src,llvm-tools-preview \
         --target x86_64-unknown-none \
+    && /opt/cargo/bin/rustup target add riscv64imac-unknown-none-elf \
     && chmod -R a+rX /opt/rustup /opt/cargo \
     && mkdir -p /cargo-cache \
     && chmod 1777 /cargo-cache

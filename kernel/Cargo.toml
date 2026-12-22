@@ -3,7 +3,7 @@ name = "vexel-kernel"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "VexelOS minimal x86_64 no_std kernel (26OS_HDK M0)"
+description = "VexelOS multi-core no_std operating system kernel (x86_64 & riscv64 HAL)"
 
 [features]
 default = []

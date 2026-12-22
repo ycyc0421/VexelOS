@@ -1,5 +1,5 @@
 [toolchain]
 channel = "nightly-2026-12-08"
 components = ["rust-src", "llvm-tools-preview"]
-targets = ["x86_64-unknown-none"]
+targets = ["x86_64-unknown-none", "riscv64imac-unknown-none-elf"]
 profile = "minimal"

@@ -6,7 +6,7 @@
 
 | 组件名称 | 锁定版本 / 标签 / Commit | 上游仓库 / 来源 | 开源协议 | 在本项目中的用途 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Limine Bootloader** | `v9.6.7-binary` (`ee5d29cd0a8034612dcd1df3f00052480db785c5`) | <https://github.com/limine-bootloader/limine> | BSD-2-Clause | UEFI (`BOOTX64.EFI` / `BOOTIA32.EFI`) 与 BIOS (`limine-bios.sys` / `limine-bios-cd.bin` / `limine-uefi-cd.bin`) 混合 ISO 引导器及 `bios-install` 工具 |
+| **Limine Bootloader** | `v9.6.7-binary` (`ee5d29cd0a8034612dcd1df3f00052480db785c5`) | <https://github.com/limine-bootloader/limine> | BSD-2-Clause | UEFI (`BOOTX64.EFI` / `BOOTIA32.EFI` / `BOOTRISCV64.EFI`) 与 BIOS (`limine-bios.sys` / `limine-bios-cd.bin` / `limine-uefi-cd.bin`) 混合 ISO 引导器及 `bios-install` 工具 |
 | **Spleen 8x16 Font** | `2.3.0` (`spleen-8x16.bdf`) | <https://github.com/fcambus/spleen> | BSD-2-Clause | 提取 ASCII `0x20..=0x7E`（95 个 8x16 点阵字形）静态嵌入 `kernel/src/font.rs` 用于 GOP Framebuffer 文本绘制 |
 | **`limine` (Rust Crate)** | `0.5.0` | <https://crates.io/crates/limine> | MIT OR Apache-2.0 | Limine 启动协议（Base Revision 3）Rust `no_std` 请求/响应结构体绑定 |
 | **`bitflags` (Rust Crate)** | `2.13.2` | <https://crates.io/crates/bitflags> | MIT OR Apache-2.0 | `limine 0.5.0` 的传递依赖，用于类型安全的位标志宏（纯 `no_std`） |
@@ -29,11 +29,11 @@
 ## 三、工程参考与构建环境工具说明
 
 - **链接脚本与 Limine 请求段布局**：参考了 Limine 官方模板 [limine-rust-template](https://github.com/limine-bootloader/limine-rust-template)（BSD-0-Clause / Public Domain 模板示例），并针对 VexelOS 独立定制了 Higher-Half 入口 `_start` 与 `.limine_requests` 独立段保留规则。
-- **内核原生 `LayerFS` 工作区引擎架构理念启发致谢**：VexelOS 内核原生 4 层 `LayerFS` 工作区文件系统（`kernel/src/fs/layerfs/`）在路径分类（`Source` / `Cache` / `Local` / `Hidden`）、`Change-Time Fence` 变更围栏及工作树隔离语义方面，受到开源项目 [**`stencil-hq/ovnfs`**](https://github.com/stencil-hq/ovnfs)（MIT License）架构理念的启发；本项目的全部实现均为 **100% 独立原生 `no_std` Rust 原创代码（零代码复制）**，并在内核态重构为纯整型 SHA-256 CAS、不可变扁平 `Manifest`、单一 `WorkspaceQuotaLedger` 总账与 SHA-256 三路合并，同时与 VexelOS 进程隔离（Capsicum `cap_enter` + `AgentDomain` 自治域）、统一内存硬配额（`SandboxMemAccount`）及多级 QoS 调度（`AgentRole` + 传递性 `RtMutex` PIP + `IDLE_GC`）深度融合。
+- **内核原生工作空间引擎架构理念启发致谢**：VexelOS 内核原生 4 层内存态工作空间引擎（`kernel/src/fs/workspace/`）在路径分类（`Source` / `Cache` / `Local` / `Hidden`）、`Change-Time Fence` 变更围栏及工作树隔离语义方面，受到开源项目 [**`stencil-hq/ovnfs`**](https://github.com/stencil-hq/ovnfs)（MIT License）与 `LayerFS` 架构理念的启发；本项目的全部实现均为 **100% 独立原生 `no_std` Rust 原创代码（零代码复制）**，并在内核态重构为纯整型 SHA-256 CAS、不可变扁平 `Manifest`、单一 `WorkspaceQuotaLedger` 总账与 SHA-256 三路合并，同时与 VexelOS 进程隔离（Capsicum `cap_enter` + `AgentDomain` 自治域）、统一内存硬配额（`SandboxMemAccount`）及多级 QoS 调度（`AgentRole` + 传递性 `RtMutex` PIP + `IDLE_GC`）深度融合。
 - **构建、测试与离线排版环境工具**（仅用于容器化构建、验证与 PDF 编译，不静态链接或打包进内核镜像）：
-  - Rust Nightly 工具链（`nightly-2026-12-08`，MIT / Apache-2.0）
-  - GNU Make / NASM / `xorriso` / `mtools` / `dosfstools` / `e2fsprogs`（`mkfs.ext4`、`e2fsck`、`debugfs`）
-  - QEMU (`qemu-system-x86_64`) 与 EDK2 OVMF 固件（用于多核自动化冒烟测试、量化评测、HUD 截图与实验自动判分）
+  - Rust Nightly 工具链（`nightly-2026-12-08`，含 `x86_64-unknown-none` 与 `riscv64imac-unknown-none-elf` 目标，MIT / Apache-2.0）
+  - GNU Make / NASM / `binutils-riscv64-linux-gnu` / `xorriso` / `mtools` / `dosfstools` / `e2fsprogs`（`mkfs.ext4`、`e2fsck`、`debugfs`）
+  - QEMU（`qemu-system-x86_64` 与 `qemu-system-riscv64`）、EDK2 UEFI 固件（`ovmf` 与 `qemu-efi-riscv64`，BSD-2-Clause-Patent）与 OpenSBI 固件（`opensbi`，BSD-2-Clause，用于多架构多核自动化冒烟测试、量化评测、HUD 截图与实验自动判分）
   - Pandoc、无头 Chromium 与纯开源嵌入字体族（`Source Han Sans SC` [SIL OFL 1.1]、`Noto Sans` / `Noto Sans Math` [SIL OFL 1.1]、`DejaVu Sans Mono` [Bitstream Vera / Public Domain]，用于离线编译《VexelOS 系统设计文档》PDF）
 
 ---
