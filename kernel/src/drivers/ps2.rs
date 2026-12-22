@@ -7,6 +7,24 @@
 //!   `Backspace`、`Enter`、方向键（Up/Down/Left/Right）、`F1..F4` 与完整可打印 ASCII；
 //! - 键码事件写入 [`IrqSpinLock`] 保护的定长环形缓冲区，中断上下文无堆分配。
 
+/// 解码后的键盘逻辑事件（跨架构共用，供 TTY / Shell / HUD 统一消费）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEvent {
+    Char(char),
+    Ctrl(char),
+    Enter,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Function(u8),
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_64_impl {
+use super::KeyEvent;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crate::arch::{inb, outb};
@@ -40,21 +58,6 @@ const AUX_WAIT_LIMIT: usize = 8_000;
 /// 单次 IRQ1 或轮询排空的最大字节预算，防止异常总线导致死循环。
 const DRAIN_BUDGET: usize = 32;
 const RING_CAPACITY: usize = 128;
-
-/// 解码后的键盘逻辑事件。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyEvent {
-    Char(char),
-    Ctrl(char),
-    Enter,
-    Backspace,
-    Escape,
-    Up,
-    Down,
-    Left,
-    Right,
-    Function(u8),
-}
 
 struct Ps2State {
     left_shift: bool,
@@ -828,3 +831,30 @@ pub fn consume_hud_exit_pending() -> bool {
 pub fn discard_pending_char_ci(target: char) {
     PS2.lock().discard_pending_char_ci(target);
 }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub use x86_64_impl::*;
+
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
+mod stub {
+    use super::KeyEvent;
+
+    pub fn init() -> bool { false }
+    pub fn drain_after_pic_unmask() {}
+    pub fn is_ready() -> bool { false }
+    pub fn controller_config() -> Option<u8> { None }
+    pub fn irq_count() -> u64 { 0 }
+    pub fn on_irq1() {}
+    pub fn on_irq12() -> bool { false }
+    pub fn poll() {}
+    pub fn has_pending_event() -> bool { false }
+    pub fn pop_event_ex() -> Option<(KeyEvent, bool)> { None }
+    pub fn drain_pending_events() {}
+    pub fn consume_hud_exit_pending() -> bool { false }
+    pub fn discard_pending_char_ci(_target: char) {}
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub use stub::*;

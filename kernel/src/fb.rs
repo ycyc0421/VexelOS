@@ -188,13 +188,6 @@ impl<'a> FramebufferCanvas<'a> {
         self.fb.bpp()
     }
 
-    /// 返回 `(red_shift, green_shift, blue_shift)` 通道位偏移。
-    #[inline]
-    #[allow(dead_code)]
-    pub fn channel_shifts(&self) -> (u8, u8, u8) {
-        (self.red_shift, self.green_shift, self.blue_shift)
-    }
-
     /// 按当前帧缓冲的像素掩码与位移规则，将标准 8-bit RGB 颜色编码为硬件像素值。
     #[inline]
     pub fn pack_color(&self, color: Color) -> u32 {
@@ -202,21 +195,6 @@ impl<'a> FramebufferCanvas<'a> {
         let g = scale_channel(color.g, self.green_size) << (self.green_shift as u32);
         let b = scale_channel(color.b, self.blue_size) << (self.blue_shift as u32);
         r | g | b
-    }
-
-    /// 将打包后的像素值写入 RAM 后备缓冲区的 `(x, y)` 处（供双缓冲控制台零闪烁绘屏使用）。
-    #[inline]
-    #[allow(dead_code)]
-    pub fn write_pixel_to_backbuf(&self, backbuf: &mut [u8], x: usize, y: usize, packed: u32) {
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let offset = y * self.pitch + x * self.bytes_per_pixel;
-        let bytes = packed.to_le_bytes();
-        let end = offset + self.bytes_per_pixel;
-        if end <= backbuf.len() {
-            backbuf[offset..end].copy_from_slice(&bytes[..self.bytes_per_pixel]);
-        }
     }
 
     /// 将单个连续扫描行切片 `src_rows`（起点对应屏幕第 `src_y_base` 行，每行 `pitch` 字节）
@@ -299,26 +277,6 @@ impl<'a> FramebufferCanvas<'a> {
                 }
             }
         }
-    }
-
-    /// 将单个连续扫描行切片 `src_rows` 中 `[y_start, y_end)` 完整扫描行安全、对齐地提交至 GOP MMIO。
-    pub fn blit_scanline_slice(
-        &mut self,
-        src_rows: &[u8],
-        src_y_base: usize,
-        y_start: usize,
-        y_end: usize,
-    ) {
-        self.blit_scanline_rect(src_rows, src_y_base, 0, self.width, y_start, y_end);
-    }
-
-    /// 将整帧后备缓冲区中 `[y_start, y_end)` 扫描行安全、对齐地批量提交至 GOP MMIO。
-    #[allow(dead_code)]
-    pub fn blit_scanlines(&mut self, backbuf: &[u8], y_start: usize, y_end: usize) {
-        if backbuf.len() < self.total_bytes {
-            return;
-        }
-        self.blit_scanline_slice(backbuf, 0, y_start, y_end);
     }
 
     /// 写入单个像素（自动执行边界裁剪，并保证绝对不发生未对齐 volatile 写）。
@@ -458,28 +416,6 @@ impl<'a> FramebufferCanvas<'a> {
     pub fn draw_str(&mut self, x: usize, y: usize, text: &str, fg: Color, bg: Option<Color>) {
         self.draw_str_scaled(x, y, text, fg, bg, 1);
     }
-
-    /// 使用栈上固定缓冲区格式化并绘制单行文本，避免任何堆分配。
-    #[allow(dead_code)]
-    pub fn draw_fmt(
-        &mut self,
-        x: usize,
-        y: usize,
-        fg: Color,
-        bg: Option<Color>,
-        args: fmt::Arguments<'_>,
-    ) {
-        let mut buf = LineBuffer::new();
-        let _ = buf.write_fmt(args);
-        self.draw_str(x, y, buf.as_str(), fg, bg);
-    }
-
-    /// 返回标准单行文本建议行高（字高 + 行距）。
-    #[inline]
-    #[allow(dead_code)]
-    pub const fn line_height() -> usize {
-        FONT_HEIGHT + 6
-    }
 }
 
 /// 校验单个 RGB 通道掩码：`mask_size > 0` 且 `mask_shift + mask_size <= bpp`。
@@ -498,42 +434,6 @@ const fn scale_channel(value: u8, mask_size: u8) -> u32 {
     let bits = if mask_size > 32 { 32 } else { mask_size as u32 };
     let max_val = (1u64 << bits) - 1;
     (((value as u64) * max_val + 127) / 255) as u32
-}
-
-/// 零堆分配的固定容量行字符串缓冲（用于帧缓冲文本格式化）。
-struct LineBuffer {
-    buf: [u8; 160],
-    len: usize,
-}
-
-impl LineBuffer {
-    const fn new() -> Self {
-        Self {
-            buf: [0; 160],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl Write for LineBuffer {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let avail = self.buf.len().saturating_sub(self.len);
-        if avail == 0 {
-            return Ok(());
-        }
-        let bytes = s.as_bytes();
-        let mut to_copy = bytes.len().min(avail);
-        while to_copy > 0 && !s.is_char_boundary(to_copy) {
-            to_copy -= 1;
-        }
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&bytes[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
 }
 
 /// 只读紧急帧缓冲快照（在单核早期启动阶段一次性写入，供 Panic / 致命 IST 异常零锁、零堆、零 `GS_BASE` 直写显存）。
@@ -659,7 +559,10 @@ pub fn install_emergency_fb(canvas: &FramebufferCanvas<'_>) {
         return;
     }
     let base_addr = canvas.base_ptr as usize;
-    if base_addr < 0xffff_8000_0000_0000 || canvas.width == 0 || canvas.height == 0 {
+    if !crate::mm::addr::VirtAddr::new(base_addr as u64).is_higher_half()
+        || canvas.width == 0
+        || canvas.height == 0
+    {
         return;
     }
     let snap = EmergencyFb {
@@ -744,7 +647,10 @@ pub fn write_emergency_panic_banner(
     }
 
     let efb = unsafe { addr_of!(EMERGENCY_FB).read() };
-    if efb.base_addr < 0xffff_8000_0000_0000 || efb.width < FONT_WIDTH * 8 || efb.height < FONT_HEIGHT {
+    if !crate::mm::addr::VirtAddr::new(efb.base_addr as u64).is_higher_half()
+        || efb.width < FONT_WIDTH * 8
+        || efb.height < FONT_HEIGHT
+    {
         return;
     }
 

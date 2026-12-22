@@ -24,8 +24,7 @@ mod ops;
 
 #[cfg(feature = "qemu-test")]
 pub use jbd2::verify_tx_guard_and_checkpoint_safety;
-#[allow(unused_imports)]
-pub use layout::{CrashBenchReport, Jbd2Info, JournalDemoReport};
+pub use layout::Jbd2Info;
 
 use alloc::format;
 use alloc::string::String;

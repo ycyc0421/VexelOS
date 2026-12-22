@@ -15,7 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{self, idt, pit};
 use crate::drivers::block::{BlockDevice, BlockError, SECTOR_SIZE, validate_sector_io};
@@ -126,8 +126,7 @@ const PORT_STOP_MAX_ITERS: u32 = 500_000;
 const PORT_ENGINE_STOP_MS: u64 = 500; // AHCI 1.3.1 §10.1.2 PxCMD.CR / FR 停机等待预算 (>= 500 ms)
 const PORT_COMRESET_PULSE_MS: u64 = 2; // AHCI 1.3.1 §10.4.2 PxSCTL.DET=1 COMRESET 脉冲宽度 (>= 1 ms)
 const PORT_COMRESET_WAIT_MS: u64 = 500; // COMRESET 后链路恢复与 TFD 就绪等待预算
-const PORT_WAIT_FALLBACK_TSC_PER_MS: u64 = 5_000_000; // PIT 未标定时按 5.0 GHz 保守兜底，绝不提前超时
-const PORT_WAIT_MAX_FALLBACK_ITERS: u64 = 500_000_000; // TSC 停滞时的绝对迭代安全上界
+const PORT_WAIT_MAX_FALLBACK_ITERS: u64 = 500_000_000; // 计数器停滞时的绝对迭代安全上界
 const CMD_TIMEOUT_TICKS: u64 = 1500; // 15 秒墙钟上限（与 ATA FLUSH 一致）
 const CMD_POLL_MAX_ITERS: u64 = 40_000_000;
 
@@ -355,7 +354,7 @@ pub fn on_irq() -> u32 {
     }
 
     unsafe { mmio_write(base, HBA_REG_IS, hba_is) };
-    fence(Ordering::SeqCst);
+    arch::mmio_fence();
     AHCI_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     serviced
 }
@@ -419,26 +418,24 @@ fn unmap_mmio_window(mapped_pages: u64) {
 
 #[inline]
 fn tsc_cycles_for_ms(min_ms: u64) -> u64 {
-    let per_ms = if pit::is_calibrated() {
-        (pit::tsc_per_tick() / 10).max(100_000)
-    } else {
-        PORT_WAIT_FALLBACK_TSC_PER_MS
-    };
-    per_ms.saturating_mul(min_ms)
+    arch::tsc_per_ms().saturating_mul(min_ms)
 }
 
-/// 基于 PIT 墙钟滴答 + RDTSC 周期预算 + 充足兜底自旋上限的有界条件等待（保证至少等待 `min_ms` 毫秒后才判定超时）。
+/// 基于单调墙钟滴答 + 周期预算 + 充足兜底自旋上限的有界条件等待（保证至少等待 `min_ms` 毫秒后才判定超时）。
 fn wait_port_cond<F: FnMut() -> bool>(min_ms: u64, mut cond: F) -> bool {
     if cond() {
         return true;
     }
     let min_ticks = (min_ms + 9) / 10 + 1;
+    let per_ms = arch::tsc_per_ms();
     let min_tsc = tsc_cycles_for_ms(min_ms);
-    let start_tick = pit::ticks();
+    let stall_limit = per_ms.saturating_mul(2_000).max(min_tsc);
+    let max_step = per_ms.saturating_mul(50).max(1_000_000);
+    let start_tick = arch::mono_ticks();
     let mut last_tick = start_tick;
     let mut stall_tsc = 0u64;
     let mut total_tsc = 0u64;
-    let mut prev_tsc = arch::cpu::rdtsc_ordered();
+    let mut prev_tsc = arch::read_cycles_ordered();
     let mut iters = 0u64;
 
     loop {
@@ -447,13 +444,13 @@ fn wait_port_cond<F: FnMut() -> bool>(min_ms: u64, mut cond: F) -> bool {
         }
         iters = iters.saturating_add(1);
         if (iters & 0xFF) == 0 {
-            let now_tsc = arch::cpu::rdtsc_ordered();
-            let step = now_tsc.saturating_sub(prev_tsc).min(100_000_000);
+            let now_tsc = arch::read_cycles_ordered();
+            let step = now_tsc.saturating_sub(prev_tsc).min(max_step);
             prev_tsc = now_tsc;
             total_tsc = total_tsc.saturating_add(step);
 
-            if arch::are_interrupts_enabled() {
-                let cur_tick = pit::ticks();
+            if arch::irq_enabled() {
+                let cur_tick = arch::mono_ticks();
                 if cur_tick != last_tick {
                     last_tick = cur_tick;
                     stall_tsc = 0;
@@ -463,7 +460,7 @@ fn wait_port_cond<F: FnMut() -> bool>(min_ms: u64, mut cond: F) -> bool {
                 if cur_tick.saturating_sub(start_tick) >= min_ticks && total_tsc >= min_tsc / 2 {
                     break;
                 }
-                if stall_tsc >= 5_000_000_000 && total_tsc >= min_tsc {
+                if stall_tsc >= stall_limit && total_tsc >= min_tsc {
                     break;
                 }
             } else if total_tsc >= min_tsc {
@@ -543,7 +540,7 @@ unsafe fn stop_port(port_base: usize) -> bool {
             mmio_write(port_base, PORT_REG_CLBU, 0);
             mmio_write(port_base, PORT_REG_FB, 0);
             mmio_write(port_base, PORT_REG_FBU, 0);
-            fence(Ordering::SeqCst);
+            arch::mmio_fence();
             true
         } else {
             false
@@ -672,7 +669,7 @@ impl AhciPortDma {
             mmio_write(self.port_base, PORT_REG_IS, 0xFFFF_FFFF);
             PORT_IRQ_FATAL[self.port_idx].store(0, Ordering::SeqCst);
             mmio_write(self.port_base, PORT_REG_IE, PORT_IE_ENABLE_MASK);
-            fence(Ordering::SeqCst);
+            arch::mmio_fence();
 
             if !start_port(self.port_base)
                 || (mmio_read(self.port_base, PORT_REG_CMD) & PORT_CMD_ST) == 0
@@ -812,7 +809,7 @@ impl AhciPortDma {
 
             // 4. 清除陈旧致命锁存 -> SeqCst 屏障 -> 置位 PxCI bit 0 发起硬件 DMA
             PORT_IRQ_FATAL[self.port_idx].store(0, Ordering::SeqCst);
-            fence(Ordering::SeqCst);
+            arch::mmio_fence();
             mmio_write(self.port_base, PORT_REG_CI, 1u32);
 
             // 5. 等待命令完成（调度器运行且 IRQ 开启时走真正中断睡眠唤醒，否则有界轮询回退）
@@ -861,7 +858,7 @@ impl AhciPortDma {
                 }
             }
 
-            fence(Ordering::SeqCst);
+            arch::mmio_fence();
             let tfd = mmio_read(self.port_base, PORT_REG_TFD);
             if (tfd & (TFD_STS_ERR | TFD_STS_DF)) != 0 {
                 let _ = self.recover_port();
@@ -1150,7 +1147,7 @@ fn init_sata_port(
         mmio_write(port_base, PORT_REG_SERR, 0xFFFF_FFFF);
         mmio_write(port_base, PORT_REG_IS, 0xFFFF_FFFF);
         mmio_write(port_base, PORT_REG_IE, PORT_IE_ENABLE_MASK);
-        fence(Ordering::SeqCst);
+        arch::mmio_fence();
 
         if !start_port(port_base) {
             dma.teardown_on_init_failure("start_port timeout");
@@ -1311,7 +1308,7 @@ pub fn probe_all() -> Vec<AhciDisk> {
         unsafe {
             let ghc = mmio_read(hba_base, HBA_REG_GHC);
             mmio_write(hba_base, HBA_REG_GHC, ghc | HBA_GHC_AE | HBA_GHC_IE);
-            fence(Ordering::SeqCst);
+            arch::mmio_fence();
         }
     }
 

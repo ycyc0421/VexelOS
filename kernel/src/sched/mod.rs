@@ -26,20 +26,20 @@ mod pip;
 mod smp;
 mod wait;
 
-#[allow(unused_imports)]
 pub use lifecycle::{
     cpu_snapshots, current_agent_role, current_ticks_run, current_tid, current_tid_lockfree,
-    current_user_proc, exit_current, handle_current_user_file_pf, has_any_direct_user_child,
+    current_user_proc, handle_current_user_file_pf, has_any_direct_user_child,
     is_direct_user_child, is_live_user_task, join, kill_user_task, pin_current_to_cpu,
-    reap_exited, reparent_children_to_orphan,
-    set_current_agent_role, set_current_cpu_mask, spawn, spawn_on_cpu, spawn_user_task,
-    spawn_user_task_with_role, spawn_user_task_with_role_and_hook, spawn_with_config,
-    spawn_with_config_on_cpu, status, task_snapshots, total_ipi_resched,
-    try_handle_current_user_pf, update_current_address_space, wake_parent_for_child_exit,
+    reap_exited, set_current_agent_role, set_current_cpu_mask, spawn, spawn_on_cpu,
+    spawn_user_task_with_role_and_hook, spawn_with_config, spawn_with_config_on_cpu, status,
+    task_snapshots, try_handle_current_user_pf, update_current_address_space,
 };
-#[allow(unused_imports)]
+#[cfg(feature = "qemu-test")]
+pub use lifecycle::{spawn_user_task, total_ipi_resched};
+#[cfg(feature = "qemu-test")]
+pub(crate) use lifecycle::eevdf_queue_capacity;
 pub(crate) use lifecycle::{
-    eevdf_queue_capacity, finish_user_exit_under_sched_lock, inject_spurious_wake_for_test,
+    finish_user_exit_under_sched_lock, inject_spurious_wake_for_test,
     try_wake_non_matching_for_test, verify_tid_wrap_collision_free,
 };
 pub(crate) use pip::{rt_mutex_lock, rt_mutex_unlock, set_pip_enabled};

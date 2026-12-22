@@ -28,7 +28,7 @@
 //! - `206` `SYS_MMAP_FILE(fd, offset, len, prot, flags)`（受 Capsicum 与 W^X 约束的文件映射，同帧融合 PageCache）
 //! - `210` `SYS_WT_CREATE(name_ptr, base_path_ptr, flags)`（创建内核原生 AI-Native Checkout，返回 `wt_id`）
 //! - `211` `SYS_WT_CTL(wt_id, op, arg1, arg2, arg3)`（单入口复用 `OPEN`/`COMMIT(SNAP)`/`FORK`/`DIFF`/`APPLY`/`DISCARD`/`STAT`/`FENCE_BUMP`/`RENAME`/`UNLINK`/`GC_DRAIN`/`LIST`/`REWIND`/`LOG`）
-//! - `212` `SYS_AGENT_DOMAIN(op, arg1, arg2, arg3, arg4)`（四大 AI-Native 内核契约：子域生命周期、两级层级配额、原子进程树收割、`ExecutionReceipt` 回执、`First-Commit-Wins` 兄弟组与 `Concord` 代数护栏）
+//! - `212` `SYS_AGENT_DOMAIN(op, arg1, arg2, arg3, arg4)`（四大执行隔离契约：子域生命周期、两级层级配额、原子进程树收割、`ExecutionReceipt` 回执、`First-Commit-Wins` 兄弟组与 OCC 代数护栏）
 //! - `220` `SYS_NET_CONNECT(ipv4_be, port, timeout_ms)`（受 Capsicum 白名单约束的原生 TCP 外连，返回能力 FD）
 //! - `221` `SYS_NET_RESOLVE(hostname_ptr, out_ipv4_ptr, timeout_ms)`（DNS A 记录解析；`cap_mode` 下无条件 `ECAPMODE` + `NET_DENY` 防外泄）
 //! - `222` `SYS_NET_INFO(out_info_ptr)`（查询 48 字节 `UserNetInfo` 网卡/IP/统计快照）
@@ -272,7 +272,7 @@ pub struct UserWtStat {
     pub _pad: u32,
 }
 
-/// 暴露给用户态 `SYS_WT_CTL(WT_OP_COMMIT / WT_OP_LOG)` 的 64 字节 LayerFS 提交日志条目（零填充、与 `user/src/lib.rs` 逐字节对齐）。
+/// 暴露给用户态 `SYS_WT_CTL(WT_OP_COMMIT / WT_OP_LOG)` 的 64 字节工作空间提交日志条目（零填充、与 `user/src/lib.rs` 逐字节对齐）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 #[allow(dead_code)]
@@ -308,7 +308,7 @@ pub struct UserNetInfo {
 
 const _: () = assert!(core::mem::size_of::<UserNetInfo>() == 48);
 
-/// 暴露给用户态 `SYS_AGENT_DOMAIN(DOMAIN_OP_WRITE_IF_GEN)` 的 Concord 条件写请求结构（严格 32 字节）。
+/// 暴露给用户态 `SYS_AGENT_DOMAIN(DOMAIN_OP_WRITE_IF_GEN)` 的 OCC 条件写请求结构（严格 32 字节）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GenWriteReq {
@@ -401,7 +401,7 @@ fn net_err_to_errno(e: NetError) -> i64 {
 pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     TOTAL_SYSCALLS.fetch_add(1, Ordering::AcqRel);
     let Some(proc) = sched::current_user_proc() else {
-        frame.rax = ENOSYS as u64;
+        frame.set_ret(ENOSYS);
         return;
     };
     if proc.is_killed() {
@@ -410,24 +410,24 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         user::terminate_current_user_task(code);
     }
 
-    let nr = frame.rax;
-    let a1 = frame.rdi;
-    let a2 = frame.rsi;
-    let a3 = frame.rdx;
-    let a4 = frame.r10;
-    let a5 = frame.r8;
-    let _a6 = frame.r9;
+    let nr = frame.nr();
+    let a1 = frame.arg1();
+    let a2 = frame.arg2();
+    let a3 = frame.arg3();
+    let a4 = frame.arg4();
+    let a5 = frame.arg5();
+    let _a6 = frame.arg6();
 
     let ret: i64 = match nr {
         SYS_READ => fs::sys_read(&proc, a1, a2, a3),
         SYS_WRITE => fs::sys_write(&proc, a1, a2, a3),
         SYS_OPEN => {
             let Ok(flags) = u32::try_from(a2) else {
-                frame.rax = EINVAL as u64;
+                frame.set_ret(EINVAL);
                 return;
             };
             let Ok(mode) = u16::try_from(a3) else {
-                frame.rax = EINVAL as u64;
+                frame.set_ret(EINVAL);
                 return;
             };
             fs::sys_open(&proc, a1, flags, mode)
@@ -469,7 +469,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_UNLINK => fs::sys_unlink(&proc, a1, a2),
         SYS_CAP_DERIVE => {
             let Ok(mask_bits) = u32::try_from(a2) else {
-                frame.rax = EINVAL as u64;
+                frame.set_ret(EINVAL);
                 return;
             };
             proc_ipc::sys_cap_derive(&proc, a1, mask_bits)
@@ -501,7 +501,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         drop(proc);
         user::terminate_current_user_task(code);
     }
-    frame.rax = ret as u64;
+    frame.set_ret(ret);
 }
 
 /// 校验 FD 能力并在被拒绝/已吊销时记录结构化 Capsicum 安全审计事件。

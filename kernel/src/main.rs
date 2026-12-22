@@ -93,16 +93,8 @@ pub extern "C" fn _start() -> ! {
         None
     };
 
-    // 1. 架构基础：64-bit GDT/TSS -> Per-CPU GS_BASE -> CPU 特性加固 -> 256 项 IDT -> SYSCALL/SYSRET + swapgs MSR
-    arch::gdt::init();
-    let initial_bsp_lapic_id = boot::mp_response()
-        .map(|r| r.bsp_lapic_id())
-        .unwrap_or_else(arch::cpu::initial_apic_id);
-    arch::percpu::init_bsp(initial_bsp_lapic_id);
-    let (_cpu_feat, cpu_state) = arch::cpu::init();
-    arch::random::init(&info, initial_bsp_lapic_id);
-    arch::idt::init();
-    arch::syscall::init_bsp();
+    // 1. 架构基础初始化（特权表 / Per-CPU / CPU 特性加固 / CSPRNG / 陷阱表 / 系统调用入口）
+    let cpu_state = arch::early_init(&info);
 
     // 2. 内存管理全栈：HHDM -> Buddy -> SLUB -> VMM (含 IST1 Guard Page 栈) -> VMA
     let mm_summary = mm::init(&info, fb_range);
@@ -110,30 +102,11 @@ pub extern "C" fn _start() -> ! {
     // 3. 启动双缓冲 GOP 图形控制台
     console::init(canvas);
 
-    // 打印结构化 M1 启动横幅与子系统摘要
+    // 打印结构化启动横幅与子系统摘要
     print_m1_banner(&info, &mm_summary, &cpu_state);
 
-    // 4. 外部中断控制器（ACPI MADT + xAPIC/IOAPIC 优先，缺失自动回退双 8259A PIC）、
-    //    100 Hz PIT 时钟、PS/2 键盘驱动初始化并开启中断，随后标定 LAPIC 周期时钟并拉起全部 SMP AP 核
-    arch::pic::init();
-    arch::pit::init();
-    let apic_ok = arch::apic::init_bsp(info.memory_regions());
-    let ps2_ok = drivers::ps2::init();
-    drivers::ps2::drain_after_pic_unmask();
-    arch::sti();
-
-    if apic_ok {
-        arch::apic::calibrate_and_start_bsp_timer();
-    }
-    arch::smp::init();
-    arch::random::reseed_from_hw();
-
-    serial_println!(
-        "[VexelOS] Interrupts enabled (ctrl={}, PIT 100Hz, PS/2 ready={}, cfg={:?})",
-        if apic_ok { "xAPIC+IOAPIC" } else { "8259A PIC 0x20..0x2F" },
-        ps2_ok,
-        drivers::ps2::controller_config()
-    );
+    // 4. 外部中断控制器、系统时钟、输入设备与多核 SMP 初始化
+    arch::irq_smp_init(&info);
 
     // 5. 执行 M1 全栈自检与性能基线校验
     verify::selftest::run_all_boot_selftests(cfg!(feature = "qemu-test"));
@@ -420,36 +393,22 @@ fn run_qemu_smoke_assertions(meta: &SmokeBootMeta) -> ! {
     qemu_exit(0x10); // QEMU exit code = (0x10 << 1) | 1 = 33
 }
 
-/// 仅在 `qemu-test` feature 下向 QEMU `isa-debug-exit` (`0xf4`) 端口写入退出状态。
+/// 仅在 `qemu-test` feature 下经测试退出设备终止 QEMU。
 #[cfg(feature = "qemu-test")]
 pub fn qemu_exit(code: u32) -> ! {
-    unsafe {
-        core::arch::asm!(
-            "out dx, eax",
-            in("dx") 0xf4u16,
-            in("eax") code,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    hlt_loop();
+    arch::qemu_exit(code);
 }
 
-/// 永久关中断并进入 `hlt` 低功耗空闲循环。
+/// 永久关中断并进入低功耗停机循环。
 pub fn hlt_loop() -> ! {
-    loop {
-        unsafe {
-            core::arch::asm!("cli; hlt", options(nomem, nostack));
-        }
-    }
+    arch::halt_forever();
 }
 
-/// `no_std` 全局 Panic 处理器：向已纳管兄弟核单播 `IPI_HALT`、输出串口诊断并同步在 GOP 屏幕顶部绘制红底白字崩溃横幅后停机。
+/// `no_std` 全局 Panic 处理器：向已纳管兄弟核单播停机 IPI、输出串口诊断并同步在 GOP 屏幕顶部绘制红底白字崩溃横幅后停机。
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     arch::cli();
-    if arch::smp::online_cpu_count() > 1 && arch::apic::is_enabled() {
-        arch::apic::send_ipi_all_excluding_self_panic(arch::idt::VEC_IPI_HALT);
-    }
+    arch::send_halt_ipi();
     serial::write_diag_raw(core::format_args!("[VexelOS] KERNEL PANIC: {}\n", info));
     if let Some(loc) = info.location() {
         fb::write_emergency_panic_banner(

@@ -10,11 +10,10 @@
 //! - **SMP 安全与 O(1) 锁持有**：`IrqSpinLock` 保护核心密钥与计数器，每次 [`fill_bytes`] 仅在锁内混入新鲜熵并
 //!   完成一次密钥棘轮后立即释锁，在栈上局部副本生成密钥流并在返回前以 `write_volatile` 强制清零所有临时缓冲。
 
-use core::arch::asm;
 use core::ptr::write_volatile;
 use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 
-use crate::arch::{cpu, percpu, pit};
+use crate::arch::{self, percpu};
 use crate::boot::BootInfo;
 use crate::serial_println;
 use crate::sync::IrqSpinLock;
@@ -73,8 +72,8 @@ impl KernelCsprng {
         if let Some(r) = try_rdrand64() {
             self.absorb_u64(r);
         }
-        let tsc = cpu::rdtsc();
-        let ticks = pit::ticks();
+        let tsc = arch::read_cycles();
+        let ticks = arch::mono_ticks();
         let cpu_id = if percpu::is_ready() {
             percpu::current_cpu_id() as u64
         } else {
@@ -91,7 +90,7 @@ impl KernelCsprng {
             lane_fold ^= v.rotate_left((idx as u32) * 13);
         }
         self.absorb_u64(lane_fold);
-        self.absorb_u64(cpu::rdtsc().wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        self.absorb_u64(arch::read_cycles().wrapping_mul(0xBF58_476D_1CE4_E5B9));
     }
 }
 
@@ -181,16 +180,17 @@ fn chacha20_block(key: &[u8; 32], counter: u64, nonce: u64) -> [u8; 64] {
 }
 
 /// 若 CPUID 支持 `RDRAND`，按 Intel SDM 规范最多重试 10 次读取 64-bit 硬件随机数。
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn try_rdrand64() -> Option<u64> {
-    if !cpu::has_rdrand() {
+    if !arch::x86_64::cpu::has_rdrand() {
         return None;
     }
     for _ in 0..RDRAND_MAX_RETRIES {
         let mut val: u64 = 0;
         let ok: u8;
         unsafe {
-            asm!(
+            core::arch::asm!(
                 "rdrand {val}",
                 "setc {ok}",
                 val = inout(reg) val,
@@ -206,17 +206,24 @@ fn try_rdrand64() -> Option<u64> {
     None
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn try_rdrand64() -> Option<u64> {
+    None
+}
+
 /// 若 CPUID 支持 `RDSEED`，最多重试 10 次读取 64-bit 硬件真熵种子。
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn try_rdseed64() -> Option<u64> {
-    if !cpu::has_rdseed() {
+    if !arch::x86_64::cpu::has_rdseed() {
         return None;
     }
     for _ in 0..RDRAND_MAX_RETRIES {
         let mut val: u64 = 0;
         let ok: u8;
         unsafe {
-            asm!(
+            core::arch::asm!(
                 "rdseed {val}",
                 "setc {ok}",
                 val = inout(reg) val,
@@ -229,6 +236,12 @@ fn try_rdseed64() -> Option<u64> {
         }
         core::hint::spin_loop();
     }
+    None
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn try_rdseed64() -> Option<u64> {
     None
 }
 
@@ -250,8 +263,8 @@ pub fn init(info: &BootInfo<'_>, bsp_lapic_id: u32) {
         }
     }
 
-    // 2. 启动期系统唯一物理布局熵：RDTSC、BSP LAPIC ID、HHDM、内核加载地址、内存映射与模块地址
-    g.absorb_u64(cpu::rdtsc());
+    // 2. 启动期系统唯一物理布局熵：时钟周期、BSP 硬件 ID、HHDM、内核加载地址、内存映射与模块地址
+    g.absorb_u64(arch::read_cycles());
     g.absorb_u64((bsp_lapic_id as u64) | (info.usable_bytes().rotate_left(17)));
     g.absorb_u64(info.hhdm_offset ^ info.kernel_phys_base.rotate_left(11));
     g.absorb_u64(info.kernel_virt_base ^ (info.memory_map.total_entries as u64));
@@ -268,7 +281,7 @@ pub fn init(info: &BootInfo<'_>, bsp_lapic_id: u32) {
         mod_acc = splitmix64(mod_acc ^ m.addr() ^ (m.size() as u64).rotate_left(29));
     }
     g.absorb_u64(mod_acc);
-    g.absorb_u64(cpu::rdtsc());
+    g.absorb_u64(arch::read_cycles());
     g.seeded = true;
     drop(g);
 
@@ -292,14 +305,14 @@ pub fn reseed_from_hw() {
 pub fn mix_mac(mac: &[u8; 6]) {
     let packed = u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0xE1, 0x00]);
     let mut g = CSPRNG.lock();
-    g.absorb_u64(packed ^ cpu::rdtsc());
+    g.absorb_u64(packed ^ arch::read_cycles());
     g.mix_runtime_entropy();
 }
 
-/// 无锁原子熵注入钩子（安全供 IRQ0/LAPIC/PS2/AHCI/e1000 中断上半部与 AP 启动并发调用）。
+/// 无锁原子熵注入钩子（安全供中断上半部与 AP 启动并发调用）。
 #[inline]
 pub fn mix_entropy(val: u64) {
-    let tsc = cpu::rdtsc();
+    let tsc = arch::read_cycles();
     let count = ENTROPY_MIX_COUNT.fetch_add(1, Ordering::Relaxed);
     let mixed = splitmix64(val ^ tsc.rotate_left(17) ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let lane = (count as usize) & 3;
@@ -348,16 +361,30 @@ pub fn fill_bytes(out: &mut [u8]) {
     BYTES_GENERATED.fetch_add(out.len() as u64, Ordering::Relaxed);
 }
 
-/// 返回 CPUID 是否支持硬件 `RDRAND` 指令。
+/// 返回硬件是否支持 `RDRAND` 指令。
 #[inline]
 pub fn has_rdrand() -> bool {
-    cpu::has_rdrand()
+    #[cfg(target_arch = "x86_64")]
+    {
+        arch::x86_64::cpu::has_rdrand()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
-/// 返回 CPUID 是否支持硬件 `RDSEED` 指令。
+/// 返回硬件是否支持 `RDSEED` 指令。
 #[inline]
 pub fn has_rdseed() -> bool {
-    cpu::has_rdseed()
+    #[cfg(target_arch = "x86_64")]
+    {
+        arch::x86_64::cpu::has_rdseed()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// 返回内核 CSPRNG 累计生成的随机字节总数。

@@ -18,8 +18,13 @@ pub const PAGE_SHIFT_2M: u32 = 21;
 /// 1 GiB 巨页大小。
 pub const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
 
-/// 内核动态虚拟地址空间基址（PML4 索引 480，远离 HHDM 索引 256 与内核 ELF 索引 511）。
+/// 内核动态虚拟地址空间基址：
+/// - `x86_64`：PML4 索引 480（`0xffff_f000_0000_0000`，远离 HHDM 索引 256 与内核 ELF 索引 511）；
+/// - `riscv64`（Sv39）：L2 索引 496（`0xffff_fff0_0000_0000`，远离 HHDM 与内核 ELF）。
+#[cfg(target_arch = "x86_64")]
 pub const KERNEL_VMALLOC_BASE: u64 = 0xffff_f000_0000_0000;
+#[cfg(target_arch = "riscv64")]
+pub const KERNEL_VMALLOC_BASE: u64 = 0xffff_fff0_0000_0000;
 /// `#DF` IST1 异常栈候选搜索窗口基址（首优先槽位；若被占用则向后搜寻完全未映射的高半核槽位）。
 pub const IST1_GUARD_REGION_VA: u64 = KERNEL_VMALLOC_BASE;
 /// IST1 候选槽位搜索窗口长度（2 MiB，与 `TEST_HUGEPAGE_VA` 严格互斥不重叠）。
@@ -30,20 +35,20 @@ pub const IST1_STACK_PAGES: u64 = 4;
 pub const IST1_TOTAL_PAGES: u64 = 1 + IST1_STACK_PAGES;
 
 /// `test-hugepage` 专用 2 MiB 对齐虚拟地址窗口。
-pub const TEST_HUGEPAGE_VA: u64 = 0xffff_f000_0020_0000;
+pub const TEST_HUGEPAGE_VA: u64 = KERNEL_VMALLOC_BASE + 0x0020_0000;
 /// `test-demand` 专用按需调页测试虚拟地址窗口（64 KiB = 16 页）。
-pub const TEST_DEMAND_VA: u64 = 0xffff_f000_0100_0000;
+pub const TEST_DEMAND_VA: u64 = KERNEL_VMALLOC_BASE + 0x0100_0000;
 pub const TEST_DEMAND_SIZE: u64 = 16 * PAGE_SIZE_4K;
 /// `bench-mem` 专用 4 KiB 与 2 MiB 微基准测试虚拟地址窗口（均 2 MiB 对齐）。
-pub const BENCH_4K_VA: u64 = 0xffff_f000_0200_0000;
-pub const BENCH_2M_VA: u64 = 0xffff_f000_0220_0000;
-/// M4 F2 HUD 专用 2 MiB 大页演示映射虚拟地址窗口（仅在 F2 视图激活期间映射，退出即回收）。
-pub const HUD_HUGE_DEMO_VA: u64 = 0xffff_f000_0300_0000;
-/// M7/M9 B2 4K vs 2M 扫描基准专用 2 MiB 对齐虚拟地址窗口（位于启动预分配且永久钉扎的 `PML4[480]`，严禁使用未钉扎高半槽）。
-pub const AGENT_B2_VA: u64 = 0xffff_f000_0400_0000;
+pub const BENCH_4K_VA: u64 = KERNEL_VMALLOC_BASE + 0x0200_0000;
+pub const BENCH_2M_VA: u64 = KERNEL_VMALLOC_BASE + 0x0220_0000;
+/// F2 HUD 专用 2 MiB 大页演示映射虚拟地址窗口（仅在 F2 视图激活期间映射，退出即回收）。
+pub const HUD_HUGE_DEMO_VA: u64 = KERNEL_VMALLOC_BASE + 0x0300_0000;
+/// B2 4K vs 2M 扫描基准专用 2 MiB 对齐虚拟地址窗口（位于启动预分配且永久钉扎的高半动态槽）。
+pub const AGENT_B2_VA: u64 = KERNEL_VMALLOC_BASE + 0x0400_0000;
 
-/// M2 任务受保护内核栈专用高半核虚拟地址池基址（PML4[480]，与 IST1/测试窗口严格互斥）。
-pub const TASK_STACK_REGION_BASE: u64 = 0xffff_f000_1000_0000;
+/// 任务受保护内核栈专用高半核虚拟地址池基址（与 IST1/测试窗口严格互斥）。
+pub const TASK_STACK_REGION_BASE: u64 = KERNEL_VMALLOC_BASE + 0x1000_0000;
 /// 每个任务可用内核栈页数（4 页 = 16 KiB，RW + NX）。
 pub const TASK_STACK_PAGES: u64 = 4;
 /// 每个任务栈保护区域页数（1 Guard Page + 4 Stack Pages = 5 页 = 20 KiB）。
@@ -53,42 +58,53 @@ pub const TASK_STACK_SLOT_STRIDE: u64 = 8 * PAGE_SIZE_4K;
 /// 最大并发受保护任务栈槽位数（256 槽位 = 8 MiB 虚拟窗口）。
 pub const TASK_STACK_MAX_SLOTS: usize = 256;
 
-/// M8a Intel `e1000` 网卡 BAR0 MMIO 专用高半核虚拟地址窗口（PML4[480]，128 KiB = 32 页，UC/WT/NX）。
-pub const E1000_MMIO_VA: u64 = 0xffff_f000_2000_0000;
+/// Intel `e1000` 网卡 BAR0 MMIO 专用高半核虚拟地址窗口（128 KiB = 32 页，UC/WT/NX）。
+pub const E1000_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2000_0000;
 /// Intel `e1000` MMIO 寄存器空间固定映射长度（128 KiB）。
 pub const E1000_MMIO_SIZE: u64 = 128 * 1024;
 
-/// M10a xAPIC (Local APIC) MMIO 专用高半核虚拟地址槽（PML4[480]，4 KiB，强 UC/WT/NX）。
-pub const LAPIC_MMIO_VA: u64 = 0xffff_f000_2010_0000;
-/// M10a IOAPIC MMIO 专用高半核虚拟地址槽（PML4[480]，4 KiB，强 UC/WT/NX）。
-pub const IOAPIC_MMIO_VA: u64 = 0xffff_f000_2011_0000;
-/// M10a ACPI 只读临时映射窗口（PML4[480]，最高 256 KiB = 64 页，兼容 BIOS ROM `0xE0000..0xFFFFF` 等未在 HHDM 中映射的物理页）。
-pub const ACPI_TEMP_VA: u64 = 0xffff_f000_2012_0000;
-/// M11 PCI AHCI SATA HBA BAR5 (ABAR) MMIO 专用高半核虚拟地址窗口（PML4[480]，最高 64 KiB = 16 页，强 UC/WT/NX）。
-pub const AHCI_MMIO_VA: u64 = 0xffff_f000_2020_0000;
+/// xAPIC (Local APIC) MMIO 专用高半核虚拟地址槽（4 KiB，强 UC/WT/NX）。
+pub const LAPIC_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2010_0000;
+/// IOAPIC MMIO 专用高半核虚拟地址槽（4 KiB，强 UC/WT/NX）。
+pub const IOAPIC_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2011_0000;
+/// ACPI 只读临时映射窗口（最高 256 KiB = 64 页，兼容 BIOS ROM `0xE0000..0xFFFFF` 等未在 HHDM 中映射的物理页）。
+pub const ACPI_TEMP_VA: u64 = KERNEL_VMALLOC_BASE + 0x2012_0000;
+/// PCI AHCI SATA HBA BAR5 (ABAR) MMIO 专用高半核虚拟地址窗口（最高 64 KiB = 16 页，强 UC/WT/NX）。
+pub const AHCI_MMIO_VA: u64 = KERNEL_VMALLOC_BASE + 0x2020_0000;
 /// PCI AHCI ABAR 最大映射长度（64 KiB）。
 pub const AHCI_MMIO_SIZE: u64 = 64 * 1024;
 
-/// M10a AP 核受保护内核栈与 IST1/IST2/IST3 异常栈专用高半核虚拟窗口（PML4[480]，每核 4 槽 × 32 KiB）。
-pub const SMP_AP_STACK_REGION_BASE: u64 = 0xffff_f000_2100_0000;
-/// M10a SMP TLB Shootdown 4 KiB 自检专用虚拟地址槽（PML4[480]）。
-pub const SMP_SELFTEST_4K_VA: u64 = 0xffff_f000_2200_0000;
-/// M10a SMP TLB Shootdown 2 MiB 大页分裂自检专用虚拟地址槽（PML4[480]，2 MiB 对齐）。
-pub const SMP_SELFTEST_2M_VA: u64 = 0xffff_f000_2220_0000;
+/// AP 核受保护内核栈与异常栈专用高半核虚拟窗口（每核 4 槽 × 32 KiB）。
+pub const SMP_AP_STACK_REGION_BASE: u64 = KERNEL_VMALLOC_BASE + 0x2100_0000;
+/// SMP TLB Shootdown 4 KiB 自检专用虚拟地址槽。
+pub const SMP_SELFTEST_4K_VA: u64 = KERNEL_VMALLOC_BASE + 0x2200_0000;
+/// SMP TLB Shootdown 2 MiB 大页分裂自检专用虚拟地址槽（2 MiB 对齐）。
+pub const SMP_SELFTEST_2M_VA: u64 = KERNEL_VMALLOC_BASE + 0x2220_0000;
 
-/// M3b Ring 3 规范用户虚拟地址空间上界（非包含，`0x0000_0000_0000_0000..0x0000_8000_0000_0000`）。
+/// Ring 3 规范用户虚拟地址空间上界（非包含）：
+/// - `x86_64` 48-bit：`0x0000_8000_0000_0000` (128 TiB)
+/// - `riscv64` Sv39：`0x0000_0040_0000_0000` (256 GiB)
+#[cfg(target_arch = "x86_64")]
 pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+#[cfg(target_arch = "riscv64")]
+pub const USER_LIMIT: u64 = 0x0000_0040_0000_0000;
 /// 用户虚拟地址最低合法页地址（0 号页永久未映射作为 NULL 解引用保护页）。
 pub const USER_MIN_ADDR: u64 = PAGE_SIZE_4K;
 /// 用户态初始栈顶地址（16 KiB 栈 + 4 KiB 底端 Guard Page，位于规范低半空间高处）。
+#[cfg(target_arch = "x86_64")]
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_F000_0000;
+#[cfg(target_arch = "riscv64")]
+pub const USER_STACK_TOP: u64 = 0x0000_003F_F000_0000;
 /// 用户态栈页数（4 页 = 16 KiB）。
 pub const USER_STACK_PAGES: u64 = 4;
 /// 用户态栈底端未映射 Guard Page 起始地址。
 pub const USER_STACK_GUARD_VA: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE_SIZE_4K;
 /// 用户态 `SYS_MMAP_ANON` 动态匿名映射区起始基址与上界。
 pub const USER_MMAP_BASE: u64 = 0x0000_0000_4000_0000;
+#[cfg(target_arch = "x86_64")]
 pub const USER_MMAP_LIMIT: u64 = 0x0000_7FFF_0000_0000;
+#[cfg(target_arch = "riscv64")]
+pub const USER_MMAP_LIMIT: u64 = 0x0000_003F_0000_0000;
 
 /// 全局记录的 Limine HHDM 偏移值（由 `mm::init` 在启动早期一次性写入）。
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
@@ -213,17 +229,32 @@ impl VirtAddr {
         self.0 as usize
     }
 
-    /// 校验是否为合法的 48-bit 规范地址（bits `[63:48]` 全为 bit 47 的符号扩展）。
+    /// 校验是否为合法规范地址（x86_64 48-bit 符号扩展 / RV64 Sv39 39-bit 符号扩展）。
     #[inline]
     pub const fn is_canonical(self) -> bool {
-        let top = self.0 >> 47;
-        top == 0 || top == 0x1FFFF
+        #[cfg(target_arch = "x86_64")]
+        {
+            let top = self.0 >> 47;
+            top == 0 || top == 0x1FFFF
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let top = self.0 >> 38;
+            top == 0 || top == 0x03FF_FFFF
+        }
     }
 
-    /// 校验是否为合法的 x86_64 高半核规范地址（`0xffff_8000_0000_0000..=0xffff_ffff_ffff_ffff`）。
+    /// 校验是否为合法高半核规范地址（x86_64 `>= 0xffff_8000_0000_0000` / Sv39 `>= 0xffff_ffc0_0000_0000`）。
     #[inline]
     pub const fn is_higher_half(self) -> bool {
-        (self.0 >> 47) == 0x1FFFF
+        #[cfg(target_arch = "x86_64")]
+        {
+            (self.0 >> 47) == 0x1FFFF
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            (self.0 >> 38) == 0x03FF_FFFF
+        }
     }
 
     #[inline]

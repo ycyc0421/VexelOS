@@ -8,12 +8,12 @@
 //! - 通过 Buddy 分配固定上界的物理连续 DMA 描述符环与数据包缓冲（`32` RX × `2048 B`、`32` TX × `2048 B`），
 //!   全部描述符读写与 `TDT`/`RDT` 更新严格加 `fence(Ordering::SeqCst)` + `read_volatile`/`write_volatile`；
 //! - 采用轮询 + 时钟协同驱动模式（[`recv_frame`] / [`poll_rx`]），出队即释放驱动自旋锁，
-//!   避免上层协议栈回包调用 [`send_frame`] 时发生锁序死锁。
+//!   避免上层协议栈回包调用 [`send_frame_parts`] 时发生锁序死锁。
 
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::{idt, pit};
 use crate::drivers::pci::{self, PciDevice, PciIrqMode};
@@ -412,7 +412,7 @@ pub fn init() -> bool {
                 },
             );
         }
-        fence(Ordering::SeqCst);
+        crate::arch::mmio_fence();
 
         mmio_write(mmio_base, REG_RDBAL, rx_desc_pa.as_u64() as u32);
         mmio_write(mmio_base, REG_RDBAH, (rx_desc_pa.as_u64() >> 32) as u32);
@@ -446,7 +446,7 @@ pub fn init() -> bool {
                 },
             );
         }
-        fence(Ordering::SeqCst);
+        crate::arch::mmio_fence();
 
         mmio_write(mmio_base, REG_TDBAL, tx_desc_pa.as_u64() as u32);
         mmio_write(mmio_base, REG_TDBAH, (tx_desc_pa.as_u64() >> 32) as u32);
@@ -463,7 +463,7 @@ pub fn init() -> bool {
             REG_TCTL,
             TCTL_EN | TCTL_PSP | (0x10 << TCTL_CT_SHIFT) | (0x40 << TCTL_COLD_SHIFT),
         );
-        fence(Ordering::SeqCst);
+        crate::arch::mmio_fence();
 
         // 简短等待链路就绪（最多 5 ticks = 50 ms）
         for _ in 0..5 {
@@ -509,7 +509,7 @@ pub fn init() -> bool {
         if irq_mode.is_irq_enabled() {
             let _ = mmio_read(mmio_base, REG_ICR);
             mmio_write(mmio_base, REG_IMS, IMS_ENABLE_MASK);
-            fence(Ordering::SeqCst);
+            crate::arch::mmio_fence();
         }
 
         serial_println!(
@@ -627,12 +627,6 @@ pub fn on_irq() -> bool {
     true
 }
 
-/// 发送单帧以太网数据（不含 FCS，硬件自动补齐 60 B 最小帧并附加 CRC）。
-#[allow(dead_code)]
-pub fn send_frame(frame: &[u8]) -> Result<(), &'static str> {
-    send_frame_parts(&[frame])
-}
-
 /// 零栈中转多段聚合并发送单帧以太网数据（直接拷贝各层头部与载荷到 TX DMA 缓冲）。
 pub fn send_frame_parts(parts: &[&[u8]]) -> Result<(), &'static str> {
     if !is_present() {
@@ -657,7 +651,7 @@ pub fn send_frame_parts(parts: &[&[u8]]) -> Result<(), &'static str> {
             let idx = st.tx_tail;
             unsafe {
                 let desc = st.tx_desc_va.add(idx);
-                fence(Ordering::SeqCst);
+                crate::arch::mmio_fence();
                 if (read_volatile(&(*desc).status) & TX_STATUS_DD) != 0 {
                     let dst = st.tx_bufs_va.add(idx * DMA_BUF_SIZE);
                     let mut off = 0usize;
@@ -674,7 +668,7 @@ pub fn send_frame_parts(parts: &[&[u8]]) -> Result<(), &'static str> {
                     write_volatile(&mut (*desc).status, 0);
                     write_volatile(&mut (*desc).css, 0);
                     write_volatile(&mut (*desc).special, 0);
-                    fence(Ordering::SeqCst);
+                    crate::arch::mmio_fence();
 
                     st.tx_tail = (idx + 1) % TX_RING_LEN;
                     mmio_write(st.mmio_base, REG_TDT, st.tx_tail as u32);
@@ -720,7 +714,7 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
 
     unsafe {
         for _ in 0..RX_RING_LEN {
-            fence(Ordering::SeqCst);
+            crate::arch::mmio_fence();
             let idx = st.rx_cur;
             let desc = st.rx_desc_va.add(idx);
             let status = read_volatile(&(*desc).status);
@@ -755,7 +749,7 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
             write_volatile(&mut (*desc).status, 0);
             write_volatile(&mut (*desc).errors, 0);
             write_volatile(&mut (*desc).special, 0);
-            fence(Ordering::SeqCst);
+            crate::arch::mmio_fence();
 
             st.rx_cur = (idx + 1) % RX_RING_LEN;
             mmio_write(st.mmio_base, REG_RDT, idx as u32);

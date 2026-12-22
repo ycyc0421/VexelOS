@@ -847,13 +847,8 @@ pub fn exec_elf_from_bytes_with_args_and_prompt(
         let _ = proc.set_prompt(p);
     }
 
-    let mut initial_frame = UserEntryFrame::default();
-    initial_frame.rcx = entry_rip;
-    initial_frame.r11 = 0x0202; // IF=1, reserved bit1=1, IOPL=0
-    initial_frame.user_rsp = user_rsp;
-    initial_frame.rdi = loaded.argc;
-    initial_frame.rsi = loaded.argv_ptr;
-    initial_frame.rdx = loaded.envp_ptr;
+    let initial_frame =
+        UserEntryFrame::new_user_entry(entry_rip, user_rsp, loaded.argc, loaded.argv_ptr, loaded.envp_ptr);
 
     let mut exit_res = if parent_pid != 0 {
         Some(reserve_exit_slot(parent_pid, false).ok_or("EXIT_TABLE full")?)

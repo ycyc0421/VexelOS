@@ -63,7 +63,7 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
         parent.child_lineage_pids(),
     ));
     let mut child_frame = *parent_frame;
-    child_frame.rax = 0; // fork() 在子进程中返回 0
+    child_frame.set_ret(0); // fork() 在子进程中返回 0
 
     let parent_role = sched::current_agent_role();
     let mut exit_res = Some(exit_reservation);
@@ -523,16 +523,8 @@ fn finish_exec_image(
     // 4. 擦除旧任务私有 Prompt（新映像参数经由 System V argv/envp 传递）
     proc.scrub_prompt();
 
-    // 5. 清洗全部通用寄存器防止旧映像寄存器泄漏，并配置 SYSRET 返回新入口
-    *frame = SyscallFrame {
-        rcx: entry_rip,
-        user_rsp,
-        r11: 0x0202,
-        rdi: argc,
-        rsi: argv_ptr,
-        rdx: envp_ptr,
-        ..SyscallFrame::default()
-    };
+    // 5. 清洗全部通用寄存器防止旧映像寄存器泄漏，并配置用户态返回新入口
+    *frame = SyscallFrame::new_user_entry(entry_rip, user_rsp, argc, argv_ptr, envp_ptr);
     0
 }
 

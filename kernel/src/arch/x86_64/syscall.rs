@@ -109,6 +109,98 @@ const _: () = {
     assert!(offset_of!(SyscallFrame, user_rsp) == 0x78);
 };
 
+impl SyscallFrame {
+    /// 构造用于 ELF 首次入口或 `execve` 替换的干净用户态入口帧。
+    #[inline]
+    pub fn new_user_entry(ip: u64, sp: u64, argc: u64, argv_ptr: u64, envp_ptr: u64) -> Self {
+        Self {
+            rcx: ip,
+            user_rsp: sp,
+            r11: 0x0202, // IF=1, reserved bit1=1, IOPL=0
+            rdi: argc,
+            rsi: argv_ptr,
+            rdx: envp_ptr,
+            ..Self::default()
+        }
+    }
+
+    /// 返回系统调用号。
+    #[inline]
+    pub const fn nr(&self) -> u64 {
+        self.rax
+    }
+
+    /// 返回第 1 个系统调用参数。
+    #[inline]
+    pub const fn arg1(&self) -> u64 {
+        self.rdi
+    }
+
+    /// 返回第 2 个系统调用参数。
+    #[inline]
+    pub const fn arg2(&self) -> u64 {
+        self.rsi
+    }
+
+    /// 返回第 3 个系统调用参数。
+    #[inline]
+    pub const fn arg3(&self) -> u64 {
+        self.rdx
+    }
+
+    /// 返回第 4 个系统调用参数。
+    #[inline]
+    pub const fn arg4(&self) -> u64 {
+        self.r10
+    }
+
+    /// 返回第 5 个系统调用参数。
+    #[inline]
+    pub const fn arg5(&self) -> u64 {
+        self.r8
+    }
+
+    /// 返回第 6 个系统调用参数。
+    #[inline]
+    pub const fn arg6(&self) -> u64 {
+        self.r9
+    }
+
+    /// 写入系统调用返回值。
+    #[inline]
+    pub fn set_ret(&mut self, ret: i64) {
+        self.rax = ret as u64;
+    }
+
+    /// 返回用户态返回指令指针。
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn ip(&self) -> u64 {
+        self.rcx
+    }
+
+    /// 设置用户态返回指令指针。
+    #[inline]
+    #[allow(dead_code)]
+    pub fn set_ip(&mut self, ip: u64) {
+        self.rcx = ip;
+    }
+
+    /// 返回用户态栈指针。
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn sp(&self) -> u64 {
+        self.user_rsp
+    }
+
+    /// 设置用户态栈指针。
+    #[inline]
+    #[allow(dead_code)]
+    pub fn set_sp(&mut self, sp: u64) {
+        self.user_rsp = sp;
+    }
+}
+
 /// 为当前 CPU 编程 `EFER.SCE`、`IA32_STAR`、`IA32_LSTAR`、`IA32_FMASK` 并保持 `PerCpu` `GS_BASE` 不变式。
 fn program_syscall_msrs(cpu_id: usize) {
     // 匹配 M1/M10a GDT 布局：

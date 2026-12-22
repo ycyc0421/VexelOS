@@ -256,11 +256,7 @@ pub extern "C" fn _start() -> ! {
             sys_exit(98);
         }
         unsafe {
-            core::arch::asm!(
-                "mov rax, [rax]",
-                inout("rax") 0xffff_8000_0000_0000u64 => _,
-                options(nostack)
-            );
+            let _ = core::ptr::read_volatile(0xffff_ffff_8000_0000u64 as *const u64);
         }
         sys_exit(99);
     }

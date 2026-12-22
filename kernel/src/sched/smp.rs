@@ -30,21 +30,17 @@ use super::{
     is_active,
 };
 
-/// 在释放 `SCHED` 锁后，按 CPU 位图向目标远端在线核发送单播 `IPI_RESCHED (0xF1)`（零锁无死锁）。
+/// 在释放 `SCHED` 锁后，按 CPU 位图向目标远端在线核发送单播重调度 IPI（零锁无死锁）。
 #[inline]
 pub(super) fn send_resched_ipis(kick_mask: u16) {
-    if kick_mask == 0 || !apic::is_enabled() {
+    if kick_mask == 0 {
         return;
     }
     let mut m = kick_mask;
     while m != 0 {
         let c = m.trailing_zeros() as usize;
         m &= m - 1;
-        if let Some(pcpu) = percpu::get(c)
-            && pcpu.online.load(Ordering::Acquire)
-        {
-            apic::send_ipi(pcpu.lapic_id, idt::VEC_IPI_RESCHED);
-        }
+        arch::send_resched_ipi(c);
     }
 }
 
@@ -290,8 +286,7 @@ pub(super) unsafe fn switch_locked(
 
     // SAFETY: `next_stack_top` 来自当前切入任务已映射的 4 KiB 对齐受保护内核栈顶，且当前处于关中断临界区。
     unsafe {
-        arch::gdt::set_kernel_stack(next_stack_top);
-        arch::syscall::set_kernel_stack(next_stack_top);
+        arch::set_kernel_stack(next_stack_top);
     }
 
     let prev_ctx: *mut CpuContext = &mut sched
@@ -369,13 +364,8 @@ fn idle_task_loop() {
             yield_now();
             continue;
         }
-        // Intel SDM 规范：`sti` 后的紧邻指令处于中断阴影窗口内，故 `sti; hlt` 原子开中断并休眠，
-        // 配对编译器屏障防止 LLVM 将上方 RUNNABLE_CPU_MASK / need_resched 读取重排至 `cli` 之前。
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        unsafe {
-            core::arch::asm!("sti; hlt", options(nostack));
-        }
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // 原子开中断并进入低功耗休眠，避免唤醒与休眠之间的丢失中断竞态。
+        arch::enable_irq_and_halt();
 
         reap_idle_nonblocking();
         let pcpu_after = percpu::current();
@@ -418,10 +408,7 @@ fn park_ap_without_scheduler(cpu_id: usize) -> ! {
     loop {
         arch::cli();
         smp::poll_pending_tlb_shootdown();
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        unsafe {
-            core::arch::asm!("sti; hlt", options(nostack));
-        }
+        arch::enable_irq_and_halt();
     }
 }
 
@@ -622,8 +609,7 @@ where
         SCHED_ONLINE_CPUS.store(1, Ordering::Release);
         SCHED_ACTIVE.store(true, Ordering::Release);
 
-        arch::gdt::set_kernel_stack(init_stack_top);
-        arch::syscall::set_kernel_stack(init_stack_top);
+        arch::set_kernel_stack(init_stack_top);
 
         &sched.tasks.get(&INIT_TID).expect("init task missing").ctx as *const CpuContext
     };

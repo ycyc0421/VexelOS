@@ -7,6 +7,8 @@
 //! - 识别并安全跳过 ATAPI (`0x14/0xEB`) 与 SATA (`0x3C/0xC3`) 签名设备，仅注册常规 ATA 硬盘；
 //! - 支持 LBA28 与 LBA48 扇区读写及 `CACHE FLUSH` (`0xE7` / `0xEA`) 持久化刷盘。
 
+#[cfg(target_arch = "x86_64")]
+mod x86_64_impl {
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -509,3 +511,35 @@ impl BlockDevice for AtaPioDevice {
         Ok(())
     }
 }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub use x86_64_impl::probe_all;
+
+#[cfg(not(target_arch = "x86_64"))]
+mod stub {
+    use alloc::vec::Vec;
+    use crate::drivers::block::{BlockDevice, BlockError};
+
+    /// 非 x86_64 架构下的 ATA PIO 最小空桩（PCIe AHCI DMA 为主存储路径）。
+    pub struct AtaPioDevice;
+
+    impl BlockDevice for AtaPioDevice {
+        fn name(&self) -> &str { "ata-none" }
+        fn sector_count(&self) -> u64 { 0 }
+        fn read_sectors(&self, _lba: u64, _count: u64, _buf: &mut [u8]) -> Result<(), BlockError> {
+            Err(BlockError::IoError)
+        }
+        fn write_sectors(&self, _lba: u64, _count: u64, _buf: &[u8]) -> Result<(), BlockError> {
+            Err(BlockError::IoError)
+        }
+        fn flush(&self) -> Result<(), BlockError> { Ok(()) }
+    }
+
+    pub fn probe_all() -> Vec<AtaPioDevice> {
+        Vec::new()
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub use stub::probe_all;
