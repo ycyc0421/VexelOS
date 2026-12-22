@@ -66,12 +66,12 @@ VexelOS 自底向上划分为严格无环的四层模块化架构。上层模块
 | L6 | `CHANNEL_LOCKS`（`drivers/ata.rs`）与 AHCI 端口锁 | `TaskMutex` | 块设备底层通道 DMA / PIO 命令提交 | 仅向下访问寄存器与底层物理帧分配 |
 | L7 | `AddressSpace` / `UserProcess` 锁（`mm/address_space.rs`、`user/`） | `IrqSpinLock` | 单进程 VMA、PML4、FD 表与配额指针 | 文件缺页阻塞读盘前必须先释锁；禁止持锁调用 VFS |
 | L8 | `PAGE_CACHE` / `MOUNTS`（`fs/page_cache.rs`、`fs/vfs.rs`） | `IrqSpinLock` | 1024 桶缓存索引表与全局挂载表 | 磁盘读写在锁外执行；解钉单向入 `DEFERRED_MMAP_UNPINS` |
-| L9 | `CAP_TREE` / `DOMAIN_REGISTRY`（`user/cap.rs`、`agent/domain.rs`） | `IrqSpinLock` | 能力派生树与 64 域/256 PID 映射表 | 绝不持锁调 `sched::join` 或 `REGISTRY`；先快照后释锁 |
-| L10 | `SCHED`（`sched/mod.rs`） | `IrqSpinLock` | 4 核运行队列、任务表与 PI 等待图 | 锁内零堆扩容；仅向下获取 `TRACE_RING`、`SEM_INNER`、`EXIT_TABLE` |
+| L9 | `CAP_TREE`（`user/cap.rs`） | `IrqSpinLock` | 全局能力派生树与级联吊销索引 | 绝不持锁调阻塞 I/O 或 `REGISTRY`；摘除条目在释锁后析构 |
+| L10 | `SCHED`（`sched/mod.rs`） | `IrqSpinLock` | 4 核运行队列、任务表与 PI 等待图 | 锁内零堆扩容；仅向下获取 `DOMAIN_REGISTRY`、`TRACE_RING`、`SEM_INNER`、`EXIT_TABLE` |
 | L11 | `VMM_LOCK` / `PCID_ALLOC` / `KERNEL_VMAS`（`mm/vmm/`、`mm/vma.rs`） | `IrqSpinLock` | 内核页表修改、PCID 世代与内核 VMA 表 | 仅向下调用 `BUDDY` 分配中间页表帧 |
 | L12 | `CAS_STORE` / `HOST_CHANGE_LOG` / `HOST_GEN_TABLE` / `TRASH_QUEUE`（`fs/layerfs/`） | `IrqSpinLock` | CAS 哈希表、围栏日志与 256 槽纪元表 | `CAS_STORE` 内严禁算 SHA-256 或调用 `buddy::free_frame` |
 | L13 | `SLUB` → `BUDDY` → `DEFERRED_REF_RELEASES`（`mm/slub.rs`、`mm/buddy.rs`） | `IrqSpinLock` | Slab 缓存、伙伴帧池与一阶延迟释放队列 | 严格单向获取，绝不允许 Buddy 反向调用 SLUB |
-| L14 | 叶级终端与诊断锁：`DEFERRED_VM_REFUNDS`、`ACCOUNT_REGISTRY`、`TRACE_RING`、`AUDIT_RING`、`TCP_TABLE`、`E1000`、`PS2`、`TTY_STATE`、`IOAPIC_LOCK`、`PCI_LOCK`、`CSPRNG`、`SERIAL_LOCK` | `IrqSpinLock` | 二阶延迟退费、审计/轨迹环与硬件寄存器 | 纯叶级锁，持锁期间禁止获取任何其他锁或触发堆分配 |
+| L14 | 叶级终端与诊断锁：`DOMAIN_REGISTRY`、`DEFERRED_VM_REFUNDS`、`ACCOUNT_REGISTRY`、`TRACE_RING`、`AUDIT_RING`、`TCP_TABLE`、`E1000`、`PS2`、`TTY_STATE`、`IOAPIC_LOCK`、`PCI_LOCK`、`CSPRNG`、`SERIAL_LOCK` | `IrqSpinLock` | 64 域/256 PID 映射、二阶延迟退费、审计/轨迹环与硬件寄存器 | 纯叶级锁，互相不嵌套且绝不反向获取 `SCHED` 或 `REGISTRY`，持锁期间零堆分配 |
 
 ### 1.4 源码规模与极简依赖分布
 
@@ -112,17 +112,20 @@ pub struct PerCpu {
     pub online: AtomicBool,                // +0x29: AP 上线完成标志（SeqCst 发布）
     pub in_irq: AtomicBool,                // +0x2a: 中断上下文标记
     pub need_resched: AtomicBool,          // +0x2b: IPI_RESCHED 置位重调度请求
+    _pad0: u32,                            // +0x2c: 显式 4B 对齐填充
     pub current_tid: AtomicU32,            // +0x30: 当前运行任务 TID
+    _pad1: u32,                            // +0x34: 显式 4B 对齐填充
     pub lapic_ticks: AtomicU64,            // +0x38: 100 Hz LAPIC 定时器滴答
     pub ipi_tlb_count: AtomicU64,          // +0x40: 跨核 TLB Shootdown IPI 计数
     pub ipi_resched_count: AtomicU64,      // +0x48: 重调度 IPI 计数
     pub tlb_ack_seq: AtomicU64,            // +0x50: 最近确认的 TLB Shootdown 序列号
     pub active_pml4_phys: AtomicU64,       // +0x58: 当前激活的 PML4 物理基址缓存
-    pub current_user_proc_ptr: AtomicUsize,// +0x60: UserProcess 裸指针镜像（供 #PF 零锁读取）
+    pub current_user_proc_ptr: AtomicUsize,// +0x60: UserProcess 裸指针镜像（#PF 零锁读）
     pub idle_tid: AtomicU32,               // +0x68: 本核专属空闲任务 TID
     pub pending_prev_tid: AtomicU32,       // +0x6c: 两阶段切换待提交前任 TID
-    pub pending_prev_action: AtomicU8,     // +0x70: 0=None, 1=RequeueReady, 2=MarkExited, 3=MarkIdleReady
+    pub pending_prev_action: AtomicU8,     // +0x70: 0=None, 1=Requeue, 2=Exited, 3=Idle
     pub sched_ready: AtomicBool,           // +0x71: 多核调度器就绪标志
+    _pad2: [u8; 6],                        // +0x72: 显式 6B 对齐填充
     pub busy_ticks: AtomicU64,             // +0x78: 非空闲滴答（供 F3 HUD 负载计算）
     pub idle_ticks: AtomicU64,             // +0x80: 空闲滴答
     pub switches: AtomicU64,               // +0x88: 本核累计上下文切换次数
@@ -321,7 +324,7 @@ VexelOS 借鉴 Linux `finish_task_switch` 锁交接思路，在 `kernel/src/sche
 - **虚拟截止期选择**：在全部具备资格的可运行任务中选择虚拟截止期最小者：
   $$vd_i = ve_i + \left\lfloor \frac{\text{slice}_i \cdot 1024 \cdot 1024}{w_i} \right\rfloor$$
 
-针对并发 AI Agent 混合负载，系统定义了三级单调 `AgentRole` QoS：Coordinator（`base_prio = 12`，nice -10，权重 9548）、Worker（`base_prio = 10`，nice 0，权重 1024）与 IdleGc（`base_prio = 8`，nice +10，权重 110，MLFQ 锁定最低队列 Q3）。用户态进程只允许经 `SYS_SANDBOX_CTL` 单调降级角色，任何自我提权请求均立即拒绝并写入审计环 `ROLE_DENY`。
+针对并发 AI Agent 混合负载，系统定义了三级单调 `AgentRole` QoS：Coordinator（`base_prio = 12`，nice -10，权重 9548）、Worker（`base_prio = 10`，nice 0，权重 1024）与 IdleGc（`base_prio = 8`，nice +19，权重 15，MLFQ 锁定最低队列 Q3）。用户态进程只允许经 `SYS_SANDBOX_CTL` 单调降级角色，任何自我提权请求均立即拒绝并写入审计环 `ROLE_DENY`。
 
 ### 4.3 跨核传递性 `RtMutex` PIP 与死锁环检测
 
@@ -496,7 +499,7 @@ Layer 2（`fence.rs`、`overlay.rs`）将不可变历史与脏写层编织为对
 +-----------+----------+---------------+------+-----------------------------+
 |  0 (11b)  | Slot(7b) |   Gen (14b)   |Sp(2b)|       Entry Value (30b)     |
 +-----------+----------+---------------+------+-----------------------------+
-  • Slot (7 bits, 0..63)   : 索引 CheckoutRegistry 64 槽工作区表
+  • Slot (7 bits, 1..=64, 0 保留) : 索引 CheckoutRegistry 64 槽工作区表（槽 0 为无效哨兵）
   • Gen  (14 bits, 1..16383): 工作区单调世代号（创建、rewind 或 discard 时递增，绕回跳过 0）
   • Sp   (2 bits, IdSpace) : 0=Base 宿主机基线, 1=Upper 脏层, 2=Frozen 历史提交层
   • Value(30 bits)         : 层内合成 Inode 编号
@@ -572,7 +575,7 @@ pub struct ExecutionReceipt {
     pub domain_id: u64,      // +0x00 (8B): 自治域唯一标识
     pub branch_id: u64,      // +0x08 (8B): 绑定的 LayerFS 工作区 ID（0 表示无分支）
     pub exit_code: i64,      // +0x10 (8B): 域根进程退出码（强杀中止默认 -9，OOM 为 -12）
-    pub flags: u32,          // +0x18 (4B): OOM_HIT|ABORTED|CONFLICT_LOST|COMMITTED|ORPHANS_REAPED|EXITED
+    pub flags: u32,          // +0x18 (4B): OOM|ABORT|CONFLICT_LOST|COMMIT|REAPED|EXITED
     pub files_created: u32,  // +0x1c (4B): 源码层新增文件数（分支提交或销毁前自动冻结快照）
     pub files_modified: u32, // +0x20 (4B): 源码层修改文件数
     pub files_deleted: u32,  // +0x24 (4B): 源码层删除文件数
@@ -696,9 +699,9 @@ VexelOS 通过 SYSCALL/SYSRET 快速入口（配合 `swapgs` 切换 `PerCpu` 基
 | 1. `ext4_full_copy` | 625,082,712 | 593,158,566（单快照） | 82,096,673 | — | 0 | 741 |
 | 2. `naive_file_cow` | 144,850 | 199,775 / 273,275 | 10,350 | 546 | 0 | 0 |
 | 3. `ovnfs_class_memtier` | 1,562,125 | 1,859,125 / 1,918,925 | 82,575 | 542 | 0 | 0 |
-| 4. `layerfs_cas_manifest` | **1,560,875** | **4,314,550 / 4,376,225** | **30,275**（p95 32,525） | **26** | **36** | **0** |
+| 4. `layerfs_cas_manifest` | **1,560,875** | **4,314,550 / 4,376,225** | **30,275** | **26** | **36** | **0** |
 
-**时空权衡剖析——为何第 4 级 32 层提交慢于第 2/3 级**：相比全盘拷贝，LayerFS 将建分支加速 **400×** 并把探索期 ext4 盘回写彻底清零。同时应当正面看到，第 4 级的 32 层提交耗时（4.31M cyc，约 1.73 ms）高于无去重拷贝的 `naive_file_cow`（0.20M cyc）与无 CAS 的 `ovnfs_class_memtier`（1.86M cyc），且单次回滚（30,275 cyc）高于无元数据账本的 `naive_file_cow`（10,350 cyc）。究其根源，LayerFS 恪守内核零 SIMD 纪律，全程以纯 32 位标量整型执行 FIPS 180-4 SHA-256：32 轮提交包含 2 次 64 KiB 大文件（16 页）写入与 30 次小文件写入，叠加每层扁平 `Manifest` 哈希计算与 `BTreeMap` 复合，等效纯整型 SHA-256 吞吐约 5–6 万周期每 4 KiB 页。付出这 **1.73 ms 的确定性哈希算力**，换来常驻物理页数从 542–546 页骤降至 **26 页（21× 物理内存压缩，CAS 去重净省 36 页）**，且回滚速度较无扁平 Manifest 的第 3 级快 **2.7×**；在 256–512 MiB 多并发沙箱环境中，这一时空权衡是防止多 Worker 深层历史诱发全局 OOM 的关键设计。
+**时空权衡剖析——为何第 4 级 32 层提交慢于第 2/3 级**：相比全盘拷贝，LayerFS 将建分支加速 **400×** 并把探索期 ext4 盘回写彻底清零，回滚 P95 稳定在 32,525 cyc。同时应当正面看到，第 4 级的 32 层提交耗时（4.31M cyc，约 1.73 ms）高于无去重拷贝的 `naive_file_cow`（0.20M cyc）与无 CAS 的 `ovnfs_class_memtier`（1.86M cyc），且单次回滚（30,275 cyc）高于无元数据账本的 `naive_file_cow`（10,350 cyc）。究其根源，LayerFS 恪守内核零 SIMD 纪律，全程以纯 32 位标量整型执行 FIPS 180-4 SHA-256：32 轮提交包含 2 次 64 KiB 大文件（16 页）写入与 30 次小文件写入，叠加每层扁平 `Manifest` 哈希计算与 `BTreeMap` 复合，等效纯整型 SHA-256 吞吐约 5–6 万周期每 4 KiB 页。付出这 **1.73 ms 的确定性哈希算力**，换来常驻物理页数从 542–546 页骤降至 **26 页（21× 物理内存压缩，CAS 去重净省 36 页）**，且回滚速度较无扁平 Manifest 的第 3 级快 **2.7×**；在 256–512 MiB 多并发沙箱环境中，这一时空权衡是防止多 Worker 深层历史诱发全局 OOM 的关键设计。
 
 #### 消融组 2：Ring 0 `BranchContext` 直接路由对比跨任务 IPC 文件服务（288 次操作）
 

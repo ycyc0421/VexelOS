@@ -24,17 +24,16 @@ make grade          # 运行 4 核无头 100 分制四实验自动判分器
 
 ```text
 vexel-sh> wt create fix_bug /mnt/ext4/var
-[wt] created fix_bug id=65536
-vexel-sh> wt write fix_bug patch.rs fn_fix_v1
-[wt] wrote 9B to patch.rs
+[wt] created fix_bug id=65537
+vexel-sh> echo fn_fix_v1 > /wt/fix_bug/patch.rs
 vexel-sh> wt commit fix_bug
-[wt] commit #1 parent=#0 changed=1 pages=1 hash=a4e7c210
-vexel-sh> domrun fix_bug 256 /bin/hello.elf
-Hello from VexelOS Ring 3 static W^X ELF!
-[receipt] branch=fix_bug domain=1 exit=0 oom=0 reaped=0 peak_pages=14 sec_denies=0 created=1 modified=0 deleted=0 diff_entries=1 gen=101 cycles=842150
+[wt] commit #1 parent=#0 changed=1 pages=1 hash=6ae91716
+vexel-sh> domrun fix_bug 256 cat patch.rs
+fn_fix_v1
+[receipt] branch=fix_bug domain=1 exit=0 oom=0 reaped=0 peak_pages=1 sec_denies=0 created=1 modified=0 deleted=0 diff_entries=1 gen=103 cycles=412850
 vexel-sh> domrun fix_bug 256 cat .env
-cat: open failed rc=-13
-[receipt] branch=fix_bug domain=2 exit=1 oom=0 reaped=0 peak_pages=6 sec_denies=1 created=1 modified=0 deleted=0 diff_entries=1 gen=101 cycles=318400
+cat: cannot open .env (rc=-13)
+[receipt] branch=fix_bug domain=2 exit=1 oom=0 reaped=0 peak_pages=1 sec_denies=1 created=1 modified=0 deleted=0 diff_entries=1 gen=103 cycles=318400
 vexel-sh> wt rewind fix_bug 1
 [wt] rewound fix_bug to #1
 vexel-sh> wt discard fix_bug

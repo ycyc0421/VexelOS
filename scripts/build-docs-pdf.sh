@@ -418,6 +418,17 @@ p.keep-with-next {
     page-break-after: avoid;
 }
 
+.keep-block {
+    break-inside: avoid;
+    page-break-inside: avoid;
+}
+
+.keep-block > p:first-child,
+.keep-block > ol:first-child,
+.keep-block > ul:first-child {
+    margin-bottom: 4pt;
+}
+
 ul, ol {
     margin: 2.5pt 0 6.5pt 0;
     padding-left: 17pt;
@@ -478,8 +489,8 @@ h1 code, h2 code, h3 code, h4 code {
 }
 
 pre {
-    margin: 6pt 0 9pt 0;
-    padding: 7pt 9.5pt;
+    margin: 5.5pt 0 8.5pt 0;
+    padding: 6pt 9pt;
     background: #f8fafc;
     color: #0f172a;
     border-top: 0.9pt solid #1e3a5f;
@@ -500,7 +511,7 @@ pre code {
     color: #0f172a;
     padding: 0;
     font-size: 7.75pt;
-    line-height: 1.44;
+    line-height: 1.38;
     overflow-wrap: break-word;
 }
 
@@ -595,12 +606,12 @@ table.compact-table {
 }
 
 table.wide-table {
-    font-size: 7.75pt;
+    font-size: 7.65pt;
 }
 
 table.wide-table th,
 table.wide-table td {
-    padding: 3.8pt 3.5pt;
+    padding: 4.2pt 5.5pt;
 }
 
 table.wide-table td:first-child {
@@ -1019,6 +1030,54 @@ def enhance_table(m: re.Match) -> str:
     return f"<table{attrs}>{inner}</table>"
 
 body_inner = re.sub(r"<table([^>]*)>(.*?)</table>", enhance_table, body_inner, flags=re.IGNORECASE | re.DOTALL)
+
+# 7c. Prevent orphaned colon lead-in paragraphs AND list items in Chromium print engine
+#     (Chromium reliably honors `break-inside: avoid` on wrapper divs even when it ignores `break-after: avoid` on <p>/<li>).
+# Case A: <p class="...keep-with-next...">...</p> followed directly by a compact-table, <div class="sourceCode">, or <pre>
+body_inner = re.sub(
+    r'(<p\b[^>]*class="[^"]*keep-with-next[^"]*"[^>]*>(?:(?!</p>).)*</p>\s*'
+    r'(?:<table\b[^>]*class="[^"]*compact-table[^"]*"[^>]*>(?:(?!</table>).)*</table>'
+    r'|<div\b[^>]*class="sourceCode"[^>]*>(?:(?!</div>).)*</div>'
+    r'|<pre\b[^>]*>(?:(?!</pre>).)*</pre>))',
+    r'<div class="keep-block">\1</div>',
+    body_inner,
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+# Case B: <ol ...>...</ol> or <ul ...>...</ul> whose final <li> ends with ： or : followed directly by <div class="sourceCode"> or <pre>
+def keep_list_lead_with_code(m: re.Match) -> str:
+    list_tag = m.group(1).lower()
+    list_attrs = m.group(2)
+    list_body = m.group(3)
+    code_blk = m.group(4)
+    items = re.findall(r"<li\b[^>]*>(?:(?!</li>).)*</li>", list_body, flags=re.IGNORECASE | re.DOTALL)
+    if not items:
+        return m.group(0)
+    last_plain = strip_tags(items[-1])
+    if not (last_plain.endswith("：") or last_plain.endswith(":")):
+        return m.group(0)
+    if len(items) == 1:
+        return f'<div class="keep-block"><{list_tag}{list_attrs}>{list_body}</{list_tag}>\n{code_blk}</div>'
+    head_items = "\n".join(items[:-1])
+    tail_item = items[-1]
+    if list_tag == "ol":
+        start_m = re.search(r'\bstart\s*=\s*"(\d+)"', list_attrs)
+        base_start = int(start_m.group(1)) if start_m else 1
+        next_start = base_start + len(items) - 1
+        tail_open = f'<ol start="{next_start}">'
+    else:
+        tail_open = f'<ul{list_attrs}>'
+    return (
+        f'<{list_tag}{list_attrs}>\n{head_items}\n</{list_tag}>\n'
+        f'<div class="keep-block">{tail_open}\n{tail_item}\n</{list_tag}>\n{code_blk}</div>'
+    )
+
+body_inner = re.sub(
+    r'<(ol|ul)([^>]*)>((?:(?!</\1>).)*)</\1>\s*(<div\b[^>]*class="sourceCode"[^>]*>(?:(?!</div>).)*</div>|<pre\b[^>]*>(?:(?!</pre>).)*</pre>)',
+    keep_list_lead_with_code,
+    body_inner,
+    flags=re.IGNORECASE | re.DOTALL,
+)
 
 # Convert trailing <hr /><p><em>...</em></p> colophon into subtle .doc-colophon
 body_inner = re.sub(

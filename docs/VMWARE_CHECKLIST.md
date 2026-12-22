@@ -29,7 +29,7 @@ VexelOS 生产镜像直接面向标准 x86_64 硬件规范与 VMware 平台（VM
 | :---: | :--- | :--- | :--- |
 | 1 | 双模引导、4 核 SMP 与双缓冲 | 分别以 UEFI（关 Secure Boot）与 Legacy BIOS 引导开机，运行 `sysinfo` 与 `smp` | Limine 正常引导进入深石板 GOP 控制台，顶栏显示 `MEM:<used>/<total>M` 与 `2xBUF`；`sysinfo` 显示真实 CPU 型号与 WC 帧缓冲属性；`smp` 显示 `4/4` 核心在线 |
 | 2 | PS/2 输入、存储与四大挂载点 | 在 `vexel>` 依次输入 `help`、`disk`、`mem`、`ls /`、`ls /mnt/ext4`、`cat /etc/motd`，测试方向键历史与退格 | 按键即时响应无丢键，晃动鼠标不卡死输入；`disk` 列出 `/`、`/mnt/ext4`、`/proc`、`/wt` 四大挂载点 |
-| 3 | Ring 3 `/bin/sh.elf` 管道、`wt` 与 `domrun` | 输入 `sh` 进入 `vexel-sh>` 后按下方“第 3 项终端命令序列”逐行执行 | 重定向与管道结果精确；`wt` 完整输出创建、提交、日志与分支摘要；`domrun` 打印 72 字节 `[receipt]` 回执；退出后平滑返回 `vexel>` |
+| 3 | Ring 3 `/bin/sh.elf` 管道、`wt` 与 `domrun` | 输入 `sh` 进入 `vexel-sh>` 后按下方“第 3 项终端命令序列”逐行执行 | 重定向与管道结果精确；`wt` 完整输出创建、提交、日志与分支摘要；`domrun demo 256 cat a.rs` 返回 `exit=0` 与 72 字节 `[receipt]`，`domrun demo 256 cat .env` 触发 `rc=-13` 与 `sec_denies=1`；退出后平滑返回 `vexel>` |
 | 4 | F1–F4 实时白盒教学 HUD | 依次按 `F1`、`F2`（空格切 2M 大页）、`F3`（`1/2/3` 切调度策略、`P` 触发 PIP）、`F4`（`C` 切 LRU/Clock） | 全屏零闪烁显示 `~5Hz | 2xBUF (IF=1)`；F3 展示 4 核负载条、TSC 甘特图与 `22t -> 2t` PIP 对比；F4 展示 LayerFS CAS 与审计环 |
 | 5 | 四大 Agent 契约与多进程沙箱 | 按 `Esc` 返回后依次运行 `demo contracts`、`demo agent`、`demo mmap`、`demo swarm`、`audit` | 输出 `CONTRACT_DEMO PASS` 与 `AGENT DEMO PASS`；`mmap` 与 `swarm` 零错误通过；`audit` 记录完整拦截事件 |
 | 6 | 全套基准、5 组消融与掉电恢复 | 依次运行 `bench-all` 与 `bench-crash` | 输出完整 `ABLATION_G1..G5` 与 `[BENCH][END] status=ok`；`bench-crash` 报告 `crash_points=65`、`corruptions=0`、`zero_leak=ok` |
@@ -43,11 +43,12 @@ echo hello > /mnt/ext4/var/t.txt
 echo world >> /mnt/ext4/var/t.txt
 cat /mnt/ext4/var/t.txt | grep world | wc
 wt create demo /mnt/ext4/var
-wt write demo a.rs v1
+echo v1 > /wt/demo/a.rs
 wt commit demo
 wt log demo
 wt branch demo alt
-domrun demo 256 /bin/hello.elf
+domrun demo 256 cat a.rs
+domrun demo 256 cat .env
 wt discard alt
 wt discard demo
 rm /mnt/ext4/var/t.txt

@@ -170,13 +170,14 @@ python3 scripts/grade-labs.py --restore lab1      # 还原参考实现（已改 
 
 ```text
 wt create lab_ws /mnt/ext4/var
-wt write lab_ws a.rs hello_layerfs
+echo hello_layerfs > /wt/lab_ws/a.rs
 wt commit lab_ws
-wt write lab_ws b.rs hello_layerfs
+echo hello_layerfs > /wt/lab_ws/b.rs
 wt commit lab_ws
 wt log lab_ws
 wt branch lab_ws lab_alt
-domrun lab_ws 256 /bin/hello.elf
+domrun lab_ws 256 cat a.rs
+domrun lab_ws 256 cat .env
 wt discard lab_alt
 wt discard lab_ws
 exit
