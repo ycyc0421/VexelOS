@@ -74,7 +74,7 @@ vexel-sh> wt discard fix_bug
 
 ### 4. `ext4 + JBD2` 持久底座、内存态工作空间（`fs/workspace`）与能力隔离
 
-持久层实现与宿主机 `e2fsck -fn` 互认的 `ext4` Extent 与 `JBD2` 物理块 WAL 核心读写子集，并通过两笔特制事务的 65 场景 RAM 覆盖盘软件块层故障注入矩阵（零损坏）。架于持久层之上的内存态工作空间引擎 `fs/workspace`（8 文件、4,160 Raw / 3,757 SLOC，无独立磁盘格式，重启清空）提供五级单调路径分类、**整文件 blob 内容寻址（SHA-256，以 4 KiB 物理页承载）**、有界工程上限（64 提交 / 512 差异）内结合**历史唯一页数缓存**（稳态全量重扫 `= 0`）的快速版本历史操作、文件级三路冲突预检后逐操作经 `ext4/JBD2` 持久化（运行时失败以 4 MiB 内存前像尽力补偿），以及 256 槽保守单调纪元乐观并发控制（OCC）、受 Capsicum 启发的能力模式 `SYS_CAP_ENTER` 与 `CAP_NET` 单端点隔离。
+持久层实现与宿主机 `e2fsck -fn` 互认的 `ext4` Extent 与 `JBD2` 物理块 WAL 核心读写子集，并通过两笔特制事务的 65 场景 RAM 覆盖盘软件块层故障注入矩阵（零损坏）。架于持久层之上的内存态工作空间引擎 `fs/workspace`（8 文件、4,183 Raw / 3,777 SLOC，无独立磁盘格式，重启清空）提供五级单调路径分类、**整文件 blob 内容寻址（SHA-256，以 4 KiB 物理页承载）**、有界工程上限（64 提交 / 512 差异）内结合**历史唯一页数缓存**（稳态全量重扫 `= 0`）的快速版本历史操作、文件级三路冲突预检后逐操作经 `ext4/JBD2` 持久化（运行时失败以 4 MiB 内存前像尽力补偿），以及 256 槽保守单调纪元乐观并发控制（OCC）、受 Capsicum 启发的能力模式 `SYS_CAP_ENTER` 与 `CAP_NET` 单端点隔离。
 
 ## 核心实测对比速览（KVM 实测与精确口径）
 
@@ -123,10 +123,10 @@ vexel-sh> wt discard fix_bug
 | [docs/AI_USAGE.md](./docs/AI_USAGE.md) | AI 辅助开发合规披露台账、人工否决决策与跨模型独立对抗审查记录 |
 | [docs/THIRD_PARTY.md](./docs/THIRD_PARTY.md) | 第三方组件台账、`Cargo.lock` 校验和、架构理念启发致谢（`ovnfs`/`LayerFS`）与上游许可证全文 |
 
-- **透明分层代码规模与极简依赖（基线 `3323558`）**：全仓受跟踪 Rust 源码共 **161 个文件、98,143 Raw 行 / 84,355 SLOC**，分层透明统计如下：
-  - **非验证内核源码**（`kernel/src/` 除 `verify/`）：**119 文件、69,535 Raw 行 / 59,388 SLOC**（含双架构 `arch/` 8,978 Raw、`mm/` 11,333 Raw、`sched/`+`sync/` 8,576 Raw、`fs/` 13,235 Raw、`drivers/`+`net/` 8,802 Raw、`user/`+`agent/` 10,346 Raw、`hud/`+终端交互 6,882 Raw）；
+- **透明分层代码规模与极简依赖**：全仓受跟踪 Rust 源码共 **161 个文件、98,526 Raw 行 / 84,682 SLOC**，分层透明统计如下：
+  - **非验证内核源码**（`kernel/src/` 除 `verify/`）：**119 文件、69,844 Raw 行 / 59,650 SLOC**（含双架构 `arch/` 9,031 Raw、`mm/` 11,503 Raw、`sched/`+`sync/` 8,581 Raw、`fs/` 13,258 Raw、`drivers/`+`net/` 8,860 Raw、`user/`+`agent/` 10,346 Raw、`hud/`+顶层 8,265 Raw）；
   - **内核验证与评测套件**（`kernel/src/verify/`）：**27 文件、20,809 Raw 行 / 18,031 SLOC**；
-  - **Ring 3 用户态工程**（`user/src/`）：**13 文件、7,767 Raw 行 / 6,908 SLOC**（编译产出 9 个同源双架构静态 `W^X` ELF）；
-  - **宿主构建脚本**（`kernel/build.rs`、`user/build.rs`）：**2 文件、32 Raw 行 / 28 SLOC**（调用标准库读取链接脚本路径，目标侧纯 `no_std` 共 159 文件 / 98,111 Raw / 84,327 SLOC）；
+  - **Ring 3 用户态工程**（`user/src/`）：**13 文件、7,841 Raw 行 / 6,973 SLOC**（编译产出 9 个同源双架构静态 `W^X` ELF）；
+  - **宿主构建脚本**（`kernel/build.rs`、`user/build.rs`）：**2 文件、32 Raw 行 / 28 SLOC**（调用标准库读取链接脚本路径，目标侧纯 `no_std` 共 159 文件 / 98,494 Raw / 84,654 SLOC）；
   - 全仓仅保留单一直接外部 Crate 依赖 **`limine 0.5.0`**（传递依赖 `bitflags 2.13.2`），双架构内核与全部 9/9 用户 ELF 均通过 `make verify-iso` 与 `make verify-iso-rv64` 页级 `W^X` 及零浮点/向量指令审计。
 - **赛事归属与开源许可**：面向 2026 全国大学生计算机系统能力大赛操作系统设计赛华东区域赛 OS 原理赛道（`26OS_HDK`，队伍 ID：`T2026102699913644`）。源代码与构建脚本采用 [MIT License](./LICENSE)，全部文档与插图采用 [CC BY-SA 4.0](./docs/LICENSE-DOCS.md)。

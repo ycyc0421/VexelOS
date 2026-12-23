@@ -36,7 +36,7 @@ make run
 
 | 实验编号 | 实验目录与导读 | 分值 | 核心靶点源码与函数 | 观测界面 |
 | :---: | :--- | :---: | :--- | :--- |
-| **Lab 1** | [labs/lab1_dual_arch_hugepage_cow](../labs/lab1_dual_arch_hugepage_cow/README.md) | 100 | `kernel/src/mm/address_space.rs`：`try_handle_user_page_fault` | `F1` / `F2`（x86_64 四级 vs RV64 Sv39 三级） |
+| **Lab 1** | [labs/lab1_dual_arch_hugepage_cow](../labs/lab1_dual_arch_hugepage_cow/README.md) | 100 | `kernel/src/mm/address_space.rs`：`split_cow_2m_with_quota` | `F1` / `F2`（x86_64 四级 vs RV64 Sv39 三级） |
 | **Lab 2** | [labs/lab2_domain_cpu_sched](../labs/lab2_domain_cpu_sched/README.md) | 100 | `kernel/src/sched/eevdf.rs`：`settle_domain_runtime_ex`、`pick_next_domain`；`kernel/src/sync/rt_mutex.rs`：`pip_enabled`、`set_pip_enabled` | `F3`（域 CPU 份额表 + `P` 键 PIP 甘特） |
 | **Lab 3** | [labs/lab3_ext4_jbd2_recovery](../labs/lab3_ext4_jbd2_recovery/README.md) | 100 | `kernel/src/fs/ext4/jbd2.rs`：`Ext4Inner::replay_journal`（Pass 2） | `F4`、`bench-crash`、宿主机 `e2fsck -fn` |
 | **Lab 4** | [labs/lab4_workspace_cache](../labs/lab4_workspace_cache/README.md) | 100 | `kernel/src/fs/workspace/{cas,policy,history}.rs`：`put_write_buffer`、`is_secret_segment`、`unique_cas_pages` | `F4`、`/bin/sh.elf` `wt`、`bench_concurrent` |
@@ -71,7 +71,7 @@ python3 scripts/grade-labs.py --restore lab2
 
 ### 3.1 靶点签名、持锁上下文与跨架构对照
 - **目标文件**：`kernel/src/mm/address_space.rs`
-- **靶点方法**：`AddressSpace::try_handle_user_page_fault(&mut self, cr2: u64, error_code: u64) -> Result<UserPfOutcome, &'static str>` 中 `if walk.page_size == Some(PageSize::Size2M)` 分支（`TODO(Lab 1)`）。
+- **靶点方法**：`AddressSpace::split_cow_2m_with_quota(&mut self, template_vma: bool, page_va: VirtAddr, nonblocking: bool) -> Result<vmm::PageWalkResult, SplitCow2mError>`（`#PF` 与 `uaccess` 统一复用的唯一 2M→4K 裂变入口，标记 `TODO(Lab 1)`）。
 - **持锁上下文**：持有单进程 `AddressSpace` 自旋锁且处于关中断状态（`IF=0` / `SIE=0`），严禁阻塞睡眠，所有下层调用均须使用非阻塞 `try_*` 接口，遇锁争用或延迟退费非空立即退费并返回 `Ok(UserPfOutcome::Retry)`。
 
 | 硬件维度 | `x86_64`（4 级分页） | `RISC-V 64`（`Sv39` 3 级分页） | VexelOS 统一抽象 |

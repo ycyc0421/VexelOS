@@ -1008,7 +1008,7 @@ def mark_keep_with_next(m: re.Match) -> str:
             attrs = attrs + ' class="keep-with-next"'
     return f"<p{attrs}>{inner}</p>"
 
-body_inner = re.sub(r"<p([^>]*)>(.*?)</p>", mark_keep_with_next, body_inner, flags=re.DOTALL)
+body_inner = re.sub(r"<p(\b[^>]*)>(.*?)</p>", mark_keep_with_next, body_inner, flags=re.DOTALL)
 
 # 7b. Tag compact tables (<= 5 tbody rows) with compact-table (keep together) and wide tables (>= 7 cols) with wide-table
 def enhance_table(m: re.Match) -> str:
@@ -1097,7 +1097,7 @@ cover_table_rows.extend([
     '<tr><td class="cm-k">双架构与硬件底座</td><td class="cm-v"><code>x86_64</code>（BIOS/UEFI、xAPIC/IOAPIC、4 级 PML4+PCID）&amp; <code>RISC-V 64</code>（UEFI、OpenSBI/PLIC、3 级 Sv39+ASID+软 A/D）· PCI/PCIe ECAM 跨双架构复用零 VirtIO 驱动（<code>ich9-ahci</code>、<code>e1000</code>、GOP/<code>ramfb</code>）</td></tr>',
     '<tr><td class="cm-k">执行域与核心子系统</td><td class="cm-v">真实 on-CPU 域记账（72B 回执 + 56B <code>DomainCpuStats</code>）· 外层 Stride + 内层 EEVDF + 跨域 PIP · 事务化域归属状态机与独占写租约 · 逻辑/物理双口径分账与 <code>mm::elf_cache</code> 只读共享 · <code>ext4</code> + JBD2 物理块 WAL</td></tr>',
     '<tr><td class="cm-k">工作空间与能力隔离</td><td class="cm-v">内存态工作空间引擎（<code>fs/workspace</code>：整文件 SHA-256 CAS、历史页数缓存零全扫、文件级三路冲突预检）· 单调纪元 OCC · 受 Capsicum 启发能力模式与 <code>CAP_NET</code> 单端点隔离</td></tr>',
-    '<tr><td class="cm-k">透明代码规模与教学</td><td class="cm-v">全仓 161 文件 98,143 Raw / 84,355 SLOC（非验证内核 69,535 Raw / 59,388 SLOC；<code>verify/</code> 20,809 Raw；<code>user/src/</code> 7,767 Raw；9 个双架构静态 W^X ELF；单一直接依赖 <code>limine 0.5.0</code>）· 5 套 100 分双架构实验（500 分制）</td></tr>',
+    '<tr><td class="cm-k">透明代码规模与教学</td><td class="cm-v">全仓 161 文件 98,526 Raw / 84,682 SLOC（非验证内核 69,844 Raw / 59,650 SLOC；<code>verify/</code> 20,809 Raw；<code>user/src/</code> 7,841 Raw；9 个双架构静态 W^X ELF；单一直接依赖 <code>limine 0.5.0</code>）· 5 套 100 分双架构实验（500 分制）</td></tr>',
 ])
 
 cover_html = (
