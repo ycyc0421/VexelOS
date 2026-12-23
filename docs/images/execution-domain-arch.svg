@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 526" width="880" height="526" role="img" aria-label="以执行域为核心的统一资源治理、两层公平调度与跨核收割闭环图">
+  <defs>
+    <style>
+      .t-title { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .t-sub   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 400; fill: #475569; }
+      .t-sec   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #1e3a5f; }
+      .t-box-h { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #0f172a; }
+      .t-box-b { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #334155; }
+      .t-sky   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0284c7; }
+      .t-teal  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f766e; }
+      .t-red   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b91c1c; }
+      .t-edge  { font-family: "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 10.6px; font-weight: 600; fill: #334155; }
+    </style>
+    <marker id="c-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
+    </marker>
+    <marker id="c-sky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7"/>
+    </marker>
+    <marker id="c-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="c-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="880" height="526" fill="#ffffff"/>
+
+  <!-- Header -->
+  <text x="20" y="28" class="t-title">以执行域 (Execution Domain) 为核心的统一资源治理与两层公平调度闭环</text>
+  <text x="20" y="46" class="t-sub">SYS_AGENT_DOMAIN (212) · 事务化域归属状态机 · 外层 Stride + 内层 EEVDF + 跨域 PIP · 72B 回执 + 56B CPU 统计</text>
+  <line x1="20" y1="56" x2="860" y2="56" stroke="#cbd5e1" stroke-width="1"/>
+
+  <!-- ===================== TOP ROW: Coordinator Control Plane ===================== -->
+  <rect x="20" y="68" width="840" height="72" rx="3" fill="#f8fafc" stroke="#1e3a5f" stroke-width="1.3"/>
+  <rect x="20" y="68" width="266" height="22" rx="2" fill="#1e3a5f"/>
+  <text x="29" y="83" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">Coordinator 控制面 (Session 根账本)</text>
+
+  <text x="36" y="109" class="t-box-h">1. 事务建域 &amp; 申请写租约</text>
+  <text x="36" y="127" class="t-box-b">Creating → 租约/净额转账/CPU槽 → Active</text>
+
+  <text x="322" y="109" class="t-box-h">2. 派发进程树 &amp; 设定权重/配额</text>
+  <text x="322" y="127" class="t-box-b">fork → enter → SET_CPU_WEIGHT / cap_enter</text>
+
+  <text x="606" y="109" class="t-teal">3. 关域收割 &amp; 冻结双回执</text>
+  <text x="606" y="127" class="t-box-b">CLOSE → STATS_V1 → DESTROY → OCC apply</text>
+
+  <!-- Vertical dispatch arrow down to Execution Domain -->
+  <line x1="210" y1="140" x2="210" y2="174" stroke="#1e3a5f" stroke-width="1.5" marker-end="url(#c-slate)"/>
+  <text x="218" y="161" class="t-edge">DomainCreateTx (失败按 4→3→2→1 逆序回滚)</text>
+
+  <!-- Vertical receipt return arrow up from Receipt to Coordinator -->
+  <line x1="726" y1="174" x2="726" y2="143" stroke="#0f766e" stroke-width="1.5" marker-end="url(#c-teal)"/>
+  <text x="716" y="161" text-anchor="end" class="t-teal">72B 回执 + 56B CPU 统计</text>
+
+  <!-- ===================== MIDDLE LEFT: Execution Domain & Two-Layer Sched ===================== -->
+  <rect x="20" y="176" width="548" height="222" rx="3" fill="#f8fafc" stroke="#0284c7" stroke-width="1.3"/>
+  <rect x="20" y="176" width="346" height="22" rx="2" fill="#0284c7"/>
+  <text x="29" y="191" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">执行域 (AgentDomain · 64 域 × 64 成员 + 256 收割槽)</text>
+
+  <!-- Left box: BranchContext & Lease -->
+  <rect x="36" y="208" width="246" height="74" rx="3" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.1"/>
+  <text x="48" y="227" class="t-sky">工作空间视图 &amp; 独占写租约</text>
+  <text x="48" y="244" class="t-box-b">PCB BranchContext 跨 fork 强制继承</text>
+  <text x="48" y="260" class="t-box-b">同分支第二写域返回 EBUSY 阻断竞写</text>
+  <text x="48" y="275" class="t-box-b">拦截 .. 越界与主树读取 (sec_denies++)</text>
+
+  <!-- Right box: Two-Layer Stride + EEVDF + PIP -->
+  <rect x="300" y="208" width="252" height="74" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.1"/>
+  <text x="312" y="227" class="t-sec">两层公平调度 &amp; 真实 on-CPU 记账</text>
+  <text x="312" y="244" class="t-box-b">外层域 Stride (w∈[10,1000], 多核预留)</text>
+  <text x="312" y="260" class="t-box-b">内层 EEVDF · fork 不增外层份额</text>
+  <text x="312" y="275" class="t-box-b">跨域 PIP 越组提权 · 费用归持锁原域</text>
+  <line x1="282" y1="245" x2="298" y2="245" stroke="#0284c7" stroke-width="1.3" marker-end="url(#c-sky)"/>
+
+  <!-- Reaping Protocol Box -->
+  <rect x="36" y="296" width="516" height="80" rx="3" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.2"/>
+  <text x="48" y="315" class="t-red">事务化关闭状态机 (Active → Closing → Draining → Closed)</text>
+  <text x="48" y="333" class="t-box-b">① 状态置 Closing 封锁新 fork 入域，并发子进程直接入 reaping_pids[256] 并标 killed(-9)</text>
+  <text x="48" y="350" class="t-box-b">② 广播 IPI_RESCHED 强杀全部存活成员 → join 离核屏障 → Draining 排空延迟引用与退费</text>
+  <text x="48" y="366" class="t-box-b">③ 冻结 DomainCpuStats 与 ExecutionReceipt，保留工作空间净额归还 Session 并释放写租约</text>
+  <line x1="426" y1="282" x2="426" y2="294" stroke="#b91c1c" stroke-width="1.4" marker-end="url(#c-red)"/>
+
+  <!-- ===================== MIDDLE RIGHT: 72B ExecutionReceipt + 56B DomainCpuStats ===================== -->
+  <rect x="586" y="176" width="274" height="222" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.3"/>
+  <rect x="586" y="176" width="246" height="22" rx="2" fill="#0f766e"/>
+  <text x="595" y="191" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">内核审计双结构 (72B + 56B ABI)</text>
+
+  <text x="600" y="214" class="t-teal">ExecutionReceipt (72B, 零隐式填充)</text>
+  <text x="600" y="231" class="t-edge">+00 domain_id / branch_id   (16B)</text>
+  <text x="600" y="247" class="t-edge">+16 exit_code / flags       (12B)</text>
+  <text x="600" y="263" class="t-edge">+28 created/mod/del         (12B)</text>
+  <text x="600" y="279" class="t-edge">+40 peak_pages / elapsed    (16B)</text>
+  <text x="600" y="295" class="t-edge">+56 sec_denies/reaped/gen   (16B)</text>
+  <line x1="600" y1="306" x2="844" y2="306" stroke="#99f6e4" stroke-width="1"/>
+  <text x="600" y="324" class="t-sky">DomainCpuStats (56B, STATS_V1)</text>
+  <text x="600" y="341" class="t-edge">+00 version=1 / reserved    ( 8B)</text>
+  <text x="600" y="357" class="t-edge">+08 runtime / runnable_wait (16B)</text>
+  <text x="600" y="373" class="t-edge">+24 ctx_sw / migrations     (16B)</text>
+  <text x="600" y="389" class="t-edge">+40 weight/pip/peak/flags   (16B)</text>
+
+  <!-- Arrow from Reaping Protocol to Receipt -->
+  <line x1="552" y1="336" x2="584" y2="336" stroke="#0f766e" stroke-width="1.4" marker-end="url(#c-teal)"/>
+
+  <!-- ===================== BOTTOM ROW: OCC & Security Boundaries ===================== -->
+  <rect x="20" y="418" width="276" height="90" rx="3" fill="#ffffff" stroke="#0284c7" stroke-width="1.2"/>
+  <text x="32" y="438" class="t-sky">单调纪元 OCC 与竞争裁决</text>
+  <text x="32" y="456" class="t-box-b">GET_GEN / WRITE_IF_GEN / APPLY_IF_GEN</text>
+  <text x="32" y="473" class="t-box-b">256 槽零堆纪元表 · 漂移返 ECONFLICT</text>
+  <text x="32" y="490" class="t-box-b">First-Commit-Wins 自动作废落败兄弟</text>
+
+  <rect x="312" y="418" width="268" height="90" rx="3" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.2"/>
+  <text x="324" y="438" class="t-red">受 Capsicum 启发能力模式</text>
+  <text x="324" y="456" class="t-box-b">SYS_CAP_ENTER 永久封禁全局路径</text>
+  <text x="324" y="473" class="t-box-b">令牌权限只减不增 · 跨进程级联吊销</text>
+  <text x="324" y="490" class="t-box-b">越权返 ECAPMODE (-94) 写入审计环</text>
+
+  <rect x="596" y="418" width="264" height="90" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="608" y="438" class="t-teal">精简 e1000 与 CAP_NET 单端点隔离</text>
+  <text x="608" y="456" class="t-box-b">能力模式下永久阻断 DNS 隧道外泄</text>
+  <text x="608" y="473" class="t-box-b">仅放行授权单一 IP:Port 端点通信</text>
+  <text x="608" y="490" class="t-box-b">CAP_REVOKE &lt; 20 ticks 熔断 TCP</text>
+
+  <!-- Connector arrows from middle to bottom -->
+  <line x1="158" y1="398" x2="158" y2="416" stroke="#0284c7" stroke-width="1.3" marker-end="url(#c-sky)"/>
+  <line x1="446" y1="398" x2="446" y2="416" stroke="#b91c1c" stroke-width="1.3" marker-end="url(#c-red)"/>
+  <line x1="726" y1="398" x2="726" y2="416" stroke="#0f766e" stroke-width="1.3" marker-end="url(#c-teal)"/>
+</svg>

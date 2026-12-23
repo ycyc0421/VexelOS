@@ -134,7 +134,7 @@ svg, svg text, svg tspan {
 .cover-page {
     display: flex;
     flex-direction: column;
-    min-height: 252mm;
+    min-height: 248mm;
     page-break-after: always;
     break-after: page;
 }
@@ -143,65 +143,65 @@ svg, svg text, svg tspan {
     border-top: 1.6pt solid #1e3a5f;
     border-bottom: 0.45pt solid #64748b;
     height: 3.8pt;
-    margin-bottom: 24pt;
+    margin-bottom: 14pt;
 }
 
 .cover-kicker {
     text-align: center;
-    font-size: 8.6pt;
+    font-size: 8.4pt;
     font-weight: 600;
-    letter-spacing: 0.8pt;
+    letter-spacing: 0.6pt;
     color: #475569;
-    margin-bottom: 18pt;
+    margin-bottom: 12pt;
 }
 
 .cover-title {
     text-align: center;
-    font-size: 27pt;
+    font-size: 25.5pt;
     font-weight: 700;
     color: #1e3a5f;
-    letter-spacing: 1.2pt;
-    margin: 0 0 12pt 0;
+    letter-spacing: 1pt;
+    margin: 0 0 8pt 0;
     padding: 0;
     border: none;
-    line-height: 1.22;
+    line-height: 1.2;
 }
 
 .cover-subtitle {
     text-align: center;
-    font-size: 11.2pt;
+    font-size: 10.6pt;
     font-weight: 400;
     color: #334155;
-    margin: 0 auto 18pt auto;
-    max-width: 90%;
-    line-height: 1.56;
+    margin: 0 auto 12pt auto;
+    max-width: 92%;
+    line-height: 1.5;
 }
 
 .cover-accent-bar {
     width: 68pt;
     height: 2pt;
     background: #1e3a5f;
-    margin: 0 auto 26pt auto;
+    margin: 0 auto 14pt auto;
 }
 
 .cover-summary-box {
-    margin: 0 auto 24pt auto;
-    padding: 11pt 14pt;
+    margin: 0 auto 14pt auto;
+    padding: 9pt 12pt;
     background: #f8fafc;
     border-top: 0.8pt solid #cbd5e1;
     border-bottom: 0.8pt solid #cbd5e1;
-    font-size: 9pt;
-    line-height: 1.66;
+    font-size: 8.6pt;
+    line-height: 1.58;
     color: #334155;
     text-align: left;
 }
 
 .cover-summary-title {
-    font-size: 8.2pt;
+    font-size: 8pt;
     font-weight: 700;
     letter-spacing: 0.9pt;
     color: #1e3a5f;
-    margin-bottom: 4pt;
+    margin-bottom: 3pt;
 }
 
 table.cover-meta-table {
@@ -209,13 +209,13 @@ table.cover-meta-table {
     border-collapse: collapse;
     border-top: 1.2pt solid #1e3a5f;
     border-bottom: 1.2pt solid #1e3a5f;
-    margin: 0 0 24pt 0;
-    font-size: 8.8pt;
-    line-height: 1.54;
+    margin: 0 0 12pt 0;
+    font-size: 8.3pt;
+    line-height: 1.46;
 }
 
 table.cover-meta-table td {
-    padding: 6.5pt 7pt;
+    padding: 4.5pt 6pt;
     vertical-align: top;
     border: none;
     border-bottom: 0.45pt solid #e2e8f0;
@@ -614,6 +614,7 @@ table.wide-table td {
     padding: 4.2pt 5.5pt;
 }
 
+table.wide-table th:first-child,
 table.wide-table td:first-child {
     white-space: nowrap;
 }
@@ -1093,10 +1094,10 @@ for k, v in meta_rows:
     cover_table_rows.append(f'<tr><td class="cm-k">{html.escape(k)}</td><td class="cm-v">{v}</td></tr>')
 # Add architecture & verification summary rows cleanly
 cover_table_rows.extend([
-    '<tr><td class="cm-k">多核与硬件底座</td><td class="cm-v">x86_64 4 核 SMP（xAPIC/IOAPIC + IPI TLB Shootdown）· Limine v9.6.7 BIOS/UEFI 双模单 ISO · 零 VirtIO（PCI AHCI SATA DMA + Intel e1000 + PAT WC GOP）</td></tr>',
-    '<tr><td class="cm-k">内存调度与持久层</td><td class="cm-v">4K/2M 混合分页与 2M→4K 写时裂变 · VMM↔PageCache 零拷贝 mmap · 定长槽位 EEVDF/MLFQ/RR 与跨核传递性 PIP · ext4 Extent + JBD2 物理块 WAL 核心子集</td></tr>',
-    '<tr><td class="cm-k">沙箱隔离原语</td><td class="cm-v">内存态页级 CAS 事务工作区层（<code>fs/workspace</code>）· 层次资源容器统一硬配额 · 跨 4 核孤儿收割与 72B 回执 · 受 Capsicum 启发的能力模式与单端点 <code>CAP_NET</code></td></tr>',
-    '<tr><td class="cm-k">代码规模与教学</td><td class="cm-v">142 个 Rust 源文件 / 84,268 行自主 <code>no_std</code> 代码（单一直接依赖 <code>limine 0.5.0</code>）· IF=1 四面板 HUD · 4 套零侵入自动判分实验（<code>make grade</code>）</td></tr>',
+    '<tr><td class="cm-k">双架构与硬件底座</td><td class="cm-v"><code>x86_64</code>（BIOS/UEFI、xAPIC/IOAPIC、4 级 PML4+PCID）&amp; <code>RISC-V 64</code>（UEFI、OpenSBI/PLIC、3 级 Sv39+ASID+软 A/D）· PCI/PCIe ECAM 跨双架构复用零 VirtIO 驱动（<code>ich9-ahci</code>、<code>e1000</code>、GOP/<code>ramfb</code>）</td></tr>',
+    '<tr><td class="cm-k">执行域与核心子系统</td><td class="cm-v">真实 on-CPU 域记账（72B 回执 + 56B <code>DomainCpuStats</code>）· 外层 Stride + 内层 EEVDF + 跨域 PIP · 事务化域归属状态机与独占写租约 · 逻辑/物理双口径分账与 <code>mm::elf_cache</code> 只读共享 · <code>ext4</code> + JBD2 物理块 WAL</td></tr>',
+    '<tr><td class="cm-k">工作空间与能力隔离</td><td class="cm-v">内存态工作空间引擎（<code>fs/workspace</code>：整文件 SHA-256 CAS、历史页数缓存零全扫、文件级三路冲突预检）· 单调纪元 OCC · 受 Capsicum 启发能力模式与 <code>CAP_NET</code> 单端点隔离</td></tr>',
+    '<tr><td class="cm-k">透明代码规模与教学</td><td class="cm-v">全仓 161 文件 98,143 Raw / 84,355 SLOC（非验证内核 69,535 Raw / 59,388 SLOC；<code>verify/</code> 20,809 Raw；<code>user/src/</code> 7,767 Raw；9 个双架构静态 W^X ELF；单一直接依赖 <code>limine 0.5.0</code>）· 5 套 100 分双架构实验（500 分制）</td></tr>',
 ])
 
 cover_html = (
@@ -1104,15 +1105,15 @@ cover_html = (
     '<div class="cover-top-rule"></div>'
     '<div class="cover-kicker">2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（26OS_HDK）</div>'
     f'<h1 class="cover-title">{html.escape(doc_title_text)}</h1>'
-    '<p class="cover-subtitle">基于 <code>no_std</code> Rust 的 x86_64 多核白盒教学操作系统内核</p>'
+    '<p class="cover-subtitle">基于 <code>no_std</code> Rust 的 <code>x86_64</code> &amp; <code>RISC-V 64</code> 双架构多核白盒教学操作系统内核</p>'
     '<div class="cover-accent-bar"></div>'
     '<div class="cover-summary-box">'
     '<div class="cover-summary-title">摘要 · ABSTRACT</div>'
-    '本文档系统阐述 VexelOS v0.7.0 的内核架构权衡、核心数据结构布局、多核并发协议、存储持久化边界与定量消融分析。'
-    'VexelOS 立足于从零构建的 x86_64 4 核 SMP 通用教学操作系统底座，涵盖零 VirtIO 真实硬件驱动栈（PCI AHCI SATA DMA、Intel e1000、PAT WC 脏矩形 GOP）、'
-    '2 MiB 至 4 KiB 写时裂变与统一文件映射、定长槽位 EEVDF/MLFQ/RR 与跨核传递性优先级继承，以及与宿主机 <code>e2fsck</code> 互认的 ext4 Extent 与 JBD2 预写日志及 65 点掉电恢复；'
-    '在此底座之上，针对并发 AI Agent 沙箱负载内建内存态页级 CAS 事务工作区层（<code>fs/workspace</code>）、双路统一资源容器配额、跨核进程组孤儿收割、72 字节内核审计回执与受 Capsicum 启发的能力模式，'
-    '并配套开中断四面板白盒教学 HUD 与四套零侵入自动判分实验。'
+    '本文档系统阐述 VexelOS v0.7.0 的双架构内核设计、执行域统一资源管理机制、核心数据结构布局、多核并发协议、实证性能评测与零侵入教学体系。'
+    'VexelOS 在同一份 <code>no_std</code> Rust 源树上正式支持 <code>x86_64</code> 与 <code>RISC-V 64</code>（Sv39）双架构 4 核 SMP，经 PCI/PCIe ECAM 跨双架构复用零 VirtIO 硬件驱动栈（<code>ich9-ahci</code> SATA DMA、Intel <code>e1000</code>、GOP/<code>ramfb</code>），'
+    '以<strong>执行域（Execution Domain）</strong>统一治理真实 on-CPU 记账与两层公平调度（外层 Stride + 内层 EEVDF + 跨域 PIP）、事务化归属状态机与独占写租约、'
+    '层次资源账本与 <code>mm::elf_cache</code> 不可变只读页共享、<code>ext4 + JBD2</code> 持久底座及内存态工作空间引擎（<code>fs/workspace</code>），'
+    '并配套开中断四面板实时教学 HUD 与 5 套 100 分制（500 分）双架构自动判分实验。'
     '</div>'
     '<table class="cover-meta-table"><tbody>' + "".join(cover_table_rows) + '</tbody></table>'
     '<div class="cover-spacer"></div>'

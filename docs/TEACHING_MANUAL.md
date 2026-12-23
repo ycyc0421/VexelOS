@@ -1,192 +1,189 @@
 # VexelOS 操作系统原理教学实验指导书
 
-> **适用课程**：本科《操作系统原理》《系统级编程》《计算机系统能力综合实验》课程实验与课堂白盒演示  
-> **配套系统**：VexelOS v0.7.0（生产镜像 `build/vexel-os.iso` 与判分镜像 `build/vexel-os-smoke.iso`）  
-> **教学体系**：100% 离线构建 · 4 套零核心侵入补丁实验（`labs/lab1..lab4`）· 4 核无头 100 分制自动判分（`make grade`）· 开中断四面板实时教学 HUD  
-> **开源协议**：[CC BY-SA 4.0](./LICENSE-DOCS.md) · **配套文档**：[系统设计文档](./DESIGN.md) · [量化评测报告](./BENCHMARKS.md) · [VMware 验收手册](./VMWARE_CHECKLIST.md)
+> **适用课程**：本科《操作系统原理》《系统级编程》《计算机系统能力综合实验》课程实验与双架构课堂白盒演示  
+> **配套系统**：VexelOS v0.7.0（`x86_64` 镜像 `build/vexel-os.iso` / `build/vexel-os-smoke.iso`；`RISC-V 64` 镜像 `build/vexel-os-riscv64.iso` / `build/vexel-os-smoke-riscv64.iso`）  
+> **教学体系**：100% 离线构建 · **5 套零核心侵入 100 分细粒度实验（500 分制）** · 双架构自动判分（`make grade`）与正反双向防假绿校验（`make check-solutions`）· 开中断四面板实时教学 HUD  
+> **开源协议**：[CC BY-SA 4.0](./LICENSE-DOCS.md) · **配套文档**：[系统设计文档](./DESIGN.md) · [量化评测报告](./BENCHMARKS.md) · [架构演进记录](./EVOLUTION.md) · [VMware 验收手册](./VMWARE_CHECKLIST.md)
 
-## 一、实验环境准备与显示模式
+---
 
-VexelOS 将锁定版本 Rust Nightly 工具链（`nightly-2026-12-08`）、Limine v9.6.7、`e2fsprogs`、`xorriso`、QEMU 与 OVMF 固件统一封装于容器镜像中，确保不同宿主机下的编译与判分结果完全一致。
+## 一、双架构实验环境与交互显示
+
+VexelOS 将锁定版本 Rust Nightly 工具链（`nightly-2026-12-08`，含 `x86_64-unknown-none` 与 `riscv64imac-unknown-none-elf` 双目标）、Limine v9.6.7、`e2fsprogs`、`xorriso`、双架构 QEMU 及 EDK2/OpenSBI 固件统一封装于容器镜像中，确保不同宿主机下的编译与判分结果完全可复现：
 
 ```bash
-# 1. 首次使用前构建容器化工具链与 QEMU/OVMF 环境
+# 1. 首次使用前构建容器化双架构工具链
 make docker-image
 
-# 2. 编译生产混合 ISO 与实验判分冒烟 ISO
+# 2. 编译 x86_64 与 RISC-V 64 生产镜像及实验判分冒烟镜像
 make iso && make iso-smoke
+make iso-rv64 && make iso-smoke-rv64
 
-# 3. 交互式启动（默认 4 核 UEFI/OVMF + Intel e1000；Legacy BIOS 用 make run-bios）
+# 3. 交互式启动 x86_64 4 核 UEFI/OVMF + Intel e1000（按 F1–F4 打开实时教学 HUD）
 make run
 ```
 
-关于图形窗口与无头模式的说明：
-- 在具备图形环境的宿主机上运行 `make run`，QEMU 会弹出 `-vga std` 图形窗口，可直接按 `F1`–`F4` 交互式观测实时教学 HUD，按 `Esc`、`F5` 或 `q` 瞬时返回 `vexel>`。
-- 在 Docker 容器无头模式或执行 `make grade`、`make screenshot` 时，虚拟机依然挂载后台 GOP 帧缓冲，仅不弹出宿主机窗口，全部命令均可通过串口执行。
-- 若在 VMware Workstation 或 Intel x86_64 宿主 VMware Fusion 上进行实机实验，直接挂载 `build/vexel-os.iso` 即可（推荐 4 vCPU、512 MiB RAM、UEFI 并关闭 Secure Boot），配置细则见 [VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)。
+关于显示与运行模式：
+- 宿主机具备图形界面时，`make run` 弹出 `-vga std` 1280×800 图形窗口，按 `F1`–`F4` 即可切入开中断四面板教学 HUD，按 `Esc`/`F5`/`q` 瞬时返回控制台。
+- 无头容器执行 `make grade`、`make check-solutions`、`make test-smoke-rv64` 或 `make screenshot` 时，系统通过串口输出结构化检查点标记并仍保留后台帧缓冲测试能力。
+- 如在 VMware Workstation 实机体验，请参照 [VMWARE_CHECKLIST.md](./VMWARE_CHECKLIST.md)（推荐 4 vCPU + 512 MiB + UEFI 关闭 Secure Boot + SATA AHCI + e1000）。
 
-## 二、零侵入四实验工作流与自动判分
+---
 
-VexelOS 主干内核始终保持完整参考实现，4 套实验题目桩代码以可逆 Git 补丁形式独立存放于 `labs/lab{1..4}_*/exercise.patch`，由零外部依赖的 Python 3 判分器 [scripts/grade-labs.py](../scripts/grade-labs.py) 统一管理。
+## 二、5 套 100 分细粒度零侵入实验体系与双向防假绿校验
 
-| 实验编号 | 目录与实验导读 | 分值 | 核心源码锚点 | 观测界面 |
+仓库主干始终保留完整可运行的参考实现，5 套实验的挖空桩代码以可逆标准补丁形式独立存放于 `labs/lab{1..5}_*/exercise.patch`，由零外部依赖的 Python 3 双架构判分器 [scripts/grade-labs.py](../scripts/grade-labs.py) 统一驱动（每题 100 分，总分 **500 分**）：
+
+| 实验编号 | 实验目录与导读 | 分值 | 核心靶点源码与函数 | 观测界面 |
 | :---: | :--- | :---: | :--- | :--- |
-| Lab 1 | [labs/lab1_hugepage_cow](../labs/lab1_hugepage_cow/README.md) | 25 | `kernel/src/mm/address_space.rs` | `F1` / `F2`、`demo agent` |
-| Lab 2 | [labs/lab2_smp_pip](../labs/lab2_smp_pip/README.md) | 25 | `kernel/src/sync/rt_mutex.rs` | `F3`（按 `P` 键）、`smp` |
-| Lab 3 | [labs/lab3_ext4_jbd2_recovery](../labs/lab3_ext4_jbd2_recovery/README.md) | 25 | `kernel/src/fs/ext4/jbd2.rs` | `bench-crash`、`disk`、`e2fsck -fn` |
-| Lab 4 | [labs/lab4_layerfs_cas_sandbox](../labs/lab4_layerfs_cas_sandbox/README.md) | 25 | `kernel/src/fs/layerfs/{cas,policy}.rs` | `F4`、`/bin/sh.elf` `wt` 与 `domrun` |
+| **Lab 1** | [labs/lab1_dual_arch_hugepage_cow](../labs/lab1_dual_arch_hugepage_cow/README.md) | 100 | `kernel/src/mm/address_space.rs`：`try_handle_user_page_fault` | `F1` / `F2`（x86_64 四级 vs RV64 Sv39 三级） |
+| **Lab 2** | [labs/lab2_domain_cpu_sched](../labs/lab2_domain_cpu_sched/README.md) | 100 | `kernel/src/sched/eevdf.rs`：`settle_domain_runtime_ex`、`pick_next_domain`；`kernel/src/sync/rt_mutex.rs`：`pip_enabled`、`set_pip_enabled` | `F3`（域 CPU 份额表 + `P` 键 PIP 甘特） |
+| **Lab 3** | [labs/lab3_ext4_jbd2_recovery](../labs/lab3_ext4_jbd2_recovery/README.md) | 100 | `kernel/src/fs/ext4/jbd2.rs`：`Ext4Inner::replay_journal`（Pass 2） | `F4`、`bench-crash`、宿主机 `e2fsck -fn` |
+| **Lab 4** | [labs/lab4_workspace_cache](../labs/lab4_workspace_cache/README.md) | 100 | `kernel/src/fs/workspace/{cas,policy,history}.rs`：`put_write_buffer`、`is_secret_segment`、`unique_cas_pages` | `F4`、`/bin/sh.elf` `wt`、`bench_concurrent` |
+| **Lab 5** | [labs/lab5_domain_mem_quota](../labs/lab5_domain_mem_quota/README.md) | 100 | `kernel/src/mm/address_space.rs`：`try_charge_common_inner`；`kernel/src/agent/domain.rs`：`DomainCreateTx::drop` | `F1`（逻辑/物理分账 + `ELF-ROCache`） |
 
-标准学生实验闭环命令：
+### 标准学生闭环与助教防假绿验证命令
 
 ```bash
-python3 scripts/grade-labs.py --list              # 查看全部实验与源码锚点
-python3 scripts/grade-labs.py --verify-exercises  # 校验 4 份 exercise.patch 干净可用
-python3 scripts/grade-labs.py --prepare lab1      # 注入 Lab 1 零警告 TODO(Lab 1) 桩代码
-make iso-smoke && make grade                      # 编译并在 4 核无头 QEMU 自动判分
-python3 scripts/grade-labs.py --restore lab1      # 还原参考实现（已改 TODO 时用 git checkout -- <文件>）
+# 查看 5 题列表与源码锚点
+python3 scripts/grade-labs.py --list
+
+# 下发指定实验的零警告 TODO 桩代码（以 lab2 为例）
+python3 scripts/grade-labs.py --prepare lab2
+
+# 编译冒烟镜像并在 x86_64 或 RISC-V 64 上运行单题或全套 500 分细粒度判分
+make iso-smoke && make grade
+python3 scripts/grade-labs.py --lab 2 --no-build
+make iso-smoke-rv64 && python3 scripts/grade-labs.py --lab 2 --arch riscv64 --no-build
+
+# 助教/CI 双向防假绿门禁：在隔离 /tmp 副本验证参考解 500/500 PASS + 5 份挖空补丁 5/5 FAIL
+make check-solutions
+
+# 还原参考实现（已编辑 TODO 时可用 git checkout -- <文件>）
+python3 scripts/grade-labs.py --restore lab2
 ```
 
-判分器内置源码新鲜度检测（`iso_needs_rebuild`），若修改源码后直接运行 `make grade` 会自动重编冒烟镜像，防止旧镜像误报通过；同时自动区分引发崩溃的 `FAIL` 与前置中断导致的 `BLOCKED` 状态，并输出精准排障提示。
+判分器内置 **源码新鲜度自动检测（`iso_needs_rebuild`）**、**分点独立断言解耦** 与 **PASS / FAIL / BLOCKED 三态归因**，防止忘记重编导致的“旧镜像假绿”，并针对每个失分检查点直接定位到对应内核不变量与排障阶梯。
 
-## 三、Lab 1（25 分）：2 MiB 大页共享模板写时 4 KiB 裂变与配额守恒
+---
 
-### 3.1 挖空目标与函数上下文走读
+## 三、Lab 1（100 分）：跨架构混合大页裂变与写时复制
 
+### 3.1 靶点签名、持锁上下文与跨架构对照
 - **目标文件**：`kernel/src/mm/address_space.rs`
-- **目标方法**：`AddressSpace::try_handle_user_page_fault(&mut self, fault_va: u64, err_code: u64) -> Result<UserPfOutcome, &'static str>`，具体位置为 2 MiB 大页写保护分支 `if walk.page_size == Some(PageSize::Size2M)`
-- **持锁与执行上下文**：该函数在持有单进程 `AddressSpace` 自旋锁（`IF=0`）的 `#PF` 异常快速路径中被调用，**严禁执行任何阻塞 I/O 或可能阻塞的加锁操作**，遇到底层 `VMM_LOCK` 争用或延迟退费队列非空时必须返回 `Ok(UserPfOutcome::Retry)` 交由外层开中断排空后重试。
+- **靶点方法**：`AddressSpace::try_handle_user_page_fault(&mut self, cr2: u64, error_code: u64) -> Result<UserPfOutcome, &'static str>` 中 `if walk.page_size == Some(PageSize::Size2M)` 分支（`TODO(Lab 1)`）。
+- **持锁上下文**：持有单进程 `AddressSpace` 自旋锁且处于关中断状态（`IF=0` / `SIE=0`），严禁阻塞睡眠，所有下层调用均须使用非阻塞 `try_*` 接口，遇锁争用或延迟退费非空立即退费并返回 `Ok(UserPfOutcome::Retry)`。
 
-### 3.2 解题所需内核辅助 API 速查
+| 硬件维度 | `x86_64`（4 级分页） | `RISC-V 64`（`Sv39` 3 级分页） | VexelOS 统一抽象 |
+| :--- | :--- | :--- | :--- |
+| 页表层级 | `PML4 -> PDPT -> PD(2M, PS=1) -> PT(4K)` | `L2(1GiB) -> L1(2MiB Leaf) -> L0(4KiB Leaf)` | `mm::vmm::{try_walk_va_in, try_split_user_2m_in_from_pf}` |
+| 缺页地址 / 原因 | `CR2` / `#PF` Error Code (`P\|W\|U`) | `stval` / `scause = 15` (`Store/AMO PF`) | 统一抽象 `(fault_va, error_code)` |
+| 权限与状态位 | 硬件 `A/D`，`PAT`（PDE bit 12 → PTE bit 7） | 软件 `A/D` 维护、`SUM=0` 隔离、`R/W/X/U` | 裂变完整保留用户执行与缓存属性 |
+| 跨核 TLB 同步 | `invlpg` + APIC `IPI_TLB_SHOOTDOWN` | `sfence.vma va, asid` + SBI `RFENCE` | `vmm::invalidate_page` / SMP shootdown |
 
-| 内核辅助函数 / 常量 | 所属模块与签名 | 作用与返回值说明 |
-| :--- | :--- | :--- |
-| `MAX_USER_RESIDENT_PAGES` | `mm::address_space` 常量 | 单地址空间用户常驻页硬上限；`template_vma` 命中时须先检查 `self.resident_pages` |
-| `self.mem_account.try_charge_vm_from_pf(1)` | `SandboxMemAccount -> Result<(), PfQuotaChargeError>` | `#PF` 非阻塞预扣 1 页配额；返回 `RetryDeferredDrain` 时转 `Retry`，返回 `QuotaExceeded` 时转 `UserPfOutcome::QuotaExceeded` |
-| `self.mem_account.release_vm(1)` | `SandboxMemAccount` | 裂变或重遍历失败时精确回滚先前预扣的 1 页配额 |
-| `vmm::try_split_user_2m_in_from_pf(pml4, va)` | `mm::vmm::fault -> Result<PhysAddr, VmmError>` | 非阻塞将 2 MiB PDE 裂变为 512 个只读 4 KiB PTE（保留 USER/NX 并迁移 PAT 位）；可能返回 `LockContended` 或 `OutOfMemory` |
-| `vmm::try_walk_va_in(pml4, va)` | `mm::vmm -> Option<PageWalk>` | 裂变成功后重新遍历 `page_va`，更新 `walk` 进入后续 4 KiB CoW 私有化拷贝逻辑 |
+### 3.2 细粒度 100 分评分标准与排障阶梯
 
-### 3.3 典型错误写法与排障对照
+| 检查点 | 分值 | 自动判分依据 | 常见错误与排障提示 |
+| :--- | :---: | :--- | :--- |
+| **L1.1** 2 MiB 大页映射与裂变基元 | 20 | `[PASS] HugePage 2M->4K Split:` | 检查 2 MiB → 512 × 4 KiB 映射与回收路径 |
+| **L1.2** 写保护触发 2M→4K CoW 裂变 | 20 | `[BENCH][AGENT_DEMO]` `cow_2m_splits >= 1` | 裂变后忘记调用 `try_walk_va_in` 刷新 `walk` 导致落入非 4K 拒绝分支 |
+| **L1.3** 兄弟进程写时隔离与省页 | 20 | `[BENCH][ABLATION_G3]` `tpl_pages < priv_pages` 且 `parent_alive=true` | 检查剩余 511 页是否保持只读共享而非全量复制 |
+| **L1.4** 配额预扣与失败退款守恒 | 20 | `unified_quota_ok=true` 且 `quota_deny >= 1` | 必须“先 `try_charge_vm_from_pf(1)`、后裂变”，全部错误分支调用 `release_vm(1)` |
+| **L1.5** 清理零物理帧与对象泄漏 | 20 | `leaked_pages=0`, `buddy_leaked=0`, `slub_leaked=0` | 检查 `RetryDeferredDrain` 与 `LockContended` 退出前是否漏退预扣页 |
 
-| 典型错误写法 | 触发的内核故障现象 | 排障思路 |
-| :--- | :--- | :--- |
-| 先调用 `try_split_user_2m_in_from_pf` 再扣配额 | `ABLATION_G3` 或紧配额测试下出现物理页超限未拦截或 `leaked_pages > 0` | 严格遵守“先记账、后分配”：先通过 `try_charge_vm_from_pf(1)` 置 `precharged = true`，再执行大页裂变 |
-| `try_split_user_2m_in_from_pf` 返回 `LockContended`/`OutOfMemory` 时忘记退费 | 重复触发缺页后配额永久虚高，最终在合法内存范围内误报 `QuotaExceeded` | 在全部错误分支与 `try_walk_va_in` 返回 `None` 的分支中，立即调用 `self.mem_account.release_vm(1)` |
-| 裂变后未用 `try_walk_va_in` 刷新 `walk` | 落入下方 `if walk.page_size != Some(PageSize::Size4K)` 保护分支直接拒绝写入 | 裂变成功后必须用新的 4 KiB 遍历结果覆盖 `walk`，让故障页继续完成 1 页 CoW 私有化 |
+---
 
-### 3.4 HUD 观测与判分点
+## 四、Lab 2（100 分）：执行域真实 CPU 记账、分层公平调度与跨域 PIP
 
-- 在 `vexel>` 执行 `demo agent` 与 `bench-agent` 后，按 `F1` 查看 `2M->4K Splits` 与 `Quota` 计数，按 `F2` 再按空格键切换 `2M HugeDemo` 观察 3 级 `PS=1` 大页表项。
-- **自动判分硬断言**：`[PASS] HugePage 2M->4K Split:`、`cow_2m_splits >= 1`、`unified_quota_ok=true`、`leaked_pages=0` 且 `tpl_pages < priv_pages`（516 < 2048）。
+### 4.1 靶点签名与核心算法约束
+- **目标文件 1**：`kernel/src/sched/eevdf.rs`
+  - `pub fn settle_domain_runtime_ex(slot: &mut DomainSchedSlot, last_tsc: &mut u64, now_tsc: u64, record_stats: bool, advance_stride: bool) -> (u64, u64, bool)`（`TODO(Lab 2A)`）
+  - `pub fn pick_next_domain(slots: &[DomainSchedSlot], eligible_mask: u128) -> Option<usize>`（`TODO(Lab 2B)`）
+- **目标文件 2**：`kernel/src/sync/rt_mutex.rs`
+  - `pub fn pip_enabled() -> bool` 与 `pub fn set_pip_enabled(enabled: bool)`（`TODO(Lab 2C)`）
+- **持锁上下文**：`settle_domain_runtime_ex` 与 `pick_next_domain` 在持有 `SCHED` 自旋锁（关中断）时被高频调用，必须为纯整数无堆分配实现（零浮点/SIMD）；`set_pip_enabled` 须转发给 `sched::set_pip_enabled(enabled)` 在单次 `SCHED` 锁内完成全锁链不动点重建。
 
-## 四、Lab 2（25 分）：4 核 SMP 优先级反转与传递性 `RtMutex` 优先级继承
+### 4.2 细粒度 100 分评分标准与排障阶梯
 
-### 4.1 挖空目标与函数上下文走读
+| 检查点 | 分值 | 自动判分依据 | 常见错误与排障提示 |
+| :--- | :---: | :--- | :--- |
+| **L2.1** 真实 on-CPU 记账与代次防污染 | 20 | `[LAB_CHK][L2_ACCT]` `sleep_rt < sleep_wall`, `abi_rt > 0`, `frozen=true`, `gen_bump=ok` | 必须在结算开始立即刷新 `*last_tsc = now_tsc`，且仅 on-CPU 期间累加 `runtime_cycles` |
+| **L2.2** 单核等权 `A1/B8` 公平性 | 20 | `[LAB_CHK][L2_DET]` `eq_a=100, eq_b=100` 且 `[LAB_CHK][L2_LIVE]` `hier_a_x10 ∈ [380, 620]` | 确认外层 `pick_next_domain` 比较 `effective_pass = pass + reserved_pass_delta` |
+| **L2.3** `1:3` 固定权重精确比例 | 20 | `[LAB_CHK][L2_DET]` 200 等长片轨迹 `w13_a=50, w13_b=150` | 确认 `pass_rem` 余数跨切片进位未被截断丢失 |
+| **L2.4** `fork` 份额不变性与域内均衡 | 15 | `[LAB_CHK][L2_DET]` `swapped_tid=ok, b8_fair=ok` | 平局打破按 `(effective_pass, pass, idx)` 确定性比较，避免偏置低 TID |
+| **L2.5** 阻塞防囤积与同刻/倒退容错 | 15 | `blk10=10/0`, `post_wake=10/10`, `same_tsc_dup=0`, `back_clk=anom` | 当 `now_tsc < *last_tsc` 时置异常并返回 `delta=0` 绝不负扣；同刻第二次必须 `delta=0` |
+| **L2.6** 跨域 PIP 继承恢复与零泄漏 | 10 | `Mars Pathfinder PIP` + `Dynamic PIP Rebuild` + `pip_boosts >= 1, zero_leak=ok` | `set_pip_enabled` 不可直接写 `AtomicBool` 绕过调度器不动点重建 |
 
-- **目标文件**：`kernel/src/sync/rt_mutex.rs`
-- **目标函数**：`pub fn pip_enabled() -> bool` 与 `pub fn set_pip_enabled(enabled: bool)`
-- **持锁与执行上下文**：`pip_enabled()` 会被调度器在持有 `SCHED` 锁（`IF=0`）的临界区内高频调用，必须采用纯无锁原子读取（`Ordering::Acquire`）；`set_pip_enabled(enabled)` 在任务上下文调用，需转发给 `sched::set_pip_enabled(enabled)` 在单次 `SCHED` 锁内原子更新标志并对全部活跃互斥锁执行不动点优先级重算。
+---
 
-### 4.2 解题所需内核辅助 API 速查
+## 五、Lab 3（100 分）：`ext4 + JBD2` 两趟崩溃一致性恢复
 
-| 内核辅助函数 / 静态量 | 所属模块与签名 | 作用与说明 |
-| :--- | :--- | :--- |
-| `PIP_ENABLED` | `sync::rt_mutex` 中的 `AtomicBool` | 全局 PIP 开关原子标志 |
-| `sched::set_pip_enabled(enabled)` | `sched::pip -> ()` | 在 `SCHED` 锁保护下写入标志、重置各任务优先级并执行多锁链不动点捐赠传播、同步 EEVDF 权重与重排就绪队列 |
-| `store_pip_enabled_raw(enabled)` | `sync::rt_mutex` 内部函数 | 仅允许由 `sched::set_pip_enabled` 在持 `SCHED` 锁期间调用，禁止绕过调度器直接写入 |
-
-### 4.3 典型错误写法与排障对照
-
-| 典型错误写法 | 触发的内核故障现象 | 排障思路 |
-| :--- | :--- | :--- |
-| `set_pip_enabled` 直接调用 `PIP_ENABLED.store(enabled, ...)` 而不通知调度器 | `[PASS] Dynamic PIP Rebuild & Defer` 失败，已阻塞在锁上的高优先级任务无法触发即时捐赠 | 必须转发给 `sched::set_pip_enabled(enabled)`，由调度器统一完成不动点重算与跨核 `IPI_RESCHED` |
-| `pip_enabled()` 使用 `Relaxed` 或硬编码返回 `false` | 火星探路者试验退化为 22 ticks，`ABLATION_G4` 中 `pip_inherits=0` 且协调者中位数停留在 74.89M cyc | 使用 `PIP_ENABLED.load(Ordering::Acquire)` 与 `store_pip_enabled_raw` 的 `Release` 配对同步 |
-
-### 4.4 HUD 观测与判分点
-
-- 在 `vexel>` 按 `F3` 进入调度面板，按 `1/2/3` 热切 RR/MLFQ/EEVDF，按 `P` 现场触发 20-tick 火星探路者试验，观察右上角 `22t -> 2t (~11.0x)` 与甘特图中的 `PipInh`/`PipRest` 标记。
-- **自动判分硬断言**：`[PASS] Mars Pathfinder PIP:`、`[PASS] Dynamic PIP Rebuild & Defer:`、`ABLATION_G4` 满足 `cpus >= 4` 且 `pip_inherits >= 1`。
-
-## 五、Lab 3（25 分）：ext4 JBD2 WAL 两趟崩溃恢复与 65 点掉电检验
-
-### 5.1 挖空目标与函数上下文走读
-
+### 5.1 靶点签名与持锁上下文
 - **目标文件**：`kernel/src/fs/ext4/jbd2.rs`
-- **目标方法**：`Ext4Inner::replay_journal(&mut self) -> Result<(), VfsError>` 中的 Pass 2 已提交事务重放循环
-- **持锁与执行上下文**：在挂载恢复阶段持有 `Ext4Fs::inner`（`TaskMutex`，开中断任务上下文）调用，可安全通过 `self.read_block` 读取日志物理块并通过 `page_cache::write_block` 写回目标磁盘块。Pass 1 已完成扫描并填充好 `committed_txns`（含 `txn.seq` 与 `txn.writes`）和 `revoke_map`（`target_blk -> max_rev_seq`）。
+- **靶点方法**：`Ext4Inner::replay_journal(&mut self) -> Result<(), VfsError>` 的 Pass 2 已提交事务重放循环（`TODO(Lab 3)`）。
+- **持锁上下文**：挂载恢复期持有 `Ext4Fs::inner`（`TaskMutex`，开中断任务上下文），可安全调用 `self.read_block` 与 `page_cache::write_block`。
 
-### 5.2 解题所需内核辅助 API 速查
+### 5.2 细粒度 100 分评分标准与排障阶梯
 
-| 内核辅助函数 / 常量 | 所属模块与签名 | 作用与说明 |
-| :--- | :--- | :--- |
-| `seq_le(a: u32, b: u32) -> bool` | `fs::ext4::jbd2` | 处理 32 位日志序列号回绕的有符号差值比较 `a <= b` |
-| `self.jbd2.journal_blocks[data_jblk]` | `Jbd2Info` | 将日志内逻辑块索引 `data_jblk` 映射为磁盘物理块号 `src_phys` |
-| `self.read_block(src_phys, &mut payload)` | `Ext4Inner -> Result<(), VfsError>` | 从底层块设备读出 4 KiB 日志载荷块 |
-| `put_be32(&mut payload, 0, JBD2_MAGIC)` | `fs::ext4::layout` | 当 `escaped == true` 时将载荷块首 4 字节大端还原为 `JBD2_MAGIC` |
-| `page_cache::write_block(dev_id, &dev, target_blk, &payload)` | `fs::page_cache` | 将重放载荷写入目标 ext4 物理块，返回错误时用 `VfsError::from` 转换 |
+| 检查点 | 分值 | 自动判分依据 | 常见错误与排障提示 |
+| :--- | :---: | :--- | :--- |
+| **L3.1** 日志识别与挂载恢复 | 20 | `[PASS] ext4 JBD2 Recovery:` | 确认 Pass 2 循环完成后递增 `replayed_blks` 并清除恢复标志 |
+| **L3.2** `TxGuard` 事务保护与 Checkpoint 安全 | 20 | `[PASS] ext4 TxGuard & Checkpoint Safety:` | 检查异常回滚路径是否污染页缓存 |
+| **L3.3** 65 场景故障注入零损坏 | 20 | `[BENCH-CRASH]` `crash_points=65` 且 `corruptions=0` | 必须检查 `revoke_map.get(&target_blk)` 并用 `seq_le(txn.seq, rev_seq)` 防 32 位序号回绕 |
+| **L3.4** 外层宿主机 `e2fsck -fn == 0` | 20 | 判分器对 QEMU 实盘改写的 `ext4.img` 运行 `e2fsck -fn` 退出码 `== 0` | 遗漏 `if escaped { put_be32(&mut payload, 0, JBD2_MAGIC); }` 将导致魔数块损坏 |
+| **L3.5** 已提交重放与撕裂回退统计 | 20 | `[BENCH-CRASH]` `jbd2_replays >= 1, torn_rollbacks >= 1, zero_leak=ok` | 核对 `replayed_blks` 计数与重放后刷盘清理 |
 
-### 5.3 典型错误写法与排障对照
+---
 
-| 典型错误写法 | 触发的内核故障现象 | 排障思路 |
-| :--- | :--- | :--- |
-| 忘记检查 `revoke_map` 或直接用 `txn.seq <= rev_seq` 忽略 32 位回绕 | 已删除或被后续事务覆盖的元数据块被旧事务日志回写污染，`bench-crash` 报 `corruptions > 0` 或 `e2fsck -fn` 报错 | 先查 `revoke_map.get(&target_blk)`，若存在且 `seq_le(txn.seq, rev_seq)` 为真则 `continue` 跳过重放 |
-| 漏处理 `escaped` 标志（`JBD2_FLAG_ESCAPE`） | 前 4 字节恰好等于 `0xC03B3998` 的数据或目录块恢复后首 4 字节保持全零导致校验失配 | 写入前判断 `if escaped { put_be32(&mut payload, 0, JBD2_MAGIC); }` |
-| 忘记将 `replayed_blks` 设为 `mut` 并递增 | 日志恢复统计字段 `replayed_blocks` 恒为 0，自检断言失败 | 每成功调用一次 `page_cache::write_block` 即执行 `replayed_blks += 1` |
+## 六、Lab 4（100 分）：工作空间内容去重、安全围栏与历史页数缓存优化
 
-### 5.4 观测与判分点
+### 6.1 靶点签名与持锁上下文
+- **目标文件 1（Lab 4A）**：`kernel/src/fs/workspace/cas.rs` — `pub(super) fn put_write_buffer(mut wb: WriteBuffer) -> Result<CasBlobRef, CheckoutError>`
+- **目标文件 2（Lab 4B）**：`kernel/src/fs/workspace/policy.rs` — `fn is_secret_segment(seg: &str) -> bool`
+- **目标文件 3（Lab 4C）**：`kernel/src/fs/workspace/history.rs` — `pub(super) fn unique_cas_pages(&self) -> usize`
+- **锁序铁律**：`CAS_STORE` 为第 12 级叶级 `IrqSpinLock`，**严禁在锁内算 SHA-256 或调用 `free_pages_outside_lock`**；必须先在锁外算哈希，锁内查重合并引用计数，释锁后再归还重复页。
 
-- 在 `vexel>` 执行 `disk` 与 `bench-crash`，核对 65 点掉电结果：`state_S0=24 state_S1=32 state_S2=9`、`jbd2_replays=26`、`torn_rollbacks=4`、`corruptions=0`。
-- **自动判分硬断言**：`[PASS] ext4 JBD2 Recovery:`、`[PASS] ext4 TxGuard & Checkpoint Safety:`、`crash_points == 65`、`corruptions == 0`、`jbd2_replays >= 1`、`torn_rollbacks >= 1`。
+### 6.2 细粒度 100 分评分标准与排障阶梯
 
-## 六、Lab 4（25 分）：内存态页级 CAS 工作区去重与 Secret 零信任拦截（`fs/layerfs`）
+| 检查点 | 分值 | 自动判分依据 | 常见错误与排障提示 |
+| :--- | :---: | :--- | :--- |
+| **L4.1** 整文件 SHA-256 CAS 去重 | 20 | `[PASS] Workspace 4-Layer Engine` `dedup_hits >= +1` 且 `ABLATION_G1` `lfs_cas_saved >= 1, lfs_wb=0` | 命中已有 `hash` 时须 `saturating_add(1)` 递增 `refcount` 并移出 `pages` 在锁外释放 |
+| **L4.2** 敏感凭证路径安全围栏拦截 | 20 | `[BENCH][AGENT_DEMO]` `secret_deny >= 1` 且 `CONTRACT_DEMO PASS` | `is_secret_segment` 须同时覆盖 `.ssh`/`.gnupg`/`.aws`/`.kube`/`.docker` 与 `is_secret_basename(seg)` |
+| **L4.3** 历史页数缓存与慢算黄金基准零误差 | 20 | `[LAB_CHK][L4_HIST_CACHE]` `golden_diff=0, fork_ok=true, rewind_ok=true` | 确认结构变更后缓存已同步更新 |
+| **L4.4** 定量性能门禁：稳态写入全量重扫 `== 0` | 20 | `[LAB_CHK][L4_HIST_CACHE]` `steady_full_scans=0` 且 `off_full_scans >= 1` | 当 `HISTORY_PAGE_CACHE_ENABLED.load(Ordering::Acquire)` 为真时直接返回 `self.cached_history_unique_pages` |
+| **L4.5** 回退与清理零 CAS/页帧泄漏 | 20 | `cas_blobs=0, cas_pages=0, mem_tier=0, zero_drift=ok` | 检查未命中分支是否正确维护 `CAS_ACTIVE_PAGES` 与 `CAS_ACTIVE_BLOBS` |
 
-### 6.1 挖空目标与函数上下文走读
+---
 
-- **目标文件 1（Lab 4A）**：`kernel/src/fs/layerfs/cas.rs` 中的 `pub(super) fn put_write_buffer(mut wb: WriteBuffer) -> Result<CasBlobRef, CheckoutError>`
-- **目标文件 2（Lab 4B）**：`kernel/src/fs/layerfs/policy.rs` 中的 `fn is_secret_segment(seg: &str) -> bool`
-- **持锁与执行上下文**：`CAS_STORE` 属于第 12 级叶级 `IrqSpinLock`，其持锁临界区内**严禁执行 SHA-256 计算，严禁调用 `buddy::free_frame` 或 `free_pages_outside_lock`**。必须先在锁外算完 `hash = wb.sha256()`，锁内仅查表并取回待释放的重复页列表 `Option<Vec<PhysAddr>>`，释锁后再释放重复页。
+## 七、Lab 5（100 分）：分层内存配额原子回滚与共享执行环境
 
-### 6.2 解题所需内核辅助 API 速查
+### 7.1 靶点签名与持锁上下文
+- **目标文件 1（Lab 5A）**：`kernel/src/mm/address_space.rs` — `SandboxMemAccount::try_charge_common_inner(&self, pages: u32, record_hit: bool) -> Result<(), ()>`
+- **目标文件 2（Lab 5B）**：`kernel/src/agent/domain.rs` — `impl Drop for DomainCreateTx { fn drop(&mut self) }`
+- **锁序铁律**：`try_charge_common_inner` 全程无锁原子 CAS，可在 `#PF` 关中断路径调用；`DomainCreateTx::drop` 必须严格按 **`4 (cpu_stats_slot) → 3 (restore_account_transactional) → 2 (release_write_lease) → 1 (清空 Creating 槽)`** 逆序回滚，且严禁在持有 `DOMAIN_REGISTRY` 自旋锁时调用 `sched::*`、`checkout::*` 或析构 `Arc<SandboxMemAccount>`。
 
-| 内核辅助函数 / 静态量 | 所属模块与签名 | 作用与说明 |
-| :--- | :--- | :--- |
-| `CAS_STORE` | `fs::layerfs::cas` 中的 `IrqSpinLock<BTreeMap<BlobHash, CasBlob>>` | 全局 SHA-256 去重内容表 |
-| `CAS_DEDUP_HITS` / `CAS_DEDUP_SAVED_PAGES` | `AtomicU64` | 去重命中次数与节省的 4 KiB 物理页计数（均使用 `Ordering::AcqRel` 累加） |
-| `CAS_ACTIVE_BLOBS` / `CAS_ACTIVE_PAGES` | `AtomicUsize` | 当前活跃去重对象数与物理页数，新插入时同步更新 |
-| `free_pages_outside_lock(pages)` | `fs::layerfs::cas` | 在 `CAS_STORE` 锁外归还重复 Buddy 帧（自动执行 `PG_ZERO_ON_FREE`）并扣减 `MEM_TIER_USED_PAGES` |
-| `is_secret_basename(seg)` | `fs::layerfs::policy -> bool` | 已实现的文件名级凭据匹配（覆盖 `.env` 且排除 `.env.example` 等模板、`*.pem`、`*.key`、`credentials*` 等） |
+### 7.2 细粒度 100 分评分标准与排障阶梯
 
-### 6.3 典型错误写法与排障对照
+| 检查点 | 分值 | 自动判分依据 | 常见错误与排障提示 |
+| :--- | :---: | :--- | :--- |
+| **L5.1** 子级配额约束与越界拦截 | 15 | `[PASS] Capsicum Quotas:` 且 `[BENCH][AGENT_DEMO]` `quota_deny >= 1` | 核对子级无锁 CAS 上限检查 |
+| **L5.2** 父级总额约束与双层隔离 | 20 | `[LAB_CHK][L5_QUOTA]` `sess_limit=8, a_limit=6, b_limit=6, retry_after_release=ok` | 核对 `child -> parent` 递归顺序 |
+| **L5.3** VM/工作空间统一计费与独占写租约 | 20 | `[LAB_CHK][L5_DOM_TX]` `net_transfer=ok, double_charge=0, busy_lease=ok` | 检查同分支第二写域是否返回 `EBUSY` |
+| **L5.4** 父拒原子回滚（`Session=8/A=6/B=6`） | 20 | `[LAB_CHK][L5_QUOTA]` `b_after_reject=3, sess_after_reject=8, zero_drift=ok` | 父级 `try_charge_common_inner` 失败时立即 `self.rollback_used_self_only(pages)` 并按 `record_hit` 累加 `quota_hits` |
+| **L5.5** 有限额 `fork` 继承与槽满逆序撤销 | 15 | `[LAB_CHK][L5_DOM_TX]` `slots_full_rollback=ok, fork_inherit=ok, close_transfer=ok` | 检查 `DomainCreateTx::drop` 在 `!self.committed` 时是否按 4→3→2→1 完整释放且在锁外 `drop(session_account)` |
+| **L5.6** 清理零漂移与 ELF 只读页共享观测 | 10 | `[LAB_CHK][L5_ELF_SHARE]` `shared_ro_pages>=1, saved_frames>=1, q_off==q_on, buddy_leaked=0, slub_leaked=0` 且 `[BENCH_CONCURRENT] SMOKE PASS` | 核对逻辑配额独立计费与物理共享帧退出释放归零 |
 
-| 典型错误写法 | 触发的内核故障现象 | 排障思路 |
-| :--- | :--- | :--- |
-| 在 `CAS_STORE.lock()` 作用域内部调用 `free_pages_outside_lock(pages)` | 违反第 12 级 `CAS_STORE` 不得持锁调 `BUDDY` 锁序，4 核并发下存在死锁风险且延长关中断窗口 | 将 `Some(pages)` 从锁块返回值带出，在花括号结束释放 `store` 守卫后再调用 `free_pages_outside_lock` |
-| 去重命中时忘记 `existing.refcount += 1` | 首个引用析构时提前把共享 CAS 页释放，后续引用读取触发 UAF 或 `cas_blobs` 统计异常 | 命中已有 `hash` 时使用 `saturating_add(1)` 递增 `refcount` 并返回同一 `hash` 的 `CasBlobRef` |
-| `is_secret_segment` 遗漏目录名（如 `.ssh`、`.aws`）或漏调 `is_secret_basename` | `demo agent` 报 `secret_deny=0`，敏感目录或 `.env` 文件被沙箱读取 | 同时匹配 `.ssh`、`.gnupg`、`.aws`、`.kube`、`.docker` 与 `is_secret_basename(seg)` |
+---
 
-### 6.4 沙箱实操与判分点
+## 八、白盒 HUD 课堂观测与综合思考题
 
-在 `vexel>` 输入 `sh` 进入 Ring 3 Shell，运行以下完整时间线与沙箱实操序列，然后按 `F4` 观察 `LayerFS` 去重计数与安全审计环：
+### 8.1 实时 HUD 观测指南
+- **`F1:Memory`**（Lab 1 / Lab 5）：实时查看 Buddy Order 0–10 分布、SLUB 8 档对象占用、**逻辑配额 vs 物理唯一帧双口径分账**（`Logical(VM/WT)` vs `Phys(Priv/SharedMap/Unique)`）与 **`ELF-ROCache` 共享省帧**。
+- **`F2:VMM/PT`**（Lab 1）：按空格键切换 2 MiB 大页演示，对比 `x86_64` 四级（`PML4->PDPT->PD->PT`）与 `RISC-V 64` Sv39 三级（`L2->L1->L0`）页表遍历与内核 VMA 映射。
+- **`F3:Sched/PIP`**（Lab 2）：按 `1/2/3` 切换 RR/MLFQ/EEVDF，按 `P` 触发 20-tick 火星探路者试验，实时观察 **执行域 CPU 份额表（`Domain Share`）** 与 4 核甘特图。
+- **`F4:FS/Audit`**（Lab 3 / Lab 4）：按 `C` 切换 LRU/Clock，观测四大挂载点、工作空间 CAS 去重计数与 64 条安全审计环。
 
-```text
-wt create lab_ws /mnt/ext4/var
-echo hello_layerfs > /wt/lab_ws/a.rs
-wt commit lab_ws
-echo hello_layerfs > /wt/lab_ws/b.rs
-wt commit lab_ws
-wt log lab_ws
-wt branch lab_ws lab_alt
-domrun lab_ws 256 cat a.rs
-domrun lab_ws 256 cat .env
-wt discard lab_alt
-wt discard lab_ws
-exit
-```
-
-- **自动判分硬断言**：`[PASS] LayerFS 4-Layer Engine` 且 `dedup_hits >= +1`、`cas_blobs=0 cas_pages=0`；`ABLATION_G1` 满足 `lfs_cas_saved >= 1` 与 `lfs_wb == 0`；`AGENT_DEMO` 满足 `secret_deny >= 1`；输出 `CONTRACT_DEMO PASS`。
-
-## 七、拓展思考题
-
-1. **跨层配额协同（Lab 1 + Lab 4）**：若用户态虚拟内存与内存态工作区层（`fs/layerfs`）物理页分开记账，失控进程可以通过哪种写入模式绕过内存限制？两级延迟退费不变量 $I_{\text{pending}}$ 如何避免紧配额下的假阳性 `ENOMEM`？
-2. **多核锁序设计（Lab 2 + Lab 4）**：为什么 `put_write_buffer` 必须先在锁外算哈希、释锁后再归还重复页？在 4 核高并发提交场景下，这对系统吞吐和中断延迟有何影响？
-3. **内存态快照与持久化边界（Lab 3 + Lab 4）**：结合消融组 1（400× 建分支、21× 省页、0 盘回写）与 65 点掉电矩阵（`corruptions=0`），分析将探索期工作树驻留内存态而仅在显式三路合并时经 JBD2 落盘的系统工程权衡。
+### 8.2 综合拓展思考题
+1. **跨架构页表与陷阱（Lab 1）**：同一份用户态 CoW 写入在 `x86_64`（硬件 `A/D`、`CR2`、4 级表）与 `RISC-V 64`（Sv39 软件 `A/D`、`stval/scause`、3 级表）上的硬件路径有何异同？为什么 VexelOS 仍可用同一套上层缺页策略复用？
+2. **执行域 CPU 与内存协同（Lab 2 + Lab 5）**：为何外层 Stride 需要 `reserved_pass_delta` 防多核震荡，而 `mm::elf_cache` 在物理上共享只读页的同时却要求逻辑配额按执行域独立计费？
+3. **锁序、缓存与持久化边界（Lab 3 + Lab 4）**：为什么工作空间历史唯一页数缓存能够在稳态写入下将全量重扫降至 `0`，而在 `rewind`/`trim` 时又不能仅靠简单减法维护？结合 65 场景掉电测试分析将探索期驻留内存而显式合并经 `ext4/JBD2` 持久化的工程取舍。
