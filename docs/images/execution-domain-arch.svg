@@ -70,7 +70,7 @@
   <rect x="300" y="208" width="252" height="74" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.1"/>
   <text x="312" y="227" class="t-sec">两层公平调度 &amp; 真实 on-CPU 记账</text>
   <text x="312" y="244" class="t-box-b">外层域 Stride (w∈[10,1000], 多核预留)</text>
-  <text x="312" y="260" class="t-box-b">内层 EEVDF · fork 不增外层份额</text>
+  <text x="312" y="260" class="t-box-b">内层 EEVDF · 1C 前台总耗降 64%–75%</text>
   <text x="312" y="275" class="t-box-b">跨域 PIP 越组提权 · 费用归持锁原域</text>
   <line x1="282" y1="245" x2="298" y2="245" stroke="#0284c7" stroke-width="1.3" marker-end="url(#c-sky)"/>
 

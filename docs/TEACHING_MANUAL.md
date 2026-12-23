@@ -56,8 +56,9 @@ make iso-smoke && make grade
 python3 scripts/grade-labs.py --lab 2 --no-build
 make iso-smoke-rv64 && python3 scripts/grade-labs.py --lab 2 --arch riscv64 --no-build
 
-# 助教/CI 双向防假绿门禁：在隔离 /tmp 副本验证参考解 500/500 PASS + 5 份挖空补丁 5/5 FAIL
+# 助教/CI 双向防假绿门禁：在隔离临时副本验证参考解 500/500 PASS + 5 份挖空补丁 5/5 FAIL（支持 --arch riscv64）
 make check-solutions
+python3 scripts/grade-labs.py --arch riscv64 --check-solutions --lab 1
 
 # 还原参考实现（已编辑 TODO 时可用 git checkout -- <文件>）
 python3 scripts/grade-labs.py --restore lab2
@@ -175,15 +176,41 @@ python3 scripts/grade-labs.py --restore lab2
 
 ---
 
-## 八、白盒 HUD 课堂观测与综合思考题
+## 八、Exp E4 最小离线双架构教学 Harness（3 分钟课堂演示手册）
 
-### 8.1 实时 HUD 观测指南
+除 5 套 100 分源码实现实验外，VexelOS 内置 **Exp E4 最小离线双架构教学 Harness**（位于 `user/src/exp_e/e4_harness.rs`，随 `/bin/bench_concurrent.elf` 打包），无需外网或外部模型 API，**3 分钟即可在 `x86_64` KVM 与 `RISC-V 64` TCG 双端完成“AI Agent 双分支隔离试错 → 独立验收 → 仅合并正确分支并彻底清理失败孤儿”的完整课堂实操演示**。
+
+### 8.1 课堂一键运行命令（正例 + 3 项反例防假绿）
+
+```bash
+# 1. 一键跑通 x86_64 全部 2 项正例 + 3 项反例门禁（含测后 e2fsck -fn == 0）
+bash scripts/run-exp-e.sh --arch x86_64 --exp e4
+
+# 2. 切换至 RISC-V 64 验证同一教学场景的双架构语义完全等价
+bash scripts/run-exp-e.sh --arch riscv64 --exp e4
+```
+
+也可以在交互式 `/bin/sh.elf` 中逐条手动执行，现场向学生展示每个检查点的串口审计输出：
+
+| 课堂步骤 | `/bin/sh.elf` 现场命令 | 教学要点与预期 `VERDICT` |
+| :---: | :--- | :--- |
+| **Step 1（默认正例）** | `/bin/bench_concurrent.elf exp-e4` | 候选 A 产出错误补丁、候选 B 产出正确补丁；独立校验器拒绝 A、归并 B，并输出 `merged=B parent_reject_ok=1 orphans_zero=1 mem_reconciled=1 VERDICT=PASS` (`rc=0`) |
+| **Step 2（输入驱动）** | `/bin/bench_concurrent.elf exp-e4 --input alt_seed_99` | 证明预期摘要随输入动态变化而非硬编码常量，准确归并 `B` (`rc=0`) |
+| **Step 3（交换反例）** | `/bin/bench_concurrent.elf exp-e4 --neg-swap` | 交换 A/B 角色与起跑顺序后准确切换归并 `A`，排除槽位或执行顺序偏置 (`rc=0`) |
+| **Step 4（全错拒合）** | `/bin/bench_concurrent.elf exp-e4 --neg-both-wrong` | 两支候选皆错时严格零合并，验证宿主文件与基线逐字节一致 (`merged=NONE host_eq_baseline=1`, `rc=0`) |
+| **Step 5（跳检必败）** | `/bin/bench_concurrent.elf exp-e4 --neg-fault-skip-check` | 故意注入“跳过校验强合失败分支”缺陷，由独立后置检查器确定性抓包并返 `fault_detected=1 VERDICT=FAIL` (`rc=1`) |
+
+---
+
+## 九、白盒 HUD 课堂观测与综合思考题
+
+### 9.1 实时 HUD 观测指南
 - **`F1:Memory`**（Lab 1 / Lab 5）：实时查看 Buddy Order 0–10 分布、SLUB 8 档对象占用、**逻辑配额 vs 物理唯一帧双口径分账**（`Logical(VM/WT)` vs `Phys(Priv/SharedMap/Unique)`）与 **`ELF-ROCache` 共享省帧**。
 - **`F2:VMM/PT`**（Lab 1）：按空格键切换 2 MiB 大页演示，对比 `x86_64` 四级（`PML4->PDPT->PD->PT`）与 `RISC-V 64` Sv39 三级（`L2->L1->L0`）页表遍历与内核 VMA 映射。
 - **`F3:Sched/PIP`**（Lab 2）：按 `1/2/3` 切换 RR/MLFQ/EEVDF，按 `P` 触发 20-tick 火星探路者试验，实时观察 **执行域 CPU 份额表（`Domain Share`）** 与 4 核甘特图。
 - **`F4:FS/Audit`**（Lab 3 / Lab 4）：按 `C` 切换 LRU/Clock，观测四大挂载点、工作空间 CAS 去重计数与 64 条安全审计环。
 
-### 8.2 综合拓展思考题
+### 9.2 综合拓展思考题
 1. **跨架构页表与陷阱（Lab 1）**：同一份用户态 CoW 写入在 `x86_64`（硬件 `A/D`、`CR2`、4 级表）与 `RISC-V 64`（Sv39 软件 `A/D`、`stval/scause`、3 级表）上的硬件路径有何异同？为什么 VexelOS 仍可用同一套上层缺页策略复用？
 2. **执行域 CPU 与内存协同（Lab 2 + Lab 5）**：为何外层 Stride 需要 `reserved_pass_delta` 防多核震荡，而 `mm::elf_cache` 在物理上共享只读页的同时却要求逻辑配额按执行域独立计费？
 3. **锁序、缓存与持久化边界（Lab 3 + Lab 4）**：为什么工作空间历史唯一页数缓存能够在稳态写入下将全量重扫降至 `0`，而在 `rewind`/`trim` 时又不能仅靠简单减法维护？结合 65 场景掉电测试分析将探索期驻留内存而显式合并经 `ext4/JBD2` 持久化的工程取舍。

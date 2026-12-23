@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-label="Exp A 修复反转、Exp D 五段归因与 Exp E3 100 轮长期稳定性实测图">
+  <defs>
+    <style>
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #475569; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #1e3a5f; }
+      .sec-w  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #ffffff; }
+      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f172a; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #334155; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #475569; }
+      .teal   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f766e; }
+      .amber  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b45309; }
+      .red    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b91c1c; }
+      .mono   { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 600; fill: #1e3a5f; }
+      .monos  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 9.5px; font-weight: 400; fill: #334155; }
+      .monow  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 700; fill: #ffffff; }
+      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #1e3a5f; }
+    </style>
+    <marker id="arr-navy" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="560" fill="#ffffff"/>
+  <text x="24" y="30" class="title">Exp A 根治反转、Exp D 4C 五段归因与 Exp E3 100 轮零漂移长期稳定性</text>
+  <text x="24" y="48" class="sub">x86_64 KVM 512 MiB 空载官方实测 · Exp A 30 对 / Exp D 480 轮 / Exp E3 100 轮 84,100 次真实读写与建域回收</text>
+  <line x1="24" y1="58" x2="896" y2="58" stroke="#cbd5e1" stroke-width="1"/>
+
+  <!-- TOP-LEFT: Panel (a) Exp A -->
+  <rect x="24" y="70" width="426" height="222" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="24" y="70" width="356" height="22" rx="3" fill="#1e3a5f"/>
+  <text x="34" y="85" class="sec-w">(a) Exp A：512 B P95 根治反转与 1 MiB 加速 (1C KVM)</text>
+
+  <!-- Sub-chart 1: 512B P95 before vs after -->
+  <rect x="38" y="102" width="194" height="176" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="135" y="119" text-anchor="middle" class="sec">1C 512 B P95 (4 KiB 读)</text>
+  <!-- Horizontal bar scale: max 720k -> 140px -->
+  <text x="48" y="144" class="bm">修复前 (原 Buddy 整页分配)</text>
+  <rect x="48" y="150" width="166" height="20" rx="2" fill="#fca5a5" stroke="#b91c1c"/>
+  <text x="54" y="164" class="red">697,047 cyc (+58.90%)</text>
+
+  <text x="48" y="192" class="bm">修复后 (SLUB 快路径 + 提升守卫)</text>
+  <rect x="48" y="198" width="24" height="20" rx="2" fill="#0f766e"/>
+  <text x="78" y="212" class="teal">90,525 cyc (-11.73%)</text>
+
+  <rect x="48" y="232" width="174" height="36" rx="2" fill="#f0fdfa" stroke="#0f766e"/>
+  <text x="135" y="248" text-anchor="middle" class="teal">绝对 P95 压降 7.70×</text>
+  <text x="135" y="262" text-anchor="middle" class="bm">1C 512 B 中位亦降 -1.12%</text>
+
+  <!-- Sub-chart 2: 1 MiB 1C & 4C -->
+  <rect x="244" y="102" width="194" height="176" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="341" y="119" text-anchor="middle" class="sec">1 MiB 读缓冲收益 (30 对)</text>
+  <text x="254" y="140" class="bm">SYS_READ: 4,096 → 256 (-93.75%)</text>
+
+  <text x="254" y="161" class="bb">1C 中位 (-27.39%)</text>
+  <rect x="254" y="166" width="144" height="12" rx="1" fill="#94a3b8"/>
+  <rect x="254" y="180" width="105" height="12" rx="1" fill="#1e3a5f"/>
+  <text x="364" y="190" class="mono">77.8M</text>
+
+  <text x="254" y="210" class="bb">1C P95 (<tspan class="teal" font-weight="700">-40.12%</tspan>)</text>
+  <rect x="254" y="215" width="164" height="12" rx="1" fill="#94a3b8"/>
+  <rect x="254" y="229" width="98" height="12" rx="1" fill="#0f766e"/>
+  <text x="357" y="239" class="mono">79.3M</text>
+
+  <text x="254" y="260" class="bm">4C 1 MiB: 中位 -24.83% · P95 -27.52%</text>
+  <text x="254" y="272" class="bm">灰=256 B 基线 · 深色=4 KiB 优化</text>
+
+  <!-- TOP-RIGHT: Panel (b) Exp D 4C N=1..4 5-Phase & PIT Bucket -->
+  <rect x="466" y="70" width="430" height="222" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="466" y="70" width="388" height="22" rx="3" fill="#0f766e"/>
+  <text x="476" y="85" class="sec-w">(b) Exp D 4C：5 段拆分、0/480 尖刺与 N=3 vs N=4 PIT 桶</text>
+
+  <!-- 5-Phase Stacked Bars for Warm on (N=1..4, normalized in M cyc; max 1.5M) -->
+  <rect x="480" y="102" width="402" height="110" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="490" y="118" class="sec">4C Warm (elf_cache=on) 中位 5 段分解 (k cyc, H=25 省 100 帧)</text>
+  <!-- Legend -->
+  <rect x="490" y="124" width="9" height="8" fill="#1e3a5f"/><text x="502" y="131" class="bm">exec</text>
+  <rect x="536" y="124" width="9" height="8" fill="#0f766e"/><text x="548" y="131" class="bm">barrier</text>
+  <rect x="592" y="124" width="9" height="8" fill="#b45309"/><text x="604" y="131" class="bm">work</text>
+  <rect x="638" y="124" width="9" height="8" fill="#94a3b8"/><text x="650" y="131" class="bm">reclaim+create</text>
+
+  <!-- Scale: 1500k -> 225px (0.15 px/k) -->
+  <!-- N=1: total 542k -->
+  <text x="490" y="151" class="mono">N=1</text>
+  <rect x="524" y="140" width="46" height="13" fill="#1e3a5f"/>
+  <rect x="570" y="140" width="2" height="13" fill="#0f766e"/>
+  <rect x="572" y="140" width="13" height="13" fill="#b45309"/>
+  <rect x="585" y="140" width="20" height="13" fill="#94a3b8"/>
+  <text x="613" y="150" class="monos">542k (27/3/0) 省 25p</text>
+
+  <!-- N=2: total 776k -->
+  <text x="490" y="169" class="mono">N=2</text>
+  <rect x="524" y="158" width="56" height="13" fill="#1e3a5f"/>
+  <rect x="580" y="158" width="2" height="13" fill="#0f766e"/>
+  <rect x="582" y="158" width="32" height="13" fill="#b45309"/>
+  <rect x="614" y="158" width="32" height="13" fill="#94a3b8"/>
+  <text x="654" y="168" class="monos">776k (30/0/0) 省 50p</text>
+
+  <!-- N=3: total 1091k -->
+  <text x="490" y="187" class="mono">N=3</text>
+  <rect x="524" y="176" width="73" height="13" fill="#1e3a5f"/>
+  <rect x="597" y="176" width="9" height="13" fill="#0f766e"/>
+  <rect x="606" y="176" width="44" height="13" fill="#b45309"/>
+  <rect x="650" y="176" width="41" height="13" fill="#94a3b8"/>
+  <text x="698" y="186" class="teal">1.09M (30/0/0) 省 75p</text>
+
+  <!-- N=4: total 1442k -->
+  <text x="490" y="205" class="mono">N=4</text>
+  <rect x="524" y="194" width="96" height="13" fill="#1e3a5f"/>
+  <rect x="620" y="194" width="10" height="13" fill="#0f766e"/>
+  <rect x="630" y="194" width="66" height="13" fill="#b45309"/>
+  <rect x="696" y="194" width="44" height="13" fill="#94a3b8"/>
+  <text x="748" y="204" class="mono">1.44M (23/7/0)</text>
+
+  <!-- Key Findings Box for Exp D -->
+  <rect x="480" y="220" width="402" height="58" rx="3" fill="#f0fdfa" stroke="#0f766e"/>
+  <text x="490" y="236" class="teal">480 轮 4C 归因结论：exec/barrier ≥5M 尖刺严格为 0 / 480 (0.00%)</text>
+  <text x="490" y="252" class="bb">• 非超订 N=3 (4 任务满 4 核)：119/120 轮落 0-tick，Warm e2e -0.80%</text>
+  <text x="490" y="267" class="bb">• 超订 N=4 (5 任务争 4 核)：空载 Warm e2e -0.53% / P95 -1.69%，净省 100 帧</text>
+
+  <!-- BOTTOM: Panel (c) Exp E3 100-Round Stability Curve -->
+  <rect x="24" y="304" width="872" height="240" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="24" y="304" width="470" height="22" rx="3" fill="#1e3a5f"/>
+  <text x="34" y="319" class="sec-w">(c) Exp E3：100 轮 84,100 次操作长期回收稳定性与零漂移曲线 (1C KVM)</text>
+
+  <!-- Legend + Zero-leak badge -->
+  <line x1="510" y1="315" x2="534" y2="315" stroke="#1e3a5f" stroke-width="2.2"/>
+  <text x="540" y="319" class="bm">batch_p95 中位 (k cyc)</text>
+  <line x1="670" y1="315" x2="694" y2="315" stroke="#0f766e" stroke-width="2.2"/>
+  <text x="700" y="319" class="bm">batch_p50 中位 (k cyc)</text>
+
+  <!-- Chart Area -->
+  <rect x="64" y="352" width="814" height="146" fill="#ffffff" stroke="#e2e8f0"/>
+  <!-- Highlight cold ramp window 00-09 -->
+  <rect x="64" y="352" width="76" height="144" fill="#fffbeb" opacity="0.7"/>
+  <text x="102" y="366" text-anchor="middle" class="bm">冷态窗</text>
+
+  <!-- Horizontal grid lines: 0, 350k, 700k, 1050k, 1400k -->
+  <line x1="64" y1="372" x2="878" y2="372" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="58" y="376" text-anchor="end" class="monos">1400k</text>
+  <line x1="64" y1="403" x2="878" y2="403" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="58" y="407" text-anchor="end" class="monos">1050k</text>
+  <line x1="64" y1="434" x2="878" y2="434" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="58" y="438" text-anchor="end" class="monos">700k</text>
+  <line x1="64" y1="465" x2="878" y2="465" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+  <text x="58" y="469" text-anchor="end" class="monos">350k</text>
+  <line x1="64" y1="496" x2="878" y2="496" stroke="#334155" stroke-width="1.2"/>
+  <text x="58" y="500" text-anchor="end" class="monos">0</text>
+  <line x1="64" y1="352" x2="64" y2="496" stroke="#334155" stroke-width="1.2"/>
+
+  <polyline fill="none" stroke="#1e3a5f" stroke-width="2.2" points="96.0,383.3 180.0,416.6 264.0,420.0 348.0,419.1 432.0,419.7 516.0,419.8 600.0,420.2 684.0,419.5 768.0,420.3 852.0,418.7"/>
+  <polyline fill="none" stroke="#0f766e" stroke-width="2.2" points="96.0,434.8 180.0,454.4 264.0,455.4 348.0,455.5 432.0,455.5 516.0,454.9 600.0,455.1 684.0,455.0 768.0,455.3 852.0,455.5"/>
+  <circle cx="96" cy="383.3" r="3.5" fill="#1e3a5f"/>  <circle cx="96" cy="434.8" r="3.5" fill="#0f766e"/>  <text x="96" y="510" text-anchor="middle" class="monos">00–09</text>  <circle cx="180" cy="416.6" r="3.5" fill="#1e3a5f"/>  <circle cx="180" cy="454.4" r="3.5" fill="#0f766e"/>  <text x="180" y="510" text-anchor="middle" class="monos">10–19</text>  <circle cx="264" cy="420.0" r="3.5" fill="#1e3a5f"/>  <circle cx="264" cy="455.4" r="3.5" fill="#0f766e"/>  <text x="264" y="510" text-anchor="middle" class="monos">20–29</text>  <circle cx="348" cy="419.1" r="3.5" fill="#1e3a5f"/>  <circle cx="348" cy="455.5" r="3.5" fill="#0f766e"/>  <text x="348" y="510" text-anchor="middle" class="monos">30–39</text>  <circle cx="432" cy="419.7" r="3.5" fill="#1e3a5f"/>  <circle cx="432" cy="455.5" r="3.5" fill="#0f766e"/>  <text x="432" y="510" text-anchor="middle" class="monos">40–49</text>  <circle cx="516" cy="419.8" r="3.5" fill="#1e3a5f"/>  <circle cx="516" cy="454.9" r="3.5" fill="#0f766e"/>  <text x="516" y="510" text-anchor="middle" class="monos">50–59</text>  <circle cx="600" cy="420.2" r="3.5" fill="#1e3a5f"/>  <circle cx="600" cy="455.1" r="3.5" fill="#0f766e"/>  <text x="600" y="510" text-anchor="middle" class="monos">60–69</text>  <circle cx="684" cy="419.5" r="3.5" fill="#1e3a5f"/>  <circle cx="684" cy="455.0" r="3.5" fill="#0f766e"/>  <text x="684" y="510" text-anchor="middle" class="monos">70–79</text>  <circle cx="768" cy="420.3" r="3.5" fill="#1e3a5f"/>  <circle cx="768" cy="455.3" r="3.5" fill="#0f766e"/>  <text x="768" y="510" text-anchor="middle" class="monos">80–89</text>  <circle cx="852" cy="418.7" r="3.5" fill="#1e3a5f"/>  <circle cx="852" cy="455.5" r="3.5" fill="#0f766e"/>  <text x="852" y="510" text-anchor="middle" class="monos">90–99</text>  <text x="104" y="377.3" class="mono">1,272k (冷态爬坡)</text>  <text x="852" y="410.7" text-anchor="end" class="mono">873k</text>  <text x="264" y="469.4" text-anchor="middle" class="teal">458.2k</text>  <text x="852" y="469.5" text-anchor="end" class="teal">457.7k (-0.12% 零漂移)</text>
+
+  <!-- Bottom zero-leak status strip -->
+  <rect x="64" y="518" width="814" height="20" rx="2" fill="#f0fdfa" stroke="#0f766e"/>
+  <text x="471" y="532" text-anchor="middle" class="teal">100 轮 / 84,100 ops 全程零泄漏：buddy_delta=[0..0] · slub_delta=[0..0] · logical_delta=[0..0] · wt_delta=[0..0] · e2fsck=0</text>
+
+</svg>

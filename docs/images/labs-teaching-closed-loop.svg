@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 500" width="920" height="500" role="img" aria-label="VexelOS 原理章节、源码靶点、Lab 1-5 + Exp E4、HUD 与双向门禁教学闭环图">
+  <defs>
+    <style>
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #475569; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #1e3a5f; }
+      .sec-w  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #ffffff; }
+      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f172a; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #334155; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #475569; }
+      .teal   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f766e; }
+      .amber  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b45309; }
+      .red    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b91c1c; }
+      .mono   { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 600; fill: #1e3a5f; }
+      .monos  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 9.5px; font-weight: 400; fill: #334155; }
+      .monow  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 700; fill: #ffffff; }
+      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #1e3a5f; }
+    </style>
+    <marker id="arr-navy" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="500" fill="#ffffff"/>
+  <text x="24" y="30" class="title">VexelOS 零核心侵入五实验与 Exp E4 双架构教学闭环体系</text>
+  <text x="24" y="48" class="sub">主干零污染外置可逆补丁 · x86_64 与 RISC-V 64 同源判分 · 参考解 500/500 PASS + 挖空反例 5/5 FAIL 双向防假绿</text>
+  <line x1="24" y1="58" x2="896" y2="58" stroke="#cbd5e1" stroke-width="1"/>
+
+  <!-- 5 Columns Flow: Theory -> Targets -> Labs + E4 -> HUD -> Gate -->
+  <!-- Column 1: Theory Chapters -->
+  <rect x="24" y="76" width="144" height="332" rx="4" fill="#f0f5fa" stroke="#1e3a5f" stroke-width="1.3"/>
+  <rect x="24" y="76" width="144" height="24" rx="3" fill="#1e3a5f"/>
+  <text x="96" y="92" text-anchor="middle" class="sec-w">1. 原理教材章节</text>
+
+  <rect x="34" y="112" width="124" height="44" rx="3" fill="#ffffff" stroke="#94a3b8"/>
+  <text x="96" y="130" text-anchor="middle" class="bh">第 2–3 章</text>
+  <text x="96" y="146" text-anchor="middle" class="bm">混合大页与裂变</text>
+
+  <rect x="34" y="166" width="124" height="44" rx="3" fill="#ffffff" stroke="#94a3b8"/>
+  <text x="96" y="184" text-anchor="middle" class="bh">第 4 章</text>
+  <text x="96" y="200" text-anchor="middle" class="bm">两层公平与 PIP</text>
+
+  <rect x="34" y="220" width="124" height="44" rx="3" fill="#ffffff" stroke="#94a3b8"/>
+  <text x="96" y="238" text-anchor="middle" class="bh">第 5 章 (上)</text>
+  <text x="96" y="254" text-anchor="middle" class="bm">ext4 + JBD2 恢复</text>
+
+  <rect x="34" y="274" width="124" height="44" rx="3" fill="#ffffff" stroke="#94a3b8"/>
+  <text x="96" y="292" text-anchor="middle" class="bh">第 5 章 (下)</text>
+  <text x="96" y="308" text-anchor="middle" class="bm">CAS / 围栏 / 缓存</text>
+
+  <rect x="34" y="328" width="124" height="68" rx="3" fill="#ffffff" stroke="#94a3b8"/>
+  <text x="96" y="348" text-anchor="middle" class="bh">第 3/6/8 章</text>
+  <text x="96" y="364" text-anchor="middle" class="bm">分层配额、事务域</text>
+  <text x="96" y="380" text-anchor="middle" class="bm">与并发试错闭环</text>
+
+  <!-- Column 2: Kernel Targets -->
+  <rect x="186" y="76" width="184" height="332" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="186" y="76" width="184" height="24" rx="3" fill="#334155"/>
+  <text x="278" y="92" text-anchor="middle" class="sec-w">2. 内核精确源码靶点</text>
+
+  <rect x="196" y="112" width="164" height="44" rx="3" fill="#ffffff" stroke="#1e3a5f"/>
+  <text x="278" y="129" text-anchor="middle" class="mono">address_space.rs</text>
+  <text x="278" y="145" text-anchor="middle" class="monos">split_cow_2m_with_quota</text>
+
+  <rect x="196" y="166" width="164" height="44" rx="3" fill="#ffffff" stroke="#1e3a5f"/>
+  <text x="278" y="183" text-anchor="middle" class="mono">eevdf.rs + rt_mutex.rs</text>
+  <text x="278" y="199" text-anchor="middle" class="monos">settle/pick_domain/pip</text>
+
+  <rect x="196" y="220" width="164" height="44" rx="3" fill="#ffffff" stroke="#0f766e"/>
+  <text x="278" y="237" text-anchor="middle" class="mono">fs/ext4/jbd2.rs</text>
+  <text x="278" y="253" text-anchor="middle" class="monos">replay_journal (Pass 2)</text>
+
+  <rect x="196" y="274" width="164" height="44" rx="3" fill="#ffffff" stroke="#0f766e"/>
+  <text x="278" y="291" text-anchor="middle" class="mono">workspace/{cas,pol,hist}</text>
+  <text x="278" y="307" text-anchor="middle" class="monos">put_wb / secret / unique</text>
+
+  <rect x="196" y="328" width="164" height="68" rx="3" fill="#ffffff" stroke="#b45309"/>
+  <text x="278" y="346" text-anchor="middle" class="mono">address_space+domain</text>
+  <text x="278" y="362" text-anchor="middle" class="monos">try_charge / CreateTx</text>
+  <text x="278" y="379" text-anchor="middle" class="amber">+ exp_e/e4_harness.rs</text>
+
+  <!-- Column 3: Labs 1-5 + Exp E4 -->
+  <rect x="388" y="76" width="178" height="332" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.3"/>
+  <rect x="388" y="76" width="178" height="24" rx="3" fill="#0f766e"/>
+  <text x="477" y="92" text-anchor="middle" class="sec-w">3. 500 分实验 + Exp E4</text>
+
+  <rect x="398" y="112" width="158" height="44" rx="3" fill="#ffffff" stroke="#0f766e"/>
+  <text x="477" y="130" text-anchor="middle" class="teal">Lab 1 (100 分)</text>
+  <text x="477" y="146" text-anchor="middle" class="bm">双架构大页 CoW 裂变</text>
+
+  <rect x="398" y="166" width="158" height="44" rx="3" fill="#ffffff" stroke="#0f766e"/>
+  <text x="477" y="184" text-anchor="middle" class="teal">Lab 2 (100 分)</text>
+  <text x="477" y="200" text-anchor="middle" class="bm">域 CPU 记账与两层调度</text>
+
+  <rect x="398" y="220" width="158" height="44" rx="3" fill="#ffffff" stroke="#0f766e"/>
+  <text x="477" y="238" text-anchor="middle" class="teal">Lab 3 (100 分)</text>
+  <text x="477" y="254" text-anchor="middle" class="bm">JBD2 恢复与 65 掉电</text>
+
+  <rect x="398" y="274" width="158" height="44" rx="3" fill="#ffffff" stroke="#0f766e"/>
+  <text x="477" y="292" text-anchor="middle" class="teal">Lab 4 (100 分)</text>
+  <text x="477" y="308" text-anchor="middle" class="bm">CAS / 围栏 / 0 全扫</text>
+
+  <rect x="398" y="328" width="158" height="32" rx="3" fill="#ffffff" stroke="#0f766e"/>
+  <text x="477" y="348" text-anchor="middle" class="teal">Lab 5 (100 分) 配额回滚</text>
+
+  <rect x="398" y="366" width="158" height="30" rx="3" fill="#fffbeb" stroke="#b45309"/>
+  <text x="477" y="385" text-anchor="middle" class="amber">Exp E4 课堂离线演示</text>
+
+  <!-- Column 4: Whitebox HUD -->
+  <rect x="584" y="76" width="144" height="332" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.3"/>
+  <rect x="584" y="76" width="144" height="24" rx="3" fill="#b45309"/>
+  <text x="656" y="92" text-anchor="middle" class="sec-w">4. F1–F4 白盒 HUD</text>
+
+  <rect x="594" y="112" width="124" height="44" rx="3" fill="#ffffff" stroke="#d97706"/>
+  <text x="656" y="130" text-anchor="middle" class="amber">F1 / F2 HUD</text>
+  <text x="656" y="146" text-anchor="middle" class="bm">4 级 vs Sv39 裂变</text>
+
+  <rect x="594" y="166" width="124" height="44" rx="3" fill="#ffffff" stroke="#d97706"/>
+  <text x="656" y="184" text-anchor="middle" class="amber">F3 HUD</text>
+  <text x="656" y="200" text-anchor="middle" class="bm">域份额表+PIP 甘特</text>
+
+  <rect x="594" y="220" width="124" height="98" rx="3" fill="#ffffff" stroke="#d97706"/>
+  <text x="656" y="256" text-anchor="middle" class="amber">F4 HUD</text>
+  <text x="656" y="274" text-anchor="middle" class="bm">PageCache/CAS 去重</text>
+  <text x="656" y="290" text-anchor="middle" class="bm">64 槽安全审计环</text>
+
+  <rect x="594" y="328" width="124" height="68" rx="3" fill="#ffffff" stroke="#d97706"/>
+  <text x="656" y="348" text-anchor="middle" class="amber">F1 HUD + 串口</text>
+  <text x="656" y="365" text-anchor="middle" class="bm">双口径分账 + 审计</text>
+  <text x="656" y="381" text-anchor="middle" class="bm">正反例 VERDICT</text>
+
+  <!-- Column 5: Dual-Arch Anti-False-Green Gate -->
+  <rect x="746" y="76" width="150" height="332" rx="4" fill="#f0f5fa" stroke="#1e3a5f" stroke-width="1.4"/>
+  <rect x="746" y="76" width="150" height="24" rx="3" fill="#1e3a5f"/>
+  <text x="821" y="92" text-anchor="middle" class="sec-w">5. 双向防假绿门禁</text>
+
+  <rect x="756" y="114" width="130" height="64" rx="3" fill="#f0fdfa" stroke="#0f766e"/>
+  <text x="821" y="132" text-anchor="middle" class="teal">参考解 500/500</text>
+  <text x="821" y="148" text-anchor="middle" class="bb">x86_64 + RV64</text>
+  <text x="821" y="164" text-anchor="middle" class="monos">e2fsck -fn == 0</text>
+
+  <rect x="756" y="190" width="130" height="64" rx="3" fill="#fef2f2" stroke="#b91c1c"/>
+  <text x="821" y="208" text-anchor="middle" class="red">挖空反例 5/5 FAIL</text>
+  <text x="821" y="224" text-anchor="middle" class="bb">隔离临时副本验</text>
+  <text x="821" y="240" text-anchor="middle" class="monos">check-solutions</text>
+
+  <rect x="756" y="266" width="130" height="60" rx="3" fill="#ffffff" stroke="#1e3a5f"/>
+  <text x="821" y="284" text-anchor="middle" class="sec">防误判四重护栏</text>
+  <text x="821" y="300" text-anchor="middle" class="bm">源码新鲜度检查</text>
+  <text x="821" y="314" text-anchor="middle" class="bm">三态归因+禁叠加</text>
+
+  <rect x="756" y="338" width="130" height="58" rx="3" fill="#fffbeb" stroke="#b45309"/>
+  <text x="821" y="356" text-anchor="middle" class="amber">Exp E4 反例必败</text>
+  <text x="821" y="372" text-anchor="middle" class="bm">swap/both-wrong</text>
+  <text x="821" y="386" text-anchor="middle" class="bm">skip-check rc=1</text>
+
+  <!-- Horizontal connectors between columns -->
+  <line x1="168" y1="242" x2="184" y2="242" stroke="#1e3a5f" stroke-width="1.6" marker-end="url(#arr-navy)"/>
+  <line x1="370" y1="242" x2="386" y2="242" stroke="#0f766e" stroke-width="1.6" marker-end="url(#arr-teal)"/>
+  <line x1="566" y1="242" x2="582" y2="242" stroke="#b45309" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <line x1="728" y1="242" x2="744" y2="242" stroke="#1e3a5f" stroke-width="1.6" marker-end="url(#arr-navy)"/>
+
+  <!-- Feedback Loop Arrow along bottom -->
+  <path d="M 821 408 L 821 452 L 96 452 L 96 412" fill="none" stroke="#1e3a5f" stroke-width="1.5" stroke-dasharray="5,3" marker-end="url(#arr-navy)"/>
+  <rect x="242" y="438" width="436" height="24" rx="3" fill="#ffffff" stroke="#1e3a5f"/>
+  <text x="460" y="454" text-anchor="middle" class="sec">教学反馈闭环：精确失分锚点 → HUD 实时观测硬件状态 → 排障修复重测</text>
+
+</svg>

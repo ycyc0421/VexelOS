@@ -10,6 +10,8 @@
 | **Spleen 8x16 Font** | `2.3.0` (`spleen-8x16.bdf`) | <https://github.com/fcambus/spleen> | BSD-2-Clause | 提取 ASCII `0x20..=0x7E`（95 个 8x16 点阵字形）静态嵌入 `kernel/src/font.rs` 用于 GOP Framebuffer 文本绘制 |
 | **`limine` (Rust Crate)** | `0.5.0` | <https://crates.io/crates/limine> | MIT OR Apache-2.0 | Limine 启动协议（Base Revision 3）Rust `no_std` 请求/响应结构体绑定 |
 | **`bitflags` (Rust Crate)** | `2.13.2` | <https://crates.io/crates/bitflags> | MIT OR Apache-2.0 | `limine 0.5.0` 的传递依赖，用于类型安全的位标志宏（纯 `no_std`） |
+| **UW SyFi TraceLab** *(仅聚合分布统计)* | `v0.0.2` (`syfi_coding_trace.jsonl.gz`, SHA-256 `11ce51ec0a25e3d1d95b025bca2f7d1647e47571eb7cc968acd5fc64d4b4fb65`) | <https://github.com/uw-syfi/TraceLab/releases/tag/v0.0.2> | CC BY 4.0（数据集）/ Apache-2.0（脚本） | 仅提取脱敏聚合后的 `n=1..15` 纯读批宽直方图用于 Exp E2 真实分布合成负载（原始大文件不入仓），由 `scripts/extract_tracelab_dist.py` 验真 |
+| **`suckless sbase`** *(独立仓外验证目录)* | `0.1` (`cmp.c` SHA-256 `c4bc7b70cd4e61e9fdb48807458cba74e29cda7730bfba42819d8c2669d15f24`、`arg.h` SHA-256 `5f4ecca1bb057a6d6301aff8f2b403e723af5dc86a5e00e8c7e5c2f56cdb9c79`) | <https://dl.suckless.org/sbase/sbase-0.1.tar.gz> | MIT License | 以 **0 行改动**置于独立仓外验证目录 `examples/external-c-cmp/`（不进内核与 InitRD），验证 VexelOS 38 项 ABI 与 `AgentDomain` 运行未修改标准 C 程序的双架构通用性 |
 
 ---
 
@@ -35,7 +37,7 @@
   - Rust Nightly 工具链（`nightly-2026-12-08`，含 `x86_64-unknown-none` 与 `riscv64imac-unknown-none-elf` 目标，MIT / Apache-2.0）
   - GNU Make / NASM / `binutils-riscv64-linux-gnu` / `xorriso` / `mtools` / `dosfstools` / `e2fsprogs`（`mkfs.ext4`、`e2fsck`、`debugfs`）
   - QEMU（`qemu-system-x86_64` 与 `qemu-system-riscv64`）、EDK2 UEFI 固件（`ovmf` 与 `qemu-efi-riscv64`，BSD-2-Clause-Patent）与 OpenSBI 固件（`opensbi`，BSD-2-Clause，用于双架构多核自动化冒烟测试、量化评测、HUD 截图与 5 题实验自动判分）
-  - Pandoc、无头 Chromium 与纯开源嵌入字体族（`Source Han Sans SC` [SIL OFL 1.1]、`Noto Sans` / `Noto Sans Math` [SIL OFL 1.1]、`DejaVu Sans Mono` [Bitstream Vera / Public Domain]，用于离线编译《VexelOS 系统设计文档》PDF）
+  - Pandoc、TeX Live 2026 `XeLaTeX`（`ctex`、`xeCJK`、`unicode-math`、`booktabs`、`tcolorbox`）、`rsvg-convert` 与纯开源嵌入字体族（`Source Han Serif SC` / `Source Han Sans SC` [SIL OFL 1.1]、`TeX Gyre Termes` / `Latin Modern Math` / `TeX Gyre Termes Math` [GUST Font License]、`Noto Sans` [SIL OFL 1.1]、`DejaVu Sans Mono` [Bitstream Vera / Public Domain]，用于 100% 离线编译出版级《VexelOS 系统设计文档》PDF，0 Type 3 对象、0 专有字体）
 
 ---
 
@@ -134,9 +136,9 @@ documentation files (the "Software"), to deal in the
 Software without restriction, including without
 limitation the rights to use, copy, modify, merge,
 publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
+the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the
+following conditions:
 
 The above copyright notice and this permission notice
 shall be included in all copies or substantial portions
@@ -151,4 +153,45 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+```
+
+### 5. `suckless sbase` (`0.1`, MIT License — `examples/external-c-cmp/LICENSE.sbase`)
+
+```text
+MIT License
+
+© 2011 Connor Lane Smith <cls@lubutu.com>
+© 2011-2016 Dimitris Papastamos <sin@2f30.org>
+© 2014-2016 Laslo Hunhold <dev@frign.de>
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+### 6. UW SyFi TraceLab Dataset (`v0.0.2`, CC BY 4.0 Attribution)
+
+```text
+Dataset: UW SyFi TraceLab v0.0.2 (syfi_coding_trace.jsonl.gz, 100,939,722 bytes)
+SHA-256: 11ce51ec0a25e3d1d95b025bca2f7d1647e47571eb7cc968acd5fc64d4b4fb65
+Source:  https://github.com/uw-syfi/TraceLab/releases/tag/v0.0.2
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+         https://creativecommons.org/licenses/by/4.0/
+Usage:   Filtered to non-empty successful pure-Read turns with valid timestamps and
+         aggregated into n=1..15 batch-width histograms (45,850 batches / 55,347 reads)
+         for Real-Distribution-Driven Synthetic Workload evaluation in VexelOS Exp E2.
 ```

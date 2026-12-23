@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-label="x86_64 与 RISC-V 64 双架构对称 HAL 对比图">
+  <defs>
+    <style>
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #475569; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #1e3a5f; }
+      .sec-w  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #ffffff; }
+      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f172a; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #334155; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #475569; }
+      .teal   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f766e; }
+      .amber  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b45309; }
+      .red    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b91c1c; }
+      .mono   { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 600; fill: #1e3a5f; }
+      .monos  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 9.5px; font-weight: 400; fill: #334155; }
+      .monow  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 700; fill: #ffffff; }
+      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #1e3a5f; }
+    </style>
+    <marker id="arr-navy" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="560" fill="#ffffff"/>
+  <text x="24" y="30" class="title">x86_64 与 RISC-V 64 (Sv39) 双架构对称 HAL 与驱动复用拓扑</text>
+  <text x="24" y="48" class="sub">窄接口编译期 HAL 收口体系结构差异 · 共享 86%+ 上层内核、零 VirtIO 硬件驱动栈与 9 个同源静态 W^X ELF</text>
+  <line x1="24" y1="58" x2="896" y2="58" stroke="#cbd5e1" stroke-width="1"/>
+
+  <!-- Top Unified Upper Kernel Banner -->
+  <rect x="24" y="70" width="872" height="62" rx="4" fill="#f0f5fa" stroke="#1e3a5f" stroke-width="1.4"/>
+  <rect x="24" y="70" width="318" height="22" rx="3" fill="#1e3a5f"/>
+  <text x="34" y="85" class="sec-w">架构无关上层内核 (86%+ 源码双端零分叉复用)</text>
+  <text x="36" y="110" class="bh">执行域 (AgentDomain) · 两层调度 (Stride+EEVDF+PIP) · 统一配额账本 · mm::elf_cache · fs/workspace · ext4+JBD2 · TCP/IP · 9 W^X ELF</text>
+  <text x="36" y="125" class="bm">窄接口 HAL 契约：arch::percpu::current() · read_cycles() / read_sync_time() · mm::vmm::{walk,map,split_user_2m} · 38 项正交 ABI</text>
+
+  <!-- Connectors down to Left and Right HAL -->
+  <line x1="230" y1="132" x2="230" y2="156" stroke="#1e3a5f" stroke-width="1.5" marker-end="url(#arr-navy)"/>
+  <line x1="690" y1="132" x2="690" y2="156" stroke="#0f766e" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+
+  <!-- LEFT COLUMN: x86_64 -->
+  <rect x="24" y="158" width="424" height="296" rx="4" fill="#f8fafc" stroke="#1e3a5f" stroke-width="1.3"/>
+  <rect x="24" y="158" width="424" height="26" rx="3" fill="#1e3a5f"/>
+  <text x="38" y="175" class="sec-w">x86_64 硬件抽象层 (arch/x86_64 + vmm/x86_64)</text>
+
+  <!-- x86 boxes -->
+  <rect x="38" y="194" width="396" height="52" rx="3" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="48" y="211" class="sec">1. 引导、特权切换与 Per-CPU 隔离</text>
+  <text x="48" y="227" class="bb">Limine BIOS+UEFI 双模 · IA32_GS_BASE + swapgs · IST1–IST3 异常栈</text>
+  <text x="48" y="241" class="monos">SYSCALL/SYSRET · CR4.SMEP · EFER.NXE · CR0.EM/TS 禁 FP/SSE</text>
+
+  <rect x="38" y="254" width="396" height="60" rx="3" fill="#f0f5fa" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="48" y="271" class="sec">2. 四级混合分页与每核 PCID 槽</text>
+  <text x="48" y="287" class="mono">PML4 (L4) → PDPT (L3) → PD (2M, PS=1) → PT (4K)</text>
+  <text x="48" y="303" class="bb">硬件自动置 A/D · CR2/ErrorCode · 每核私有 PCID 槽 · PAT (PDE12→PTE7)</text>
+
+  <rect x="38" y="322" width="396" height="56" rx="3" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="48" y="339" class="sec">3. 多核中断、时钟与跨核刷页</text>
+  <text x="48" y="355" class="bb">ACPI MADT · xAPIC + IOAPIC · 100 Hz LAPIC Timer · 不变频率 rdtsc</text>
+  <text x="48" y="370" class="monos">IPI_TLB_SHOOTDOWN (0xF0) + invlpg · IPI_RESCHED (0xF1)</text>
+
+  <rect x="38" y="386" width="396" height="56" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1.1"/>
+  <text x="48" y="403" class="amber">4. PCI 配置空间与平台外设</text>
+  <text x="48" y="419" class="bb">Legacy PCI I/O (0xCF8/0xCFC) · MSI 优先 / IOAPIC 共享 GSI</text>
+  <text x="48" y="434" class="monos">PAT WC GOP 线性帧缓冲 · COM1 (0x3F8) · i8042 PS/2 + IRQ12 排空</text>
+
+  <!-- RIGHT COLUMN: RISC-V 64 -->
+  <rect x="472" y="158" width="424" height="296" rx="4" fill="#f8fafc" stroke="#0f766e" stroke-width="1.3"/>
+  <rect x="472" y="158" width="424" height="26" rx="3" fill="#0f766e"/>
+  <text x="486" y="175" class="sec-w">RISC-V 64 硬件抽象层 (arch/riscv64 + vmm/sv39)</text>
+
+  <!-- rv64 boxes -->
+  <rect x="486" y="194" width="396" height="52" rx="3" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="496" y="211" class="teal">1. 引导、特权切换与 Per-CPU 隔离</text>
+  <text x="496" y="227" class="bb">UEFI BOOTRISCV64.EFI + EDK2 + OpenSBI · tp + sscratch (入口即清零)</text>
+  <text x="496" y="241" class="monos">ecall/sret · sstatus.SUM=0 · scounteren=7 · sstatus.FS=0 禁 F/D/V</text>
+
+  <rect x="486" y="254" width="396" height="60" rx="3" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.1"/>
+  <text x="496" y="271" class="teal">2. 三级 Sv39 混合分页与硬件位宽收敛 ASID</text>
+  <text x="496" y="287" class="mono">L2 (1 GiB) → L1 (2 MiB Leaf) → L0 (4 KiB Leaf)</text>
+  <text x="496" y="303" class="bb">软件维护 A/D + 陈旧 TLB 刷新守卫 · stval/scause · ASID 收敛 1..max_hw</text>
+
+  <rect x="486" y="322" width="396" height="56" rx="3" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="496" y="339" class="teal">3. 多核中断、时钟分离与跨核刷页</text>
+  <text x="496" y="355" class="bb">OpenSBI HSM 启核 · PLIC (ctx=2*hart+1) · 本核 rdcycle + 全核 rdtime</text>
+  <text x="496" y="370" class="monos">OpenSBI RFENCE (remote_sfence_vma) · SSIP 位图多路复用软件 IPI</text>
+
+  <rect x="486" y="386" width="396" height="56" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1.1"/>
+  <text x="496" y="403" class="amber">4. PCIe ECAM 窗口与 RVWMO 序屏障</text>
+  <text x="496" y="419" class="bb">PCIe ECAM (0x3000_0000, 8×2M 页) · 32-bit BAR 兜底 · PLIC INTx 32..35</text>
+  <text x="496" y="434" class="monos">fence iorw,iorw DMA 屏障 · ramfb 1280×800 · ns16550a UART</text>
+
+  <!-- Symmetric arrows in center gap -->
+  <line x1="450" y1="220" x2="470" y2="220" stroke="#64748b" stroke-width="1.2" marker-start="url(#arr-slate)" marker-end="url(#arr-slate)"/>
+  <line x1="450" y1="284" x2="470" y2="284" stroke="#64748b" stroke-width="1.2" marker-start="url(#arr-slate)" marker-end="url(#arr-slate)"/>
+  <line x1="450" y1="350" x2="470" y2="350" stroke="#64748b" stroke-width="1.2" marker-start="url(#arr-slate)" marker-end="url(#arr-slate)"/>
+  <line x1="450" y1="414" x2="470" y2="414" stroke="#b45309" stroke-width="1.2" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)"/>
+
+  <!-- Bottom Shared Zero-VirtIO Driver Stack -->
+  <line x1="230" y1="454" x2="230" y2="476" stroke="#b45309" stroke-width="1.5" marker-end="url(#arr-amber)"/>
+  <line x1="690" y1="454" x2="690" y2="476" stroke="#b45309" stroke-width="1.5" marker-end="url(#arr-amber)"/>
+
+  <rect x="24" y="478" width="872" height="66" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.3"/>
+  <rect x="24" y="478" width="290" height="22" rx="3" fill="#b45309"/>
+  <text x="34" y="493" class="sec-w">跨双架构零分叉复用的零 VirtIO 硬件驱动栈</text>
+  <rect x="38" y="508" width="268" height="28" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="172" y="526" text-anchor="middle" class="bh">PCI_IRQ_CHAIN 共享 INTx 防误断护栏</text>
+  <rect x="322" y="508" width="272" height="28" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="458" y="526" text-anchor="middle" class="bh">ich9-ahci SATA DMA (32 KiB 回弹)</text>
+  <rect x="610" y="508" width="272" height="28" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="746" y="526" text-anchor="middle" class="bh">Intel e1000 (82540EM/82545EM) &amp; GOP</text>
+
+</svg>

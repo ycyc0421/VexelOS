@@ -29,7 +29,7 @@
 
   <!-- Header -->
   <text x="20" y="28" class="t-title">VexelOS 双架构四层模块化多核内核总体架构与跨层控制/数据流</text>
-  <text x="20" y="46" class="t-sub">no_std Rust · x86_64 &amp; RISC-V 64 Dual-Arch HAL · 执行域统一资源管理 · Zero-VirtIO · 9 W^X ELF · 5 Labs</text>
+  <text x="20" y="46" class="t-sub">no_std Rust · x86_64 &amp; RISC-V 64 Dual-Arch HAL · AI Agent 执行域治理 · Zero-VirtIO · 9 W^X ELF + 外部 C 工具 · 5 Labs</text>
   <line x1="20" y1="56" x2="860" y2="56" stroke="#cbd5e1" stroke-width="1"/>
 
   <!-- ===================== L4: User Space & Whitebox HUD ===================== -->
@@ -42,8 +42,8 @@
   <text x="46" y="134" class="t-box-b">4 KiB 文件读 · wt 时间线 · domrun 回执</text>
 
   <rect x="298" y="98" width="276" height="46" rx="3" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1"/>
-  <text x="310" y="117" class="t-box-h">8 个同源静态 W^X ELF 验证与评测工具</text>
-  <text x="310" y="134" class="t-box-b">bench_concurrent / contract / agent / mmap / net</text>
+  <text x="310" y="117" class="t-box-h">8 个静态 W^X ELF + 仓外标准 C 工具</text>
+  <text x="310" y="134" class="t-box-b">bench_concurrent (Exp A–E4) · 零改 sbase cmp</text>
 
   <rect x="590" y="98" width="256" height="46" rx="3" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.1"/>
   <text x="602" y="117" class="t-tag">IF=1 四面板 HUD &amp; 500 分 5 实验</text>

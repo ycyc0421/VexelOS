@@ -33,7 +33,7 @@ AI-Scope: <子系统实现 / 独立代码审查 / 文档修缮与门禁核验>
 
 ## 三、分子系统 AI 协作与验证总览
 
-按当前最新代码透明分层统计：全仓 Rust 源文件 **161 个、98,526 Raw 行 / 84,682 SLOC**，其中非验证内核源码 **119 文件、69,844 Raw / 59,650 SLOC**，内核验证套件 `verify/` **27 文件、20,809 Raw / 18,031 SLOC**，Ring 3 用户态 `user/src/` **13 文件、7,841 Raw / 6,973 SLOC**，以及 2 份宿主构建脚本 `build.rs`（32 Raw / 28 SLOC）。
+按当前代码基线 `f19300c9` 透明分层统计：全仓受跟踪 Rust 源文件 **166 个、103,055 Raw 行 / 88,660 净 SLOC**（13 项严格互斥明细见 `docs/DESIGN.md` §1.4），其中非验证内核源码 **119 文件、69,844 Raw / 59,650 SLOC**，内核验证套件 `verify/` **27 文件、20,809 Raw / 18,031 SLOC**，Ring 3 用户态 `user/src/` **18 文件、12,370 Raw / 10,951 SLOC**（含 `user/src/exp_e/` 5 文件 4,240 Raw / 3,719 SLOC），以及 2 份宿主构建脚本 `build.rs`（32 Raw / 28 SLOC）；另独立维护仓外标准 C 验证工程 `examples/external-c-cmp/`（16 个 C/H/Asm/LD 文件，1,224 Raw / 1,080 SLOC，含 0 行改动 MIT `suckless sbase 0.1 cmp.c`/`arg.h`）。
 
 | 子系统范围 | 参与工具 | AI 辅助范围 | 第三方依赖核验 | 核心验证门禁 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -42,8 +42,8 @@ AI-Scope: <子系统实现 / 独立代码审查 / 文档修缮与门禁核验>
 | 3. 多核两层调度与传递性同步（`sched/`、`sync/`） | 实现：`Antigravity Agent (Gemini)`；审查：`Astra`、`Carbon` | 两阶段栈交接、真实 on-CPU 域记账、外层 Stride（多核预留）+ 内层 EEVDF + 跨域 PIP、MLFQ/RR 热切与 Dekker 输入等待 | 100% 原创实现，算法依据公开论文与经典教材 | 20-tick 火星探路者、Exp C1–C3 30 对 ABBA KVM、消融组 4 |
 | 4. 持久化存储底座（`fs/{vfs,page_cache,ext4}/`） | 实现：`Antigravity Agent (Gemini)`；审查：`Astra`、`Carbon` | 1024 桶零堆 Page Cache（LRU/Clock）、ext4 Extent 树、`Ext4TxGuard`、JBD2 两趟恢复与 65 场景 RAM 覆盖盘故障注入 | 100% 原创实现；测试侧使用 Linux `e2fsprogs` 客观互验 | 65 场景 `bench-crash` 零损坏、外层工作盘宿主机 `e2fsck -fn == 0` |
 | 5. 工作空间引擎与执行域治理（`fs/workspace/`、`agent/`） | 实现：`Antigravity Agent (Gemini)`；审查：`Carbon`、`Astra` | 整文件 SHA-256 CAS、五级路径策略、扁平 Manifest + 历史唯一页数缓存、53-bit 句柄、文件级三路预检、事务化执行域状态机、写租约、72B 回执 + 56B CPU 统计与 OCC | 理念受 `stencil-hq/ovnfs`（MIT）与 `Ephemeral-AI-Lab/layerfs` 启发，100% 原创实现零代码复制 | `demo contracts`、`demo agent`、Exp B、消融组 1/2/5、零泄漏 |
-| 6. Ring 3 ABI、能力沙箱与裸机网络（`user/`、`net/`、`user/src/`） | 实现：`Antigravity Agent (Gemini)`；审查：`Carbon`、`Astra` | 38 项系统调用、静态 W^X ELF64 加载器、Capsicum 风格能力模式、Cap-FD IPC/epoll、纯整数 ChaCha20、L2–L4 TCP/IP、4 KiB 普通文件读取与 9 个同源用户 ELF（含 `bench_concurrent.elf`） | 100% 原创实现，遵循公开 RFC 与 FIPS 标准 | Exp A、`demo swarm`、`demo net`、双架构冒烟、9/9 ELF 页级 W^X |
-| 7. 白盒 HUD、5 套双架构实验与离线文档（`hud/`、`labs/`、`scripts/`、`docs/`） | 实现：`Antigravity Agent (Gemini)`；人工终审定稿 | `IF=1` 四面板 HUD（F1 逻辑/物理分账 + F3 域份额）、5 套 100 分双架构实验与 `check-solutions`、演进记录、白底学术 SVG 与纯开源字体 PDF 流水线 | PDF 仅嵌入开源白名单字体，无专有字体依赖 | 4 张实机 HUD 逐张核验、5 题 500/500 + 5/5 反例 FAIL、PDF 逐页视觉质检 |
+| 6. Ring 3 ABI、能力沙箱、裸机网络与外部 C 验证（`user/`、`net/`、`user/src/`、`examples/external-c-cmp/`） | 实现：`Antigravity Agent (Gemini)`；审查：`Carbon`、`Astra` | 38 项系统调用、静态 W^X ELF64 加载器、Capsicum 风格能力模式、Cap-FD IPC/epoll、纯整数 ChaCha20、L2–L4 TCP/IP、4 KiB/SLUB 自适应读缓冲、9 个同源用户 ELF（含 `exp_e/` 真实分布干扰/100 轮回收/E4 教学 Harness）及仓外 `sbase 0.1 cmp` 双架构适配层 | 仓外集成 0 行改动 MIT `suckless sbase 0.1` (`cmp.c`/`arg.h`)，Exp E2 采用 UW SyFi TraceLab v0.0.2（CC BY 4.0）聚合分布，其余 100% 原创实现 | Exp A/D/E2/E3/E4、`demo swarm/net`、外部 C 14/14 PASS、9/9 ELF 页级 W^X |
+| 7. 白盒 HUD、5 套双架构实验与离线专著排版（`hud/`、`labs/`、`scripts/`、`docs/`） | 实现：`Antigravity Agent (Gemini)`；人工终审定稿 | `IF=1` 四面板 HUD（F1 逻辑/物理分账 + F3 域份额）、5 套 100 分双架构实验与 `check-solutions`、演进记录、13 张牛津蓝白底学术 SVG 与 100% 离线 `XeLaTeX` 纯开源字体 PDF 流水线 | PDF 仅嵌入纯开源白名单字体（0 Type 3 对象、0 专有字体依赖） | 4 张实机 HUD 逐张核验、5 题 500/500 + 5/5 反例 FAIL、PDF 逐页视觉质检 |
 
 ## 四、跨模型独立审查与四重自动化门禁闭环
 
@@ -51,5 +51,5 @@ AI-Scope: <子系统实现 / 独立代码审查 / 文档修缮与门禁核验>
 
 1. **跨模型只读对抗审查与红队口径校准**：在存储崩溃恢复、内存配额与文件 `mmap`、4 核 SMP 调度同步、工作空间并发合并、双架构 HAL 与文档实证口径六大边界上，由 `Carbon` 与 `Astra` 独立执行只读代码审计，闭环了延迟退费 $I_{\text{pending}}$、慢核上线 TLB 握手、同 Inode `W^X` 反别名、JBD2 撤销支配、`reaping_pids` 防逃逸以及 6 项文档技术表述校准，全部技术缺陷均固化为内核自检回归用例。
 2. **双架构静态与二进制洁净门禁（`make verify-iso` / `make verify-iso-rv64`）**：强制校验引导结构、ISO `/notices/` 与仓库许可文本逐字节一致、双架构生产/冒烟内核及全部 9/9 用户 ELF 满足 4 KiB 页级 `W^X` 与零浮点/向量指令（x86_64 零 XMM/x87/CRC32；RV64 零 F/D/Q/V）。
-3. **动态全栈与定量评测门禁（`make test-smoke`、`make test-smoke-rv64`、`make bench`、`bench-exp-c`、`bench_concurrent`）**：覆盖 x86_64 8 模式冒烟、RV64 1/4 核 PCIe AHCI/e1000/ramfb 冒烟、4 核 KVM 30 对 ABBA 实验（Exp A/B/C/D）、5 组消融、65 场景掉电恢复、`e2fsck -fn == 0` 与五项零泄漏校验。
-4. **教学实验与文档门禁（`make grade`、`make check-solutions`、`build-docs-pdf.sh`）**：验证 5 套实验达成 500/500 PASS 且挖空补丁 5/5 FAIL；验证全仓 Markdown 零死链、离线 PDF 零 `file://` URI、零 Poppler 告警且 100% 嵌入开源字体。
+3. **动态全栈与定量评测门禁（`make test-smoke`、`make test-smoke-rv64`、`make bench`、`bench-exp-c`、`bench_concurrent`、`scripts/run-exp-e.sh`、`examples/external-c-cmp/test_dual_arch.sh`）**：覆盖 x86_64 8 模式冒烟、RV64 1/4 核 PCIe AHCI/e1000/ramfb 冒烟、空载 KVM 实验（Exp A/B/C/D/E2/E3/E4）、仓外 C 工具验证、5 组消融、65 场景掉电恢复、`e2fsck -fn == 0` 与五项零泄漏校验。
+4. **教学实验与文档门禁（`make grade`、`make check-solutions`、`build-docs-pdf.sh`）**：验证 5 套实验达成 500/500 PASS 且挖空补丁 5/5 FAIL；验证全仓 Markdown 零死链、离线 PDF 零本地文件 URI、零 Poppler 告警、零 Type 3 字体对象且 100% 嵌入纯开源字体。
