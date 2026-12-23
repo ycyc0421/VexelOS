@@ -49,7 +49,7 @@ LABS: list[dict[str, Any]] = [
             "AGENT_DEMO",
             "ABLATION_G3",
         ),
-        "hint": "Check 2 MiB -> 4 KiB CoW split, quota pre-charge, and error rollback in AddressSpace::try_handle_user_page_fault (kernel/src/mm/address_space.rs).",
+        "hint": "Check 2 MiB -> 4 KiB CoW split, quota pre-charge, and error rollback in AddressSpace::split_cow_2m_with_quota (kernel/src/mm/address_space.rs).",
         "max_score": 100,
     },
     {
@@ -209,11 +209,44 @@ def cmd_list() -> int:
     return 0
 
 
+def find_active_todo_stubs(repo_root: pathlib.Path) -> list[tuple[str, list[str]]]:
+    """Scan kernel/src for any active TODO(Lab ...) exercise markers before preparing a lab."""
+    kernel_src = repo_root / "kernel" / "src"
+    if not kernel_src.is_dir():
+        return []
+    hits: list[tuple[str, list[str]]] = []
+    marker_re = re.compile(r"TODO\(Lab\s+[1-5][A-Za-z]?\)")
+    for rs_path in sorted(kernel_src.rglob("*.rs")):
+        try:
+            text = rs_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        found = sorted(set(marker_re.findall(text)))
+        if found:
+            rel = str(rs_path.relative_to(repo_root))
+            hits.append((rel, found))
+    return hits
+
+
 def cmd_prepare(lab_id: str, repo_root: pathlib.Path = REPO_ROOT) -> int:
     lab = find_lab(lab_id)
     patch_file = repo_root / lab["patch"]
     if not patch_file.is_file():
         print(f"ERROR: Patch not found: {patch_file}", file=sys.stderr)
+        return 1
+    existing_stubs = find_active_todo_stubs(repo_root)
+    if existing_stubs:
+        print(
+            f"ERROR: Refusing to prepare {lab['id']} because kernel/src already contains active exercise stub(s):",
+            file=sys.stderr,
+        )
+        for rel, markers in existing_stubs:
+            print(f"  - {rel}: {', '.join(markers)}", file=sys.stderr)
+        print(
+            "Hint: Restore the previous lab first via `python3 scripts/grade-labs.py --restore <lab>` "
+            "or `git checkout -- kernel/src` to avoid stacking multiple exercise patches.",
+            file=sys.stderr,
+        )
         return 1
     chk = subprocess.run(
         ["git", "apply", "--check", str(patch_file)],
@@ -444,6 +477,9 @@ def evaluate_log(
 
     demo_line = find_line("[BENCH][AGENT_DEMO]")
     demo_kv = parse_kv(demo_line) if demo_line else {}
+    bench_end_line = find_line("[BENCH][END]")
+    bench_end_kv = parse_kv(bench_end_line) if bench_end_line else {}
+    bench_end_ok = bench_end_line is not None and bench_end_kv.get("status") == "ok"
     g1_line = find_line("[BENCH][ABLATION_G1]")
     g1_kv = parse_kv(g1_line) if g1_line else {}
     g3_line = find_line("[BENCH][ABLATION_G3]")
@@ -528,11 +564,22 @@ def evaluate_log(
         s_leak = parse_int(demo_kv, "slub_leaked", -1)
         cps.append(make_checkpoint(
             "L1.5", "Zero Buddy/SLUB frame leak after teardown", 20,
-            passed=g3_line is not None and demo_line is not None and leaked_g3 == 0 and b_leak == 0 and s_leak == 0,
-            missing=(g3_line is None or demo_line is None),
-            expected="leaked_pages=0, buddy_leaked=0, slub_leaked=0",
-            observed=f"leaked_pages={g3_kv.get('leaked_pages')} buddy_leaked={demo_kv.get('buddy_leaked')} slub_leaked={demo_kv.get('slub_leaked')}",
-            hint="Verify all split page-table frames and privatized 4K frames are reclaimed on AddressSpace::drop.",
+            passed=(
+                g3_line is not None
+                and demo_line is not None
+                and bench_end_ok
+                and cow_splits >= 1
+                and leaked_g3 == 0
+                and b_leak == 0
+                and s_leak == 0
+            ),
+            missing=(g3_line is None or demo_line is None or bench_end_line is None),
+            expected="[BENCH][END] status=ok, cow_2m_splits>=1, leaked_pages=0, buddy_leaked=0, slub_leaked=0",
+            observed=(
+                f"bench_status={bench_end_kv.get('status', '<missing>')} cow_2m_splits={cow_splits} "
+                f"leaked_pages={g3_kv.get('leaked_pages')} buddy_leaked={demo_kv.get('buddy_leaked')} slub_leaked={demo_kv.get('slub_leaked')}"
+            ),
+            hint="Ensure 2M->4K CoW split succeeds ([BENCH][END] status=ok, cow_2m_splits>=1) and all split page-table/4K frames are reclaimed on AddressSpace::drop.",
             early_abort=early_abort, panic_implicates=imp,
         ))
         lab_reports.append(_summarize_lab(lab, cps))

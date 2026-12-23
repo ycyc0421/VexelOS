@@ -91,6 +91,9 @@ rv64_trap_entry:
     csrw  sscratch, zero
     sd    sp, 0x08(tp)
     addi  sp, sp, -288
+    sd    t0,  0x020(sp)
+    sd    t1,  0x028(sp)
+    sd    zero, 0x018(sp)
     j     .Lsave_regs
 
 .Lfrom_user:
@@ -98,12 +101,15 @@ rv64_trap_entry:
     sd    sp, 0x08(tp)
     ld    sp, 0x00(tp)
     addi  sp, sp, -288
+    # 先保存 t0/t1 并立即清零 sscratch，消除压栈窗口期非零 sscratch 引发误判的风险
+    sd    t0,  0x020(sp)
+    sd    t1,  0x028(sp)
+    csrrw t1,  sscratch, zero
+    sd    t1,  0x018(sp)
 
 .Lsave_regs:
     sd    ra,  0x000(sp)
     sd    gp,  0x010(sp)
-    sd    t0,  0x020(sp)
-    sd    t1,  0x028(sp)
     sd    t2,  0x030(sp)
     sd    s0,  0x038(sp)
     sd    s1,  0x040(sp)
@@ -130,11 +136,9 @@ rv64_trap_entry:
     sd    t5,  0x0e8(sp)
     sd    t6,  0x0f0(sp)
 
-    # 保存被中断栈指针 (sp) 与被中断 tp（并保证 S-mode 下 sscratch = 0）
+    # 保存被中断栈指针 (sp)；被中断 tp 已在入口立即落栈且 sscratch 恒为 0
     ld    t0,  0x08(tp)
     sd    t0,  0x008(sp)
-    csrrw t1,  sscratch, zero
-    sd    t1,  0x018(sp)
 
     # 保存关键 CSR
     csrr  t0,  sepc
@@ -443,11 +447,13 @@ fn handle_page_fault(frame: &SyscallFrame, code: u64) {
         fatal_exception_halt();
     }
 
-    // Step 1: 软件 A/D 位快速路径（当页表锁短暂争用时在用户态路径有界重试）
+    // Step 1: 软件 A/D 位与跨核陈旧 TLB 快速路径（当页表锁短暂争用时在用户态路径有界重试）
     let mut ad_retries = 0u32;
     let present = loop {
         match mm::vmm::try_handle_sv39_ad_fault(
             VirtAddr::new(fault_va),
+            frame.sepc,
+            code,
             from_user,
             is_write,
             is_exec,

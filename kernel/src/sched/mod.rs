@@ -675,9 +675,8 @@ impl Scheduler {
     /// 将处于 `Ready` 状态的非空闲任务插入 RT 优先带或当前活跃常规策略队列。
     fn enqueue_ready_locked(&mut self, tid: Tid) {
         let ts = if self.accounting_enabled {
-            let c = percpu::current_cpu_id().min(MAX_CPUS - 1);
-            let cached = self.last_account_tsc[c];
-            Some(if cached != 0 { cached } else { arch::read_cycles() })
+            // 使用跨核同步单调时钟，避免 RV64 跨核唤醒时非同步 rdcycle 导致 runnable_wait_cycles 失真
+            Some(arch::read_sync_time())
         } else {
             None
         };

@@ -71,7 +71,9 @@ pub(super) fn release_all_owned_mutexes_locked(
                         rem_max_prio = rem_max_prio.max(wt.effective_prio);
                         if !rem_cross_group {
                             let wg = sched.group_index_for_tid(wtid);
-                            if wg.is_some() && next_group.is_some() && wg != next_group {
+                            if wt.pip_domain_bypass
+                                || (wg.is_some() && next_group.is_some() && wg != next_group)
+                            {
                                 rem_cross_group = true;
                             }
                         }

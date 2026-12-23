@@ -917,7 +917,10 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
             }
         }
 
+        // 角色切换前先对当前核历史周期结算，确保入域前/降权前的周期归属原组（P2-1）
         let old_group = sched.group_index_for_tid(cur);
+        let now_tsc = arch::read_cycles();
+        sched.settle_current_cpu_locked(cpu_id, now_tsc);
         {
             let Some(t) = sched.tasks.get_mut(&cur) else {
                 return Err(());
@@ -943,8 +946,6 @@ pub fn set_current_agent_role(new_role: task::AgentRole) -> Result<task::AgentRo
         }
         let new_group = sched.group_index_for_tid(cur);
         if old_group != new_group {
-            let now_tsc = arch::read_cycles();
-            sched.settle_current_cpu_locked(cpu_id, now_tsc);
             sched.cancel_cpu_reservation_locked(cpu_id);
             if let Some(og) = old_group {
                 sched.domain_slots[og].running_count =
@@ -1551,9 +1552,9 @@ pub fn set_domain_accounting_enabled(enabled: bool) -> bool {
     let mut sched = SCHED.lock();
     let prev = sched.accounting_enabled;
     if prev != enabled {
+        let cur_cpu = percpu::current_cpu_id();
         let now_tsc = arch::read_cycles();
         if prev {
-            let cur_cpu = percpu::current_cpu_id();
             sched.settle_current_cpu_locked(cur_cpu, now_tsc);
         }
         sched.accounting_enabled = enabled;
@@ -1561,7 +1562,8 @@ pub fn set_domain_accounting_enabled(enabled: bool) -> bool {
         if enabled {
             for c in 0..MAX_CPUS {
                 if sched.cpu_sched_ready[c] {
-                    sched.last_account_tsc[c] = now_tsc;
+                    // 远端核置 0，待其下次 Tick/Switch 用本核本地时钟锚定，杜绝 RV64 跨核 rdcycle 混用
+                    sched.last_account_tsc[c] = if c == cur_cpu { now_tsc } else { 0 };
                 }
             }
         }
@@ -1580,11 +1582,13 @@ pub fn set_hierarchical_sched_enabled(enabled: bool) -> bool {
     let mut sched = SCHED.lock();
     let prev = sched.hierarchical_sched;
     if prev != enabled {
+        let cur_cpu = percpu::current_cpu_id();
         let now_tsc = arch::read_cycles();
         for c in 0..MAX_CPUS {
             sched.cancel_cpu_reservation_locked(c);
             if sched.cpu_sched_ready[c] {
-                sched.last_account_tsc[c] = now_tsc;
+                // 远端核置 0，待其下次 Tick/Switch 用本核本地时钟锚定
+                sched.last_account_tsc[c] = if c == cur_cpu { now_tsc } else { 0 };
             }
         }
         sched.hierarchical_sched = enabled;

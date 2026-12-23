@@ -253,6 +253,12 @@ pub fn read_cycles_ordered() -> u64 {
     csr::rdtsc_ordered()
 }
 
+/// 读取跨核同步单调硬件时钟（RV64 下为全核统一时基 `rdtime`）。
+#[inline]
+pub fn read_sync_time() -> u64 {
+    csr::rdtime()
+}
+
 /// RVWMO 完整 I/O 与内存读写屏障 (`fence iorw, iorw`)。
 #[inline]
 pub fn mmio_fence() {

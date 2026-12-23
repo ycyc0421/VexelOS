@@ -188,6 +188,20 @@ pub fn read_cycles_ordered() -> u64 {
     }
 }
 
+/// 读取跨核同步单调硬件时钟（x86_64 为 invariant `rdtsc_ordered`，RV64 为全核统一 `rdtime`），
+/// 专用于跨核等待时间差与跨核并发区间对比，避免 RV64 每核非同步 `rdcycle` 漂移。
+#[inline]
+pub fn read_sync_time() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::read_sync_time()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::read_sync_time()
+    }
+}
+
 /// MMIO / DMA 设备寄存器访问内存屏障。
 #[inline]
 pub fn mmio_fence() {

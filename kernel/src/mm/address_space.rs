@@ -1271,23 +1271,29 @@ impl PcidAllocator {
     }
 
     fn alloc(&mut self) -> u16 {
-        let start = if self.cursor == 0 || self.cursor >= 4096 {
+        let max_id = vmm::max_hw_pcid().min(4095);
+        if max_id == 0 {
+            vmm::invalidate_pcid(0);
+            return 0;
+        }
+        let span = max_id;
+        let start = if self.cursor == 0 || self.cursor > max_id {
             1
         } else {
             self.cursor
         };
-        for offset in 0u16..4095u16 {
-            let cand = 1 + ((start - 1 + offset) % 4095);
+        for offset in 0u16..span {
+            let cand = 1 + ((start - 1 + offset) % span);
             let word = (cand as usize) / 64;
             let bit = (cand as usize) % 64;
             if (self.bitmap[word] & (1u64 << bit)) == 0 {
                 self.bitmap[word] |= 1u64 << bit;
-                self.cursor = if cand >= 4095 { 1 } else { cand + 1 };
+                self.cursor = if cand >= max_id { 1 } else { cand + 1 };
                 vmm::invalidate_pcid(cand);
                 return cand;
             }
         }
-        // 极端回退（MAX_TASKS=256 下不会触发）：回退 PCID 0 并强制刷新
+        // 极端回退（MAX_TASKS=256 下不会触发）：回退 PCID/ASID 0 并强制刷新
         vmm::invalidate_pcid(0);
         0
     }
@@ -1304,6 +1310,15 @@ impl PcidAllocator {
 }
 
 static PCID_ALLOC: IrqSpinLock<PcidAllocator> = IrqSpinLock::new(PcidAllocator::new());
+
+/// 2 MiB -> 512×4 KiB 共享模板 CoW 在线裂变错误分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitCow2mError {
+    Retry,
+    QuotaExceeded(&'static str),
+    Oom(&'static str),
+    Denied(&'static str),
+}
 
 /// 用户态 `#PF` 处理结果分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2448,19 +2463,20 @@ impl AddressSpace {
             && !walk.flags.contains(PageFlags::WRITABLE)
             && area.flags.contains(VmaFlags::COW | VmaFlags::WRITE)
         {
-            if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
-                return Err("user resident page quota exceeded on uaccess 2M->4K CoW");
+            match self.split_cow_2m_with_quota(template_vma, page_va, false) {
+                Ok(w2) => {
+                    precharged = true;
+                    walk = w2;
+                }
+                Err(SplitCow2mError::QuotaExceeded(msg))
+                | Err(SplitCow2mError::Oom(msg))
+                | Err(SplitCow2mError::Denied(msg)) => {
+                    return Err(msg);
+                }
+                Err(SplitCow2mError::Retry) => {
+                    return Err("uaccess 2M->4K CoW split contended");
+                }
             }
-            // 严格在裂变分配 4K PT 帧之前先预扣沙箱硬配额，失败时完整回滚
-            if self.mem_account.try_charge_vm_blocking(1).is_err() {
-                return Err("sandbox mem_quota_pages exceeded on uaccess 2M->4K CoW");
-            }
-            precharged = true;
-            if vmm::split_user_2m_in(self.pml4_phys, page_va).is_err() {
-                self.mem_account.release_vm(1);
-                return Err("uaccess 2M->4K CoW split failed");
-            }
-            walk = vmm::walk_va_in(self.pml4_phys, page_va);
         }
 
         if !matches!(walk.page_size, Some(PageSize::Size4K | PageSize::Size2M))
@@ -2593,6 +2609,74 @@ impl AddressSpace {
         Ok(UaccessResolve::Ready(cur_pa))
     }
 
+    /// 唯一 2 MiB -> 512×4 KiB 共享模板 CoW 在线裂变入口（供 `#PF` 与 `uaccess` 统一复用）：
+    /// 严格先校验常驻页上限并预扣 1 页沙箱 VM 配额，再在线裂变 2 MiB 大页并在任何失败路径原子回滚配额。
+    fn split_cow_2m_with_quota(
+        &mut self,
+        template_vma: bool,
+        page_va: VirtAddr,
+        nonblocking: bool,
+    ) -> Result<vmm::PageWalkResult, SplitCow2mError> {
+        if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
+            return Err(SplitCow2mError::Denied(
+                "user resident page quota exceeded on 2M->4K CoW",
+            ));
+        }
+        if nonblocking {
+            match self.mem_account.try_charge_vm_from_pf(1) {
+                Ok(()) => {}
+                Err(PfQuotaChargeError::RetryDeferredDrain) => {
+                    return Err(SplitCow2mError::Retry);
+                }
+                Err(PfQuotaChargeError::QuotaExceeded) => {
+                    return Err(SplitCow2mError::QuotaExceeded(
+                        "mem_quota_pages exceeded on 2M->4K CoW",
+                    ));
+                }
+            }
+        } else if self.mem_account.try_charge_vm_blocking(1).is_err() {
+            return Err(SplitCow2mError::QuotaExceeded(
+                "sandbox mem_quota_pages exceeded on uaccess 2M->4K CoW",
+            ));
+        }
+
+        let split_res = if nonblocking {
+            vmm::try_split_user_2m_in_from_pf(self.pml4_phys, page_va)
+        } else {
+            vmm::split_user_2m_in(self.pml4_phys, page_va)
+        };
+        match split_res {
+            Ok(_) => {}
+            Err(VmmError::LockContended) => {
+                self.mem_account.release_vm(1);
+                return Err(SplitCow2mError::Retry);
+            }
+            Err(VmmError::OutOfMemory) => {
+                self.mem_account.release_vm(1);
+                return Err(SplitCow2mError::Oom(
+                    "OOM allocating PT during 2M->4K CoW split",
+                ));
+            }
+            Err(_) => {
+                self.mem_account.release_vm(1);
+                return Err(SplitCow2mError::Denied("2M->4K CoW split failed"));
+            }
+        }
+
+        let walked = if nonblocking {
+            vmm::try_walk_va_in(self.pml4_phys, page_va)
+        } else {
+            Some(vmm::walk_va_in(self.pml4_phys, page_va))
+        };
+        match walked {
+            Some(w2) => Ok(w2),
+            None => {
+                self.mem_account.release_vm(1);
+                Err(SplitCow2mError::Retry)
+            }
+        }
+    }
+
     /// 供 `#PF` 异常处理程序非阻塞调用：处理用户态 CoW 写缺页与 Demand Paging 缺页。
     ///
     /// 全程仅调用非阻塞 `try_*` 接口，绝不在 Buddy 或 VMM 锁上自旋。
@@ -2647,45 +2731,20 @@ impl AddressSpace {
             let template_vma = is_template_vma(&area);
             let mut precharged = false;
 
-            // 若命中 2 MiB 共享只读模板大页：严格先校验常驻页上限与沙箱配额预扣，再在线裂变为 512×4K 只读页
+            // 若命中 2 MiB 共享只读模板大页：通过唯一辅助方法执行配额预扣、在线裂变与失败回滚
             if walk.page_size == Some(PageSize::Size2M) {
-                if template_vma && self.resident_pages >= MAX_USER_RESIDENT_PAGES {
-                    return Ok(UserPfOutcome::Denied(
-                        "user resident page quota exceeded on 2M->4K CoW",
-                    ));
+                match self.split_cow_2m_with_quota(template_vma, page_va, true) {
+                    Ok(w2) => {
+                        precharged = true;
+                        walk = w2;
+                    }
+                    Err(SplitCow2mError::Retry) => return Ok(UserPfOutcome::Retry),
+                    Err(SplitCow2mError::QuotaExceeded(msg)) => {
+                        return Ok(UserPfOutcome::QuotaExceeded(msg));
+                    }
+                    Err(SplitCow2mError::Oom(msg)) => return Err(msg),
+                    Err(SplitCow2mError::Denied(msg)) => return Ok(UserPfOutcome::Denied(msg)),
                 }
-                match self.mem_account.try_charge_vm_from_pf(1) {
-                    Ok(()) => {}
-                    Err(PfQuotaChargeError::RetryDeferredDrain) => {
-                        return Ok(UserPfOutcome::Retry);
-                    }
-                    Err(PfQuotaChargeError::QuotaExceeded) => {
-                        return Ok(UserPfOutcome::QuotaExceeded(
-                            "mem_quota_pages exceeded on 2M->4K CoW",
-                        ));
-                    }
-                }
-                precharged = true;
-                match vmm::try_split_user_2m_in_from_pf(self.pml4_phys, page_va) {
-                    Ok(_) => {}
-                    Err(VmmError::LockContended) => {
-                        self.mem_account.release_vm(1);
-                        return Ok(UserPfOutcome::Retry);
-                    }
-                    Err(VmmError::OutOfMemory) => {
-                        self.mem_account.release_vm(1);
-                        return Err("OOM allocating PT during 2M->4K CoW split");
-                    }
-                    Err(_) => {
-                        self.mem_account.release_vm(1);
-                        return Ok(UserPfOutcome::Denied("2M->4K CoW split failed"));
-                    }
-                }
-                let Some(w2) = vmm::try_walk_va_in(self.pml4_phys, page_va) else {
-                    self.mem_account.release_vm(1);
-                    return Ok(UserPfOutcome::Retry);
-                };
-                walk = w2;
             }
 
             if walk.page_size != Some(PageSize::Size4K) {

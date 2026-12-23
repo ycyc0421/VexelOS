@@ -14,7 +14,7 @@ use core::arch::naked_asm;
 use vexel_user::{
     ExecutionReceipt, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY, UserMmAccountingStat,
     UserWtLogEntry, WT_COMMIT_TRIM_OLDEST, WT_DISCARD_SYNC_FREE, get_arg, print, print_i64,
-    print_u64, rdtsc_end, rdtsc_start, sys_close, sys_domain_close, sys_domain_create,
+    print_u64, rdtsc_end, rdtsc_start, read_sync_time, sys_close, sys_domain_close, sys_domain_create,
     sys_domain_destroy, sys_domain_enter, sys_dup2, sys_execve, sys_exit, sys_fork, sys_getpid,
     sys_open, sys_pipe, sys_read, sys_sandbox_get_mm_acct, sys_sandbox_perf_ctl, sys_unlink,
     sys_waitpid, sys_write, sys_wt_commit, sys_wt_create, sys_wt_discard, sys_wt_fork_at,
@@ -190,7 +190,7 @@ fn run_worker_mode() -> ! {
         sys_exit(2);
     }
 
-    let t_start = rdtsc_start();
+    let t_start = read_sync_time();
     // 真实小规模只读计算 + 一次主动让出，使 2/4 核上并发子进程产生可观测真实执行重叠
     let mut acc: u64 = sys_getpid() as u64;
     let mut iter = 0u64;
@@ -202,7 +202,7 @@ fn run_worker_mode() -> ! {
         iter += 1;
     }
     core::hint::black_box(acc);
-    let t_end = rdtsc_end();
+    let t_end = read_sync_time();
 
     let rec = WorkerTs {
         pid: sys_getpid() as u64,

@@ -27,9 +27,11 @@ use super::{FbCacheMode, PageSize, VmmError};
 
 use core::fmt;
 use core::ops::{BitAnd, BitOr, BitOrAssign};
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::gdt;
+use crate::arch::percpu::MAX_CPUS;
 use crate::arch::riscv64::csr::{
     self, SATP_ASID_SHIFT, SATP_MODE_SV39, SATP_PPN_MASK,
 };
@@ -153,10 +155,47 @@ pub enum AdFaultOutcome {
 /// ASID 槽位总数（映射 12-bit 逻辑 ASID `0..=4095`，并按硬件有效位宽掩码截断）。
 const ASID_COUNT: usize = 4096;
 
-static ASID_OWNER_ROOT: [AtomicU64; ASID_COUNT] = [const { AtomicU64::new(0) }; ASID_COUNT];
-static ASID_GEN: [AtomicU64; ASID_COUNT] = [const { AtomicU64::new(0) }; ASID_COUNT];
-static ASID_CPU_VALID_MASK: [AtomicU16; ASID_COUNT] = [const { AtomicU16::new(0) }; ASID_COUNT];
+#[derive(Clone, Copy)]
+struct PerCpuAsidSlot {
+    owner_root: u64,
+    global_gen: u64,
+    slot_gen: u64,
+}
+
+impl PerCpuAsidSlot {
+    const fn empty() -> Self {
+        Self {
+            owner_root: 0,
+            global_gen: 0,
+            slot_gen: 0,
+        }
+    }
+}
+
+#[repr(C, align(64))]
+struct PerCpuTlbSlots {
+    slots: [PerCpuAsidSlot; ASID_COUNT],
+}
+
+impl PerCpuTlbSlots {
+    const fn new() -> Self {
+        Self {
+            slots: [PerCpuAsidSlot::empty(); ASID_COUNT],
+        }
+    }
+}
+
+/// 纯每核私有硬件 ASID 状态表：仅在关中断下由本核按 `hw_asid` 下标独占读写，零数据竞争、零缓存行乒乓。
+static mut PER_CPU_TLB_SLOTS: [PerCpuTlbSlots; MAX_CPUS] = [const { PerCpuTlbSlots::new() }; MAX_CPUS];
+/// 按硬件 ASID 槽位单调递增的失效代际号（仅由 `invalidate_pcid` 递增，`switch_cr3` 只读）。
+static ASID_INVAL_GEN: [AtomicU64; ASID_COUNT] = [const { AtomicU64::new(1) }; ASID_COUNT];
 static GLOBAL_TLB_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// 返回当前硬件支持的非零有效 ASID 上限（收敛至 `0..=4095`，防止 `<12-bit` 硬件发生 ASID 截断别名）。
+#[inline]
+pub fn max_hw_pcid() -> u16 {
+    (csr::asid_mask().min(0x0FFF)) as u16
+}
 
 static ACTIVE_IST1_GUARD_VA: AtomicU64 = AtomicU64::new(0);
 static KERNEL_ROOT_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -411,9 +450,18 @@ pub fn invalidate_all_pcids() {
 #[inline]
 #[allow(dead_code)]
 pub fn invalidate_pcid(asid: u16) {
-    let idx = (asid & 0x0FFF) as usize;
-    ASID_CPU_VALID_MASK[idx].store(0, Ordering::Release);
-    ASID_GEN[idx].store(0, Ordering::Release);
+    let eff_mask = csr::asid_mask() & 0x0FFF;
+    if eff_mask == 0 {
+        invalidate_all_pcids();
+        return;
+    }
+    let hw_idx = ((asid as u64) & eff_mask) as usize;
+    let prev = ASID_INVAL_GEN[hw_idx].fetch_add(1, Ordering::AcqRel);
+    if prev == u64::MAX {
+        ASID_INVAL_GEN[hw_idx]
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+            .ok();
+    }
 }
 
 #[inline]
@@ -438,7 +486,7 @@ pub fn flush_tlb_global() {
     }
 }
 
-/// 硬件 ASID 感知的 Sv39 `satp` 地址空间切换。
+/// 硬件 ASID 感知的 Sv39 `satp` 地址空间切换（每核私有表按硬件截断后的 `hw_asid` 索引）。
 #[inline]
 pub fn switch_cr3(root_phys: PhysAddr, asid: u16, noflush: bool) {
     assert!(
@@ -449,53 +497,56 @@ pub fn switch_cr3(root_phys: PhysAddr, asid: u16, noflush: bool) {
     let ppn = (base >> 12) & SATP_PPN_MASK;
 
     irq_disable_push();
-    let hw_mask = csr::asid_mask();
-    if hw_mask != 0 {
-        let idx = (asid & 0x0FFF) as usize;
-        let hw_asid = (idx as u64) & hw_mask;
-        let cpu_id = crate::arch::percpu::current_cpu_id();
-        let cpu_bit: u16 = if cpu_id < 16 { 1u16 << cpu_id } else { 0 };
-        let cur_gen = GLOBAL_TLB_GEN.load(Ordering::Acquire);
-        let prev_owner = ASID_OWNER_ROOT[idx].load(Ordering::Acquire);
-        let prev_gen = ASID_GEN[idx].load(Ordering::Acquire);
-        let cpu_valid = (ASID_CPU_VALID_MASK[idx].load(Ordering::Acquire) & cpu_bit) != 0;
+    let eff_mask = csr::asid_mask() & 0x0FFF;
+    let hw_asid = (asid as u64) & eff_mask;
+    let cpu_id = crate::arch::percpu::current_cpu_id();
 
-        let same_owner_gen = prev_owner == base && prev_gen == cur_gen && prev_gen != 0;
-        let can_noflush = noflush && same_owner_gen && cpu_valid && hw_asid == (idx as u64);
+    if eff_mask != 0 && hw_asid != 0 && cpu_id < MAX_CPUS {
+        let slot_idx = hw_asid as usize;
+        let cur_gen = GLOBAL_TLB_GEN.load(Ordering::Acquire);
+        let cur_slot_gen = ASID_INVAL_GEN[slot_idx].load(Ordering::Acquire);
+        let slot = unsafe { &mut (*addr_of_mut!(PER_CPU_TLB_SLOTS[cpu_id])).slots[slot_idx] };
+        let can_noflush = noflush
+            && slot.owner_root == base
+            && slot.global_gen == cur_gen
+            && slot.slot_gen == cur_slot_gen
+            && cur_gen != 0
+            && cur_slot_gen != 0;
 
         let satp_val = SATP_MODE_SV39 | (hw_asid << SATP_ASID_SHIFT) | ppn;
         unsafe {
             csr::write_satp(satp_val);
         }
         if !can_noflush {
-            if hw_asid != 0 && hw_asid == (idx as u64) {
-                csr::sfence_vma_asid(hw_asid as u16);
-            } else {
-                csr::sfence_vma_all();
-            }
-            if !same_owner_gen {
-                ASID_CPU_VALID_MASK[idx].store(0, Ordering::Release);
-                ASID_OWNER_ROOT[idx].store(base, Ordering::Release);
-                ASID_GEN[idx].store(cur_gen, Ordering::Release);
-            }
-            ASID_CPU_VALID_MASK[idx].fetch_or(cpu_bit, Ordering::AcqRel);
+            csr::sfence_vma_asid(hw_asid as u16);
+            slot.owner_root = base;
+            slot.global_gen = cur_gen;
+            slot.slot_gen = cur_slot_gen;
         }
     } else {
+        // hw_mask == 0 或 hw_asid == 0（内核根表/退化态）：强制全量刷新 TLB
         let satp_val = SATP_MODE_SV39 | ppn;
         unsafe {
             csr::write_satp(satp_val);
         }
         csr::sfence_vma_all();
     }
+    crate::arch::percpu::current()
+        .last_tlb_refresh_scause
+        .store(0, Ordering::Relaxed);
     crate::arch::percpu::set_active_pml4_phys(base);
     irq_disable_pop();
 }
 
-/// Sv39 软件 `A`/`D` 位缺页快速路径（供 `trap.rs` 在缺页异常最前端调用）：
-/// 若当前活跃页表在 `va` 处存在合法叶 PTE、权限完全允许本次访存、且仅缺失 `A` 或写缺失 `D` 位，
-/// 则原地原子置位 `PTE_A | (is_write -> PTE_D)` 并执行 `sfence.vma va` 后立即返回 [`AdFaultOutcome::Fixed`]。
+/// Sv39 软件 `A`/`D` 位与跨核陈旧 TLB 缺页快速路径（供 `trap.rs` 在缺页异常最前端调用）：
+/// - 若当前活跃页表在 `va` 处存在合法叶 PTE、权限完全允许本次访存、且缺失 `A` 或写缺失 `D` 位，
+///   则原地原子置位 `PTE_A | (is_write -> PTE_D)` 并执行 `sfence.vma va` 后返回 [`AdFaultOutcome::Fixed`]；
+/// - 若权限已完全允许且内存中 `PTE_A/PTE_D` 均已就绪（典型场景：远端核已置 `PTE_D=1` 而本核残留 `D=0` 陈旧 TLB），
+///   则经每核单槽防死循环守卫校验后执行本核 `sfence.vma va` 并返回 [`AdFaultOutcome::Fixed`]。
 pub fn try_handle_sv39_ad_fault(
     va: VirtAddr,
+    sepc: u64,
+    scause: u64,
     from_user: bool,
     is_write: bool,
     is_exec: bool,
@@ -562,12 +613,28 @@ pub fn try_handle_sv39_ad_fault(
         }
 
         let need = PTE_A | if is_write { PTE_D } else { 0 };
+        let pcpu = crate::arch::percpu::current();
         if (pte & need) != need {
+            pcpu.last_tlb_refresh_scause.store(0, Ordering::Relaxed);
             AtomicU64::from_ptr(leaf_ptr).fetch_or(need, Ordering::AcqRel);
             csr::sfence_vma_addr(va.as_u64());
             return AdFaultOutcome::Fixed;
         }
-        AdFaultOutcome::NotAdFault { leaf_present: true }
+
+        // 内存中 PTE_V/R/W/X/U 与 A/D 均已合法就绪：必然是本核陈旧 TLB 导致缺页。
+        // 通过每核单槽 (sepc, va, scause) 守卫杜绝未知硬件异常下的无限页故障死循环。
+        let prev_scause = pcpu.last_tlb_refresh_scause.load(Ordering::Relaxed);
+        let prev_sepc = pcpu.last_tlb_refresh_sepc.load(Ordering::Relaxed);
+        let prev_va = pcpu.last_tlb_refresh_va.load(Ordering::Relaxed);
+        if prev_scause == scause && prev_sepc == sepc && prev_va == va.as_u64() {
+            pcpu.last_tlb_refresh_scause.store(0, Ordering::Relaxed);
+            return AdFaultOutcome::NotAdFault { leaf_present: true };
+        }
+        pcpu.last_tlb_refresh_sepc.store(sepc, Ordering::Relaxed);
+        pcpu.last_tlb_refresh_va.store(va.as_u64(), Ordering::Relaxed);
+        pcpu.last_tlb_refresh_scause.store(scause, Ordering::Relaxed);
+        csr::sfence_vma_addr(va.as_u64());
+        AdFaultOutcome::Fixed
     }
 }
 

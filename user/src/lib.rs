@@ -1380,6 +1380,30 @@ pub fn rdtsc_ordered() -> u64 {
     rdtsc_start()
 }
 
+/// 在 Ring 3 读取跨核同步单调硬件时钟（x86_64 为 invariant `rdtsc`，RV64 为全核统一 `rdtime`），
+/// 供多核并发区间重叠判定使用，避免 RV64 每核非同步 `rdcycle` 偏移。
+#[inline(always)]
+pub fn read_sync_time() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        rdtsc_start()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let val: u64;
+        unsafe {
+            asm!(
+                "fence rw, rw",
+                "rdtime {}",
+                "fence rw, rw",
+                out(reg) val,
+                options(nostack)
+            );
+        }
+        val
+    }
+}
+
 /// 向标准输出 (`fd 1`) 打印字符串。
 pub fn print(s: &str) {
     let _ = sys_write(1, s.as_bytes());

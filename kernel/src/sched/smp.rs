@@ -294,7 +294,7 @@ pub(super) unsafe fn switch_locked(
             && !next_task.is_idle
             && next_task.last_enqueue_cycles != 0
         {
-            now_tsc.saturating_sub(next_task.last_enqueue_cycles)
+            arch::read_sync_time().saturating_sub(next_task.last_enqueue_cycles)
         } else {
             0
         };

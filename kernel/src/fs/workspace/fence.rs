@@ -521,28 +521,51 @@ impl WorkspaceQuotaLedger {
                     .parent()
                     .is_some_and(|p| Arc::ptr_eq(p, &target)) =>
             {
-                // 子 ToolCall -> 父 Session：父级已承担 old_charged，仅清退子层并按需对齐净差
-                if desired > old_charged {
-                    let _ = target.try_charge_wt(desired - old_charged);
-                }
+                // 子 ToolCall -> 父 Session：父级已承担 old_charged，仅清退子层并按需对齐净差；
+                // 若扩容时父级配额已满，严禁把未扣成功的差额写入 self.charged_pages 防止后续释放逃逸。
+                let final_charged = if desired > old_charged {
+                    if target.try_charge_wt(desired - old_charged).is_ok() {
+                        desired
+                    } else {
+                        old_charged
+                    }
+                } else {
+                    if old_charged > desired {
+                        target.release_wt(old_charged - desired);
+                    }
+                    desired
+                };
                 if old_charged > 0 {
                     old_acc.release_wt_self_only(old_charged);
                 }
-                if old_charged > desired {
-                    target.release_wt(old_charged - desired);
-                }
                 self.account = Some(target);
-                self.charged_pages = desired;
+                self.charged_pages = final_charged;
             }
             Some(target) => {
-                if old_charged > 0 {
-                    old_acc.release_wt(old_charged);
-                }
-                if desired > 0 {
-                    let _ = target.try_charge_wt(desired);
-                }
+                // 非父子转移：优先向目标账本扣费成功后再释放旧账本；若因共享祖先限额导致先扣失败，
+                // 释放旧账本后再重试一次；若目标账本仍已满，严格记 charged_pages = 0 杜绝欠扣逃逸。
+                let final_charged = if desired == 0 {
+                    if old_charged > 0 {
+                        old_acc.release_wt(old_charged);
+                    }
+                    0
+                } else if target.try_charge_wt(desired).is_ok() {
+                    if old_charged > 0 {
+                        old_acc.release_wt(old_charged);
+                    }
+                    desired
+                } else {
+                    if old_charged > 0 {
+                        old_acc.release_wt(old_charged);
+                    }
+                    if target.try_charge_wt(desired).is_ok() {
+                        desired
+                    } else {
+                        0
+                    }
+                };
                 self.account = Some(target);
-                self.charged_pages = desired;
+                self.charged_pages = final_charged;
             }
         }
     }

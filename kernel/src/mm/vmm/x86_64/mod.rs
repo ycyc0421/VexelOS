@@ -33,8 +33,10 @@ use super::{FbCacheMode, PageSize, VmmError};
 use core::arch::asm;
 use core::fmt;
 use core::ops::{BitAnd, BitOr, BitOrAssign};
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::arch::percpu::MAX_CPUS;
 use crate::arch::{cpu, gdt};
 use crate::mm::addr::{
     IST1_GUARD_REGION_VA, IST1_SEARCH_WINDOW_SIZE, IST1_STACK_PAGES, IST1_TOTAL_PAGES,
@@ -74,14 +76,48 @@ pub(super) const PROTECT_MUTABLE_MASK_4K: u64 = PageFlags::PRESENT.bits()
 /// 12-bit PCID 槽位总数（`0..=4095`）。
 const PCID_COUNT: usize = 4096;
 
-/// 每个 PCID 当前绑定的 PML4 物理基址（0 表示未绑定）。
-static PCID_OWNER_PML4: [AtomicU64; PCID_COUNT] = [const { AtomicU64::new(0) }; PCID_COUNT];
-/// 每个 PCID 最近一次完成非-NOFLUSH 刷新时的全局代际号（0 表示已失效，需强制刷新）。
-static PCID_GEN: [AtomicU64; PCID_COUNT] = [const { AtomicU64::new(0) }; PCID_COUNT];
-/// 每个 PCID 已在本地完成当前代际刷新（可安全使用 `NOFLUSH=1`）的 CPU 位图（防止多核迁移复用陈旧 PCID TLB）。
-static PCID_CPU_VALID_MASK: [AtomicU16; PCID_COUNT] = [const { AtomicU16::new(0) }; PCID_COUNT];
+#[derive(Clone, Copy)]
+struct PerCpuPcidSlot {
+    owner_pml4: u64,
+    global_gen: u64,
+    slot_gen: u64,
+}
+
+impl PerCpuPcidSlot {
+    const fn empty() -> Self {
+        Self {
+            owner_pml4: 0,
+            global_gen: 0,
+            slot_gen: 0,
+        }
+    }
+}
+
+#[repr(C, align(64))]
+struct PerCpuTlbSlots {
+    slots: [PerCpuPcidSlot; PCID_COUNT],
+}
+
+impl PerCpuTlbSlots {
+    const fn new() -> Self {
+        Self {
+            slots: [PerCpuPcidSlot::empty(); PCID_COUNT],
+        }
+    }
+}
+
+/// 纯每核私有 PCID 状态表：仅在关中断下由本核独占读写，彻底消除跨核三数组撕裂与缓存行乒乓。
+static mut PER_CPU_TLB_SLOTS: [PerCpuTlbSlots; MAX_CPUS] = [const { PerCpuTlbSlots::new() }; MAX_CPUS];
+/// 按 PCID 槽位单调递增的失效代际号（仅由 `invalidate_pcid` 递增，`switch_cr3` 只读）。
+static PCID_INVAL_GEN: [AtomicU64; PCID_COUNT] = [const { AtomicU64::new(1) }; PCID_COUNT];
 /// 全局单调递增的 TLB 失效代际号（永不为 0）。
 static GLOBAL_TLB_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// 返回当前硬件支持的最大非零 PCID（x86_64 固定 12-bit：`4095`）。
+#[inline]
+pub fn max_hw_pcid() -> u16 {
+    4095
+}
 
 /// 记录实际选定并验证的 `IST1` Guard Page 虚拟地址。
 static ACTIVE_IST1_GUARD_VA: AtomicU64 = AtomicU64::new(0);
@@ -499,13 +535,17 @@ pub fn invalidate_all_pcids() {
     }
 }
 
-/// 显式使指定 PCID 的缓存代际失效（供 M2/M3 上下文销毁或地址空间回收调用）。
+/// 显式使指定 PCID 的缓存代际失效（供上下文销毁或地址空间回收调用）。
 #[inline]
 #[allow(dead_code)]
 pub fn invalidate_pcid(pcid: u16) {
     let idx = (pcid & 0x0FFF) as usize;
-    PCID_CPU_VALID_MASK[idx].store(0, Ordering::Release);
-    PCID_GEN[idx].store(0, Ordering::Release);
+    let prev = PCID_INVAL_GEN[idx].fetch_add(1, Ordering::AcqRel);
+    if prev == u64::MAX {
+        PCID_INVAL_GEN[idx]
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+            .ok();
+    }
 }
 
 /// 刷新当前上下文非全局 TLB（在 PCID 模式下以 `NOFLUSH=0` 重载当前 CR3 并同步该 PCID 代际）。
@@ -566,17 +606,19 @@ pub fn switch_cr3(pml4_phys: PhysAddr, pcid: u16, noflush: bool) {
     let base = pml4_phys.as_u64() & PHYS_ADDR_MASK_4K;
 
     irq_disable_push();
-    if cpu::pcide_enabled() {
+    let cpu_id = crate::arch::percpu::current_cpu_id();
+    if cpu::pcide_enabled() && cpu_id < MAX_CPUS {
         let idx = (pcid & 0x0FFF) as usize;
-        let cpu_id = crate::arch::percpu::current_cpu_id();
-        let cpu_bit: u16 = if cpu_id < 16 { 1u16 << cpu_id } else { 0 };
         let cur_gen = GLOBAL_TLB_GEN.load(Ordering::Acquire);
-        let prev_owner = PCID_OWNER_PML4[idx].load(Ordering::Acquire);
-        let prev_gen = PCID_GEN[idx].load(Ordering::Acquire);
-        let cpu_valid = (PCID_CPU_VALID_MASK[idx].load(Ordering::Acquire) & cpu_bit) != 0;
+        let cur_slot_gen = PCID_INVAL_GEN[idx].load(Ordering::Acquire);
+        let slot = unsafe { &mut (*addr_of_mut!(PER_CPU_TLB_SLOTS[cpu_id])).slots[idx] };
 
-        let same_owner_gen = prev_owner == base && prev_gen == cur_gen && prev_gen != 0;
-        let can_noflush = noflush && same_owner_gen && cpu_valid;
+        let can_noflush = noflush
+            && slot.owner_pml4 == base
+            && slot.global_gen == cur_gen
+            && slot.slot_gen == cur_slot_gen
+            && cur_gen != 0
+            && cur_slot_gen != 0;
         let mut cr3_val = base | (idx as u64);
         if can_noflush {
             cr3_val |= 1u64 << 63;
@@ -585,12 +627,14 @@ pub fn switch_cr3(pml4_phys: PhysAddr, pcid: u16, noflush: bool) {
             cpu::write_cr3(cr3_val);
         }
         if !can_noflush {
-            if !same_owner_gen {
-                PCID_CPU_VALID_MASK[idx].store(0, Ordering::Release);
-                PCID_OWNER_PML4[idx].store(base, Ordering::Release);
-                PCID_GEN[idx].store(cur_gen, Ordering::Release);
-            }
-            PCID_CPU_VALID_MASK[idx].fetch_or(cpu_bit, Ordering::AcqRel);
+            slot.owner_pml4 = base;
+            slot.global_gen = cur_gen;
+            slot.slot_gen = cur_slot_gen;
+        }
+    } else if cpu::pcide_enabled() {
+        let idx = (pcid & 0x0FFF) as usize;
+        unsafe {
+            cpu::write_cr3(base | (idx as u64));
         }
     } else {
         unsafe {

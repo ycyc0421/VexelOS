@@ -93,6 +93,43 @@ const MAX_PCI_BUSES_SCAN: usize = 32;
 /// 串行化 `0xCF8`/`0xCFC` 索引-数据端口访问，杜绝并发竞态。
 static PCI_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
+/// 共享 Legacy INTx 中断线（IOAPIC GSI / PLIC IRQ `32..=35`）活跃设备登记项。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PciIrqChainEntry {
+    bus: u8,
+    dev: u8,
+    func: u8,
+    irq_line: u32,
+}
+
+const MAX_PCI_IRQ_CHAIN: usize = 32;
+/// 追踪当前仍在共享同一 INTx 中断线上的活跃 PCI 设备，防止某设备卸载时误屏蔽共线存活设备的中断线。
+static PCI_IRQ_CHAIN: IrqSpinLock<[Option<PciIrqChainEntry>; MAX_PCI_IRQ_CHAIN]> =
+    IrqSpinLock::new([None; MAX_PCI_IRQ_CHAIN]);
+
+fn register_intx_device(dev: &PciDevice, line: u32) {
+    let mut guard = PCI_IRQ_CHAIN.lock();
+    let mut free_slot: Option<usize> = None;
+    for (idx, slot) in guard.iter_mut().enumerate() {
+        if let Some(entry) = slot {
+            if entry.bus == dev.bus && entry.dev == dev.dev && entry.func == dev.func {
+                entry.irq_line = line;
+                return;
+            }
+        } else if free_slot.is_none() {
+            free_slot = Some(idx);
+        }
+    }
+    if let Some(idx) = free_slot {
+        guard[idx] = Some(PciIrqChainEntry {
+            bus: dev.bus,
+            dev: dev.dev,
+            func: dev.func,
+            irq_line: line,
+        });
+    }
+}
+
 /// 探测到的 PCI 设备摘要。
 #[derive(Clone, Copy, Debug)]
 pub struct PciDevice {
@@ -779,6 +816,7 @@ pub fn setup_device_irq(dev: &PciDevice, vector: u8) -> PciIrqMode {
     if dev.irq_pin != 0 && dev.irq_pin <= 4 && dev.irq_line > 0 && dev.irq_line < 24 {
         let gsi = dev.irq_line as u32;
         if apic::ioapic_route_pci_irq(gsi, vector, bsp_lapic_id) {
+            register_intx_device(dev, gsi);
             let cmd = read_u16(dev.bus, dev.dev, dev.func, 0x04);
             write_u16(
                 dev.bus,
@@ -805,6 +843,7 @@ pub fn setup_device_irq(dev: &PciDevice, vector: u8) -> PciIrqMode {
     // QEMU virt PCIe interrupt-map: (slot + pin - 1) % 4 -> PLIC IRQ 32..35
     let plic_irq = plic::IRQ_PCI_BASE + (((dev.dev as u32) + (dev.irq_pin as u32) - 1) & 3);
     if plic::enable_irq_on_bsp(plic_irq) {
+        register_intx_device(dev, plic_irq);
         let cmd = read_u16(dev.bus, dev.dev, dev.func, 0x04);
         write_u16(
             dev.bus,
@@ -846,10 +885,29 @@ pub fn teardown_device_irq(dev: &PciDevice, mode: PciIrqMode) {
         PciIrqMode::IoapicIntx { gsi, .. } => {
             let cmd = read_u16(dev.bus, dev.dev, dev.func, 0x04);
             write_u16(dev.bus, dev.dev, dev.func, 0x04, cmd | PCI_CMD_INTX_DISABLE);
-            #[cfg(target_arch = "x86_64")]
-            apic::ioapic_mask_gsi(gsi);
-            #[cfg(target_arch = "riscv64")]
-            plic::disable_irq_on_bsp(gsi);
+            let should_mask_line = {
+                let mut guard = PCI_IRQ_CHAIN.lock();
+                let mut removed = false;
+                for slot in guard.iter_mut() {
+                    if let Some(entry) = *slot
+                        && entry.bus == dev.bus
+                        && entry.dev == dev.dev
+                        && entry.func == dev.func
+                        && entry.irq_line == gsi
+                    {
+                        *slot = None;
+                        removed = true;
+                    }
+                }
+                let still_in_use = guard.iter().flatten().any(|e| e.irq_line == gsi);
+                removed && !still_in_use
+            };
+            if should_mask_line {
+                #[cfg(target_arch = "x86_64")]
+                apic::ioapic_mask_gsi(gsi);
+                #[cfg(target_arch = "riscv64")]
+                plic::disable_irq_on_bsp(gsi);
+            }
         }
     }
 }

@@ -44,6 +44,9 @@ pub fn init_bsp(hart_id: u32) {
         (*slot).busy_ticks.store(0, Ordering::Relaxed);
         (*slot).idle_ticks.store(0, Ordering::Relaxed);
         (*slot).switches.store(0, Ordering::Relaxed);
+        (*slot).last_tlb_refresh_sepc.store(0, Ordering::Relaxed);
+        (*slot).last_tlb_refresh_va.store(0, Ordering::Relaxed);
+        (*slot).last_tlb_refresh_scause.store(0, Ordering::Relaxed);
         (*slot).online.store(true, Ordering::Release);
 
         set_tp_and_clear_sscratch(base);
@@ -86,6 +89,9 @@ pub unsafe fn init_ap(cpu_id: usize, hart_id: u32, kernel_rsp0: u64, active_root
         (*slot).busy_ticks.store(0, Ordering::Relaxed);
         (*slot).idle_ticks.store(0, Ordering::Relaxed);
         (*slot).switches.store(0, Ordering::Relaxed);
+        (*slot).last_tlb_refresh_sepc.store(0, Ordering::Relaxed);
+        (*slot).last_tlb_refresh_va.store(0, Ordering::Relaxed);
+        (*slot).last_tlb_refresh_scause.store(0, Ordering::Relaxed);
 
         set_tp_and_clear_sscratch(base);
     }

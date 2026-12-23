@@ -81,6 +81,15 @@ pub struct PerCpu {
     pub idle_ticks: AtomicU64,
     /// `0x88`: 本 CPU 累计上下文切换次数。
     pub switches: AtomicU64,
+    /// `0x90`: Sv39 软件 A/D 陈旧 TLB 刷新防死循环守卫（最近一次刷新时的 `sepc`）。
+    #[cfg(target_arch = "riscv64")]
+    pub last_tlb_refresh_sepc: AtomicU64,
+    /// `0x98`: Sv39 软件 A/D 陈旧 TLB 刷新防死循环守卫（最近一次刷新时的故障 `va`）。
+    #[cfg(target_arch = "riscv64")]
+    pub last_tlb_refresh_va: AtomicU64,
+    /// `0xa0`: Sv39 软件 A/D 陈旧 TLB 刷新防死循环守卫（最近一次刷新时的 `scause`，0 表示空槽）。
+    #[cfg(target_arch = "riscv64")]
+    pub last_tlb_refresh_scause: AtomicU64,
 }
 
 const _: () = {
@@ -141,6 +150,12 @@ impl PerCpu {
             busy_ticks: AtomicU64::new(0),
             idle_ticks: AtomicU64::new(0),
             switches: AtomicU64::new(0),
+            #[cfg(target_arch = "riscv64")]
+            last_tlb_refresh_sepc: AtomicU64::new(0),
+            #[cfg(target_arch = "riscv64")]
+            last_tlb_refresh_va: AtomicU64::new(0),
+            #[cfg(target_arch = "riscv64")]
+            last_tlb_refresh_scause: AtomicU64::new(0),
         }
     }
 }

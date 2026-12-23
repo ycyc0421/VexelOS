@@ -9,7 +9,7 @@
 ## 2. 操作系统原理背景
 
 ### 2.1 真实 on-CPU 记账与同刻防重计
-当任务被调度上核时，每核记录本核起始硬件时间戳 `last_tsc`（x86_64 `rdtsc` / RV64 `rdtime`）。在时钟滴答（Tick）或上下文切换（Switch-Out）结算时：
+当任务被调度上核时，每核记录本核起始硬件时间戳 `last_tsc`（x86_64 `rdtsc` / RV64 每核 `rdcycle`；跨核就绪等待时间差与并发重叠区间则使用跨核同步的 `rdtime`）。在时钟滴答（Tick）或上下文切换（Switch-Out）结算时：
 - 计算 `delta = now_tsc - *last_tsc` 并**立即刷新 `*last_tsc = now_tsc`**，确保同一时刻先 Tick 结算再 Switch-Out 结算时第二次 `delta == 0`、绝不重复计费；
 - 若检测到硬件时钟倒退（`now_tsc < *last_tsc`），仅更新游标并累加 `clock_anomalies`，绝不对 `runtime_cycles` 或 `pass` 做负扣减；
 - 仅在任务真正占用 CPU 期间累加 `runtime_cycles`，睡眠/阻塞期间不增加任何运行周期。

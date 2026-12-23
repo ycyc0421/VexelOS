@@ -1,5 +1,8 @@
 //! Stream/file built-in commands and POSIX `<`, `>`, `>>` redirection helpers for `/bin/sh.elf`.
 
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use vexel_user::{
     EBADF, ENOENT, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, UserStat, sys_close, sys_dup2,
     sys_open, sys_read, sys_stat, sys_unlink, sys_write, sys_wt_rename,
@@ -21,9 +24,40 @@ const READ_BUF_STREAM_256: usize = 256;
 const READ_BUF_CAT_STREAM_512: usize = 512;
 const GREP_LINE_CAP: usize = 8192;
 
-/// `sh.elf` 单线程进程 `.bss` 静态 4 KiB I/O 缓冲与 8 KiB 长行缓冲（零 16 KiB 用户栈压力）。
+/// `sh.elf` 单线程进程 `.bss` 静态 4 KiB I/O 缓冲与 8 KiB 长行缓冲（零 16 KiB 用户栈压力），
+/// 配合 `AtomicBool` RAII 借用守卫杜绝未来嵌套/重入造成可变别名 UB。
 static mut SH_IO_BUF: [u8; READ_BUF_REG_4K] = [0u8; READ_BUF_REG_4K];
 static mut SH_GREP_LINE_BUF: [u8; GREP_LINE_CAP] = [0u8; GREP_LINE_CAP];
+static SH_IO_BUF_IN_USE: AtomicBool = AtomicBool::new(false);
+static SH_GREP_LINE_BUF_IN_USE: AtomicBool = AtomicBool::new(false);
+
+struct StaticBufGuard {
+    lock: &'static AtomicBool,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Deref for StaticBufGuard {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+}
+
+impl DerefMut for StaticBufGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for StaticBufGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadChunkPref {
@@ -33,17 +67,33 @@ enum ReadChunkPref {
 }
 
 #[inline]
-unsafe fn io_buf_mut(len: usize) -> &'static mut [u8] {
-    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(SH_IO_BUF) as *mut u8, len) }
+fn acquire_io_buf(len: usize) -> StaticBufGuard {
+    let clamped = len.min(READ_BUF_REG_4K);
+    assert!(
+        SH_IO_BUF_IN_USE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok(),
+        "reentrant mutable borrow of SH_IO_BUF"
+    );
+    StaticBufGuard {
+        lock: &SH_IO_BUF_IN_USE,
+        ptr: core::ptr::addr_of_mut!(SH_IO_BUF) as *mut u8,
+        len: clamped,
+    }
 }
 
 #[inline]
-unsafe fn grep_line_buf_mut() -> &'static mut [u8] {
-    unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(SH_GREP_LINE_BUF) as *mut u8,
-            GREP_LINE_CAP,
-        )
+fn acquire_grep_line_buf() -> StaticBufGuard {
+    assert!(
+        SH_GREP_LINE_BUF_IN_USE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok(),
+        "reentrant mutable borrow of SH_GREP_LINE_BUF"
+    );
+    StaticBufGuard {
+        lock: &SH_GREP_LINE_BUF_IN_USE,
+        ptr: core::ptr::addr_of_mut!(SH_GREP_LINE_BUF) as *mut u8,
+        len: GREP_LINE_CAP,
     }
 }
 
@@ -374,8 +424,8 @@ fn builtin_echo(pipe: &Pipeline, st_idx: usize) -> i32 {
 fn cat_fd(fd: u64, pref: ReadChunkPref) -> i32 {
     let chunk_sz = select_read_chunk_size(fd, pref, READ_BUF_CAT_STREAM_512);
     loop {
-        let buf = unsafe { io_buf_mut(chunk_sz) };
-        let n = sys_read(fd, buf);
+        let mut buf = acquire_io_buf(chunk_sz);
+        let n = sys_read(fd, &mut buf);
         if n < 0 {
             return 1;
         }
@@ -434,9 +484,9 @@ fn grep_fd(fd: u64, pattern: &[u8], pref: ReadChunkPref) -> i32 {
     let mut matched = false;
 
     loop {
-        let chunk = unsafe { io_buf_mut(chunk_sz) };
-        let line = unsafe { grep_line_buf_mut() };
-        let n = sys_read(fd, chunk);
+        let mut chunk = acquire_io_buf(chunk_sz);
+        let mut line = acquire_grep_line_buf();
+        let n = sys_read(fd, &mut chunk);
         if n < 0 {
             return 2;
         }
@@ -519,8 +569,8 @@ fn wc_fd(fd: u64, pref: ReadChunkPref) -> i32 {
     let mut in_word = false;
 
     loop {
-        let chunk = unsafe { io_buf_mut(chunk_sz) };
-        let n = sys_read(fd, chunk);
+        let mut chunk = acquire_io_buf(chunk_sz);
+        let n = sys_read(fd, &mut chunk);
         if n < 0 {
             return 1;
         }
@@ -687,8 +737,8 @@ fn copy_file_paths(src: &[u8], dst: &[u8], pref: ReadChunkPref) -> i32 {
     let chunk_sz = select_read_chunk_size(sfd as u64, pref, READ_BUF_CAT_STREAM_512);
     let mut rc = 0i32;
     loop {
-        let buf = unsafe { io_buf_mut(chunk_sz) };
-        let n = sys_read(sfd as u64, buf);
+        let mut buf = acquire_io_buf(chunk_sz);
+        let n = sys_read(sfd as u64, &mut buf);
         if n < 0 {
             write_all(2, b"cp: read failed (rc=");
             write_i64(2, n);

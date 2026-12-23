@@ -28,21 +28,23 @@
 - **目标文件**：[`kernel/src/mm/address_space.rs`](../../kernel/src/mm/address_space.rs)
 - **目标函数**：
   ```rust
-  pub fn try_handle_user_page_fault(
+  fn split_cow_2m_with_quota(
       &mut self,
-      cr2: u64,
-      error_code: u64,
-  ) -> Result<UserPfOutcome, &'static str>
+      template_vma: bool,
+      page_va: VirtAddr,
+      nonblocking: bool,
+  ) -> Result<vmm::PageWalkResult, SplitCow2mError>
   ```
-- **靶点位置**：`if walk.page_size == Some(PageSize::Size2M)` 分支（标记 `TODO(Lab 1)`）。
+- **靶点位置**：`AddressSpace::split_cow_2m_with_quota` 函数体（供 `try_handle_user_page_fault` 与 `resolve_user_page_for_uaccess_or_file` 统一复用的唯一 2M→4K CoW 入口，标记 `TODO(Lab 1)`）。
 - **持锁与中断上下文**：
-  - 当前持有单进程 `AddressSpace` 自旋锁且处于关中断状态（`IF=0` / `SIE=0`），**严禁阻塞、严禁睡眠、严禁调用会自旋等待的锁接口**；
-  - 所有操作必须调用非阻塞 `try_*` 原语：若遇 `PfQuotaChargeError::RetryDeferredDrain` 或 `VmmError::LockContended`，须退还已预扣的配额并返回 `Ok(UserPfOutcome::Retry)`；
+  - 当 `nonblocking == true`（`#PF` 路径）时，当前持有单进程 `AddressSpace` 自旋锁且处于关中断状态（`IF=0` / `SIE=0`），**严禁阻塞、严禁睡眠、严禁调用会自旋等待的锁接口**；
+  - `nonblocking == true` 时必须调用非阻塞 `try_*` 原语：若遇 `PfQuotaChargeError::RetryDeferredDrain` 或 `VmmError::LockContended`，须退还已预扣的配额并返回 `Err(SplitCow2mError::Retry)`；
+  - `nonblocking == false`（`uaccess` 路径）时可调用 `try_charge_vm_blocking(1)` 与 `vmm::split_user_2m_in` / `vmm::walk_va_in`；
   - 任何错误出口（`OutOfMemory`、裂变失败、重新 `try_walk_va_in` 锁争用）都必须先调用 `self.mem_account.release_vm(1)` 撤销预扣费，保证零配额漂移。
 - **核心辅助 API**：
-  - `self.mem_account.try_charge_vm_from_pf(1)` / `self.mem_account.release_vm(1)`
-  - `vmm::try_split_user_2m_in_from_pf(self.pml4_phys, page_va)`
-  - `vmm::try_walk_va_in(self.pml4_phys, page_va)`
+  - `self.mem_account.try_charge_vm_from_pf(1)` / `self.mem_account.try_charge_vm_blocking(1)` / `self.mem_account.release_vm(1)`
+  - `vmm::try_split_user_2m_in_from_pf(self.pml4_phys, page_va)` / `vmm::split_user_2m_in(self.pml4_phys, page_va)`
+  - `vmm::try_walk_va_in(self.pml4_phys, page_va)` / `vmm::walk_va_in(self.pml4_phys, page_va)`
 
 ## 4. 操作步骤
 

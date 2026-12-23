@@ -200,6 +200,12 @@ pub fn read_cycles_ordered() -> u64 {
     cpu::rdtsc_ordered()
 }
 
+/// 读取跨核同步单调硬件时钟（x86_64 下为不变频率 `rdtsc_ordered`）。
+#[inline]
+pub fn read_sync_time() -> u64 {
+    cpu::rdtsc_ordered()
+}
+
 /// MMIO / DMA 内存序全屏障。
 #[inline]
 pub fn mmio_fence() {
