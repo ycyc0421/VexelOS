@@ -1,7 +1,7 @@
 # VexelOS VMware 实机验收与录屏演示手册
 
-> **适用生产镜像（`x86_64`）**：`build/vexel-os.iso`（`15,407,104` 字节，SHA-256 `e5af0f1cc5bcf4a24aada3b5605176b48844658abc8c0fe4c5a6ff2509ea952c`）  
-> **配套跨架构镜像（`RISC-V 64`）**：`build/vexel-os-riscv64.iso`（`15,831,040` 字节，SHA-256 `47987474f70cf92d8059620853a6a1e26fe6ac87e4d25e8739c8d78be3b91514`，供宿主机 QEMU `virt` 跨架构演示对照）  
+> **适用生产镜像（`x86_64`）**：`build/vexel-os.iso`（`16,939,008` 字节，SHA-256 `96ee441b29928b6ebe53c43bcd96dea85f01b9a72cb26ef1b2afa0d076510c42`）  
+> **配套跨架构镜像（`RISC-V 64`）**：`build/vexel-os-riscv64.iso`（`15,869,952` 字节，SHA-256 `3389433f54261383cc44258082bb3a8bf1a9c0c8b7e861608602fc8fdd6a8732`，供宿主机 QEMU `virt` 跨架构演示对照）  
 > **硬件兼容性**：零 VirtIO 依赖，生产内核不含调试退出指令；已完成 QEMU 8 模式自动化冒烟（BIOS/UEFI 双启、4 核 SMP、PCI AHCI SATA DMA、Intel e1000 硬件中断、无串口降级、65 场景掉电与 `e2fsck -fn == 0`）。本手册提供面向 VMware Workstation（及 Intel x86_64 宿主 VMware Fusion）的标准配置、8 项实机复验清单、空白实录登记表与可直接照拍的 4–5 分钟 1080p 演示分镜脚本。  
 > **开源协议**：[CC BY-SA 4.0](./LICENSE-DOCS.md)
 
