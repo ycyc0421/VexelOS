@@ -1,8 +1,8 @@
 diff --git a/kernel/src/sched/eevdf.rs b/kernel/src/sched/eevdf.rs
-index 14f469f..6269c97 100644
+index 14f469f..4febd82 100644
 --- a/kernel/src/sched/eevdf.rs
 +++ b/kernel/src/sched/eevdf.rs
-@@ -202,30 +202,18 @@ pub fn settle_domain_runtime_ex(
+@@ -202,30 +202,15 @@ pub fn settle_domain_runtime_ex(
      record_stats: bool,
      advance_stride: bool,
  ) -> (u64, u64, bool) {
@@ -16,16 +16,13 @@ index 14f469f..6269c97 100644
 -        return (0, 0, true);
 -    }
 -    let delta = now_tsc - *last_tsc;
-+    // TODO(Lab 2A): Settle on-CPU cycles into `slot.runtime_cycles` (when `record_stats` is true
-+    // and `!slot.frozen`), detect backward clock anomalies (`now_tsc < *last_tsc`), advance
-+    // `slot.pass` / `slot.pass_rem` via `calc_stride_pass_delta` when `advance_stride` is true,
-+    // and update `*last_tsc = now_tsc` to prevent duplicate billing on identical timestamps.
-+    let _ = (
-+        slot,
-+        record_stats,
-+        advance_stride,
-+        calc_stride_pass_delta as fn(u64, u32, u64) -> (u64, u64),
-+    );
++    // TODO(Lab 2A): Settle on-CPU elapsed cycles into this domain slot:
++    // - Initialize `*last_tsc` on first observation without charging;
++    // - Detect backward hardware clock jumps without negative debit, incrementing anomaly stats;
++    // - Update `*last_tsc` unconditionally to guarantee zero duplicate billing on same-timestamp calls;
++    // - When `delta > 0` and the domain is not frozen, credit `runtime_cycles` (if `record_stats`)
++    //   and advance fixed-point Stride `pass` with remainder carry (if `advance_stride`).
++    let _ = (slot, record_stats, advance_stride);
      *last_tsc = now_tsc;
 -    if delta == 0 || slot.frozen {
 -        return (0, 0, false);
@@ -44,13 +41,14 @@ index 14f469f..6269c97 100644
  }
  
  /// 纯函数、无硬件依赖的执行域运行时间结算与外层 Stride `pass` 推进核心。
-@@ -284,28 +272,21 @@ pub fn clamp_domain_wakeup_pass(
+@@ -284,28 +269,21 @@ pub fn clamp_domain_wakeup_pass(
  /// 采用位图 `trailing_zeros` 迭代，复杂度为 $O(\text{活跃域数})$ 而非扫描全表。
  #[inline]
  pub fn pick_next_domain(slots: &[DomainSchedSlot], eligible_mask: u128) -> Option<usize> {
 -    let mut best: Option<(usize, u64, u64)> = None;
-+    // TODO(Lab 2B): Select the active, non-frozen domain in `eligible_mask` with the minimum
-+    // `effective_pass()` (`pass + reserved_pass_delta`), breaking ties by `(effective_pass, pass, idx)`.
++    // TODO(Lab 2B): Iterate set bits in `eligible_mask` and select the active, non-frozen
++    // domain with the smallest effective Stride pass (accounting for in-flight SMP reservation),
++    // breaking ties deterministically by base pass and slot index.
      let mut m = eligible_mask;
      while m != 0 {
          let idx = m.trailing_zeros() as usize;
@@ -76,7 +74,6 @@ index 14f469f..6269c97 100644
 +            && s.in_use
 +            && !s.frozen
 +        {
-+            let _ = s.effective_pass();
 +            return Some(idx);
 +        }
 +    }
@@ -84,31 +81,160 @@ index 14f469f..6269c97 100644
  }
  
  /// `nice = 0` 对应的基准权重（与 Linux `NICE_0_LOAD` 完全一致）。
-diff --git a/kernel/src/sync/rt_mutex.rs b/kernel/src/sync/rt_mutex.rs
-index 054c3d8..e9a3125 100644
---- a/kernel/src/sync/rt_mutex.rs
-+++ b/kernel/src/sync/rt_mutex.rs
-@@ -45,7 +45,10 @@ impl fmt::Display for RtMutexError {
- /// 查询当前全局 PIP 开关状态。
- #[inline]
- pub fn pip_enabled() -> bool {
--    PIP_ENABLED.load(Ordering::Acquire)
-+    // TODO(Lab 2C): Return `PIP_ENABLED.load(Ordering::Acquire)` so blocked waiters
-+    // transitively donate their priority along the `RtMutex` ownership chain across domains.
-+    let _ = PIP_ENABLED.load(Ordering::Acquire);
+diff --git a/kernel/src/sched/pip.rs b/kernel/src/sched/pip.rs
+index 4b5af2f..bf5eece 100644
+--- a/kernel/src/sched/pip.rs
++++ b/kernel/src/sched/pip.rs
+@@ -129,21 +129,10 @@ pub(super) fn release_all_owned_mutexes_locked(
+ /// 遍历上界严格受 `tasks.len().min(MAX_TASKS) + 1` 限制，既检测自锁（长度 1）与 AB-BA（长度 2）
+ /// 及任意长度多锁死锁环，又保证在异常图下有界终止。
+ fn would_create_cycle_locked(sched: &Scheduler, waiter_tid: Tid, target_mutex: u64) -> bool {
+-    let max_hops = sched.tasks.len().min(MAX_TASKS).saturating_add(1);
+-    let mut cur_mutex = target_mutex;
+-
+-    for _ in 0..max_hops {
+-        let Some(owner_tid) = sched.pi_mutexes.get(&cur_mutex).and_then(|m| m.owner) else {
+-            return false;
+-        };
+-        if owner_tid == waiter_tid {
+-            return true;
+-        }
+-        let Some(next_mutex) = sched.tasks.get(&owner_tid).and_then(|t| t.waiting_on) else {
+-            return false;
+-        };
+-        cur_mutex = next_mutex;
+-    }
++    // TODO(Lab 2C): Traverse the wait-for chain (`target_mutex -> owner -> waiting_on -> ...`)
++    // bounded by active task count to detect self-locks and multi-task deadlock cycles.
++    // Fail-closed stub rejects contended waits until cycle detection is implemented.
++    let _ = (sched, waiter_tid, target_mutex, MAX_TASKS);
+     true
+ }
+ 
+@@ -174,52 +163,12 @@ pub(crate) fn set_pip_enabled(enabled: bool) {
+ 
+         // 2. 若启用 PIP，对全部已持有互斥锁迭代不动点传播最大等待者优先级与跨域越组提权（无环图必收敛）
+         if enabled {
+-            for _ in 0..MAX_PI_CHAIN_DEPTH {
+-                let mut changed = false;
+-                let mut mutex_count = 0usize;
+-                let mut mutex_owners = [(0u64, 0u32); MAX_TASKS];
+-                for (&mid, m) in sched.pi_mutexes.iter() {
+-                    if let Some(owner_tid) = m.owner
+-                        && mutex_count < mutex_owners.len()
+-                    {
+-                        mutex_owners[mutex_count] = (mid, owner_tid);
+-                        mutex_count += 1;
+-                    }
+-                }
+-                for &(mid, owner_tid) in &mutex_owners[..mutex_count] {
+-                    let owner_group = sched.group_index_for_tid(owner_tid);
+-                    let mut max_waiter_prio = 0u8;
+-                    let mut cross_group = false;
+-                    if let Some(m) = sched.pi_mutexes.get(&mid) {
+-                        for &wtid in &m.waiters {
+-                            if let Some(wt) = sched.tasks.get(&wtid) {
+-                                max_waiter_prio = max_waiter_prio.max(wt.effective_prio);
+-                                if !cross_group {
+-                                    let wg = sched.group_index_for_tid(wtid);
+-                                    if wt.pip_domain_bypass
+-                                        || (wg.is_some() && owner_group.is_some() && wg != owner_group)
+-                                    {
+-                                        cross_group = true;
+-                                    }
+-                                }
+-                            }
+-                        }
+-                    }
+-                    if let Some(owner) = sched.tasks.get_mut(&owner_tid) {
+-                        if max_waiter_prio > owner.effective_prio {
+-                            owner.effective_prio = max_waiter_prio;
+-                            changed = true;
+-                        }
+-                        if cross_group && !owner.is_rt_band() && !owner.pip_domain_bypass {
+-                            owner.pip_domain_bypass = true;
+-                            changed = true;
+-                        }
+-                    }
+-                }
+-                if !changed {
+-                    break;
+-                }
+-            }
++            // TODO(Lab 2C): Run a bounded, zero-allocation fixed-point pass (at most
++            // `MAX_PI_CHAIN_DEPTH` iterations) across all owned `pi_mutexes` so each owner
++            // inherits the maximum waiter `effective_prio` and sets `pip_domain_bypass`
++            // whenever a fair-band owner blocks a waiter from a different domain (or a
++            // waiter already carrying cross-domain bypass).
++            let _ = MAX_PI_CHAIN_DEPTH;
+         }
+ 
+         // 3. 收集所有有效优先级发生变化的任务并原地重排就绪队列 + 写入跟踪事件（零堆/零大栈分配）
+@@ -390,52 +339,21 @@ fn propagate_pip_chain_locked(
+     donor_prio: u8,
+     kick_mask: &mut u16,
+ ) -> bool {
+-    let mut any_boost = false;
+-    let mut cur_mutex = start_mutex;
+-    let policy = sched.policy;
+-    let donor_group = sched.group_index_for_tid(trigger_tid);
+-
+-    for _ in 0..MAX_PI_CHAIN_DEPTH {
+-        let Some(owner_tid) = sched.pi_mutexes.get(&cur_mutex).and_then(|m| m.owner) else {
+-            break;
+-        };
+-        let (owner_eff, owner_bypass, owner_is_rt, next_wait_mutex) = match sched.tasks.get(&owner_tid) {
+-            Some(t) => (t.effective_prio, t.pip_domain_bypass, t.is_rt_band(), t.waiting_on),
+-            None => break,
+-        };
+-        let owner_group = sched.group_index_for_tid(owner_tid);
+-        let cross_group = donor_group.is_some() && owner_group.is_some() && donor_group != owner_group;
+-        let need_prio_boost = donor_prio > owner_eff;
+-        let need_domain_bypass = cross_group && !owner_is_rt && !owner_bypass;
+-
+-        if !need_prio_boost && !need_domain_bypass {
+-            break;
+-        }
+-
+-        if let Some(owner) = sched.tasks.get_mut(&owner_tid) {
+-            if need_prio_boost {
+-                owner.effective_prio = donor_prio;
+-            }
+-            if need_domain_bypass && !owner.is_rt_band() {
+-                owner.pip_domain_bypass = true;
+-            }
+-        }
+-        sched.note_pip_boost_for_tid_locked(owner_tid);
+-        if need_prio_boost {
+-            sched.sync_pip_fair_boost_locked(owner_tid);
+-        }
+-        sched.reposition_if_ready_locked(owner_tid);
+-        sched.mark_kick_target_locked(self_cpu, owner_tid, kick_mask);
+-        trace::record(trigger_tid, owner_tid, policy, SchedReason::PipInherit);
+-        any_boost = true;
+-
+-        match next_wait_mutex {
+-            Some(next_mid) => cur_mutex = next_mid,
+-            None => break,
+-        }
+-    }
+-
+-    any_boost
++    // TODO(Lab 2C): Walk the acyclic ownership chain (`start_mutex -> owner -> waiting_on -> ...`)
++    // up to `MAX_PI_CHAIN_DEPTH` hops:
++    // - Donate `donor_prio` when it strictly exceeds the owner's `effective_prio`;
++    // - Enable `pip_domain_bypass` on fair-band owners blocking a waiter from another domain;
++    // - Record PIP boost telemetry/traces, synchronize fair-band boost and ready-queue position,
++    //   mark remote CPUs in `kick_mask`, and stop as soon as neither priority nor bypass changes.
++    let _ = (
++        sched,
++        self_cpu,
++        trigger_tid,
++        start_mutex,
++        donor_prio,
++        kick_mask,
++    );
 +    false
  }
  
- /// 调度器内部受控更新全局 PIP 原子标志（由 `sched::set_pip_enabled` 在持 `SCHED` 锁时调用）。
-@@ -57,7 +60,10 @@ pub(crate) fn store_pip_enabled_raw(enabled: bool) {
- /// 运行时切换全局 PIP 开关，并在调度器锁内即时重建全部活跃互斥锁的 PI 优先级捐赠与就绪队列位置。
- #[inline]
- pub fn set_pip_enabled(enabled: bool) {
--    sched::set_pip_enabled(enabled);
-+    // TODO(Lab 2C): Forward `enabled` to `sched::set_pip_enabled(enabled)` to rebuild
-+    // priority-inheritance chains dynamically across all active locks.
-+    let _ = enabled;
-+    sched::set_pip_enabled(false);
- }
- 
- /// `RtMutex` 运行时统计快照。
+ /// `RtMutex::unlock` 调度器侧核心实现：严格核验当前任务即为持锁者、重算释放者有效优先级、

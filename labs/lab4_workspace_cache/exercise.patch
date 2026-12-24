@@ -1,15 +1,16 @@
 diff --git a/kernel/src/fs/workspace/cas.rs b/kernel/src/fs/workspace/cas.rs
-index 0b0a0c2..331fcc0 100644
+index 0b0a0c2..8156526 100644
 --- a/kernel/src/fs/workspace/cas.rs
 +++ b/kernel/src/fs/workspace/cas.rs
-@@ -263,23 +263,20 @@ pub(super) fn put_write_buffer(mut wb: WriteBuffer) -> Result<CasBlobRef, Checko
+@@ -263,23 +263,21 @@ pub(super) fn put_write_buffer(mut wb: WriteBuffer) -> Result<CasBlobRef, Checko
      let pages = core::mem::take(&mut wb.pages);
      wb.size = 0;
  
 -    let dup_pages = {
-+    // TODO(Lab 4A): Deduplicate identical 4 KiB page blobs in `CAS_STORE` by SHA-256
-+    // (`existing.refcount += 1`, increment `CAS_DEDUP_HITS` and `CAS_DEDUP_SAVED_PAGES`,
-+    // and release duplicate `pages` via `free_pages_outside_lock` after dropping the lock).
++    // TODO(Lab 4A): Implement SHA-256 content-addressed deduplication under `CAS_STORE`:
++    // on a hash hit, bump the existing blob's refcount, update dedup hit/saved-page counters,
++    // and release the redundant `pages` strictly after dropping the `CAS_STORE` lock so
++    // lock-ordering invariants with the Buddy allocator are preserved.
 +    let hash = {
          let mut store = CAS_STORE.lock();
 -        if let Some(existing) = store.get_mut(&hash) {
@@ -38,10 +39,10 @@ index 0b0a0c2..331fcc0 100644
  }
  
 diff --git a/kernel/src/fs/workspace/history.rs b/kernel/src/fs/workspace/history.rs
-index a9b2470..f116efc 100644
+index a9b2470..c73aba9 100644
 --- a/kernel/src/fs/workspace/history.rs
 +++ b/kernel/src/fs/workspace/history.rs
-@@ -379,11 +379,15 @@ impl CommitHistory {
+@@ -379,11 +379,14 @@ impl CommitHistory {
  
      #[inline]
      pub(super) fn unique_cas_pages(&self) -> usize {
@@ -50,10 +51,9 @@ index a9b2470..f116efc 100644
 -        } else {
 -            self.recompute_history_unique_pages_slow()
 -        }
-+        // TODO(Lab 4C): Return `self.cached_history_unique_pages` when
-+        // `HISTORY_PAGE_CACHE_ENABLED` is true so steady-state writes trigger 0 full
-+        // history rescans; fall back to `self.recompute_history_unique_pages_slow()` only
-+        // when the cache A/B switch is disabled.
++        // TODO(Lab 4C): Serve the cached history unique-page count in O(1) when the history
++        // page cache switch is enabled so steady-state writes trigger 0 full history rescans,
++        // and fall back to the slow full scan only when the cache switch is disabled.
 +        let _ = (
 +            self.cached_history_unique_pages,
 +            HISTORY_PAGE_CACHE_ENABLED.load(Ordering::Acquire),
@@ -62,19 +62,111 @@ index a9b2470..f116efc 100644
      }
  
      pub(super) fn commit(
+@@ -410,49 +413,33 @@ impl CommitHistory {
+             id, parent_id, tick, branch_gen, manifest_hash, changed_entries, blob_pages, manifest,
+         });
+         let entry = node.to_log_entry();
+-        let trimmed = if self.commits.len() >= MAX_COMMITS_PER_BRANCH {
++        // TODO(Lab 4C): Append `node` to `self.commits` (trimming and returning the oldest
++        // commit if already at `MAX_COMMITS_PER_BRANCH`) and refresh `cached_history_unique_pages`
++        // so subsequent steady-state writes remain consistent without rescanning history.
++        let trimmed: Option<Arc<Commit>> = if self.commits.len() >= MAX_COMMITS_PER_BRANCH {
+             Some(self.commits.remove(0))
+         } else {
+             None
+         };
+         self.commits.push(node);
+-        self.cached_history_unique_pages = self.compute_unique_cas_pages_raw();
+         Ok((entry, trimmed))
+     }
+ 
+     pub(super) fn fork_prefix(&self, from_commit_id: CommitId) -> Result<Self, CheckoutError> {
+-        let slice = if from_commit_id == 0 {
+-            self.commits.as_slice()
+-        } else {
+-            let pos = self.commits.iter().position(|c| c.id == from_commit_id).ok_or(CheckoutError::NotFound)?;
+-            &self.commits[..=pos]
+-        };
+-        let mut cloned = Vec::new();
+-        cloned.try_reserve_exact(slice.len()).map_err(|_| CheckoutError::QuotaExceeded)?;
+-        for c in slice {
+-            cloned.push(Arc::clone(c));
+-        }
+-        let mut forked = Self {
+-            commits: cloned,
+-            cached_history_unique_pages: 0,
+-        };
+-        forked.cached_history_unique_pages = if from_commit_id == 0 {
+-            self.cached_history_unique_pages
+-        } else {
+-            forked.compute_unique_cas_pages_raw()
+-        };
+-        Ok(forked)
++        // TODO(Lab 4C): Clone the commit prefix up to `from_commit_id` (or full timeline when 0),
++        // returning `CheckoutError::NotFound` for unknown IDs, and synchronize
++        // `cached_history_unique_pages` (reusing the cached count in O(1) for full forks and
++        // recomputing for partial prefixes).
++        let _ = from_commit_id;
++        Ok(Self::new())
+     }
+ 
+     pub(super) fn rewind(&mut self, target_commit_id: CommitId) -> Result<Vec<Arc<Commit>>, CheckoutError> {
+-        if target_commit_id == 0 {
+-            self.cached_history_unique_pages = 0;
+-            return Ok(core::mem::take(&mut self.commits));
+-        }
+-        let pos = self.commits.iter().position(|c| c.id == target_commit_id).ok_or(CheckoutError::NotFound)?;
+-        let dropped = self.commits.split_off(pos + 1);
+-        self.cached_history_unique_pages = self.compute_unique_cas_pages_raw();
+-        Ok(dropped)
++        // TODO(Lab 4C): Truncate commits newer than `target_commit_id` (or clear all commits when 0),
++        // returning the dropped `Arc<Commit>` list so callers can drop them outside locks, and
++        // keep `cached_history_unique_pages` exact after truncation.
++        let _ = target_commit_id;
++        Ok(Vec::new())
+     }
+ 
+     pub(super) fn take_all(&mut self) -> Vec<Arc<Commit>> {
 diff --git a/kernel/src/fs/workspace/policy.rs b/kernel/src/fs/workspace/policy.rs
-index 485f5fa..52f6e57 100644
+index 485f5fa..a61e18b 100644
 --- a/kernel/src/fs/workspace/policy.rs
 +++ b/kernel/src/fs/workspace/policy.rs
-@@ -89,7 +89,10 @@ fn is_hidden_segment(seg: &str) -> bool {
+@@ -31,22 +31,11 @@ impl PathClass {
+ }
+ 
+ fn is_secret_basename(name: &str) -> bool {
+-    if name == ".env" {
+-        return true;
+-    }
+-    if let Some(suffix) = name.strip_prefix(".env.") {
+-        return !matches!(suffix, "example" | "sample" | "template" | "dist");
+-    }
+-    matches!(
+-        name,
+-        ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "credentials"
+-            | "credentials.json" | "credentials.toml" | "id_rsa" | "id_dsa"
+-            | "id_ecdsa" | "id_ed25519"
+-    ) || name.starts_with("credentials")
+-        || name.ends_with(".pem")
+-        || name.ends_with(".key")
+-        || name.ends_with(".p12")
+-        || name.ends_with(".pfx")
++    // TODO(Lab 4B): Classify secret credential basenames (environment secret files while
++    // exempting non-secret template variants, well-known credential config filenames, and
++    // private key / certificate extensions; see labs/lab4_workspace_cache/README.md).
++    let _ = name;
++    false
+ }
+ 
+ /// 规范化相对路径（折叠 `.` 与连续 `/`、拒绝 NUL 与 `..`，允许返回 `""`）。
+@@ -89,7 +78,9 @@ fn is_hidden_segment(seg: &str) -> bool {
  
  #[inline]
  fn is_secret_segment(seg: &str) -> bool {
 -    matches!(seg, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker") || is_secret_basename(seg)
-+    // TODO(Lab 4B): Classify sensitive credential directories/files (`.ssh`, `.gnupg`,
-+    // `.aws`, `.kube`, `.docker`, `.env`, `*.pem`, `*.key`, etc.) as `Secret`.
-+    let _ = (seg, is_secret_basename as fn(&str) -> bool);
-+    false
++    // TODO(Lab 4B): Match sensitive credential directory segments and secret basenames
++    // according to the tiered path-isolation policy in README.md.
++    is_secret_basename(seg)
  }
  
  #[inline]

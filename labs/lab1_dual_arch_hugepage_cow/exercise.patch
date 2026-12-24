@@ -1,7 +1,8 @@
 diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
+index e16c136..a896460 100644
 --- a/kernel/src/mm/address_space.rs
 +++ b/kernel/src/mm/address_space.rs
-@@ -2617,64 +2617,25 @@
+@@ -2617,64 +2617,26 @@ impl AddressSpace {
          page_va: VirtAddr,
          nonblocking: bool,
      ) -> Result<vmm::PageWalkResult, SplitCow2mError> {
@@ -63,11 +64,12 @@ diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
 -                Err(SplitCow2mError::Retry)
 -            }
 -        }
-+        // TODO(Lab 1): Check resident-page cap for template VMAs, pre-charge 1 VM page on
-+        // `self.mem_account` (`try_charge_vm_from_pf` when `nonblocking`, `try_charge_vm_blocking`
-+        // otherwise), split the shared 2 MiB PDE / Sv39 L1 huge page into 512 x 4 KiB read-only
-+        // PTEs via `vmm::try_split_user_2m_in_from_pf` / `vmm::split_user_2m_in`, roll back via
-+        // `self.mem_account.release_vm(1)` on every error path, and re-walk `page_va`.
++        // TODO(Lab 1A): Enforce the per-process resident-page cap for template VMAs,
++        // pre-charge 1 VM page on the sandbox memory account before splitting (using
++        // non-blocking charging in `#PF` context so pending deferred refunds return
++        // `Retry` instead of a false OOM), invoke the arch-specific 2 MiB -> 512 x 4 KiB
++        // split primitive, release the pre-charged page on every failure/retry path,
++        // and re-walk `page_va` to return the resulting 4 KiB leaf walk state.
 +        let _ = (
 +            self,
 +            template_vma,
@@ -76,8 +78,8 @@ diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
 +            SplitCow2mError::Retry,
 +            SplitCow2mError::QuotaExceeded(""),
 +            SplitCow2mError::Oom(""),
-+            vmm::try_split_user_2m_in_from_pf as fn(PhysAddr, VirtAddr) -> Result<PhysAddr, VmmError>,
-+            vmm::split_user_2m_in as fn(PhysAddr, VirtAddr) -> Result<PhysAddr, VmmError>,
++            vmm::try_split_user_2m_in_from_pf,
++            vmm::split_user_2m_in,
 +        );
 +        Err(SplitCow2mError::Denied(
 +            "TODO(Lab 1): implement 2M->4K CoW split",
@@ -85,3 +87,154 @@ diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
      }
  
      /// 供 `#PF` 异常处理程序非阻塞调用：处理用户态 CoW 写缺页与 Demand Paging 缺页。
+diff --git a/kernel/src/mm/vmm/sv39/fault.rs b/kernel/src/mm/vmm/sv39/fault.rs
+index 04af53c..51830db 100644
+--- a/kernel/src/mm/vmm/sv39/fault.rs
++++ b/kernel/src/mm/vmm/sv39/fault.rs
+@@ -545,7 +545,7 @@ fn split_user_2m_in_locked(
+     }
+     let base_va = va.align_down(PAGE_SIZE_2M);
+ 
+-    let l0_phys = unsafe {
++    unsafe {
+         let l2 = table_at(root_phys);
+         let l2e = l2.entries[base_va.pdpt_index()];
+         if !pte_is_valid(l2e) {
+@@ -564,45 +564,16 @@ fn split_user_2m_in_locked(
+         }
+ 
+         let old_l1e = *l1e;
+-        let base_pa = pte_phys_addr(old_l1e).as_u64();
+-        // 强制清除 W/D/G，保留 V|R|X|U|A
+-        let leaf_bits = old_l1e & (PTE_V | PTE_R | PTE_X | PTE_U | PTE_A);
+-
+-        let new_l0_phys = if from_pf {
+-            match buddy::try_alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES) {
+-                Ok(Some(pa)) => pa,
+-                Ok(None) => return Err(VmmError::OutOfMemory),
+-                Err(()) => return Err(VmmError::LockContended),
+-            }
+-        } else {
+-            buddy::alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES)
+-                .ok_or(VmmError::OutOfMemory)?
+-        };
+-
+-        let new_l0 = table_at(new_l0_phys);
+-        for i in 0..512usize {
+-            let page_pa = PhysAddr::new(base_pa + (i as u64) * PAGE_SIZE_4K);
+-            core::ptr::write_volatile(
+-                &mut new_l0.entries[i] as *mut u64,
+-                encode_ppn(page_pa) | leaf_bits,
+-            );
+-        }
+-
+-        core::sync::atomic::fence(Ordering::Release);
+-        let new_l1e_val = encode_non_leaf_pte(new_l0_phys);
+-        AtomicU64::from_ptr(l1e as *mut u64).store(new_l1e_val, Ordering::Release);
+-        new_l0_phys
+-    };
+-
+-    invalidate_all_pcids();
+-    if root_phys == active_pml4_phys() {
+-        invlpg(base_va);
+-        flush_tlb_current();
++        // TODO(Lab 1C - RISC-V 64 Sv39): Split the 2 MiB leaf L1 PTE `old_l1e` into a newly
++        // allocated 4 KiB L0 table (`from_pf` must use non-blocking user-headroom allocation):
++        // 1) Decode the 2 MiB-aligned physical base address and keep read-only user leaf bits
++        //    (`V | R | X | U | A`) while stripping `W`, `D`, and `G`;
++        // 2) Populate all 512 4 KiB L0 leaf PTEs with volatile writes;
++        // 3) Install the non-leaf L1 pointer (`V=1, R=W=X=0`) with a Release fence and atomic
++        //    store, then flush local/remote TLB across the 512-page range and update split counters.
++        let _ = (old_l1e, from_pf, &COW_2M_SPLIT_COUNT);
++        Err(VmmError::NotHugePage)
+     }
+-    crate::arch::smp::tlb_shootdown_range(root_phys.as_u64(), base_va.as_u64(), 512);
+-    SPLIT_2M_COUNT.fetch_add(1, Ordering::AcqRel);
+-    COW_2M_SPLIT_COUNT.fetch_add(1, Ordering::AcqRel);
+-    Ok(l0_phys)
+ }
+ 
+ pub fn try_split_user_2m_in_from_pf(
+diff --git a/kernel/src/mm/vmm/x86_64/fault.rs b/kernel/src/mm/vmm/x86_64/fault.rs
+index 1b66267..fa75bac 100644
+--- a/kernel/src/mm/vmm/x86_64/fault.rs
++++ b/kernel/src/mm/vmm/x86_64/fault.rs
+@@ -694,7 +694,7 @@ fn split_user_2m_in_locked(
+     }
+     let base_va = va.align_down(PAGE_SIZE_2M);
+ 
+-    let pt_phys = unsafe {
++    unsafe {
+         let pml4 = table_at(pml4_phys);
+         let pml4e = pml4.entries[base_va.pml4_index()];
+         if (pml4e & PageFlags::PRESENT.bits()) == 0 {
+@@ -718,58 +718,18 @@ fn split_user_2m_in_locked(
+         }
+ 
+         let old_pde = *pde;
+-        let base_pa = old_pde & PHYS_ADDR_MASK_2M;
+-
+-        // 保留常规属性位，强制清除 WRITABLE & GLOBAL，并精确转换 PAT 位（PDE bit 12 -> PTE bit 7）
+-        let preserve_mask = (PageFlags::PRESENT
+-            | PageFlags::USER
+-            | PageFlags::WRITE_THROUGH
+-            | PageFlags::NO_CACHE
+-            | PageFlags::ACCESSED
+-            | PageFlags::DIRTY
+-            | PageFlags::NO_EXECUTE)
+-            .sanitize_for_hw();
+-        let mut pte_flags = old_pde & preserve_mask;
+-        if (old_pde & PDE_2M_PAT) != 0 {
+-            pte_flags |= PTE_4K_PAT;
+-        }
+-
+-        let new_pt_phys = if from_pf {
+-            match buddy::try_alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES) {
+-                Ok(Some(pa)) => pa,
+-                Ok(None) => return Err(VmmError::OutOfMemory),
+-                Err(()) => return Err(VmmError::LockContended),
+-            }
+-        } else {
+-            buddy::alloc_user_frame_zeroed(buddy::KERNEL_BUDDY_HEADROOM_FRAMES)
+-                .ok_or(VmmError::OutOfMemory)?
+-        };
+-
+-        let new_pt = table_at(new_pt_phys);
+-        for i in 0..512usize {
+-            let page_pa = base_pa + (i as u64) * PAGE_SIZE_4K;
+-            core::ptr::write_volatile(
+-                &mut new_pt.entries[i] as *mut u64,
+-                (page_pa & PHYS_ADDR_MASK_4K) | pte_flags,
+-            );
+-        }
+-
+-        let new_pde_flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+-        core::sync::atomic::fence(Ordering::Release);
+-        let new_pde_val = (new_pt_phys.as_u64() & PHYS_ADDR_MASK_4K) | new_pde_flags.bits();
+-        AtomicU64::from_ptr(pde as *mut u64).store(new_pde_val, Ordering::Release);
+-        new_pt_phys
+-    };
+-
+-    invalidate_all_pcids();
+-    if pml4_phys == active_pml4_phys() {
+-        invlpg(base_va);
+-        flush_tlb_current();
++        // TODO(Lab 1B - x86_64): Split the 2 MiB leaf PDE `old_pde` into a newly allocated
++        // 4 KiB page table (`from_pf` must use non-blocking user-headroom allocation):
++        // 1) Extract the 2 MiB-aligned physical base address and preserve leaf attributes
++        //    (`PRESENT`, `USER`, `PWT`, `PCD`, `ACCESSED`, `DIRTY`, `NX`) while clearing
++        //    `WRITABLE` and `GLOBAL` and migrating the 2 MiB PAT bit (bit 12 -> bit 7);
++        // 2) Populate all 512 4 KiB read-only leaf PTEs with volatile writes;
++        // 3) Publish the non-leaf PDE (`PRESENT | WRITABLE | USER`) with a Release fence
++        //    and atomic store, then invalidate PCIDs, local TLB (if active), and remote
++        //    cores across the 512-page range, updating `SPLIT_2M_COUNT` and `COW_2M_SPLIT_COUNT`.
++        let _ = (old_pde, from_pf, &COW_2M_SPLIT_COUNT);
++        Err(VmmError::NotHugePage)
+     }
+-    crate::arch::smp::tlb_shootdown_range(pml4_phys.as_u64(), base_va.as_u64(), 512);
+-    SPLIT_2M_COUNT.fetch_add(1, Ordering::AcqRel);
+-    COW_2M_SPLIT_COUNT.fetch_add(1, Ordering::AcqRel);
+-    Ok(pt_phys)
+ }
+ 
+ /// 供 `#PF` 非阻塞调用：将用户 2 MiB 共享大页在线裂变为 512×4 KiB 只读 PTE。

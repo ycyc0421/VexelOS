@@ -16,6 +16,7 @@ DOCKER_RUN_KVM = docker run --rm \
 	-u $(UID_GID) \
 	$(DOCKER_KVM) \
 	$(if $(SMOKE_TIMEOUT),-e SMOKE_TIMEOUT=$(SMOKE_TIMEOUT)) \
+	$(if $(BENCH_UPDATE_DOCS),-e BENCH_UPDATE_DOCS=$(BENCH_UPDATE_DOCS) -v /tmp:/tmp) \
 	-v "$(CURDIR):/workspace" \
 	-v "$(CARGO_CACHE_VOL):/cargo-cache" \
 	-w /workspace \
@@ -43,7 +44,7 @@ DEFAULT_ISO := build/vexel-os.iso
 SMOKE_ISO := build/vexel-os-smoke.iso
 DEFAULT_ISO_RV64 := build/vexel-os-riscv64.iso
 SMOKE_ISO_RV64 := build/vexel-os-smoke-riscv64.iso
-BENCH_OUT ?= $(if $(filter 1 true yes on,$(BENCH_UPDATE_DOCS)),docs/BENCHMARKS.md,build/bench-report.md)
+BENCH_OUT ?= $(if $(filter 1 true yes on,$(BENCH_UPDATE_DOCS)),/tmp/vexel-microbench-report.md,build/bench-report.md)
 
 DEFAULT_ISO_DEPS := \
 	Cargo.toml \
@@ -51,6 +52,7 @@ DEFAULT_ISO_DEPS := \
 	rust-toolchain.toml \
 	.cargo/config.toml \
 	boot/limine.conf \
+	boot/limine-smoke.conf \
 	scripts/build-iso.sh \
 	scripts/gen-disk-images.sh \
 	scripts/verify-iso.sh \
@@ -58,7 +60,7 @@ DEFAULT_ISO_DEPS := \
 	docs/LICENSE-DOCS.md \
 	docs/THIRD_PARTY.md \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker-*.ld kernel/src/*.rs kernel/src/*/*.rs kernel/src/*/*/*.rs kernel/src/*/*/*/*.rs) \
-	$(wildcard user/Cargo.toml user/build.rs user/linker-*.ld user/src/*.rs user/src/bin/*.rs user/src/bin/*/*.rs)
+	$(wildcard user/Cargo.toml user/build.rs user/linker-*.ld user/src/*.rs user/src/*/*.rs user/src/bin/*.rs user/src/bin/*/*.rs user/src/exp_e/*.rs)
 
 .PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke bench screenshot grade check-labs check-solutions iso-rv64 iso-smoke-rv64 verify-iso-rv64 test-smoke-rv64 clean
 
@@ -74,8 +76,8 @@ help:
 	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
 	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
 	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests + e2fsck checks"
-	@echo "  make bench         Run automated quantitative + 5-group ablation suite -> build/bench-report.md (BENCH_UPDATE_DOCS=1 -> docs/BENCHMARKS.md)"
-	@echo "  make screenshot    Capture all 4 1280x800 4-core HUD screenshots -> docs/assets/*.png"
+	@echo "  make bench         Run automated quantitative + 5-group ablation suite -> build/bench-report.md"
+	@echo "  make screenshot    Capture all 4 1280x800 4-core HUD screenshots -> docs/images/*.png"
 	@echo "  make grade         Run headless 4-core QEMU fine-grained auto-grader for Labs 1-5 (500 points)"
 	@echo "  make check-labs    Alias for 'make grade'"
 	@echo "  make check-solutions Run isolated /tmp verification: Ref 500/500 PASS + 5/5 stubbed patches deterministic FAIL"
@@ -136,7 +138,7 @@ bench: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) bash scripts/run-bench.sh $(DEFAULT_ISO) $(BENCH_OUT)
 
 screenshot: $(DEFAULT_ISO)
-	$(DOCKER_RUN_KVM) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/assets
+	$(DOCKER_RUN_KVM) bash scripts/capture-screenshot.sh $(DEFAULT_ISO) docs/images
 
 grade: $(SMOKE_ISO)
 	$(DOCKER_RUN_KVM) python3 scripts/grade-labs.py --iso $(SMOKE_ISO) --no-build

@@ -10,11 +10,13 @@ ARG LIMINE_COMMIT=ee5d29cd0a8034612dcd1df3f00052480db785c5
 # Install build tools, ISO creation tools, filesystem tools, QEMU (x86_64 + riscv64), EDK2 UEFI, OpenSBI, and Python/PIL
 RUN apt-get update && apt-get install -y --no-install-recommends \
         binutils-riscv64-linux-gnu \
+        binutils-riscv64-unknown-elf \
         build-essential \
         ca-certificates \
         curl \
         dosfstools \
         e2fsprogs \
+        gcc-riscv64-unknown-elf \
         git \
         make \
         mtools \

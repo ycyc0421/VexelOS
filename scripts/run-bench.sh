@@ -5,10 +5,12 @@
 # and 65-point `bench-crash` JBD2 power-loss recovery matrix, verifies `e2fsck -fn == 0`,
 # and atomically writes a clean report to the requested Markdown path.
 set -euo pipefail
+export PATH="${PATH}:/usr/sbin:/sbin"
 
 ISO_PATH="build/vexel-os.iso"
-if [[ "${BENCH_UPDATE_DOCS:-0}" == "1" ]]; then
-    OUT_MD="docs/BENCHMARKS.md"
+if [[ "${BENCH_UPDATE_DOCS:-0}" =~ ^(1|true|yes|on)$ ]]; then
+    echo "NOTE: BENCH_UPDATE_DOCS=1 is disabled to preserve docs/BENCHMARKS.md; writing microbenchmark report to /tmp/vexel-microbench-report.md instead." >&2
+    OUT_MD="/tmp/vexel-microbench-report.md"
 else
     OUT_MD="build/bench-report.md"
 fi
@@ -41,6 +43,13 @@ if [[ "${#POS_ARGS[@]}" -ge 1 ]]; then
 fi
 if [[ "${#POS_ARGS[@]}" -ge 2 ]]; then
     OUT_MD="${POS_ARGS[1]}"
+fi
+if [[ "${BENCH_UPDATE_DOCS:-0}" =~ ^(1|true|yes|on)$ && "${OUT_MD}" != "/tmp/vexel-microbench-report.md" ]]; then
+    OUT_MD="/tmp/vexel-microbench-report.md"
+fi
+if [[ "$(realpath -m "${OUT_MD}" 2>/dev/null || echo "${OUT_MD}")" == "$(realpath -m "docs/BENCHMARKS.md" 2>/dev/null || echo "docs/BENCHMARKS.md")" ]]; then
+    echo "NOTE: Refusing to overwrite curated docs/BENCHMARKS.md; writing microbenchmark report to /tmp/vexel-microbench-report.md instead." >&2
+    OUT_MD="/tmp/vexel-microbench-report.md"
 fi
 
 if [[ ! -f "${ISO_PATH}" ]]; then

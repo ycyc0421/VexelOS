@@ -38,10 +38,16 @@ LABS: list[dict[str, Any]] = [
         "dir": "labs/lab1_dual_arch_hugepage_cow",
         "patch": "labs/lab1_dual_arch_hugepage_cow/exercise.patch",
         "hud": "F2 (x86_64 4-level CR2 / RV64 Sv39 scause+stval)",
-        "anchors": ["kernel/src/mm/address_space.rs"],
+        "anchors": [
+            "kernel/src/mm/address_space.rs",
+            "kernel/src/mm/vmm/x86_64/fault.rs",
+            "kernel/src/mm/vmm/sv39/fault.rs",
+        ],
         "panic_markers": (
-            "TODO(Lab 1)",
+            "TODO(Lab 1",
             "address_space.rs",
+            "fault.rs",
+            "split_user_2m",
             "HugePage",
             "2M->4K",
             "cow_2m",
@@ -49,7 +55,7 @@ LABS: list[dict[str, Any]] = [
             "AGENT_DEMO",
             "ABLATION_G3",
         ),
-        "hint": "Check 2 MiB -> 4 KiB CoW split, quota pre-charge, and error rollback in AddressSpace::split_cow_2m_with_quota (kernel/src/mm/address_space.rs).",
+        "hint": "Check quota pre-charge & rollback in AddressSpace::split_cow_2m_with_quota (address_space.rs) and 2M->512x4K leaf PTE split + TLB shootdown in split_user_2m_in_locked (vmm/x86_64/fault.rs & vmm/sv39/fault.rs).",
         "max_score": 100,
     },
     {
@@ -61,16 +67,21 @@ LABS: list[dict[str, Any]] = [
         "hud": "F3 (Domain CPU share & PIP Gantt)",
         "anchors": [
             "kernel/src/sched/eevdf.rs",
-            "kernel/src/sync/rt_mutex.rs",
+            "kernel/src/sched/pip.rs",
         ],
         "panic_markers": (
             "TODO(Lab 2",
             "eevdf.rs",
+            "pip.rs",
             "rt_mutex.rs",
+            "sched_demo.rs",
             "smp_sched.rs",
             "domain_cpu_sched",
             "Mars Pathfinder",
             "PIP",
+            "RtMutex",
+            "Deadlock",
+            "deadlock cycle",
             "pip_inherits",
             "A1/B8",
             "settle_domain_runtime",
@@ -79,7 +90,7 @@ LABS: list[dict[str, Any]] = [
             "same-timestamp",
             "backward clock",
         ),
-        "hint": "Check settle_domain_runtime_ex / pick_next_domain in kernel/src/sched/eevdf.rs and pip_enabled / set_pip_enabled in kernel/src/sync/rt_mutex.rs.",
+        "hint": "Check settle_domain_runtime_ex / pick_next_domain in kernel/src/sched/eevdf.rs and cycle detection + transitive PIP propagation in kernel/src/sched/pip.rs.",
         "max_score": 100,
     },
     {
@@ -126,7 +137,7 @@ LABS: list[dict[str, Any]] = [
             "history cache",
             "steady-state writes",
         ),
-        "hint": "Check SHA-256 dedup in kernel/src/fs/workspace/cas.rs, secret classification in policy.rs, and CommitHistory::unique_cas_pages in history.rs.",
+        "hint": "Check SHA-256 dedup in kernel/src/fs/workspace/cas.rs, secret path classification in policy.rs, and CommitHistory cache lookup/sync (unique_cas_pages/commit/fork_prefix/rewind) in history.rs.",
         "max_score": 100,
     },
     {
@@ -153,8 +164,10 @@ LABS: list[dict[str, Any]] = [
             "elf_cache",
             "bench_concurrent",
             "common-parent",
+            "exceed new account quota",
+            "contracts_tty.rs",
         ),
-        "hint": "Check parent-reject rollback in SandboxMemAccount::try_charge_common_inner (kernel/src/mm/address_space.rs) and reverse-order unwind in DomainCreateTx::drop (kernel/src/agent/domain.rs).",
+        "hint": "Check atomic CAS quota enforcement and parent-reject rollback in SandboxMemAccount::{try_charge_self_only, try_charge_common_inner} (address_space.rs) and reverse-order unwind in DomainCreateTx::drop (domain.rs).",
         "max_score": 100,
     },
 ]
@@ -452,6 +465,12 @@ def evaluate_log(
                 return l
         return None
 
+    def is_interleaved(needle: str, haystack: str, max_gap: int = 4) -> bool:
+        if not needle:
+            return False
+        pat = (f".{{0,{max_gap}}}").join(re.escape(ch) for ch in needle)
+        return re.search(pat, haystack) is not None
+
     panic_lines: list[str] = []
     for idx, l in enumerate(lines):
         if (
@@ -469,11 +488,26 @@ def evaluate_log(
                 for nxt in lines[idx + 1 : idx + 3]:
                     if nxt.strip() and nxt not in panic_lines:
                         panic_lines.append(nxt)
+    # Multi-core simultaneous panics can interleave bytes on unlocked COM1 (`[[VeVexxeellOOSS]]...`).
+    # When QEMU exits abnormally without an unbroken panic header, recover interleaved panic tail lines.
+    smp_interleaved_panic = False
+    if qemu_rc != expected_exit and not panic_lines:
+        tail_nonempty = [l for l in lines if l.strip()][-10:]
+        if any(is_interleaved("KERNEL PANIC", l) or is_interleaved("panicked at", l) for l in tail_nonempty):
+            smp_interleaved_panic = True
+            panic_lines.extend(tail_nonempty)
     panic_blob = "\n".join(panic_lines)
     early_abort = (qemu_rc != expected_exit) or bool(panic_lines)
 
     def implicates(lab: dict[str, Any]) -> bool:
-        return any(tok in panic_blob for tok in lab["panic_markers"])
+        if any(tok in panic_blob for tok in lab["panic_markers"]):
+            return True
+        if smp_interleaved_panic:
+            return any(
+                len(tok) >= 6 and any(is_interleaved(tok, l) for l in panic_lines)
+                for tok in lab["panic_markers"]
+            )
+        return False
 
     demo_line = find_line("[BENCH][AGENT_DEMO]")
     demo_kv = parse_kv(demo_line) if demo_line else {}
@@ -673,7 +707,7 @@ def evaluate_log(
             missing=(mp_pip is None or dyn_pip is None or l2_live_line is None),
             expected="Mars Pathfinder PIP PASS + Dynamic PIP PASS + pip_boosts>=1 + zero_leak=ok",
             observed=f"mars_pip={'ok' if mp_pip else 'miss'} dyn_pip={'ok' if dyn_pip else 'miss'} pip_boosts={pip_boosts} zero_leak={l2_live_kv.get('zero_leak')}",
-            hint="Check pip_enabled() and set_pip_enabled() in kernel/src/sync/rt_mutex.rs.",
+            hint="Check wait-for cycle detection, transitive PIP propagation, and fixed-point rebuild in kernel/src/sched/pip.rs.",
             early_abort=early_abort, panic_implicates=imp,
         ))
         lab_reports.append(_summarize_lab(lab, cps))
@@ -1226,33 +1260,58 @@ def run_grade(
     return 0 if (report["status"] == "PASS" and not timed_out) else 1
 
 
-def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
+def run_check_solutions(
+    arch: str,
+    timeout_s: int,
+    smp_cores: int,
+    verbose: bool,
+    selected_labs: list[dict[str, Any]] | None = None,
+) -> int:
     """Verify in an isolated /tmp copy (never mutating the real Git workspace):
     1. All 5 exercise.patch files apply cleanly.
-    2. Reference HEAD builds with 0 warnings and passes 5/5 labs (500/500 = 100%).
-    3. Applying each Lab 1..5 exercise.patch compiles with 0 warnings and deterministically FAILS that lab (zero false greens).
+    2. Reference HEAD builds for `arch` with 0 warnings and passes 5/5 labs (500/500 = 100%).
+    3. Applying each selected Lab 1..5 exercise.patch compiles for `arch` with 0 warnings and deterministically FAILS that lab (zero false greens).
     """
-    required_tools = ("cargo", "qemu-system-x86_64", "e2fsck", "xorriso", "git")
+    labs_to_check = list(LABS) if selected_labs is None else list(selected_labs)
+    need_qemu = "qemu-system-riscv64" if arch == "riscv64" else "qemu-system-x86_64"
+    need_fw = RV64_EDK2_CANDIDATES if arch == "riscv64" else OVMF_CANDIDATES
+    required_tools: tuple[str, ...] = ("cargo", need_qemu, "e2fsck", "xorriso", "git")
+    if arch == "riscv64":
+        required_tools += ("mformat", "mmd", "mcopy")
     missing_local = (
         any(shutil.which(t) is None for t in required_tools)
-        or find_first_readable(OVMF_CANDIDATES) is None
+        or find_first_readable(need_fw) is None
     )
     if missing_local and shutil.which("docker") and not os.path.exists("/.dockerenv"):
-        fwd = ["--check-solutions", "--timeout", str(timeout_s), "--smp", str(smp_cores)]
+        fwd = [
+            "--check-solutions",
+            "--arch",
+            arch,
+            "--lab",
+            "all" if len(labs_to_check) == len(LABS) else str(labs_to_check[0]["num"]),
+            "--timeout",
+            str(timeout_s),
+            "--smp",
+            str(smp_cores),
+        ]
         if verbose:
             fwd.append("--verbose")
         return delegate_to_docker(fwd)
 
+    build_script = "scripts/build-iso-rv64.sh" if arch == "riscv64" else "scripts/build-iso.sh"
+    iso_rel = "build/vexel-os-smoke-riscv64.iso" if arch == "riscv64" else "build/vexel-os-smoke.iso"
+    user_target_rel = "target/user-rv64" if arch == "riscv64" else "target/user"
+
     t0 = time.monotonic()
     print("========================================================================")
-    print("VexelOS check-solutions: Isolated Reference + 5-Lab Negative Proof Suite")
+    print(f"VexelOS check-solutions (arch={arch}): Isolated Reference + 5-Lab Negative Proof Suite")
     print("========================================================================")
 
-    with tempfile.TemporaryDirectory(prefix="vexel-check-solutions-") as tmp_root:
+    with tempfile.TemporaryDirectory(prefix=f"vexel-check-solutions-{arch}-") as tmp_root:
         iso_repo = pathlib.Path(tmp_root) / "repo"
 
         def ignore_dirs(_src: str, names: list[str]) -> set[str]:
-            return {n for n in names if n in (".git", "target", "build")}
+            return {n for n in names if n in (".git", "target", "build", ".private")}
 
         print(f"==> [check-solutions] Creating isolated workspace copy in {iso_repo} (never touches {REPO_ROOT})...")
         shutil.copytree(REPO_ROOT, iso_repo, ignore=ignore_dirs)
@@ -1267,15 +1326,15 @@ def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
         if cmd_verify_exercises(iso_repo) != 0:
             return 1
 
-        # Seed prebuilt user ELFs if present to avoid redundant userland rebuilds
-        src_user_target = REPO_ROOT / "target/user"
+        # Seed prebuilt user ELFs for the target architecture if present to avoid redundant userland rebuilds
+        src_user_target = REPO_ROOT / user_target_rel
         if src_user_target.is_dir():
-            shutil.copytree(src_user_target, iso_repo / "target/user")
+            shutil.copytree(src_user_target, iso_repo / user_target_rel)
 
         def build_isolated_smoke(label: str) -> tuple[bool, int]:
-            print(f"==> [check-solutions] Building smoke ISO ({label})...")
+            print(f"==> [check-solutions] Building {arch} smoke ISO ({label})...")
             res = subprocess.run(
-                ["bash", "scripts/build-iso.sh", "--mode", "smoke"],
+                ["bash", build_script, "--mode", "smoke"],
                 cwd=iso_repo,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -1286,10 +1345,10 @@ def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
                 print(res.stdout)
             warnings = re.findall(r"^warning(?:\[[^\]]+\])?:", res.stdout, flags=re.MULTILINE)
             if res.returncode != 0:
-                print(f"[FAIL] Build failed for {label} (rc={res.returncode})", file=sys.stderr)
+                print(f"[FAIL] Build failed for {label} ({arch}, rc={res.returncode})", file=sys.stderr)
                 return False, len(warnings)
             if warnings:
-                print(f"[FAIL] Build for {label} emitted {len(warnings)} compiler warning(s)!", file=sys.stderr)
+                print(f"[FAIL] Build for {label} ({arch}) emitted {len(warnings)} compiler warning(s)!", file=sys.stderr)
                 print(res.stdout, file=sys.stderr)
                 return False, len(warnings)
             return True, 0
@@ -1298,16 +1357,16 @@ def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
         ok_ref_build, _ = build_isolated_smoke("reference-HEAD")
         if not ok_ref_build:
             return 1
-        iso_file = iso_repo / "build/vexel-os-smoke.iso"
+        iso_file = iso_repo / iso_rel
         ref_log, ref_rc, ref_to, ref_fsck = run_qemu_and_collect(
-            iso_file, "x86_64", timeout_s, smp_cores, iso_repo
+            iso_file, arch, timeout_s, smp_cores, iso_repo
         )
         if verbose:
             print(ref_log)
-        ref_report = evaluate_log(ref_log, ref_rc, ref_fsck, "x86_64", list(LABS))
+        ref_report = evaluate_log(ref_log, ref_rc, ref_fsck, arch, list(LABS))
         print_report(ref_report, ref_to, timeout_s)
         if ref_report["status"] != "PASS" or ref_report["total_score"] != 500 or ref_to:
-            print("[FAIL] Reference HEAD did not achieve 500/500 PASS!", file=sys.stderr)
+            print(f"[FAIL] Reference HEAD ({arch}) did not achieve 500/500 PASS!", file=sys.stderr)
             return 1
 
         # 2. Verify each Lab 1..5 exercise.patch applies cleanly, compiles with 0 warnings, and deterministically FAILS
@@ -1316,11 +1375,11 @@ def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
         ]
         all_neg_ok = True
 
-        for lab in LABS:
+        for lab in labs_to_check:
             lid = lab["id"]
             patch_path = iso_repo / lab["patch"]
             print(f"------------------------------------------------------------------------")
-            print(f"==> [check-solutions] Negative proof for {lid}: applying {lab['patch']}...")
+            print(f"==> [check-solutions] Negative proof for {lid} ({arch}): applying {lab['patch']}...")
             ap = subprocess.run(
                 ["git", "apply", str(patch_path)],
                 cwd=iso_repo,
@@ -1341,11 +1400,11 @@ def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
                 continue
 
             neg_log, neg_rc, neg_to, neg_fsck = run_qemu_and_collect(
-                iso_file, "x86_64", timeout_s, smp_cores, iso_repo
+                iso_file, arch, timeout_s, smp_cores, iso_repo
             )
             if verbose:
                 print(neg_log)
-            neg_rep = evaluate_log(neg_log, neg_rc, neg_fsck, "x86_64", [lab])
+            neg_rep = evaluate_log(neg_log, neg_rc, neg_fsck, arch, [lab])
             lab_res = neg_rep["labs"][0]
             failed_cps = [c["id"] for c in lab_res["checkpoints"] if c["status"] == "FAIL"]
 
@@ -1353,7 +1412,7 @@ def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
             # The stubbed lab MUST fail (status == FAIL, score < 100, and at least one checkpoint FAIL, not BLOCKED!)
             if lab_res["status"] == "FAIL" and lab_res["score"] < lab_res["max_score"] and failed_cps and not neg_to:
                 print(
-                    f"[PASS] {lid} negative proof confirmed: score={lab_res['score']}/{lab_res['max_score']} "
+                    f"[PASS] {lid} ({arch}) negative proof confirmed: score={lab_res['score']}/{lab_res['max_score']} "
                     f"status=FAIL (failed checkpoints: {', '.join(failed_cps)}; zero false green!)"
                 )
                 summary_rows.append(
@@ -1361,7 +1420,7 @@ def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
                 )
             else:
                 print(
-                    f"[FAIL] {lid} negative proof VIOLATED! status={lab_res['status']} "
+                    f"[FAIL] {lid} ({arch}) negative proof VIOLATED! status={lab_res['status']} "
                     f"score={lab_res['score']}/{lab_res['max_score']} timed_out={neg_to}",
                     file=sys.stderr,
                 )
@@ -1375,15 +1434,18 @@ def run_check_solutions(timeout_s: int, smp_cores: int, verbose: bool) -> int:
 
     elapsed = time.monotonic() - t0
     print("========================================================================")
-    print(f"VexelOS check-solutions Summary (elapsed={elapsed:.1f}s)")
+    print(f"VexelOS check-solutions Summary (arch={arch}, elapsed={elapsed:.1f}s)")
     print("========================================================================")
     for name, detail, verdict in summary_rows:
         print(f"  {name:<16} | {detail:<38} | {verdict}")
     print("========================================================================")
     if all_neg_ok:
-        print("PASS: Reference 5/5 (500/500) + 5/5 stubbed exercises deterministic FAIL (zero false green)!")
+        print(
+            f"PASS ({arch}): Reference 5/5 (500/500) + {len(labs_to_check)}/{len(labs_to_check)} "
+            f"stubbed exercises deterministic FAIL (zero false green)!"
+        )
         return 0
-    print("FAIL: One or more check-solutions proofs failed!", file=sys.stderr)
+    print(f"FAIL ({arch}): One or more check-solutions proofs failed!", file=sys.stderr)
     return 1
 
 
@@ -1421,10 +1483,18 @@ def main() -> int:
         action="store_true",
         help="Skip automatic source freshness check and smoke ISO rebuild (read-only grading)",
     )
-    parser.add_argument("--timeout", type=int, default=240, help="QEMU timeout in seconds (default: 240)")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="QEMU timeout in seconds (default: 240 for x86_64, 420 for riscv64)",
+    )
     parser.add_argument("--smp", type=int, default=4, help="Number of vCPUs (default: 4)")
     parser.add_argument("--verbose", action="store_true", help="Print full QEMU serial output")
     args = parser.parse_args()
+
+    if args.timeout is None:
+        args.timeout = 420 if args.arch == "riscv64" else 240
 
     if args.build and args.no_build:
         parser.error("--build and --no-build are mutually exclusive")
@@ -1437,10 +1507,9 @@ def main() -> int:
         return cmd_restore(args.restore)
     if args.verify_exercises:
         return cmd_verify_exercises()
-    if args.check_solutions:
-        return run_check_solutions(args.timeout, args.smp, args.verbose)
-
     selected_labs = resolve_selected_labs(args.lab)
+    if args.check_solutions:
+        return run_check_solutions(args.arch, args.timeout, args.smp, args.verbose, selected_labs)
     default_iso = "build/vexel-os-smoke-riscv64.iso" if args.arch == "riscv64" else "build/vexel-os-smoke.iso"
     iso_path = pathlib.Path(args.iso or default_iso)
     if not iso_path.is_absolute():
