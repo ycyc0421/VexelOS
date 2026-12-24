@@ -10,7 +10,7 @@
 | 实验组 | 虚拟化与机型配置 | 内存 / 核数 | 存储后端与测后校验 | 采集前 32 核宿主 `uptime` | 复现入口 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **微基准 + G1–G5 + 65 掉电** | QEMU 8.2.2 `-M q35 -enable-kvm -cpu host` + OVMF | 256 MiB / 4 vCPU | PCI AHCI SATA DMA `ext4.img`，`e2fsck=0` | 未单独记录（串行空载） | `make bench` |
-| **Exp A + Exp D**（30 对 × 1C/4C） | QEMU 8.2.2 `-M q35 -enable-kvm -cpu host` + OVMF | **512 MiB** / 1C & 4C | PCI AHCI SATA DMA `ext4.img`，`e2fsck=0` | `1.10` (1C) / `0.93` (4C) | `/bin/bench_concurrent.elf exp-a/d 30` |
+| **Exp A + Exp D**（30 对 × 1C/4C） | QEMU 8.2.2 `-M q35 -enable-kvm -cpu host` + OVMF | **512 MiB** / 1C & 4C | PCI AHCI SATA DMA `ext4.img`，`e2fsck=0` | `1.10` (1C) / `0.93` (4C) | `/bin/bench_concurrent.elf exp-a 30` / `/bin/bench_concurrent.elf exp-d 30` |
 | **Exp B + Exp C1–C3**（30 对） | QEMU 8.2.2 `-M q35 -enable-kvm -cpu host` + OVMF | **512 MiB** / 1C & 4C | PCI AHCI SATA DMA `ext4.img` / 内核套件 | 未单独记录（串行空载） | `/bin/bench_concurrent.elf exp-b 30` / `bench-exp-c` |
 | **Exp E2**（512 页缓存，472 条） | `x86_64` KVM 440 条 + `riscv64` TCG 32 条 | **512 MiB** / 1C & 4C | PCI AHCI SATA DMA `ext4.img`，`e2fsck=0` | `0.52` / `1.00` / `1.80` | `scripts/run-exp-e.sh --exp e2` |
 | **Exp E3**（1C 100 轮 / 4C 20 轮 / RV64 5 轮） | `x86_64` KVM + `riscv64` TCG | **512 MiB** / 1C & 4C | PCI AHCI SATA DMA `ext4.img`，`e2fsck=0` | `1.13` / `1.35` / `1.24` | `scripts/run-exp-e.sh --exp e3` |
@@ -20,7 +20,7 @@
 1. **合成负载**：Exp E2 和 Exp E3 都按真实工具调用的统计分布生成读请求，再在测试文件上执行，不是真实会话的回放。E2 的一组负载取自公开数据集 UW SyFi TraceLab v0.0.2（CC BY 4.0，45,850 批 / 55,347 次读），按每批读取次数的分布生成。另一组取自开源编程助手 Pi 的 20 个本地会话（配置记为 `pi`），既考虑每批读取次数，也考虑批内重复读（160 批、841 次文件读，其中 68 批含重复读，共 132 次重复读），由 `scripts/extract_tracelab_dist.py --verify-static` 离线核验。E3 使用后一份分布。
 2. **两类变化率计算口径**：Exp E2 先在每对运行中计算 `100 × (Hier / Flat − 1)`，再取这组变化率的中位数。Exp A、B、D 的“中位变化”先求实验组和基线组各自的中位数，再算 `100 × (med_实验 / med_基线 − 1)`。两种算法得出的百分比可能不同。负值表示耗时缩短，正值表示耗时延长。E2 还列出两组各自的前台总耗时中位数和四分位距（IQR，`Q75 − Q25`）。括号内的 P95 先按每次运行中的请求延迟计算，再跨运行取中位数。
 3. **架构与缓存配置**：除非注明，`x86_64` KVM 的时间单位是序列化 `rdtsc` 周期。`RISC-V 64` 运行在 QEMU TCG 上（单位 `rdtime_ticks`），只用于功能与资源回收验证，不与 `x86_64` KVM 比较耗时，也不据此下性能结论。生产默认 PageCache 为 **512 页（2 MiB）**；§6 中的 LRU/Clock 淘汰微基准使用另一个独立的 **16 页**测试实例。
-4. **实验编号与复现子命令**：Exp A/B/D 对应客户机内 `/bin/bench_concurrent.elf` 的 `exp-a`、`exp-b`、`exp-d` 子命令；Exp C1–C3 对应内核控制台命令 `bench-exp-c`；Exp E2–E4 是 `scripts/run-exp-e.sh` 的 `--exp e2/e3/e4` 三项扩展评估，负载分布事先由 `scripts/extract_tracelab_dist.py --verify-static` 离线校验；微基准与 G1–G5 消融对照由 `make bench` 采集。
+4. **实验编号与复现子命令**：Exp A/B/D 对应客户机内 `/bin/bench_concurrent.elf` 的 `exp-a`、`exp-b`、`exp-d` 子命令；Exp C1–C3 对应内核控制台命令 `bench-exp-c`；Exp E2–E4 是 `scripts/run-exp-e.sh` 的 `--exp e2`、`--exp e3`、`--exp e4` 三项扩展评估，负载分布事先由 `scripts/extract_tracelab_dist.py --verify-static` 离线校验；微基准与 G1–G5 消融对照由 `make bench` 采集。
 
 ---
 
@@ -32,7 +32,7 @@
 
 Exp A 比较固定 `256 B` 读缓冲与最大 `4 KiB` 的自适应读缓冲。表中沿用 `4 KiB` 这一模式名。在该模式下，读 `1 MiB` 文件时每次请求 `4 KiB`，读 `512 B` 文件时每次请求 `512 B`。全部 240 行通过 `long_line_4k_cross=ok pipe_byte_eq=ok wc_byte_eq=ok`，四组都满足等式 **`reads_total == reads_ctrl + reads_data`**。
 
-`reads_ctrl` 来自同轮独立的控制样本 `echo ok`（本次 1C 与 4C 均测得 `2`）；理论载荷读次数为 `1 MiB / 256 B = 4,096` 与 `1 MiB / 4 KiB = 256`，多出的 `1` 次用于探测文件末尾。
+表中 `reads_ctrl` 取自串口的 `ctrl_reads` 字段，来自同轮独立的控制样本 `echo ok`（本次 1C 与 4C 均测得 `2`）；理论载荷读次数为 `1 MiB / 256 B = 4,096` 与 `1 MiB / 4 KiB = 256`，多出的 `1` 次用于探测文件末尾。
 
 | 拓扑与负载 | `reads_total` (`256B → 4KiB`) | `reads_ctrl` | `reads_data` (`total − ctrl`) | `256 B` 中位 (cyc) | `4 KiB` 中位 (cyc) | 中位变化（倍率） | `256 B` P95 (cyc) | `4 KiB` P95 (cyc) | P95 变化 | 最小值 (`256B → 4KiB`) |
 | :--- | :---: | :-: | :---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: |
@@ -201,6 +201,8 @@ Exp A 比较固定 `256 B` 读缓冲与最大 `4 KiB` 的自适应读缓冲。�
 | :--- | :--- | :---: | :---: |
 | **Exp E4**（2 正向 + 2 对抗 + 1 故障注入） | 默认 / `--input alt_seed_99` / `--neg-swap` / `--neg-both-wrong` / `--neg-fault-skip-check` (`VERDICT=FAIL`, `rc=1`) | **4 PASS，故障注入按预期检出**（`8.01 s`） | **4 PASS，故障注入按预期检出**（`13.98 s`） |
 | **外部 C `sbase 0.1 cmp`** | `cmp.c` 0 行改动；静态 `W^X`、无 FP/SIMD；5 组测试输入：**9 次直接调用**（9 次退出码均与宿主机一致：5 次 `-s` 无输出 + 4 次含预期诊断信息）+ **5 次域内 `SYS_FEXECVE` 调用**；另验未委托的直接执行返回 `EACCES (-13)`、稳态三项计数差值为 0、清理后 `wt status` 四项为零、`e2fsck=0` | **14/14 PASS**（峰值 `15` 页） | **14/14 PASS**（峰值 `14` 页） |
+
+**复现记录。** 使用[设计文档附录 A](./DESIGN.md#附录-a-构建基线与复现指纹) 的 RISC-V 64 生产镜像在单核 TCG 上另跑三次 Exp E4，一次完成全部五项，两次分别在更换输入和默认用例中断。两次均出现 CoW 缺页超限，审计行显示 `parent_reject_ok=0`。这两次应判为实验失败。只有跳检用例预期返回 1，且须同时报告 `fault_detected=1`。
 
 ---
 
