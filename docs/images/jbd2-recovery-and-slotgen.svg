@@ -1,163 +1,97 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-label="ext4 JBD2 两趟恢复、65 场景掉电与 53-bit Slot+Gen 位域图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 344" width="920" height="344" role="img" aria-label="ext4 + JBD2 两趟日志恢复与块层掉电一致性">
   <defs>
     <style>
-      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
-      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #475569; }
-      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #1e3a5f; }
-      .sec-w  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #ffffff; }
-      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f172a; }
-      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #334155; }
-      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #475569; }
-      .teal   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f766e; }
-      .amber  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b45309; }
-      .red    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b91c1c; }
-      .mono   { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 600; fill: #1e3a5f; }
-      .monos  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 9.5px; font-weight: 400; fill: #334155; }
-      .monow  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 700; fill: #ffffff; }
-      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #1e3a5f; }
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #18181B; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #71717A; }
+      .grp    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .acc    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #52525B; }
+      .bk     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 700; fill: #18181B; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #71717A; }
+      .mono   { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 10px; font-weight: 600; fill: #18181B; }
+      .monos  { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 9.5px; font-weight: 400; fill: #52525B; }
+      .seg    { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 10px; font-weight: 400; fill: #3F3F46; }
+      .segk   { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 10px; font-weight: 700; fill: #18181B; }
+      .dot    { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 9.5px; font-weight: 700; fill: #FFFFFF; }
     </style>
-    <marker id="arr-navy" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
-    </marker>
-    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
-    </marker>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
-    </marker>
-    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
-    </marker>
-    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    <marker id="m-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#18181B"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="920" height="560" fill="#ffffff"/>
-  <text x="24" y="30" class="title">ext4 + JBD2 两趟撤销支配恢复与工作空间 53-bit Slot+Gen 矢量位域</text>
-  <text x="24" y="48" class="sub">Pass 1/2 撤销支配与魔数反转义实现 65 场景掉电零损坏 · 53-bit 句柄精确区分 rewind 纪元更新与 discard 槽位失效</text>
-  <line x1="24" y1="58" x2="896" y2="58" stroke="#cbd5e1" stroke-width="1"/>
-
-  <!-- TOP HALF: ext4 + JBD2 Two-Pass Recovery & 65 Power-Loss Cut Surfaces -->
-  <rect x="24" y="70" width="872" height="270" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="24" y="70" width="440" height="22" rx="3" fill="#0f766e"/>
-  <text x="34" y="85" class="sec-w">A. ext4 + JBD2 两趟撤销支配恢复与 65 场景软件块层掉电切面</text>
+  <rect x="0" y="0" width="920" height="344" fill="#FFFFFF"/>
+  <text x="24" y="30" class="title">ext4 + JBD2 两趟日志恢复与块层掉电一致性</text>
+  <text x="24" y="48" class="sub">Pass 1 收集已提交事务与撤销记录，Pass 2 跳过被撤销的块并还原转义魔数；65 个软件块层掉电场景均恢复到一致状态</text>
+  <line x1="24" y1="58" x2="896" y2="58" stroke="#18181B" stroke-width="1.5"/>
 
   <!-- Pass 1 -->
-  <rect x="38" y="106" width="252" height="116" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.2"/>
-  <rect x="38" y="106" width="252" height="20" rx="2" fill="#1e3a5f"/>
-  <text x="164" y="120" text-anchor="middle" class="sec-w">Pass 1 · 扫描提交事务与撤销表</text>
-  <text x="48" y="140" class="bb">① 读取日志超级块 s_start / s_sequence</text>
-  <text x="48" y="156" class="bb">② 遇 DESC + 数据块 + 完整 COMMIT 入队</text>
-  <text x="48" y="172" class="bb">③ 遇 JBD2_REVOKE 记录最大撤销序</text>
-  <text x="48" y="188" class="monos">revoke_map[target_blk] = max(seq)</text>
-  <text x="48" y="204" class="red">④ 未见完整 COMMIT / 撕裂块立即停止</text>
+  <rect x="24" y="72" width="268" height="122" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="72.5" width="267" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="96" x2="291.5" y2="96" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="44" cy="84.5" r="8" fill="#18181B"/>
+  <text x="44" y="88" text-anchor="middle" class="dot">1</text>
+  <text x="58" y="88.5" class="grp">Pass 1 · 扫描已提交事务与撤销表</text>
+  <text x="36" y="114" class="bb">① 读取日志超级块 s_start / s_sequence</text>
+  <text x="36" y="130" class="bb">② DESC + 数据块 + 完整 COMMIT 才入队</text>
+  <text x="36" y="146" class="bb">③ 遇 JBD2_REVOKE 记录最大撤销序号</text>
+  <text x="36" y="162" class="monos">revoke_map[target_blk] = max(seq)</text>
+  <text x="36" y="180" class="bk">④ 未见完整 COMMIT 或遇撕裂块即停止扫描</text>
 
-  <line x1="290" y1="164" x2="318" y2="164" stroke="#0f766e" stroke-width="1.6" marker-end="url(#arr-teal)"/>
+  <line x1="292" y1="133" x2="314" y2="133" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
 
   <!-- Pass 2 -->
-  <rect x="320" y="106" width="286" height="116" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.3"/>
-  <rect x="320" y="106" width="286" height="20" rx="2" fill="#0f766e"/>
-  <text x="463" y="120" text-anchor="middle" class="sec-w">Pass 2 · 撤销支配重放与魔数反转义</text>
-  <text x="330" y="140" class="bb">对每笔已提交事务的 (jblk, target, esc)：</text>
-  <text x="330" y="157" class="mono">if seq_le(txn.seq, rev_seq) { continue; }</text>
-  <text x="330" y="173" class="mono">if esc { payload[0..4] = 0xC03B3998; }</text>
-  <text x="330" y="189" class="bb">写回目标 ext4 块 → 全部刷盘 → 清 s_start</text>
-  <text x="330" y="205" class="teal">防 32 位序号回绕 · 杜绝旧日志覆盖复用块</text>
+  <rect x="316" y="72" width="300" height="122" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <rect x="316.6" y="72.6" width="298.8" height="23.4" rx="1.5" fill="#F7F7F5"/>
+  <line x1="316.6" y1="96" x2="615.4" y2="96" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="336" cy="84.5" r="8" fill="#18181B"/>
+  <text x="336" y="88" text-anchor="middle" class="dot">2</text>
+  <text x="350" y="88.5" class="grp">Pass 2 · 按撤销记录重放并还原魔数</text>
+  <text x="328" y="114" class="bb">对每笔已提交事务的 (jblk, target, esc)：</text>
+  <text x="328" y="131" class="mono">if seq_le(txn.seq, rev_seq) { continue; }</text>
+  <text x="328" y="147" class="mono">if esc { payload[0..4] = 0xC03B3998; }</text>
+  <text x="328" y="163" class="bb">写回目标 ext4 块 → 全部刷盘 → 清 s_start</text>
+  <text x="328" y="180" class="bm">seq_le 处理 32 位序号回绕，旧日志不会覆盖已复用的块</text>
 
-  <line x1="606" y1="164" x2="632" y2="164" stroke="#b45309" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <line x1="616" y1="133" x2="638" y2="133" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
 
-  <!-- 65 Crash Matrix -->
-  <rect x="634" y="106" width="248" height="116" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
-  <rect x="634" y="106" width="248" height="20" rx="2" fill="#b45309"/>
-  <text x="758" y="120" text-anchor="middle" class="sec-w">65 场景 RAM 覆盖盘故障注入</text>
-  <text x="644" y="140" class="bh">41 整块写切面 + 24 跨扇区撕裂</text>
-  <text x="644" y="157" class="bb">• S0 (基线前像 α=V0)：24 次</text>
-  <text x="644" y="173" class="bb">• S1 (Txn1 提交 α/β=V1)：32 次</text>
-  <text x="644" y="189" class="bb">• S2 (Txn2 提交 α/γ=V2)：9 次</text>
-  <text x="644" y="206" class="teal">corruptions = 0 · 外层 e2fsck = 0</text>
+  <!-- Fault injection -->
+  <rect x="640" y="72" width="256" height="122" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="640.5" y="72.5" width="255" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="640.5" y1="96" x2="895.5" y2="96" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="660" cy="84.5" r="8" fill="#18181B"/>
+  <text x="660" y="88" text-anchor="middle" class="dot">3</text>
+  <text x="674" y="88.5" class="grp">65 个软件块层掉电场景</text>
+  <text x="652" y="114" class="bh">41 个整块写边界 + 24 个扇区中途撕裂</text>
+  <text x="652" y="131" class="bb">• S0（基线前像 α=V0）：24 次</text>
+  <text x="652" y="147" class="bb">• S1（Txn1 提交 α/β=V1）：32 次</text>
+  <text x="652" y="163" class="bb">• S2（Txn2 提交 α/γ=V2）：9 次</text>
+  <text x="652" y="181" class="acc">corruptions = 0 · e2fsck 退出码 0</text>
 
-  <!-- Timeline of 2 Txns and cut surfaces -->
-  <rect x="38" y="236" width="844" height="90" rx="3" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
-  <text x="50" y="254" class="sec">两笔特制事务的 40 次块写 / 12 次刷盘时间轴与掉电收敛切面</text>
-  <!-- Segments -->
-  <rect x="52" y="266" width="180" height="26" rx="2" fill="#f0f5fa" stroke="#1e3a5f"/>
-  <text x="142" y="283" text-anchor="middle" class="mono">Txn1 Data + JBD2 Write</text>
-  <rect x="236" y="266" width="88" height="26" rx="2" fill="#1e3a5f"/>
-  <text x="280" y="283" text-anchor="middle" class="monow">COMMIT #1</text>
-  <rect x="328" y="266" width="132" height="26" rx="2" fill="#f0fdfa" stroke="#0f766e"/>
-  <text x="394" y="283" text-anchor="middle" class="mono">Checkpoint #1</text>
-  <rect x="464" y="266" width="184" height="26" rx="2" fill="#fffbeb" stroke="#b45309"/>
-  <text x="556" y="283" text-anchor="middle" class="mono">Txn2 Data+REVOKE+JBD2</text>
-  <rect x="652" y="266" width="88" height="26" rx="2" fill="#0f766e"/>
-  <text x="696" y="283" text-anchor="middle" class="monow">COMMIT #2</text>
-  <rect x="744" y="266" width="124" height="26" rx="2" fill="#f0fdfa" stroke="#0f766e"/>
-  <text x="806" y="283" text-anchor="middle" class="mono">Checkpoint #2</text>
+  <!-- Timeline -->
+  <rect x="24" y="210" width="872" height="114" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="210.5" width="871" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="234" x2="895.5" y2="234" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="36" y="226.5" class="grp">两笔特制事务的 40 次块写 / 12 次刷盘时间轴，以及各掉电位置恢复后的状态</text>
 
-  <!-- Convergence braces -->
-  <text x="142" y="313" text-anchor="middle" class="bm">掉电 → 收敛 S0 (24 次, 4 撕裂回滚)</text>
-  <text x="456" y="313" text-anchor="middle" class="teal">掉电 → JBD2 重放收敛 S1 (32 次)</text>
-  <text x="760" y="313" text-anchor="middle" class="sec">掉电 → 收敛 S2 (9 次)</text>
+  <rect x="38" y="246" width="190" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="133" y="263" text-anchor="middle" class="seg">Txn1 Data + JBD2 Write</text>
+  <rect x="232" y="246" width="92" height="26" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="278" y="263" text-anchor="middle" class="segk">COMMIT #1</text>
+  <rect x="328" y="246" width="132" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="394" y="263" text-anchor="middle" class="seg">Checkpoint #1</text>
+  <rect x="464" y="246" width="184" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="556" y="263" text-anchor="middle" class="seg">Txn2 Data+REVOKE+JBD2</text>
+  <rect x="652" y="246" width="92" height="26" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="698" y="263" text-anchor="middle" class="segk">COMMIT #2</text>
+  <rect x="748" y="246" width="134" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="815" y="263" text-anchor="middle" class="seg">Checkpoint #2</text>
 
-  <!-- BOTTOM HALF: 53-bit Slot+Gen Vector Bitfield Diagram -->
-  <rect x="24" y="354" width="872" height="190" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="24" y="354" width="398" height="22" rx="3" fill="#1e3a5f"/>
-  <text x="34" y="369" class="sec-w">B. 工作空间 53-bit Slot+Gen 合成文件标识矢量位域布局 (u64)</text>
-
-  <!-- Bit scale ruler above boxes -->
-  <text x="44"  y="400" class="monos">63</text>
-  <text x="164" y="400" class="monos">53</text>
-  <text x="184" y="400" class="monos">52</text>
-  <text x="284" y="400" class="monos">46</text>
-  <text x="304" y="400" class="monos">45</text>
-  <text x="484" y="400" class="monos">32</text>
-  <text x="504" y="400" class="monos">31</text>
-  <text x="562" y="400" class="monos">30</text>
-  <text x="582" y="400" class="monos">29</text>
-  <text x="866" y="400" class="monos">0</text>
-
-  <!-- Bitfield boxes -->
-  <!-- 63..53: 11b zero -->
-  <rect x="40" y="406" width="140" height="44" rx="2" fill="#e2e8f0" stroke="#64748b" stroke-width="1.2"/>
-  <text x="110" y="425" text-anchor="middle" class="bh">Reserved 0</text>
-  <text x="110" y="441" text-anchor="middle" class="monos">11 bits (恒为 0)</text>
-
-  <!-- 52..46: Slot 7b -->
-  <rect x="180" y="406" width="120" height="44" rx="2" fill="#1e3a5f" stroke="#1e3a5f" stroke-width="1.2"/>
-  <text x="240" y="425" text-anchor="middle" class="sec-w">Slot (7 bits)</text>
-  <text x="240" y="441" text-anchor="middle" class="monow">1..=64 (0 哨兵)</text>
-
-  <!-- 45..32: Gen 14b -->
-  <rect x="300" y="406" width="200" height="44" rx="2" fill="#0f766e" stroke="#0f766e" stroke-width="1.2"/>
-  <text x="400" y="425" text-anchor="middle" class="sec-w">Generation (14 bits)</text>
-  <text x="400" y="441" text-anchor="middle" class="monow">1..=16383 (discard 递增)</text>
-
-  <!-- 31..30: IdSpace 2b -->
-  <rect x="500" y="406" width="80" height="44" rx="2" fill="#b45309" stroke="#b45309" stroke-width="1.2"/>
-  <text x="540" y="425" text-anchor="middle" class="sec-w">Sp (2b)</text>
-  <text x="540" y="441" text-anchor="middle" class="monow">0 / 1 / 2</text>
-
-  <!-- 29..0: Entry Value 30b -->
-  <rect x="580" y="406" width="300" height="44" rx="2" fill="#f0f5fa" stroke="#1e3a5f" stroke-width="1.2"/>
-  <text x="730" y="425" text-anchor="middle" class="sec">Entry Value (30 bits)</text>
-  <text x="730" y="441" text-anchor="middle" class="mono">层内唯一合成 Inode 编号 (0..2³⁰−1)</text>
-
-  <!-- Detailed legend cards below bitfield -->
-  <rect x="40" y="464" width="268" height="66" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
-  <text x="50" y="481" class="sec">Slot (7b) &amp; Gen (14b) 防陈旧句柄</text>
-  <text x="50" y="497" class="bb">• 定位 64 槽 CheckoutRegistry 工作区</text>
-  <text x="50" y="512" class="bb">• discard 递增 Gen 令旧句柄返 ESTALE</text>
-  <text x="50" y="525" class="bm">• rewind 仅更新逻辑纪元 branch_gen</text>
-
-  <rect x="322" y="464" width="268" height="66" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
-  <text x="332" y="481" class="amber">IdSpace (2b) 三层命名空间隔离</text>
-  <text x="332" y="497" class="bb">• 0 = Base 宿主机 ext4 只读基线层</text>
-  <text x="332" y="512" class="bb">• 1 = Upper 活跃脏写覆盖层</text>
-  <text x="332" y="525" class="bb">• 2 = Frozen 不可变历史提交层</text>
-
-  <rect x="604" y="464" width="276" height="66" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
-  <text x="614" y="481" class="teal">全 53-bit 安全无损编码性质</text>
-  <text x="614" y="497" class="bb">• 兼容 IEEE-754 安全整数与 POSIX stat</text>
-  <text x="614" y="512" class="bb">• 槽位绕回自动跳过 0 避免与无效哨兵碰撞</text>
-  <text x="614" y="525" class="bm">• 与 1024 项 Change-Time Fence 协同</text>
-
+  <!-- Recovery brackets -->
+  <path d="M 39 280 L 39 286 L 227 286 L 227 280" fill="none" stroke="#A1A1AA" stroke-width="1"/>
+  <path d="M 233 280 L 233 286 L 647 286 L 647 280" fill="none" stroke="#A1A1AA" stroke-width="1"/>
+  <path d="M 653 280 L 653 286 L 881 286 L 881 280" fill="none" stroke="#A1A1AA" stroke-width="1"/>
+  <text x="39" y="306" class="bb">在此掉电 → 恢复为 S0（24 次，含 4 次撕裂回滚）</text>
+  <text x="440" y="306" text-anchor="middle" class="bk">在此掉电 → JBD2 重放后恢复为 S1（32 次）</text>
+  <text x="881" y="306" text-anchor="end" class="bb">在此掉电 → 恢复为 S2（9 次）</text>
 </svg>

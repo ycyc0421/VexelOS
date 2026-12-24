@@ -1,6 +1,6 @@
 //! Exp E2：跨执行域干扰实验（Flat EEVDF vs Hierarchical Stride + EEVDF）。
 //!
-//! 严格遵循 `03-VexelOS-agent-workload-replay.md` §5.2 与 §6.1–6.2：
+//! 实现基于真实工具调用并发分布的跨执行域 I/O + CPU 干扰对照实验：
 //! - 域外协调者保存、校验并无条件恢复全局 `SCHED_CTL` 标志位（`flags_restored=1`）；
 //! - 两个等权执行域（`100:100`）：前景域 A 顺序扫描可核验 64 KiB 文件集，背景域 B 通过 `fork` 继承
 //!   让全部 `W ∈ {1, 2, 4}` 个并发背景 worker 归属于同一个 `weight=100` 执行域 B（支持最多 8 槽）；

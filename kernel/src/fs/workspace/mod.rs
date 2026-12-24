@@ -235,17 +235,19 @@ fn capture_base_sources(base_root: &str) -> Result<BaseCapture, CheckoutError> {
         return Err(CheckoutError::InvalidPath);
     }
 
+    const MAX_BASE_CAPTURE_ENTRIES: usize = 512;
     let mut sources = BTreeMap::new();
     let mut stack = alloc::vec![String::new()];
     let mut visited = 0usize;
     while let Some(rel_dir) = stack.pop() {
-        if visited >= 512 { break; }
         let abs_dir = if rel_dir.is_empty() { norm.clone() } else { alloc::format!("{}/{}", norm, rel_dir) };
         let Ok(entries) = vfs::readdir(&abs_dir) else { continue };
         for e in entries {
-            if visited >= 512 { break; }
             let child_rel = if rel_dir.is_empty() { e.name.clone() } else { alloc::format!("{}/{}", rel_dir, e.name) };
             if !classify_path(&child_rel).is_source() { continue; }
+            if visited >= MAX_BASE_CAPTURE_ENTRIES {
+                return Err(CheckoutError::LimitExceeded);
+            }
             visited += 1;
             let child_abs = alloc::format!("{}/{}", norm, child_rel);
             if e.file_type == FileType::Dir {

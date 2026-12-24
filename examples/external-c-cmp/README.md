@@ -31,10 +31,10 @@ All freestanding glue lives outside the upstream `cmp.c` / `arg.h` files and wra
 | `Makefile` | Dual-arch build (`x86_64`: `gcc` + `ld`, `-mno-sse ... -mno-80387 -msoft-float -mgeneral-regs-only`; `riscv64`: `riscv64-elf-gcc` + `riscv64-elf-ld`, `-march=rv64imac -mabi=lp64 -mno-relax`). Default output goes to `/tmp/vexel-ext-c-build` so no binary artifacts pollute git. |
 | `test_dual_arch.sh` | Automated static ELF gate (`ET_EXEC`, `W^X`, 0 FP/SIMD/V) + dual-arch QEMU real-guest 5-fixture verification against unmodified `build/vexel-os.iso` and `build/vexel-os-riscv64.iso`, cross-checked against host `cmp -s` / `cmp`. |
 
-## 3. VexelOS Contract 1 Note (`SYS_EXECVE` vs Capability-Delegated `SYS_FEXECVE`)
+## 3. External Binary Delegation Rule (`SYS_EXECVE` vs Capability-Delegated `SYS_FEXECVE`)
 
 - **Direct execution (`/bin/sh.elf`)**: `/mnt/ext4/cmp.elf` (with mode `0755`) executes directly via `SYS_EXECVE (59)`.
-- **Inside a branch-bound `AgentDomain`**: VexelOS Contract 1 (Externalization Barrier) intentionally blocks `SYS_EXECVE` of untrusted paths outside `/bin/*.elf` (`BRANCH_EXECVE_UNTRUSTED_DENIED`, `EACCES = -13`). To execute an external C binary inside a branch-bound `AgentDomain`, the parent coordinator opens `/mnt/ext4/cmp.elf` with `O_RDONLY | O_EXEC` prior to entering the domain and delegates execution via capability-checked `SYS_FEXECVE (205)` (`domain_runner.c`). `test_dual_arch.sh` verifies both the delegated `AgentDomain` execution (5/5 + zero leak) and the Contract 1 `EACCES` denial on un-delegated `domrun`.
+- **Inside a branch-bound `AgentDomain`**: the domain external-binary delegation rule (Externalization Barrier) intentionally blocks `SYS_EXECVE` of untrusted paths outside `/bin/*.elf` (`BRANCH_EXECVE_UNTRUSTED_DENIED`, `EACCES = -13`). To execute an external C binary inside a branch-bound `AgentDomain`, the parent coordinator opens `/mnt/ext4/cmp.elf` with `O_RDONLY | O_EXEC` prior to entering the domain and delegates execution via capability-checked `SYS_FEXECVE (205)` (`domain_runner.c`). `test_dual_arch.sh` verifies both the delegated `AgentDomain` execution (5/5 + zero leak) and the expected `EACCES` denial on un-delegated `domrun`.
 
 ## 4. Build & Verification Commands
 

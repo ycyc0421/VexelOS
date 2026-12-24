@@ -8,9 +8,17 @@ CC_X86  ?= gcc
 LD_X86  ?= ld
 OBJDUMP_X86 ?= objdump
 
-CC_RV64 ?= riscv64-elf-gcc
-LD_RV64 ?= riscv64-elf-ld
-OBJDUMP_RV64 ?= riscv64-elf-objdump
+RV64_PREFIX := $(shell \
+	for p in riscv64-elf riscv64-unknown-elf riscv64-linux-gnu; do \
+		if command -v $${p}-gcc >/dev/null 2>&1 && command -v $${p}-ld >/dev/null 2>&1; then \
+			echo $${p}; exit 0; \
+		fi; \
+	done; \
+	echo riscv64-elf)
+
+CC_RV64 ?= $(RV64_PREFIX)-gcc
+LD_RV64 ?= $(patsubst %-gcc,%-ld,$(CC_RV64))
+OBJDUMP_RV64 ?= $(patsubst %-gcc,%-objdump,$(CC_RV64))
 
 READELF ?= readelf
 

@@ -1,180 +1,171 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-label="2 MiB 到 512 × 4 KiB 在线写时裂变与 mm::elf_cache 双口径分账">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 546" width="920" height="546" role="img" aria-label="2 MiB 大页拆分为 512 个 4 KiB 页，以及只读程序页的逻辑与物理记账">
   <defs>
     <style>
-      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
-      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #475569; }
-      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #1e3a5f; }
-      .sec-w  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #ffffff; }
-      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f172a; }
-      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #334155; }
-      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #475569; }
-      .teal   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f766e; }
-      .amber  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b45309; }
-      .red    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b91c1c; }
-      .mono   { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 600; fill: #1e3a5f; }
-      .monos  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 9.5px; font-weight: 400; fill: #334155; }
-      .monow  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 700; fill: #ffffff; }
-      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #1e3a5f; }
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #18181B; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #71717A; }
+      .grp    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .step   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .dot    { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 9.5px; font-weight: 700; fill: #FFFFFF; }
+      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #52525B; }
+      .bk     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 700; fill: #18181B; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #71717A; }
+      .acc    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .mono   { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 10px; font-weight: 600; fill: #18181B; }
+      .monos  { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 9.5px; font-weight: 400; fill: #52525B; }
+      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #18181B; }
     </style>
-    <marker id="arr-navy" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
-    </marker>
-    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
-    </marker>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
-    </marker>
-    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
-    </marker>
-    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    <marker id="m-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#18181B"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="920" height="560" fill="#ffffff"/>
-  <text x="24" y="30" class="title">2 MiB → 512 × 4 KiB 五步在线写时裂变与 mm::elf_cache 逻辑/物理双口径分账</text>
-  <text x="24" y="48" class="sub">统一裂变协议避免 511 页冗余复制与配额漂移 · 不可变 InitRD 只读页物理共享但逻辑配额严格独立</text>
-  <line x1="24" y1="58" x2="896" y2="58" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="0" y="0" width="920" height="546" fill="#FFFFFF"/>
+  <text x="24" y="30" class="title">2 MiB 大页拆分为 512 个 4 KiB 页，以及只读程序页的逻辑与物理记账</text>
+  <text x="24" y="48" class="sub">缺页与内核写入共用一条拆分路径，避免 511 页冗余复制与配额漂移 · 只读 InitRD 程序页物理共享，逻辑配额按域独立计算</text>
+  <line x1="24" y1="58" x2="896" y2="58" stroke="#18181B" stroke-width="1.5"/>
 
-  <!-- TOP SECTION: 5-Step 2M -> 512 x 4K CoW Split -->
-  <rect x="24" y="70" width="872" height="278" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="24" y="70" width="486" height="22" rx="3" fill="#1e3a5f"/>
-  <text x="34" y="85" class="sec-w">A. 唯一裂变入口 split_cow_2m_with_quota：五步在线 2 MiB → 512 × 4 KiB 协议</text>
+  <!-- A. Five-step split -->
+  <rect x="24" y="70" width="872" height="264" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="70.5" width="871" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="94" x2="895.5" y2="94" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="36" y="86.5" class="grp">A. 统一拆分入口 split_cow_2m_with_quota：2 MiB → 512 × 4 KiB 的五个步骤</text>
 
-  <!-- 5 horizontal step cards -->
   <!-- Step 1 -->
-  <rect x="38" y="106" width="156" height="114" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
-  <rect x="38" y="106" width="156" height="20" rx="2" fill="#b45309"/>
-  <text x="116" y="120" text-anchor="middle" class="sec-w">Step 1 · 先扣配额</text>
-  <text x="46" y="141" class="bb">核验模板 VMA 上限</text>
-  <text x="46" y="156" class="monos">try_charge_vm(1)</text>
-  <text x="46" y="172" class="bb">若 R1+R2&gt;0 返 Retry</text>
-  <text x="46" y="187" class="bb">超限直接 ENOMEM</text>
-  <text x="46" y="203" class="bm">未分配任何页表帧</text>
+  <rect x="38" y="106" width="156" height="114" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <line x1="38.5" y1="128" x2="193.5" y2="128" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="55" cy="117" r="8" fill="#18181B"/>
+  <text x="55" y="120.5" text-anchor="middle" class="dot">1</text>
+  <text x="69" y="121" class="step">先扣配额</text>
+  <text x="46" y="144" class="bb">#PF 先尝试预扣 1 页</text>
+  <text x="46" y="159" class="bb">失败且有在途退费 → Retry</text>
+  <text x="46" y="174" class="bb">失败且无在途退费 → 复核</text>
+  <text x="46" y="189" class="bb">预扣成功才分配页表帧</text>
+  <text x="46" y="207" class="bm">此前未分配任何页表帧</text>
 
-  <line x1="194" y1="163" x2="208" y2="163" stroke="#1e3a5f" stroke-width="1.4" marker-end="url(#arr-navy)"/>
+  <line x1="194" y1="163" x2="208" y2="163" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
 
   <!-- Step 2 -->
-  <rect x="210" y="106" width="156" height="114" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.2"/>
-  <rect x="210" y="106" width="156" height="20" rx="2" fill="#1e3a5f"/>
-  <text x="288" y="120" text-anchor="middle" class="sec-w">Step 2 · 分配新表</text>
-  <text x="218" y="141" class="bb">获 VMM_LOCK 申请</text>
-  <text x="218" y="156" class="bb">1 个 Buddy 零页帧</text>
-  <text x="218" y="172" class="bb">提取原 2M 物理基址</text>
-  <text x="218" y="187" class="monos">x86: PDE12→PTE7 PAT</text>
-  <text x="218" y="203" class="monos">Sv39: 保留 R/X/U/A</text>
+  <rect x="210" y="106" width="156" height="114" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <line x1="210.5" y1="128" x2="365.5" y2="128" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="227" cy="117" r="8" fill="#18181B"/>
+  <text x="227" y="120.5" text-anchor="middle" class="dot">2</text>
+  <text x="241" y="121" class="step">分配新表</text>
+  <text x="218" y="144" class="bb">持 VMM_LOCK 申请</text>
+  <text x="218" y="159" class="bb">1 个 Buddy 零页帧</text>
+  <text x="218" y="174" class="bb">提取原 2M 物理基址</text>
+  <text x="218" y="189" class="monos">x86: PDE12→PTE7 PAT</text>
+  <text x="218" y="207" class="monos">Sv39: 保留 R/X/U/A</text>
 
-  <line x1="366" y1="163" x2="380" y2="163" stroke="#1e3a5f" stroke-width="1.4" marker-end="url(#arr-navy)"/>
+  <line x1="366" y1="163" x2="380" y2="163" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
 
   <!-- Step 3 -->
-  <rect x="382" y="106" width="156" height="114" rx="3" fill="#f0f5fa" stroke="#1e3a5f" stroke-width="1.2"/>
-  <rect x="382" y="106" width="156" height="20" rx="2" fill="#1e3a5f"/>
-  <text x="460" y="120" text-anchor="middle" class="sec-w">Step 3 · 填 512 项</text>
-  <text x="390" y="141" class="bb">写入 512 个 4 KiB</text>
-  <text x="390" y="156" class="bb">只读 PTE (剥离 W/G)</text>
-  <text x="390" y="172" class="bb">指向原连续 2 MiB</text>
-  <text x="390" y="187" class="teal">其余 511 页零拷贝</text>
-  <text x="390" y="203" class="teal">维持跨进程只读共享</text>
+  <rect x="382" y="106" width="156" height="114" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <line x1="382.5" y1="128" x2="537.5" y2="128" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="399" cy="117" r="8" fill="#18181B"/>
+  <text x="399" y="120.5" text-anchor="middle" class="dot">3</text>
+  <text x="413" y="121" class="step">填 512 项</text>
+  <text x="390" y="144" class="bb">填 512 条只读 PTE</text>
+  <text x="390" y="159" class="bb">每条映射 4 KiB</text>
+  <text x="390" y="174" class="bb">清 W/G，仍指向原 2 MiB</text>
+  <text x="390" y="189" class="bk">此时 512 页仍全部共享</text>
+  <text x="390" y="207" class="bb">写入时才复制目标页</text>
 
-  <line x1="538" y1="163" x2="552" y2="163" stroke="#0f766e" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+  <line x1="538" y1="163" x2="552" y2="163" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
 
   <!-- Step 4 -->
-  <rect x="554" y="106" width="156" height="114" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
-  <rect x="554" y="106" width="156" height="20" rx="2" fill="#0f766e"/>
-  <text x="632" y="120" text-anchor="middle" class="sec-w">Step 4 · 原子发布</text>
-  <text x="562" y="141" class="bb">Release 内存栅栏</text>
-  <text x="562" y="156" class="bb">原子替换 2M 目录项</text>
-  <text x="562" y="172" class="bb">广播 512 页范围</text>
-  <text x="562" y="187" class="monos">APIC IPI / SBI RFENCE</text>
-  <text x="562" y="203" class="bb">全核 TLB Shootdown</text>
+  <rect x="554" y="106" width="156" height="114" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <line x1="554.5" y1="128" x2="709.5" y2="128" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="571" cy="117" r="8" fill="#18181B"/>
+  <text x="571" y="120.5" text-anchor="middle" class="dot">4</text>
+  <text x="585" y="121" class="step">原子发布</text>
+  <text x="562" y="144" class="bb">Release 内存栅栏</text>
+  <text x="562" y="159" class="bb">原子替换 2M 目录项</text>
+  <text x="562" y="174" class="bb">广播 512 页范围</text>
+  <text x="562" y="189" class="monos">APIC IPI / SBI RFENCE</text>
+  <text x="562" y="207" class="bb">全核 TLB Shootdown</text>
 
-  <line x1="710" y1="163" x2="724" y2="163" stroke="#0f766e" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+  <line x1="710" y1="163" x2="724" y2="163" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
 
   <!-- Step 5 -->
-  <rect x="726" y="106" width="156" height="114" rx="3" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
-  <rect x="726" y="106" width="156" height="20" rx="2" fill="#334155"/>
-  <text x="804" y="120" text-anchor="middle" class="sec-w">Step 5 · 单页私有化</text>
-  <text x="734" y="141" class="bb">重遍历 4 KiB PTE</text>
-  <text x="734" y="156" class="bb">仅拷贝触发写的 1 页</text>
-  <text x="734" y="172" class="teal">单页写入省 512×</text>
-  <text x="734" y="187" class="red">任何失败立即回滚</text>
-  <text x="734" y="203" class="monos">release_vm(1) 零漂移</text>
+  <rect x="726" y="106" width="156" height="114" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <line x1="726.6" y1="128" x2="881.4" y2="128" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="743" cy="117" r="8" fill="#18181B"/>
+  <text x="743" y="120.5" text-anchor="middle" class="dot">5</text>
+  <text x="757" y="121" class="step">单页私有化</text>
+  <text x="734" y="144" class="bb">重新遍历 4 KiB PTE</text>
+  <text x="734" y="159" class="bb">仅拷贝触发写的 1 页</text>
+  <text x="734" y="174" class="bk">其余 511 页继续共享</text>
+  <text x="734" y="189" class="bb">预扣后拆分或重遍历失败：</text>
+  <text x="734" y="207" class="monos">release_vm(1) 退还 1 页</text>
 
-  <!-- Visual memory bar showing 2M -> 511 RO + 1 RW -->
-  <rect x="38" y="238" width="210" height="44" rx="3" fill="#f0f5fa" stroke="#1e3a5f" stroke-width="1.2"/>
-  <text x="143" y="256" text-anchor="middle" class="sec">裂变前：单个 2 MiB 只读大页</text>
+  <!-- Before / after bar -->
+  <rect x="38" y="238" width="210" height="44" rx="2" fill="#F7F7F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="143" y="256" text-anchor="middle" class="sec">拆分前：单个 2 MiB 只读大页</text>
   <text x="143" y="272" text-anchor="middle" class="monos">PD/L1 Leaf (PS=1, W=0, 512×4K)</text>
 
-  <line x1="248" y1="260" x2="292" y2="260" stroke="#1e3a5f" stroke-width="1.6" marker-end="url(#arr-navy)"/>
-  <text x="270" y="252" text-anchor="middle" class="lbl">裂变</text>
+  <line x1="248" y1="260" x2="292" y2="260" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+  <text x="270" y="252" text-anchor="middle" class="lbl">拆分</text>
 
-  <!-- 512-entry bar -->
-  <rect x="296" y="238" width="586" height="44" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.2"/>
-  <rect x="302" y="244" width="210" height="32" rx="2" fill="#f0fdfa" stroke="#0f766e"/>
-  <text x="407" y="264" text-anchor="middle" class="teal">只读共享帧 0 .. k-1 (RO)</text>
-  <rect x="518" y="244" width="120" height="32" rx="2" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
-  <text x="578" y="258" text-anchor="middle" class="amber">第 k 页私有副本</text>
+  <rect x="296" y="238" width="586" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="302" y="244" width="210" height="32" rx="2" fill="#F7F7F5" stroke="#E4E4E7"/>
+  <text x="407" y="264" text-anchor="middle" class="bh">只读共享帧 0 .. k-1 (RO)</text>
+  <rect x="518" y="244" width="120" height="32" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.3"/>
+  <text x="578" y="258" text-anchor="middle" class="acc">第 k 页私有副本</text>
   <text x="578" y="271" text-anchor="middle" class="monos">RW (新 4 KiB 帧)</text>
-  <rect x="644" y="244" width="232" height="32" rx="2" fill="#f0fdfa" stroke="#0f766e"/>
-  <text x="760" y="264" text-anchor="middle" class="teal">只读共享帧 k+1 .. 511 (RO)</text>
+  <rect x="644" y="244" width="232" height="32" rx="2" fill="#F7F7F5" stroke="#E4E4E7"/>
+  <text x="760" y="264" text-anchor="middle" class="bh">只读共享帧 k+1 .. 511 (RO)</text>
 
-  <!-- Rollback guard note -->
-  <rect x="38" y="294" width="844" height="42" rx="3" fill="#fef2f2" stroke="#fca5a5" stroke-width="1"/>
-  <text x="50" y="311" class="red">统一收敛与防漂移铁律：</text>
-  <text x="190" y="311" class="bb">#PF 缺页与内核 uaccess 写入共用唯一方法 split_cow_2m_with_quota；遇 LockContended/OOM 必执行 release_vm(1)。</text>
-  <text x="50" y="328" class="bm">Lab 1 双向门禁直接靶向该方法，挖空后 x86_64 四级与 RV64 Sv39 三级均确定性 FAIL（20/100），完整参考解 100/100 PASS。</text>
+  <!-- Single-entry and rollback note -->
+  <rect x="38" y="294" width="844" height="28" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="50" y="312" class="bk">统一入口与回滚：</text>
+  <text x="148" y="312" class="bb">#PF 缺页与内核 uaccess 写入共用同一方法 split_cow_2m_with_quota；遇 LockContended 或 OOM 时执行 release_vm(1) 退还预扣页。</text>
 
-  <!-- BOTTOM SECTION: mm::elf_cache Dual-Ledger Accounting -->
-  <rect x="24" y="362" width="872" height="182" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="24" y="362" width="446" height="22" rx="3" fill="#0f766e"/>
-  <text x="34" y="377" class="sec-w">B. mm::elf_cache 不可变 InitRD ELF 只读页共享与逻辑/物理双口径分账</text>
+  <!-- B. elf_cache logical / physical accounting -->
+  <rect x="24" y="348" width="872" height="182" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="348.5" width="871" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="372" x2="895.5" y2="372" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="36" y="364.5" class="grp">B. mm::elf_cache：只读 InitRD 程序页共享与逻辑/物理记账</text>
 
-  <!-- Left: N Concurrent Domains (Logical Ledger) -->
-  <rect x="38" y="396" width="280" height="134" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.2"/>
-  <text x="50" y="414" class="sec">逻辑配额层 (SandboxMemAccount)</text>
-  <text x="50" y="430" class="bm">各域独立全额计费 · 拒绝点 100% 一致 (无侧信道)</text>
+  <rect x="38" y="382" width="280" height="134" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="50" y="400" class="sec">逻辑配额层 (SandboxMemAccount)</text>
+  <text x="50" y="416" class="bm">各域全额记账 · 开关缓存时最低成功配额相同</text>
 
-  <rect x="50" y="440" width="78" height="42" rx="2" fill="#f0f5fa" stroke="#1e3a5f"/>
-  <text x="89" y="457" text-anchor="middle" class="lbl">Domain 1</text>
-  <text x="89" y="472" text-anchor="middle" class="monos">计费 +H 页</text>
+  <rect x="50" y="426" width="78" height="42" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="89" y="443" text-anchor="middle" class="lbl">Domain 1</text>
+  <text x="89" y="458" text-anchor="middle" class="monos">计费 +H 页</text>
 
-  <rect x="139" y="440" width="78" height="42" rx="2" fill="#f0f5fa" stroke="#1e3a5f"/>
-  <text x="178" y="457" text-anchor="middle" class="lbl">Domain 2</text>
-  <text x="178" y="472" text-anchor="middle" class="monos">计费 +H 页</text>
+  <rect x="139" y="426" width="78" height="42" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="178" y="443" text-anchor="middle" class="lbl">Domain 2</text>
+  <text x="178" y="458" text-anchor="middle" class="monos">计费 +H 页</text>
 
-  <rect x="228" y="440" width="78" height="42" rx="2" fill="#f0f5fa" stroke="#1e3a5f"/>
-  <text x="267" y="457" text-anchor="middle" class="lbl">Domain N</text>
-  <text x="267" y="472" text-anchor="middle" class="monos">计费 +H 页</text>
+  <rect x="228" y="426" width="78" height="42" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="267" y="443" text-anchor="middle" class="lbl">Domain N</text>
+  <text x="267" y="458" text-anchor="middle" class="monos">计费 +H 页</text>
 
-  <text x="50" y="502" class="mono">x86_64: min_quota off==on==39</text>
-  <text x="50" y="518" class="mono">RV64:   min_quota off==on==31</text>
+  <text x="50" y="488" class="mono">x86_64: min_quota off==on==39</text>
+  <text x="50" y="504" class="mono" xml:space="preserve">RV64:   min_quota off==on==31</text>
 
-  <!-- Arrow to ELF_CACHE -->
-  <line x1="318" y1="463" x2="356" y2="463" stroke="#0f766e" stroke-width="1.5" marker-end="url(#arr-teal)"/>
-  <text x="337" y="454" text-anchor="middle" class="bm">共享</text>
+  <line x1="318" y1="449" x2="356" y2="449" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
+  <text x="337" y="440" text-anchor="middle" class="bm">共享</text>
 
-  <!-- Middle: ELF_CACHE table -->
-  <rect x="358" y="396" width="256" height="134" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.3"/>
-  <text x="370" y="414" class="teal">mm::elf_cache (上限 512 帧 = 2 MiB)</text>
-  <text x="370" y="432" class="mono">Key = (gen, ino, off, RX|R)</text>
-  <text x="370" y="450" class="bb">• 仅限只读 InitRD 对齐完整 4K 页</text>
-  <text x="370" y="466" class="bb">• 栈/RW/BSS/尾页/工作区保持私有</text>
-  <text x="370" y="482" class="bb">• 锁序 AddressSpace→ELF_CACHE→BUDDY</text>
-  <text x="370" y="498" class="bb">• 帧计数 = 缓存基数 1 + 活跃映射 N</text>
-  <text x="370" y="516" class="monos">SharedElfChargeLease 守恒防失败泄漏</text>
+  <rect x="358" y="382" width="256" height="134" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="370" y="400" class="sec">mm::elf_cache（上限 512 帧 = 2 MiB）</text>
+  <text x="370" y="418" class="mono">Key = (gen, ino, off, RX|R)</text>
+  <text x="370" y="436" class="bb">• 仅限只读 InitRD 对齐完整 4K 页</text>
+  <text x="370" y="452" class="bb">• 栈/RW/BSS/尾页/工作区保持私有</text>
+  <text x="370" y="468" class="bb">• 锁序 AddressSpace→ELF_CACHE→BUDDY</text>
+  <text x="370" y="484" class="bb">• 帧计数 = 缓存基数 1 + 活跃映射 N</text>
+  <text x="370" y="502" class="monos">SharedElfChargeLease 保证失败路径不泄漏</text>
 
-  <!-- Arrow to Physical RAM -->
-  <line x1="614" y1="463" x2="646" y2="463" stroke="#b45309" stroke-width="1.5" marker-end="url(#arr-amber)"/>
+  <line x1="614" y1="449" x2="646" y2="449" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
 
-  <!-- Right: Physical Frames Saved -->
-  <rect x="648" y="396" width="234" height="134" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
-  <text x="660" y="414" class="amber">物理帧层 (Buddy 真实去重收益)</text>
-  <text x="660" y="434" class="bh">冷启动 N 并发：净省 (N−1)×H 帧</text>
-  <text x="660" y="452" class="bb">交互式会话 (含协调者)：净省 N×H 帧</text>
-  <line x1="660" y1="462" x2="870" y2="462" stroke="#fde68a" stroke-width="1"/>
-  <text x="660" y="479" class="mono">x86_64 (H=25): N=4 省 100 帧</text>
-  <text x="660" y="495" class="mono">元数据 3,072 B (仅占 1 页)</text>
-  <text x="660" y="512" class="teal">F1 HUD 双口径实时可视化展示</text>
-
+  <rect x="648" y="382" width="234" height="134" rx="2" fill="#F7F7F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="660" y="400" class="sec">物理帧层（Buddy 实际去重）</text>
+  <text x="660" y="420" class="bh">冷启动 N 并发：净省 (N−1)×H 帧</text>
+  <text x="660" y="438" class="bb">交互式会话（含协调者）：净省 N×H 帧</text>
+  <line x1="660" y1="448" x2="870" y2="448" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="660" y="465" class="mono">x86_64 (H=25): N=4 省 100 帧</text>
+  <text x="660" y="481" class="mono">元数据 3,072 B (仅占 1 页)</text>
+  <text x="660" y="498" class="bb">F1 观测面板实时显示两层记账</text>
 </svg>

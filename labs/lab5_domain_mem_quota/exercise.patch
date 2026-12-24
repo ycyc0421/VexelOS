@@ -1,8 +1,16 @@
 diff --git a/kernel/src/agent/domain.rs b/kernel/src/agent/domain.rs
-index 431d3cf..4a11b0b 100644
+index 431d3cf..a1ab66b 100644
 --- a/kernel/src/agent/domain.rs
 +++ b/kernel/src/agent/domain.rs
-@@ -409,23 +409,27 @@ impl Drop for DomainCreateTx {
+@@ -271,6 +271,7 @@ impl DomainRegistry {
+         Err(DomainError::SlotsFull)
+     }
+ 
++    #[allow(dead_code)]
+     fn clear_creating_slot(&mut self, domain_id: u64, slot_gen: u64) -> Option<Option<Arc<SandboxMemAccount>>> {
+         for slot in &mut self.domains {
+             if let Some(dom) = slot.as_mut()
+@@ -409,23 +410,19 @@ impl Drop for DomainCreateTx {
          if self.committed {
              return;
          }
@@ -23,12 +31,10 @@ index 431d3cf..4a11b0b 100644
 -            .lock()
 -            .clear_creating_slot(self.domain_id, self.slot_gen);
 -        drop(dropped_sess);
-+        // TODO(Lab 5B): Unwind partial domain creation in strict reverse order:
-+        // 1) free `self.cpu_stats_slot` via `sched::free_domain_sched_slot`;
-+        // 2) restore workspace account via `checkout::restore_account_transactional`;
-+        // 3) release exclusive write lease via `checkout::release_write_lease`;
-+        // 4) clear the `Creating` slot via `DOMAIN_REGISTRY.lock().clear_creating_slot(...)`
-+        //    and drop the returned session `Arc` outside the lock.
++        // TODO(Lab 5B): Unwind a partial domain creation in strict reverse acquisition order
++        // (CPU accounting slot -> workspace memory-account binding -> exclusive write lease
++        // -> `Creating` registry slot), ensuring any returned session `Arc` is dropped
++        // strictly outside `DOMAIN_REGISTRY`'s spinlock.
 +        let _ = (
 +            self.domain_id,
 +            self.slot_gen,
@@ -37,32 +43,74 @@ index 431d3cf..4a11b0b 100644
 +            self.cpu_stats_slot.take(),
 +            self.bound_child.take(),
 +            self.prev_wt_account.take(),
-+            sched::free_domain_sched_slot as fn((u16, u32)),
-+            checkout::restore_account_transactional
-+                as fn(u64, &Arc<SandboxMemAccount>, Option<Arc<SandboxMemAccount>>),
-+            checkout::release_write_lease as fn(u64, u64, u64),
-+            DomainRegistry::clear_creating_slot
-+                as fn(&mut DomainRegistry, u64, u64) -> Option<Option<Arc<SandboxMemAccount>>>,
 +        );
      }
  }
  
 diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
-index a8cd27c..ac959a5 100644
+index e16c136..560127a 100644
 --- a/kernel/src/mm/address_space.rs
 +++ b/kernel/src/mm/address_space.rs
-@@ -1068,10 +1068,10 @@ impl SandboxMemAccount {
-         if let Some(ref parent) = self.parent
-             && parent.try_charge_common_inner(pages, record_hit).is_err()
-         {
+@@ -1031,29 +1031,12 @@ impl SandboxMemAccount {
+ 
+     /// 仅在当前账本层执行原子配额检查与扣减（供 `try_charge_common_inner` 按严格 `child -> parent` 序调用）。
+     fn try_charge_self_only(&self, pages: u32, record_hit: bool) -> Result<u32, ()> {
+-        let quota = self.quota_pages.load(Ordering::Acquire);
+-        loop {
+-            let cur = self.used_pages.load(Ordering::Acquire);
+-            let Some(next) = cur.checked_add(pages) else {
+-                if record_hit {
+-                    self.record_quota_hit();
+-                }
+-                return Err(());
+-            };
+-            if quota != MEM_QUOTA_UNLIMITED && next > quota {
+-                if record_hit {
+-                    self.record_quota_hit();
+-                }
+-                return Err(());
+-            }
+-            if self
+-                .used_pages
+-                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+-                .is_ok()
+-            {
+-                return Ok(next);
+-            }
+-        }
++        // TODO(Lab 5A): Enforce `quota_pages` (respecting `MEM_QUOTA_UNLIMITED`) with an
++        // overflow-checked lock-free CAS loop on `used_pages`, recording a quota hit when
++        // `record_hit` is true and rejecting before mutating `used_pages`.
++        let _ = record_hit;
++        let next = self.used_pages.fetch_add(pages, Ordering::AcqRel).saturating_add(pages);
++        Ok(next)
+     }
+ 
+     /// 原子记账检查：按严格 `child -> parent` 顺序尝试向两级账本预扣 `pages` 页；
+@@ -1062,19 +1045,14 @@ impl SandboxMemAccount {
+         if pages == 0 {
+             return Ok(());
+         }
+-        buddy::try_drain_deferred_ref_releases_nonblocking();
+-        Self::try_drain_deferred_vm_refunds_nonblocking();
+-        let next_self = self.try_charge_self_only(pages, record_hit)?;
+-        if let Some(ref parent) = self.parent
+-            && parent.try_charge_common_inner(pages, record_hit).is_err()
+-        {
 -            self.rollback_used_self_only(pages);
 -            if record_hit {
 -                self.quota_hits.fetch_add(1, Ordering::AcqRel);
 -            }
-+            // TODO(Lab 5A): Atomically roll back `pages` from `self` via
-+            // `self.rollback_used_self_only(pages)` when the parent `Session` account rejects
-+            // the charge, and increment `self.quota_hits` when `record_hit` is true.
-+            let _ = (record_hit, Self::rollback_used_self_only as fn(&Self, u32));
-             return Err(());
+-            return Err(());
++        // TODO(Lab 5A): Perform non-blocking deferred-refund draining first, then charge
++        // strictly in `child -> parent` order. If the parent account rejects, atomically
++        // roll back this layer's self-charge (leaving zero phantom pages) and record the
++        // quota hit when `record_hit` is true; on full success update `peak_pages`.
++        let _ = self.try_charge_self_only(pages, record_hit)?;
++        if let Some(ref parent) = self.parent {
++            parent.try_charge_common_inner(pages, record_hit)?;
          }
-         self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
+-        self.peak_pages.fetch_max(next_self, Ordering::AcqRel);
+         Ok(())
+     }
+ 

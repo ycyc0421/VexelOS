@@ -1,6 +1,6 @@
 % !TEX program = xelatex
-% VexelOS Style-A Minimalist Modern Whitepaper XeLaTeX Template
-% (100% Offline Pure Open-Source Fonts · Source Han Sans SC + Noto Sans + TeX Gyre Termes Math)
+% VexelOS Style-A Editorial Slate & Oxford Indigo-Navy XeLaTeX Template
+% (Offline Pure Open-Source Fonts · Source Han Sans SC + Noto Sans + Hack + TeX Gyre Termes Math)
 \documentclass[a4paper,10pt]{article}
 
 \usepackage[UTF8,heading=false,scheme=plain,fontset=none]{ctex}
@@ -27,13 +27,16 @@
 \usepackage{tocloft}
 \usepackage[most]{tcolorbox}
 \usepackage{fvextra}
+\usepackage[hyphens]{url}
 \usepackage{etoolbox}
 \usepackage[hidelinks,bookmarks=true,bookmarksnumbered=false,unicode=true,pdfencoding=auto]{hyperref}
+% Break URLs cleanly only at punctuation boundaries (never mid-domain like docs.k / ernel.org)
+\def\UrlBreaks{\do\/\do\-\do\.\do\_\do\?\do\&\do\=\do\:}
+\def\UrlBigBreaks{\do\/}
 
 % ================= Pure Open-Source Typography Stack (Style A) =================
-% Modern crisp sans-serif body & headings (Source Han Sans SC + Noto Sans) paired
-% with publication-grade serif mathematics (TeX Gyre Termes Math + TeX Gyre Termes).
-% Zero proprietary fonts; 0 Type 3 objects.
+% Modern sans-serif body & headings (Source Han Sans SC + Noto Sans), MIT Hack
+% monospace (full R/B/I/BI), and TeX Gyre Termes Math serif mathematics.
 \setmainfont{Noto Sans}[
   BoldFont = Noto Sans Bold,
   ItalicFont = Noto Sans Italic,
@@ -44,8 +47,11 @@
   ItalicFont = Noto Sans Italic,
   BoldItalicFont = Noto Sans Bold Italic,
 ]
-\setmonofont{DejaVu Sans Mono}[
-  Scale = 0.84,
+\setmonofont{Hack}[
+  BoldFont = Hack Bold,
+  ItalicFont = Hack Italic,
+  BoldItalicFont = Hack Bold Italic,
+  Scale = 0.85,
 ]
 \setCJKmainfont{Source Han Sans SC}[
   BoldFont = Source Han Sans SC Bold,
@@ -55,18 +61,17 @@
 \setCJKsansfont{Source Han Sans SC}[
   BoldFont = Source Han Sans SC Bold,
 ]
+% Deliberately omit AutoFakeSlant on CJK monospace so Chinese code comments stay crisp upright
 \setCJKmonofont{Source Han Sans SC}[
-  Scale = 0.85,
+  BoldFont = Source Han Sans SC Bold,
+  Scale = 0.83,
 ]
 \newfontfamily\mathseriffont{texgyretermes-regular.otf}[
-  Path = /usr/share/texmf-dist/fonts/opentype/public/tex-gyre/,
   BoldFont = texgyretermes-bold.otf,
   ItalicFont = texgyretermes-italic.otf,
   BoldItalicFont = texgyretermes-bolditalic.otf,
 ]
-\setmathfont{texgyretermes-math.otf}[
-  Path = /usr/share/texmf-dist/fonts/opentype/public/tex-gyre-math/,
-]
+\setmathfont{texgyretermes-math.otf}
 \AtBeginDocument{%
   \let\vexelorigtext\text
   \renewcommand{\text}[1]{\vexelorigtext{\mathseriffont #1}}%
@@ -74,73 +79,134 @@
 % Route circled digits ①-⑳ (U+2460..U+2473) to CJK font (Source Han Sans SC)
 \xeCJKDeclareCharClass{CJK}{"2460 -> "2473}
 
-% ================= Minimalist A x B Modern Whitepaper Palette =================
-\definecolor{VexelTitle}{HTML}{0F294A}
-\definecolor{VexelNavy}{HTML}{1E3A5F}
-\definecolor{VexelInk}{HTML}{1E293B}
-\definecolor{VexelSlate}{HTML}{334155}
-\definecolor{VexelKicker}{HTML}{475569}
-\definecolor{VexelMuted}{HTML}{64748B}
-\definecolor{VexelCodeInk}{HTML}{1E293B}
-\definecolor{VexelHeadLight}{HTML}{F8FAFC}
-\definecolor{VexelCodeBg}{HTML}{F8FAFC}
-\definecolor{VexelMidRule}{HTML}{94A3B8}
-\definecolor{VexelBorder}{HTML}{CBD5E1}
-\definecolor{VexelRowRule}{HTML}{E2E8F0}
+% ================= Scheme B: Swiss Typographic (Monochrome + B3 Paper Ink Syntax) =================
+\definecolor{VexelTitle}{HTML}{111111}
+\definecolor{VexelBrand}{HTML}{111111}
+\definecolor{VexelBrandMid}{HTML}{2C2C2E}
+\definecolor{VexelBrandSoft}{HTML}{86868B}
+\definecolor{VexelInk}{HTML}{111111}
+\definecolor{VexelSlate}{HTML}{555555}
+\definecolor{VexelKicker}{HTML}{666666}
+\definecolor{VexelMuted}{HTML}{86868B}
+\colorlet{VexelNavy}{VexelBrand}
+
+% Strictly Monochrome Accents
+\definecolor{VexelTeal}{HTML}{3A3A3C}
+\definecolor{VexelTealDeep}{HTML}{1D1D1F}
+\definecolor{VexelTealTint}{HTML}{F5F5F7}
+\definecolor{VexelTealLine}{HTML}{D1D1D6}
+\definecolor{VexelAmber}{HTML}{555555}
+\definecolor{VexelAmberTint}{HTML}{F5F5F7}
+\definecolor{VexelAmberLine}{HTML}{D1D1D6}
+\definecolor{VexelTerra}{HTML}{2C2C2E}
+\definecolor{VexelTerraTint}{HTML}{F5F5F7}
+\definecolor{VexelTerraLine}{HTML}{D1D1D6}
+
+% Swiss Surfaces & Hairline Rules
+\definecolor{VexelSurface}{HTML}{F5F5F7}
+\definecolor{VexelCodeBg}{HTML}{F7F7F5}
+\definecolor{VexelQuoteBg}{HTML}{F7F7F8}
+\definecolor{VexelHeadBg}{HTML}{F5F5F7}
+\definecolor{VexelZebraBg}{HTML}{FFFFFF}
+\definecolor{VexelInlineBg}{HTML}{EFEFF2}
+\definecolor{VexelInlineBd}{HTML}{EFEFF2}
+\definecolor{VexelRule}{HTML}{E5E5EA}
+\definecolor{VexelBorder}{HTML}{D1D1D6}
+\definecolor{VexelMidRule}{HTML}{86868B}
+\definecolor{VexelTableEdge}{HTML}{111111}
+\definecolor{VexelIndigoTint}{HTML}{F5F5F7}
+\definecolor{VexelIndigoLine}{HTML}{E5E5EA}
+
+% Code Container Tokens (B3 Paper Ink warm cloud gray)
+\definecolor{VexelCodeInk}{HTML}{232528}
+\definecolor{VexelCodeBar}{HTML}{E6E5E0}
+\definecolor{VexelCodeFrame}{HTML}{E6E5E0}
+\definecolor{VexelCodeHdrBg}{HTML}{F7F7F5}
+\colorlet{VexelHeadLight}{VexelHeadBg}
+\colorlet{VexelRowRule}{VexelBorder}
 
 % ================= Airy Base Spacing & Typography Hygiene =================
 \changefontsize[14.2pt]{9.5pt}
 \setstretch{1.48}
 \color{VexelInk}
 \setlength{\parindent}{0pt}
-\setlength{\parskip}{5.5pt plus 1.5pt minus 0.8pt}
+\setlength{\parskip}{5.2pt plus 1.4pt minus 0.8pt}
 \setlength{\emergencystretch}{3em}
 \clubpenalty=10000
 \widowpenalty=10000
 \displaywidowpenalty=10000
 \raggedbottom
 
-% Suppress default section numbering (headings carry explicit 第 X 章 / X.Y labels)
+% Suppress default section numbering (headings carry explicit 第 X 章 / 附录 X / X.Y labels)
 \setcounter{secnumdepth}{0}
 \setcounter{tocdepth}{2}
 
-% Inline code styling: restrained neutral dark slate monospace (zero garish bright blue)
+% Dual-mode inline code: short pill for crisp prose tokens, breakable tint for long IDs/tables/headings
+\newtcbox{\vexelpill}{
+  on line,
+  boxsep=0pt,
+  left=2.4pt,
+  right=2.4pt,
+  top=0.9pt,
+  bottom=0.8pt,
+  colback=VexelInlineBg,
+  colframe=VexelInlineBg,
+  boxrule=0pt,
+  arc=1.6pt,
+  tcbox raise base,
+  fontupper=\ttfamily\fontsize{8.0pt}{9.4pt}\selectfont\color{VexelCodeInk}
+}
 \let\oldtexttt\texttt
 \renewcommand{\texttt}[1]{{\ttfamily\color{VexelCodeInk}#1}}
-\newcommand{\vexelttsep}{\hspace{0.18em plus 0.06em minus 0.04em}}
+\newcommand{\vexelttsep}{\hspace{0.28em plus 0.08em minus 0.04em}}
+\newcommand{\vexelpillsep}{\hspace{0.20em plus 0.06em minus 0.03em}}
 
 % Clean, airy lists
-\setlist[itemize]{leftmargin=1.6em,itemsep=2.2pt,topsep=3pt,parsep=1pt}
-\setlist[enumerate]{leftmargin=1.8em,itemsep=2.2pt,topsep=3pt,parsep=1pt}
+\setlist[itemize]{leftmargin=1.6em,itemsep=2.0pt,topsep=2.8pt,parsep=0.8pt}
+\setlist[enumerate]{leftmargin=1.8em,itemsep=2.0pt,topsep=2.8pt,parsep=0.8pt}
 
-% ================= Lightweight Heading Styles =================
+% ================= Editorial Heading Styles =================
 % Deterministic \clearpage / \Needspace* BEFORE headings so ToC records exact pages
 % and no deferred glue leaks into a following longtable \LT@start.
+\newcommand{\vexelkicker}{}
+\newcommand{\setvexelkicker}[1]{\gdef\vexelkicker{#1}}
+\newcommand{\vexelprintsectionkicker}{%
+  \ifx\vexelkicker\empty\else
+    \leavevmode\hbox to \linewidth{%
+      {\normalfont\sffamily\bfseries\fontsize{7.4pt}{9.5pt}\selectfont\color{VexelBrandSoft}\vexelkicker}%
+      \hspace{0.7em}%
+      {\color{VexelBorder}\leaders\hrule height 2.6pt depth -2.1pt\hfill}%
+    }\endgraf\vspace{3pt}%
+  \fi
+}
+
 \preto{\section}{\clearpage}
 \preto{\subsection}{\par\Needspace*{6\baselineskip}}
 \preto{\subsubsection}{\par\Needspace*{4.5\baselineskip}}
 
-\titleformat{\section}
-  {\bfseries\fontsize{14.8pt}{20pt}\selectfont\color{VexelTitle}}
+\titleformat{\section}[block]
+  {\bfseries\fontsize{15.2pt}{20.5pt}\selectfont\color{VexelTitle}}
   {}
   {0pt}
-  {}
-  [\vspace{3.5pt}{\color{VexelBorder}\titlerule[0.7pt]}\vspace{4pt}]
-\titlespacing*{\section}{0pt}{0pt}{10pt}
+  {\vexelprintsectionkicker}
+  [\vspace{4pt}{\color{VexelRule}\titlerule[0.6pt]}\vspace{3pt}]
+\titlespacing*{\section}{0pt}{0pt}{9.5pt}
+
+\newcommand{\vexelsubsecnum}[1]{{\mdseries\color{VexelMuted}#1}}
 
 \titleformat{\subsection}
-  {\bfseries\fontsize{11.4pt}{16pt}\selectfont\color{VexelTitle}}
+  {\bfseries\fontsize{11.5pt}{16pt}\selectfont\color{VexelTitle}}
   {}
   {0pt}
   {}
-\titlespacing*{\subsection}{0pt}{13pt plus 3pt minus 2pt}{5pt}
+\titlespacing*{\subsection}{0pt}{13.5pt plus 3pt minus 2pt}{4.8pt}
 
 \titleformat{\subsubsection}
-  {\bfseries\fontsize{10.1pt}{14.2pt}\selectfont\color{VexelNavy}}
+  {\bfseries\fontsize{10.0pt}{14pt}\selectfont\color{VexelTitle}}
   {}
   {0pt}
   {}
-\titlespacing*{\subsubsection}{0pt}{9.5pt plus 2pt minus 1pt}{3.5pt}
+\titlespacing*{\subsubsection}{0pt}{9.0pt plus 2pt minus 1pt}{3.2pt}
 
 % Hook section into running header mark (no uppercase mangling)
 \renewcommand{\sectionmark}[1]{\markboth{#1}{#1}}
@@ -148,18 +214,18 @@
 % ================= Clean Dotted Table of Contents =================
 \renewcommand{\contentsname}{目\hspace{0.6em}录}
 \renewcommand{\cfttoctitlefont}{\bfseries\fontsize{14.5pt}{19.5pt}\selectfont\color{VexelTitle}}
-\renewcommand{\cftaftertoctitle}{\hfill{\ttfamily\fontsize{7.8pt}{10pt}\selectfont\color{VexelMuted}CONTENTS}\par\vspace{4pt}{\color{VexelNavy}\rule{\linewidth}{0.9pt}}\vspace{6pt}}
-\renewcommand{\cftsecleader}{\color{VexelMidRule}\cftdotfill{\cftdotsep}}
-\renewcommand{\cftsubsecleader}{\color{VexelBorder}\cftdotfill{\cftdotsep}}
-\renewcommand{\cftsecfont}{\bfseries\fontsize{9.6pt}{13.6pt}\selectfont\color{VexelTitle}}
-\renewcommand{\cftsecpagefont}{\bfseries\fontsize{9.0pt}{13.6pt}\selectfont\color{VexelNavy}}
-\renewcommand{\cftsubsecfont}{\fontsize{8.8pt}{12.8pt}\selectfont\color{VexelSlate}}
-\renewcommand{\cftsubsecpagefont}{\fontsize{8.6pt}{12.8pt}\selectfont\color{VexelMuted}}
-\setlength{\cftbeforesecskip}{5.5pt}
-\setlength{\cftbeforesubsecskip}{1.4pt}
+\renewcommand{\cftaftertoctitle}{\hfill{\sffamily\bfseries\fontsize{7.8pt}{10pt}\selectfont\color{VexelBrandSoft}CONTENTS}\par\vspace{4pt}{\color{VexelTableEdge}\rule{\linewidth}{0.8pt}}\vspace{5pt}}
+\renewcommand{\cftsecleader}{\color{VexelBorder}\cftdotfill{2.8}}
+\renewcommand{\cftsubsecleader}{\color{VexelBorder}\cftdotfill{2.8}}
+\renewcommand{\cftsecfont}{\bfseries\fontsize{9.5pt}{13.2pt}\selectfont\color{VexelTitle}}
+\renewcommand{\cftsecpagefont}{\bfseries\fontsize{9.0pt}{13.2pt}\selectfont\color{VexelTitle}}
+\renewcommand{\cftsubsecfont}{\fontsize{8.7pt}{12.2pt}\selectfont\color{VexelSlate}}
+\renewcommand{\cftsubsecpagefont}{\fontsize{8.5pt}{12.2pt}\selectfont\color{VexelMuted}}
+\setlength{\cftbeforesecskip}{4.0pt}
+\setlength{\cftbeforesubsecskip}{0.9pt}
 \setlength{\cftsubsecindent}{1.4em}
 
-% ================= Running Headers & Footers (Style A: p04-04.png) =================
+% ================= Running Headers & Footers (Style A) =================
 \fancypagestyle{tocstyle}{%
   \fancyhf{}%
   \renewcommand{\headrulewidth}{0pt}%
@@ -173,7 +239,7 @@
 \fancypagestyle{body}{%
   \fancyhf{}%
   \renewcommand{\headrulewidth}{0.35pt}%
-  \renewcommand{\headrule}{\hbox to\headwidth{\color{VexelRowRule}\leaders\hrule height \headrulewidth\hfill}}%
+  \renewcommand{\headrule}{\hbox to\headwidth{\color{VexelRule}\leaders\hrule height \headrulewidth\hfill}}%
   \renewcommand{\footrulewidth}{0pt}%
   \renewcommand{\footrule}{}%
   \fancyhead[L]{\fontsize{8pt}{10pt}\selectfont\color{VexelMuted}VexelOS 系统设计文档}%
@@ -181,60 +247,170 @@
   \fancyfoot[C]{\fontsize{8pt}{10pt}\selectfont\color{VexelMuted}—\hspace{0.35em}第 \thepage\ 页 / 共 \pageref{LastPage}\ 页\hspace{0.35em}—}%
 }
 
-% ================= Lightweight Code Blocks (Zero Heavy Bars) =================
-\newtcolorbox{vexelcode}{
+% ================= Pandoc Highlighting & Editorial Code Containers =================
+\newcommand{\VerbBar}{|}
+\newcommand{\VERB}{\Verb[commandchars=\\\{\}]}
+\DefineVerbatimEnvironment{Highlighting}{Verbatim}{%
+  commandchars=\\\{\},
+  fontsize=\fontsize{7.5pt}{10.2pt}\selectfont,
+  breaklines=true,
+  breakanywhere=true,
+  breaksymbolleft={\color{VexelMuted}\tiny$\hookrightarrow$\,},
+  breaksymbolright={},
+  breakindent=1.5em,
+  tabsize=4
+}
+
+\newenvironment{Shaded}{}{}
+
+% Source Code Container (Swiss rounded #F7F7F5 card, whisper border, inside-top-right gray label, ZERO left bar)
+\newtcolorbox{vexelcode}[1][Code]{
   breakable,
   enhanced,
   colback=VexelCodeBg,
-  colframe=VexelRowRule,
-  boxrule=0.5pt,
-  arc=2pt,
-  left=8pt,
-  right=7pt,
-  top=5.5pt,
-  bottom=5.5pt,
-  before skip=6pt,
-  after skip=7.5pt,
+  colframe=VexelCodeFrame,
+  boxrule=0.4pt,
+  arc=4pt,
+  left=10pt,
+  right=10pt,
+  top=11pt,
+  bottom=7.5pt,
+  before skip=7.5pt,
+  after skip=8pt,
+  before upper={\begin{singlespace}\color{VexelCodeInk}\setlength{\parskip}{0pt}},
+  after upper={\end{singlespace}},
+  overlay unbroken and first={%
+    \node[
+      anchor=north east,
+      inner xsep=0pt,
+      inner ysep=0pt,
+      font=\sffamily\fontsize{6.6pt}{7.6pt}\selectfont,
+      text=VexelMuted
+    ] at ([xshift=-9.5pt,yshift=-4.5pt]frame.north east) {#1};
+  },
 }
 
-% ================= Lightweight Blockquote Callout =================
+% Non-breakable Source Code Container for short blocks (<=30 lines) to prevent orphan '}' / stub tails:
+\newtcolorbox{vexelcodekeep}[1][Code]{
+  breakable=false,
+  enhanced,
+  colback=VexelCodeBg,
+  colframe=VexelCodeFrame,
+  boxrule=0.4pt,
+  arc=4pt,
+  left=10pt,
+  right=10pt,
+  top=11pt,
+  bottom=7.5pt,
+  before skip=6.5pt,
+  after skip=7pt,
+  before upper={\begin{singlespace}\color{VexelCodeInk}\setlength{\parskip}{0pt}},
+  after upper={\end{singlespace}},
+  overlay={%
+    \node[
+      anchor=north east,
+      inner xsep=0pt,
+      inner ysep=0pt,
+      font=\sffamily\fontsize{6.6pt}{7.6pt}\selectfont,
+      text=VexelMuted
+    ] at ([xshift=-9.5pt,yshift=-4.5pt]frame.north east) {#1};
+  },
+}
+
+% Plain Text / Console / Walkthrough Container (ZERO left bar):
+\newtcolorbox{vexelplain}[1][Console]{
+  breakable,
+  enhanced,
+  colback=VexelCodeBg,
+  colframe=VexelCodeFrame,
+  boxrule=0.4pt,
+  arc=4pt,
+  left=10pt,
+  right=10pt,
+  top=11pt,
+  bottom=7.5pt,
+  before skip=7.5pt,
+  after skip=8pt,
+  before upper={\begin{singlespace}\color{VexelSlate}\setlength{\parskip}{0pt}},
+  after upper={\end{singlespace}},
+  overlay unbroken and first={%
+    \node[
+      anchor=north east,
+      inner xsep=0pt,
+      inner ysep=0pt,
+      font=\sffamily\fontsize{6.6pt}{7.6pt}\selectfont,
+      text=VexelMuted
+    ] at ([xshift=-9.5pt,yshift=-4.5pt]frame.north east) {#1};
+  },
+}
+
+% Non-breakable Plain Text / Console Container for short blocks (<=30 lines, ZERO left bar):
+\newtcolorbox{vexelplainkeep}[1][Console]{
+  breakable=false,
+  enhanced,
+  colback=VexelCodeBg,
+  colframe=VexelCodeFrame,
+  boxrule=0.4pt,
+  arc=4pt,
+  left=10pt,
+  right=10pt,
+  top=11pt,
+  bottom=7.5pt,
+  before skip=6.5pt,
+  after skip=7pt,
+  before upper={\begin{singlespace}\color{VexelSlate}\setlength{\parskip}{0pt}},
+  after upper={\end{singlespace}},
+  overlay={%
+    \node[
+      anchor=north east,
+      inner xsep=0pt,
+      inner ysep=0pt,
+      font=\sffamily\fontsize{6.6pt}{7.6pt}\selectfont,
+      text=VexelMuted
+    ] at ([xshift=-9.5pt,yshift=-4.5pt]frame.north east) {#1};
+  },
+}
+
+__VEXEL_HIGHLIGHT_DEFS__
+
+% ================= Swiss Whisper Gray Blockquote (ZERO left bar) =================
 \newtcolorbox{vexelquote}{
   breakable,
   enhanced,
-  colback=VexelCodeBg,
-  colframe=VexelCodeBg,
+  colback=VexelQuoteBg,
+  colframe=VexelQuoteBg,
   boxrule=0pt,
-  borderline west={2.5pt}{0pt}{VexelNavy},
-  arc=1pt,
-  left=9pt,
-  right=9pt,
-  top=6pt,
-  bottom=6pt,
-  before skip=6pt,
-  after skip=7pt,
-  fontupper=\fontsize{9.0pt}{13.8pt}\selectfont\color{VexelSlate},
+  arc=3pt,
+  left=11pt,
+  right=11pt,
+  top=7pt,
+  bottom=7pt,
+  before skip=6.5pt,
+  after skip=7.5pt,
+  before upper={\begin{singlespace}\fontsize{8.8pt}{12.8pt}\selectfont\color{VexelSlate}},
+  after upper={\end{singlespace}},
 }
 
-% ================= Minimalist Fine-Line Table Defaults =================
-\renewcommand{\arraystretch}{1.35}
-\setlength{\tabcolsep}{4.8pt}
-\setlength{\LTpre}{6pt}
-\setlength{\LTpost}{7.5pt}
+% ================= Editorial Fine-Line Table Defaults =================
+\renewcommand{\arraystretch}{1.22}
+\setlength{\tabcolsep}{4.5pt}
+\setlength{\LTpre}{5.5pt}
+\setlength{\LTpost}{7pt}
 \setlength{\arrayrulewidth}{0.35pt}
 
 % ================= Borderless White-Background Vector Figure Macro =================
-\newcommand{\vexelfigure}[3]{%
-  \par\vspace{6pt}\noindent%
+\newcommand{\vexelfigure}[4][\linewidth]{%
+  \par\vspace{5pt}\noindent%
   \begin{minipage}{\linewidth}%
     \centering%
-    \includegraphics[max width=\linewidth,max height=0.66\textheight,keepaspectratio]{#1}\par
-    \vspace{4pt}
-    {\fontsize{8.4pt}{12pt}\selectfont{\bfseries\color{VexelNavy}#2}\hspace{0.45em}{\color{VexelKicker}#3}}
-  \end{minipage}\par\vspace{7pt}%
+    \includegraphics[max width=#1,max height=0.66\textheight,keepaspectratio]{#2}\par
+    \vspace{3.5pt}
+    {\fontsize{8.4pt}{12pt}\selectfont{\bfseries\color{VexelBrand}#3}\hspace{0.45em}{\color{VexelKicker}#4}}
+  \end{minipage}\par\vspace{6pt}%
 }
 
 % ================= Pandoc Compatibility Helpers =================
-\providecommand{\tightlist}{\setlength{\itemsep}{2.2pt}\setlength{\parskip}{0pt}}
+\providecommand{\tightlist}{\setlength{\itemsep}{2.0pt}\setlength{\parskip}{0pt}}
 \newcounter{none}
 \def\fps@figure{H}
 
@@ -257,99 +433,93 @@
   \def\,{ }%
   \def\enspace{ }%
   \def\vexelttsep{ }%
+  \def\vexelpillsep{ }%
+  \def\vexelpill#1{#1}%
 }
 \hypersetup{
   pdftitle={VexelOS v0.7.0 系统设计文档},
   pdfauthor={VexelOS Team (T2026102699913644)},
-  pdfsubject={面向 AI Agent 并行工具调用的双架构多核白盒教学操作系统内核},
-  pdfkeywords={VexelOS, no_std Rust, x86_64, RISC-V 64, Sv39, Execution Domain, Stride, EEVDF, PIP, ext4, JBD2},
+  pdfsubject={面向 AI 编程助手并行工具调用的双架构操作系统内核},
+  pdfkeywords={VexelOS, no\_std Rust, x86\_64, RISC-V 64, Sv39, Execution Domain, Stride, EEVDF, PIP, ext4, JBD2},
 }
 
 \begin{document}
 
-% ===================== COVER PAGE (Style A: 1:1 p01-01.png) =====================
+% ===================== COVER PAGE (Scheme B: Swiss Typographic) =====================
 \begin{titlepage}
-\newgeometry{top=20mm,bottom=18mm,left=19mm,right=19mm}
+\newgeometry{top=22mm,bottom=20mm,left=20mm,right=20mm}
 \thispagestyle{empty}
 \begin{singlespace}
 
-% Crisp top accent rule (1.5pt #1e3a5f)
-\noindent{\color{VexelNavy}\rule{\linewidth}{1.5pt}}\par
-\vspace{8.5mm}
+% Crisp top brand rule (1.5pt Charcoal Black)
+\noindent{\color{VexelTitle}\rule{\linewidth}{1.5pt}}\par
+\vspace{12mm}
 
-% Centered competition kicker
+% Centered plain muted kicker + title + subtitle (ZERO pill)
 \begin{center}
-  {\bfseries\fontsize{8.6pt}{12pt}\selectfont\color{VexelKicker}2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（26OS\_HDK）}\par
-  \vspace{5.5mm}
-  {\bfseries\fontsize{26pt}{32pt}\selectfont\color{VexelTitle}VexelOS 系统设计文档}\par
-  \vspace{3.8mm}
-  {\fontsize{10.5pt}{15pt}\selectfont\color{VexelSlate}面向 AI Agent 并行工具调用的双架构多核白盒教学操作系统内核}\par
-  \vspace{5.5mm}
-  {\color{VexelNavy}\rule{64pt}{1.8pt}}\par
+  {\fontsize{7.8pt}{11pt}\selectfont\color{VexelMuted}2026 全国大学生计算机系统能力大赛\hspace{0.45em}·\hspace{0.45em}操作系统设计赛\hspace{0.45em}·\hspace{0.45em}华东区域赛\hspace{0.45em}·\hspace{0.45em}OS 原理赛道（26OS\_HDK）}\par
+  \vspace{8.5mm}
+  {\bfseries\fontsize{27pt}{34pt}\selectfont\color{VexelTitle}VexelOS 系统设计文档}\par
+  \vspace{4.5mm}
+  {\fontsize{10.8pt}{16pt}\selectfont\color{VexelSlate}面向 AI 编程助手并行工具调用的双架构操作系统内核}\par
+  \vspace{6.5mm}
+  {\color{VexelBorder}\rule{\linewidth}{0.5pt}}\par
 \end{center}
 
-\vspace{5mm}
+\vspace{9mm}
 
-% Abstract card (#f8fafc bg + left 3pt #1e3a5f bar only, zero outer borders)
+% Borderless rounded #F5F5F7 Abstract Card (ZERO left vertical bar)
 \begin{tcolorbox}[
   enhanced,
-  colback=VexelHeadLight,
-  colframe=VexelHeadLight,
+  colback=VexelSurface,
+  colframe=VexelSurface,
   boxrule=0pt,
-  borderline west={3pt}{0pt}{VexelNavy},
-  arc=1pt,
-  left=11pt,
-  right=11pt,
-  top=8.5pt,
-  bottom=8.5pt,
+  arc=4pt,
+  left=13pt,
+  right=13pt,
+  top=11pt,
+  bottom=11pt,
   before skip=0pt,
   after skip=0pt
 ]
-  {\bfseries\fontsize{8.0pt}{11pt}\selectfont\color{VexelNavy}摘要 · ABSTRACT}\par
-  \vspace{2.5pt}
-  {\fontsize{8.6pt}{13.8pt}\selectfont\color{VexelSlate}%
-  本文档系统阐述 VexelOS v0.7.0 的双架构内核设计、执行域统一资源治理机制、核心数据结构布局、多核并发协议、实证性能评测与零侵入教学体系。VexelOS 在同一份 \texttt{no\_std} Rust 源树上正式支持 \texttt{x86\_64} 与 \texttt{RISC-V 64}（Sv39）双架构 4 核 SMP，经 PCI/PCIe ECAM 跨双架构复用零 VirtIO 真实硬件驱动栈（\texttt{ich9-ahci} SATA DMA、Intel \texttt{e1000}、GOP/\texttt{ramfb}），以执行域（Execution Domain）统一治理真实 on-CPU 记账与两层公平调度（外层 Stride + 内层 EEVDF + 跨域 PIP）、事务化归属状态机与独占写租约、层次资源账本与 \texttt{mm::elf\_cache} 不可变只读页共享、\texttt{ext4} + JBD2 持久底座及内存态工作空间引擎（\texttt{fs/workspace}），并配套开中断四面板实时教学 HUD、零修改 \texttt{sbase cmp} 仓外标准 C 验证工程与 5 套 100 分制（500 分）双架构自动判分实验。}
+  {\bfseries\fontsize{7.6pt}{10pt}\selectfont\color{VexelBrandSoft}A B S T R A C T \hspace{0.5em}·\hspace{0.5em} 摘 要}\par
+  \vspace{4pt}
+  {\fontsize{8.9pt}{14.5pt}\selectfont\color{VexelSlate}%
+  AI 编程助手常并行启动多组工具验证候选修改。一次调用可能派生多个进程并改写临时文件，内核需要按调用分配计算与内存预算，并在放弃分支时清理全部残留状态。\par
+  \vspace{4.5pt}
+  VexelOS 是支持 \texttt{x86\_64} 与 \texttt{RISC-V 64} 四核 SMP 的 \texttt{no\_std} Rust 操作系统内核，以\textbf{执行域}统一组织分层 CPU 调度、两级内存配额、内存态文件分支与进程树回收。在 \texttt{x86\_64} KVM 单核等权 1 对 8 进程竞争下，分层调度将单进程域的 CPU 份额从 11.0\% 提升至 49.9\%；在按真实工具调用读分布生成的后台干扰实验中，单核存在 CPU 争用时前台完成时间缩短 25.2\%–50.8\%；四核 CPU 不紧张时，前台耗时增加 12.4\%–13.0\%，同期前台上下文切换次数接近翻倍，源于跨域文件锁释放撤回旁路标记时触发的额外让权调度。}
 \end{tcolorbox}
 
-\vspace{5.5mm}
+\vspace{10mm}
 
-% Minimalist borderless metadata table (top/bottom 0.9pt #1e3a5f + 0.4pt #e2e8f0 row lines)
+% Slim 5-row cover metadata table (SHA-256 fingerprints & SLOC live in Appendix A)
 \noindent
-{\fontsize{8.2pt}{12.0pt}\selectfont\color{VexelInk}%
-\renewcommand{\arraystretch}{1.26}%
-\setlength{\tabcolsep}{5pt}%
-\setlength{\arrayrulewidth}{0.4pt}%
-\begin{tabularx}{\linewidth}{@{} >{\leavevmode\bfseries\color{VexelTitle}\raggedright\arraybackslash\rule{0pt}{9.8pt}}p{34mm} <{\rule[-3.8pt]{0pt}{0pt}} >{\leavevmode\raggedright\arraybackslash\rule{0pt}{9.8pt}}X <{\rule[-3.8pt]{0pt}{0pt}} @{}}
-  \arrayrulecolor{VexelNavy}\specialrule{0.9pt}{0pt}{0pt}\arrayrulecolor{VexelRowRule}
-  项目名称 & VexelOS v0.7.0 — 面向 AI Agent 并行工具调用的双架构多核白盒教学操作系统内核 \\
+{\fontsize{8.6pt}{13.0pt}\selectfont\color{VexelInk}%
+\renewcommand{\arraystretch}{1.32}%
+\setlength{\tabcolsep}{6pt}%
+\setlength{\arrayrulewidth}{0.35pt}%
+\begin{tabularx}{\linewidth}{@{} >{\leavevmode\bfseries\color{VexelTitle}\raggedright\arraybackslash\rule{0pt}{10.5pt}}p{26.5mm} <{\rule[-4.2pt]{0pt}{0pt}} >{\leavevmode\raggedright\arraybackslash\rule{0pt}{10.5pt}}X <{\rule[-4.2pt]{0pt}{0pt}} @{}}
+  \arrayrulecolor{VexelTableEdge}\specialrule{0.8pt}{0pt}{0pt}\arrayrulecolor{VexelRule}
+  项目与版本 & VexelOS v0.7.0（锁定代码提交 \texttt{3e2eccbd} · Rust Edition 2024 \texttt{no\_std}） \\
   \hline
-  参赛信息 & 2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（26OS\_HDK · 队伍 ID：T2026102699913644） \\
+  参赛与队伍 & 队伍 \texttt{T2026102699913644} · OS 原理赛道（\texttt{26OS\_HDK}） \\
   \hline
-  构建基线 & Rust Edition 2024（\texttt{nightly-2026-12-08}，强制 \texttt{cargo build -{}-locked}，单一直接外部依赖 \texttt{limine 0.5.0}；源码基线 \texttt{f19300c9}，空载 KVM 基线 \texttt{520a1dae}） \\
+  架构与核心机制 & \texttt{x86\_64}（BIOS/UEFI、4 级 PML4+PCID）与 \texttt{RISC-V 64}（UEFI、3 级 Sv39+ASID）四核 SMP；执行域两层调度、两级内存配额、内存态工作空间、\texttt{ext4+JBD2}、四个实时观测面板与五套配套实验 \\
   \hline
-  生产镜像 & \texttt{x86\_64} \texttt{build/vexel-os.iso}（17,031,168 字节，SHA-256 {\ttfamily\fontsize{7.4pt}{10.5pt}\selectfont 8240639e8c6b4362\allowbreak{}ab8c94e52cc51f5e\allowbreak{}7111b354cf50ddae\allowbreak{}0728742d08a17f6f}）；\texttt{RISC-V 64} \texttt{build/vexel-os-riscv64.iso}（16,033,792 字节，SHA-256 {\ttfamily\fontsize{7.4pt}{10.5pt}\selectfont 7f419e60be8700be\allowbreak{}ff4317a4c201bf1a\allowbreak{}55f2550acfc04cc8\allowbreak{}7e4dc4a64fc7dc63}） \\
+  开源协议 & 代码 MIT · 文档与插图 CC BY-SA 4.0 · 第三方组件见 \texttt{docs/THIRD\_PARTY.md} \\
   \hline
-  开源协议 & 文档与 13 张原创插图采用 CC BY-SA 4.0 · 源代码与脚本采用 MIT License · 第三方声明见 \texttt{THIRD\_PARTY.md} \\
-  \hline
-  双架构与硬件底座 & \texttt{x86\_64}（BIOS/UEFI、xAPIC/IOAPIC、4 级 PML4+PCID）\& \texttt{RISC-V 64}（UEFI、OpenSBI/PLIC、3 级 Sv39+ASID+软 A/D）· PCI/PCIe ECAM 跨双架构复用零 VirtIO 驱动（\texttt{ich9-ahci}、\texttt{e1000}、GOP/\texttt{ramfb}） \\
-  \hline
-  执行域与核心子系统 & 真实 on-CPU 域记账（72B 回执 + 56B \texttt{DomainCpuStats}）· 外层 Stride + 内层 EEVDF + 跨域 PIP · 事务化域归属状态机与独占写租约 · 逻辑/物理双口径分账与 \texttt{mm::elf\_cache} 只读共享 · \texttt{ext4} + JBD2 物理块 WAL（65 场景掉电零损坏） \\
-  \hline
-  工作空间与能力隔离 & 内存态工作空间引擎（\texttt{fs/workspace}：整文件 SHA-256 CAS、历史页数缓存零全扫、文件级三路冲突预检）· 单调纪元 OCC · 受 Capsicum 启发能力模式与 \texttt{CAP\_NET} 单端点隔离 \\
-  \hline
-  透明代码规模与教学 & 全仓 166 文件 103,055 Raw / 88,660 SLOC（非验证内核 69,844 Raw / 59,650 SLOC；\texttt{verify/} 20,809 Raw；\texttt{user/src/} 12,370 Raw；9 个双架构静态 W\^{}X ELF；单一直接依赖 \texttt{limine 0.5.0}）· 零改 \texttt{sbase cmp} 仓外标准 C 验证 · 5 套 100 分双架构实验（500 分制）与 Exp E4 \\
-  \arrayrulecolor{VexelNavy}\specialrule{0.9pt}{0pt}{0pt}\arrayrulecolor{VexelRowRule}
+  仓库与复现入口 & \texttt{https://gitlab.eduxiji.net/T2026102699913644/project3331746-427838.git}\\ & 构建基线、四份 ISO 指纹与复现命令见附录 A 及 \texttt{README.md} \\
+  \arrayrulecolor{VexelTableEdge}\specialrule{0.8pt}{0pt}{0pt}\arrayrulecolor{VexelRule}
 \end{tabularx}}
 
 \vfill
 
 % Cover footer
 \noindent{\color{VexelBorder}\rule{\linewidth}{0.5pt}}\par
-\vspace{3.2mm}
+\vspace{3.5mm}
 \begin{center}
   {\fontsize{8.1pt}{12.5pt}\selectfont\color{VexelKicker}%
-  参赛队伍：VexelOS Team（队伍 ID：T2026102699913644）· 华东区域赛 OS 原理赛道\\
-  源代码采用 MIT License · 本文档与原创插图采用 CC BY-SA 4.0 · 100\% 离线纯开源字体 XeLaTeX 出版级排版}
+  VexelOS Team}
 \end{center}
 
 \end{singlespace}

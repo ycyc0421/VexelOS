@@ -1,149 +1,133 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 520" width="920" height="520" role="img" aria-label="4 核 SMP 上线、TLB Shootdown 序列与每核私有 ASID/PCID 槽">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 520" width="920" height="520" role="img" aria-label="四核上线同步、TLB 刷新与每核 PCID/ASID 表">
   <defs>
     <style>
-      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
-      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #475569; }
-      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #1e3a5f; }
-      .sec-w  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #ffffff; }
-      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f172a; }
-      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #334155; }
-      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #475569; }
-      .teal   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f766e; }
-      .amber  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b45309; }
-      .red    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b91c1c; }
-      .mono   { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 600; fill: #1e3a5f; }
-      .monos  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 9.5px; font-weight: 400; fill: #334155; }
-      .monow  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 10px; font-weight: 700; fill: #ffffff; }
-      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #1e3a5f; }
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #18181B; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #71717A; }
+      .grp    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .acc    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #52525B; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #71717A; }
+      .mono   { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 10px; font-weight: 600; fill: #18181B; }
+      .monos  { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 9.5px; font-weight: 400; fill: #52525B; }
+      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #18181B; }
+      .life   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
     </style>
-    <marker id="arr-navy" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
+    <marker id="m-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#18181B"/>
     </marker>
-    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
-    </marker>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
-    </marker>
-    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
-    </marker>
-    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    <marker id="m-mute" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717A"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="920" height="520" fill="#ffffff"/>
-  <text x="24" y="30" class="title">4 核 SMP 上线同步、防活锁 TLB Shootdown 与每核私有 ASID/PCID 架构</text>
-  <text x="24" y="48" class="sub">tlb_ack_seq 闭合慢核漏刷窗口 · IrqSpinLock 轮询根治 ABBA 活锁 · 每核私有槽表消除跨核撕裂与 ASID 截断别名</text>
-  <line x1="24" y1="58" x2="896" y2="58" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="0" y="0" width="920" height="520" fill="#FFFFFF"/>
+  <text x="24" y="30" class="title">四核上线同步、TLB 刷新与每核 PCID/ASID 表</text>
+  <text x="24" y="48" class="sub">tlb_ack_seq 关闭慢核漏刷窗口 · 等锁期间轮询待处理刷新以避免 ABBA 活锁 · 每核私有槽表避免跨核撕裂与 ASID 截断别名</text>
+  <line x1="24" y1="58" x2="896" y2="58" stroke="#18181B" stroke-width="1.5"/>
 
-  <!-- Left Panel: 4-Core SMP Boot & tlb_ack_seq Handshake -->
-  <rect x="24" y="70" width="548" height="432" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="24" y="70" width="326" height="22" rx="3" fill="#1e3a5f"/>
-  <text x="34" y="85" class="sec-w">A. 4 核 SMP 上线握手与 tlb_ack_seq 闭合慢核漏刷窗口</text>
+  <!-- Panel A -->
+  <rect x="24" y="70" width="548" height="432" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="70.5" width="547" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="94" x2="571.5" y2="94" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="36" y="86.5" class="grp">A. 四核上线握手与 tlb_ack_seq 刷新确认</text>
 
   <!-- Lifelines -->
-  <rect x="48" y="106" width="128" height="30" rx="3" fill="#1e3a5f"/>
-  <text x="112" y="125" text-anchor="middle" class="sec-w">BSP (CPU 0)</text>
-  <line x1="112" y1="136" x2="112" y2="486" stroke="#1e3a5f" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <rect x="48" y="106" width="128" height="30" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="112" y="125" text-anchor="middle" class="life">BSP (CPU 0)</text>
+  <line x1="112" y1="136" x2="112" y2="486" stroke="#A1A1AA" stroke-width="1" stroke-dasharray="4 3"/>
 
-  <rect x="224" y="106" width="144" height="30" rx="3" fill="#0f766e"/>
-  <text x="296" y="125" text-anchor="middle" class="sec-w">全局页表 / 刷页序列</text>
-  <line x1="296" y1="136" x2="296" y2="486" stroke="#0f766e" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <rect x="224" y="106" width="144" height="30" rx="2" fill="#F7F7F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="296" y="125" text-anchor="middle" class="life">全局页表 / 刷页序列</text>
+  <line x1="296" y1="136" x2="296" y2="486" stroke="#A1A1AA" stroke-width="1" stroke-dasharray="4 3"/>
 
-  <rect x="416" y="106" width="136" height="30" rx="3" fill="#b45309"/>
-  <text x="484" y="125" text-anchor="middle" class="sec-w">慢核 AP (CPU 1..3)</text>
-  <line x1="484" y1="136" x2="484" y2="486" stroke="#b45309" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <rect x="416" y="106" width="136" height="30" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="484" y="125" text-anchor="middle" class="life">慢核 AP (CPU 1..3)</text>
+  <line x1="484" y1="136" x2="484" y2="486" stroke="#A1A1AA" stroke-width="1" stroke-dasharray="4 3"/>
 
-  <!-- Step 1: BSP boots APs -->
-  <line x1="112" y1="162" x2="478" y2="162" stroke="#1e3a5f" stroke-width="1.4" marker-end="url(#arr-navy)"/>
-  <rect x="172" y="146" width="246" height="15" fill="#f8fafc"/>
+  <!-- Step 1 -->
+  <line x1="112" y1="162" x2="478" y2="162" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
+  <rect x="172" y="146" width="246" height="15" fill="#FFFFFF"/>
   <text x="295" y="157" text-anchor="middle" class="mono">1. Limine MP / OpenSBI HSM 拉起 AP</text>
 
-  <!-- Step 2: AP initializes local state BEFORE online=true -->
-  <rect x="386" y="176" width="174" height="62" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
-  <text x="394" y="192" class="amber">2. 上线前关中断对齐</text>
-  <text x="394" y="207" class="monos">① 加载最新内核页表根</text>
-  <text x="394" y="220" class="monos">② tlb_ack_seq = GLOBAL_SEQ</text>
-  <text x="394" y="233" class="monos">③ online.store(true, SeqCst)</text>
+  <!-- Step 2 -->
+  <rect x="376" y="176" width="188" height="62" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="386" y="192" class="sec">2. 上线前关中断对齐</text>
+  <text x="386" y="207" class="monos">① 加载最新内核页表根</text>
+  <text x="386" y="220" class="monos">② tlb_ack_seq = GLOBAL_SEQ</text>
+  <text x="386" y="233" class="monos">③ online.store(true, SeqCst)</text>
 
-  <!-- Step 3: BSP modifies PTE & issues shootdown -->
-  <rect x="36" y="248" width="176" height="44" rx="3" fill="#f0f5fa" stroke="#1e3a5f" stroke-width="1.2"/>
+  <!-- Step 3 -->
+  <rect x="36" y="248" width="176" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
   <text x="44" y="264" class="sec">3. 持 VMM_LOCK 改 PTE</text>
   <text x="44" y="280" class="monos">seq = TLB_SEQ.fetch_add(1)+1</text>
+  <line x1="212" y1="270" x2="290" y2="270" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
 
-  <line x1="212" y1="270" x2="290" y2="270" stroke="#0f766e" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+  <!-- Step 4 -->
+  <line x1="112" y1="312" x2="478" y2="312" stroke="#18181B" stroke-width="1.4" marker-end="url(#m-ink)"/>
+  <rect x="166" y="295" width="260" height="16" fill="#FFFFFF"/>
+  <text x="296" y="307" text-anchor="middle" class="sec">4. 广播 IPI_TLB_SHOOTDOWN / SBI RFENCE</text>
 
-  <!-- Step 4: Broadcast IPI / RFENCE -->
-  <line x1="112" y1="312" x2="478" y2="312" stroke="#b91c1c" stroke-width="1.5" marker-end="url(#arr-red)"/>
-  <rect x="166" y="295" width="260" height="16" fill="#f8fafc"/>
-  <text x="296" y="307" text-anchor="middle" class="red">4. 广播 IPI_TLB_SHOOTDOWN / SBI RFENCE</text>
-
-  <!-- Step 5: Anti-livelock inside IrqSpinLock -->
-  <rect x="336" y="326" width="224" height="74" rx="3" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.2"/>
-  <text x="344" y="343" class="red">5. 防关中断自旋锁 ABBA 活锁</text>
-  <text x="344" y="359" class="bb">若 AP 正持关中断自旋等 VMM_LOCK：</text>
+  <!-- Step 5 -->
+  <rect x="336" y="326" width="224" height="74" rx="2" fill="#F7F7F5" stroke="#52525B" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="344" y="343" class="sec">5. 避免关中断自旋锁 ABBA 活锁</text>
+  <text x="344" y="359" class="bb">若 AP 正关中断自旋等待 VMM_LOCK：</text>
   <text x="344" y="374" class="mono">while serving != my_ticket {</text>
-  <text x="344" y="388" class="mono">  poll_pending_tlb_shootdown(); }</text>
+  <text x="344" y="388" class="mono" xml:space="preserve">  poll_pending_tlb_shootdown(); }</text>
 
-  <!-- Step 6: AP executes invlpg / sfence and acks -->
-  <line x1="484" y1="422" x2="118" y2="422" stroke="#0f766e" stroke-width="1.5" marker-end="url(#arr-teal)"/>
-  <rect x="176" y="405" width="246" height="16" fill="#f8fafc"/>
-  <text x="299" y="417" text-anchor="middle" class="teal">6. invlpg / sfence.vma → tlb_ack_seq=seq</text>
+  <!-- Step 6 -->
+  <line x1="484" y1="422" x2="118" y2="422" stroke="#18181B" stroke-width="1.4" marker-end="url(#m-ink)"/>
+  <rect x="176" y="405" width="246" height="16" fill="#FFFFFF"/>
+  <text x="299" y="417" text-anchor="middle" class="acc">6. invlpg / sfence.vma → tlb_ack_seq=seq</text>
 
-  <!-- Step 7: BSP barrier passes -->
-  <rect x="38" y="440" width="244" height="44" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
-  <text x="48" y="456" class="teal">7. 全在线核 ack_seq ≥ seq 屏障通过</text>
-  <text x="48" y="473" class="bb">确认陈旧映射 100% 清除后释放旧页帧</text>
+  <!-- Step 7 -->
+  <rect x="38" y="440" width="244" height="44" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="48" y="456" class="sec">7. 全部在线核 ack_seq ≥ seq，屏障通过</text>
+  <text x="48" y="473" class="bb">确认陈旧映射已清除，再释放旧页帧</text>
 
-  <!-- Right Panel: Per-CPU Private PCID/ASID Slots -->
-  <rect x="588" y="70" width="308" height="432" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="588" y="70" width="286" height="22" rx="3" fill="#0f766e"/>
-  <text x="598" y="85" class="sec-w">B. 每核私有 PCID/ASID 槽与防别名收敛</text>
+  <!-- Panel B -->
+  <rect x="588" y="70" width="308" height="432" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="588.5" y="70.5" width="307" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="588.5" y1="94" x2="895.5" y2="94" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="600" y="86.5" class="grp">B. 每核私有 PCID/ASID 槽与别名防护</text>
 
-  <!-- Global Generations -->
-  <rect x="604" y="106" width="276" height="66" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.2"/>
-  <text x="614" y="123" class="sec">只读代际表 (switch_cr3 零竞争读取)</text>
-  <text x="614" y="140" class="mono">GLOBAL_TLB_GEN: AtomicU64</text>
-  <text x="614" y="156" class="mono">INVAL_GEN[4096]: [AtomicU64; 4096]</text>
-  <text x="614" y="167" class="bm">仅 invalidate_pcid 递增，消除三数组多核撕裂</text>
+  <rect x="604" y="106" width="276" height="66" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="614" y="123" class="sec">只读代际表（switch_cr3 无竞争读取）</text>
+  <text x="614" y="139" class="mono">GLOBAL_TLB_GEN: AtomicU64</text>
+  <text x="614" y="153" class="mono">INVAL_GEN[4096]: [AtomicU64; 4096]</text>
+  <text x="614" y="167" class="bm">仅 invalidate_pcid 递增，避免三数组多核撕裂</text>
 
-  <!-- Per-CPU slots -->
-  <rect x="604" y="188" width="276" height="118" rx="3" fill="#f0f5fa" stroke="#1e3a5f" stroke-width="1.2"/>
+  <rect x="604" y="188" width="276" height="118" rx="2" fill="#F7F7F5" stroke="#D4D4D8" stroke-width="1"/>
   <text x="614" y="205" class="sec">PER_CPU_TLB_SLOTS[0..MAX_CPUS]</text>
-  <text x="614" y="220" class="bm">关中断下严格由本核独占读写，零缓存行乒乓</text>
+  <text x="614" y="220" class="bm">关中断下仅由本核读写，无缓存行乒乓</text>
 
-  <rect x="616" y="228" width="120" height="32" rx="2" fill="#ffffff" stroke="#94a3b8"/>
+  <rect x="616" y="228" width="120" height="32" rx="2" fill="#FFFFFF" stroke="#D4D4D8"/>
   <text x="676" y="242" text-anchor="middle" class="lbl">CPU 0 私有槽表</text>
   <text x="676" y="254" text-anchor="middle" class="monos">(root, g_gen, s_gen)</text>
 
-  <rect x="748" y="228" width="120" height="32" rx="2" fill="#ffffff" stroke="#94a3b8"/>
+  <rect x="748" y="228" width="120" height="32" rx="2" fill="#FFFFFF" stroke="#D4D4D8"/>
   <text x="808" y="242" text-anchor="middle" class="lbl">CPU 1 私有槽表</text>
   <text x="808" y="254" text-anchor="middle" class="monos">(root, g_gen, s_gen)</text>
 
-  <rect x="616" y="266" width="120" height="32" rx="2" fill="#ffffff" stroke="#94a3b8"/>
+  <rect x="616" y="266" width="120" height="32" rx="2" fill="#FFFFFF" stroke="#D4D4D8"/>
   <text x="676" y="280" text-anchor="middle" class="lbl">CPU 2 私有槽表</text>
   <text x="676" y="292" text-anchor="middle" class="monos">(root, g_gen, s_gen)</text>
 
-  <rect x="748" y="266" width="120" height="32" rx="2" fill="#ffffff" stroke="#94a3b8"/>
+  <rect x="748" y="266" width="120" height="32" rx="2" fill="#FFFFFF" stroke="#D4D4D8"/>
   <text x="808" y="280" text-anchor="middle" class="lbl">CPU 3 私有槽表</text>
   <text x="808" y="292" text-anchor="middle" class="monos">(root, g_gen, s_gen)</text>
 
-  <line x1="742" y1="172" x2="742" y2="186" stroke="#1e3a5f" stroke-width="1.3" marker-end="url(#arr-navy)"/>
+  <line x1="742" y1="172" x2="742" y2="186" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
 
-  <!-- Hardware bitwidth clamp -->
-  <rect x="604" y="320" width="276" height="82" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
-  <text x="614" y="337" class="teal">Sv39 硬件位宽收敛与防 ASID 别名</text>
+  <rect x="604" y="320" width="276" height="82" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="614" y="337" class="sec">Sv39 硬件位宽收敛与 ASID 别名防护</text>
   <text x="614" y="354" class="mono">hw_asid = asid &amp; hw_mask &amp; 0x0FFF</text>
   <text x="614" y="370" class="bb">• 分配器收敛至 1..=vmm::max_hw_pcid()</text>
-  <text x="614" y="384" class="bb">• 9-bit 硬件绝不截断撞上内核 ASID 0</text>
+  <text x="614" y="384" class="bb">• 9-bit 硬件截断不得撞上内核 ASID 0</text>
   <text x="614" y="397" class="bb">• hw_mask==0 时强制 can_noflush=false</text>
 
-  <!-- Stale PTE_D guard -->
-  <rect x="604" y="414" width="276" height="76" rx="3" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
-  <text x="614" y="431" class="amber">Sv39 陈旧 PTE_D 刷新防死循环守卫</text>
-  <text x="614" y="447" class="bb">远端核已置 PTE_D=1、本核 TLB 仍旧 D=0：</text>
+  <rect x="604" y="414" width="276" height="76" rx="2" fill="#FFFFFF" stroke="#52525B" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="614" y="431" class="sec">Sv39 陈旧 PTE_D 刷新与死循环守卫</text>
+  <text x="614" y="447" class="bb">远端核已置 PTE_D=1、本核 TLB 仍为 D=0：</text>
   <text x="614" y="462" class="bb">校验合法后本核 sfence.vma va 重试；</text>
   <text x="614" y="477" class="monos">三元组 (sepc, va, scause) 重复即转异常</text>
-
 </svg>

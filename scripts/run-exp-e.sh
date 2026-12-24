@@ -4,30 +4,15 @@
 # enters Ring 3 /bin/sh.elf over serial/monitor, executes requested `/bin/bench_concurrent.elf exp-e*` commands,
 # verifies post-run `e2fsck -fn == 0`, and optionally exports raw E2/E3 CSV files.
 set -euo pipefail
+export PATH="${PATH}:/usr/sbin:/sbin"
 
-# Auto-delegate to vexelos-builder:latest when host lacks QEMU/OVMF (preserves /dev/kvm & /tmp output paths)
-if [[ -z "${VEXEL_IN_DOCKER:-}" ]] && { ! command -v qemu-system-x86_64 >/dev/null 2>&1 || ! command -v qemu-system-riscv64 >/dev/null 2>&1; }; then
-    if command -v docker >/dev/null 2>&1; then
-        DOCKER_KVM=()
-        if [[ -r /dev/kvm && -w /dev/kvm ]]; then
-            KVM_GID="$(stat -c '%g' /dev/kvm 2>/dev/null || true)"
-            if [[ -n "${KVM_GID}" ]]; then
-                DOCKER_KVM=(--device /dev/kvm --group-add "${KVM_GID}")
-            else
-                DOCKER_KVM=(--device /dev/kvm)
-            fi
-        fi
-        exec docker run --rm \
-            -u "$(id -u):$(id -g)" \
-            -e VEXEL_IN_DOCKER=1 \
-            "${DOCKER_KVM[@]}" \
-            -v "${PWD}:/workspace" \
-            -v "/tmp:/tmp" \
-            -w /workspace \
-            "${DOCKER_IMAGE:-vexelos-builder:latest}" \
-            bash scripts/run-exp-e.sh "$@"
-    fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -z "${VEXEL_COMMIT_SHA:-}" ]]; then
+    VEXEL_COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"
 fi
+
+ORIG_ARGS=("$@")
 
 ARCH="x86_64"
 EXP="all"
@@ -126,7 +111,7 @@ if [[ ! -f "${ISO_PATH}" ]]; then
     exit 1
 fi
 
-COMMIT_SHA="$(git rev-parse --short=8 HEAD 2>/dev/null || echo 1f9059ae)"
+COMMIT_SHA="${VEXEL_COMMIT_SHA:-$(git -C "${REPO_ROOT}" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
 
 find_ovmf_x86() {
     local c
@@ -135,7 +120,8 @@ find_ovmf_x86() {
         /usr/share/OVMF/OVMF_CODE.fd \
         /usr/share/edk2/x64/OVMF_CODE.4m.fd \
         /usr/share/edk2/ovmf/OVMF_CODE.fd \
-        /usr/share/ovmf/OVMF.fd; do
+        /usr/share/ovmf/OVMF.fd \
+        /usr/share/qemu/OVMF.fd; do
         if [[ -r "${c}" ]]; then
             echo "${c}"
             return 0
@@ -158,7 +144,44 @@ find_edk2_rv64() {
     return 1
 }
 
-WORK_DIR="$(mktemp -d /tmp/v3-w1b-run-exp-e.XXXXXX)"
+# Auto-delegate to vexelos-builder:latest when outside a container and host lacks target QEMU, UEFI firmware, or ext4 disk tools
+if [[ ! -f /.dockerenv && -z "${VEXEL_IN_DOCKER:-}" ]]; then
+    NEED_DOCKER=0
+    if ! command -v mkfs.ext4 >/dev/null 2>&1 || ! command -v e2fsck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        NEED_DOCKER=1
+    elif [[ "${ARCH}" == "x86_64" ]]; then
+        if ! command -v qemu-system-x86_64 >/dev/null 2>&1 || ! find_ovmf_x86 >/dev/null 2>&1; then
+            NEED_DOCKER=1
+        fi
+    elif [[ "${ARCH}" == "riscv64" ]]; then
+        if ! command -v qemu-system-riscv64 >/dev/null 2>&1 || ! find_edk2_rv64 >/dev/null 2>&1; then
+            NEED_DOCKER=1
+        fi
+    fi
+    if [[ "${NEED_DOCKER}" -eq 1 ]] && command -v docker >/dev/null 2>&1; then
+        DOCKER_KVM=()
+        if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            KVM_GID="$(stat -c '%g' /dev/kvm 2>/dev/null || true)"
+            if [[ -n "${KVM_GID}" ]]; then
+                DOCKER_KVM=(--device /dev/kvm --group-add "${KVM_GID}")
+            else
+                DOCKER_KVM=(--device /dev/kvm)
+            fi
+        fi
+        exec docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e VEXEL_IN_DOCKER=1 \
+            -e VEXEL_COMMIT_SHA="${VEXEL_COMMIT_SHA}" \
+            "${DOCKER_KVM[@]}" \
+            -v "${REPO_ROOT}:/workspace" \
+            -v "/tmp:/tmp" \
+            -w /workspace \
+            "${DOCKER_IMAGE:-vexelos-builder:latest}" \
+            bash scripts/run-exp-e.sh "${ORIG_ARGS[@]}"
+    fi
+fi
+
+WORK_DIR="$(mktemp -d /tmp/vexel-run-exp-e.XXXXXX)"
 SERIAL_LOG="${WORK_DIR}/serial.log"
 QEMU_PID=""
 

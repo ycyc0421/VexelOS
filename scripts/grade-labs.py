@@ -38,10 +38,16 @@ LABS: list[dict[str, Any]] = [
         "dir": "labs/lab1_dual_arch_hugepage_cow",
         "patch": "labs/lab1_dual_arch_hugepage_cow/exercise.patch",
         "hud": "F2 (x86_64 4-level CR2 / RV64 Sv39 scause+stval)",
-        "anchors": ["kernel/src/mm/address_space.rs"],
+        "anchors": [
+            "kernel/src/mm/address_space.rs",
+            "kernel/src/mm/vmm/x86_64/fault.rs",
+            "kernel/src/mm/vmm/sv39/fault.rs",
+        ],
         "panic_markers": (
-            "TODO(Lab 1)",
+            "TODO(Lab 1",
             "address_space.rs",
+            "fault.rs",
+            "split_user_2m",
             "HugePage",
             "2M->4K",
             "cow_2m",
@@ -49,7 +55,7 @@ LABS: list[dict[str, Any]] = [
             "AGENT_DEMO",
             "ABLATION_G3",
         ),
-        "hint": "Check 2 MiB -> 4 KiB CoW split, quota pre-charge, and error rollback in AddressSpace::split_cow_2m_with_quota (kernel/src/mm/address_space.rs).",
+        "hint": "Check quota pre-charge & rollback in AddressSpace::split_cow_2m_with_quota (address_space.rs) and 2M->512x4K leaf PTE split + TLB shootdown in split_user_2m_in_locked (vmm/x86_64/fault.rs & vmm/sv39/fault.rs).",
         "max_score": 100,
     },
     {
@@ -61,16 +67,21 @@ LABS: list[dict[str, Any]] = [
         "hud": "F3 (Domain CPU share & PIP Gantt)",
         "anchors": [
             "kernel/src/sched/eevdf.rs",
-            "kernel/src/sync/rt_mutex.rs",
+            "kernel/src/sched/pip.rs",
         ],
         "panic_markers": (
             "TODO(Lab 2",
             "eevdf.rs",
+            "pip.rs",
             "rt_mutex.rs",
+            "sched_demo.rs",
             "smp_sched.rs",
             "domain_cpu_sched",
             "Mars Pathfinder",
             "PIP",
+            "RtMutex",
+            "Deadlock",
+            "deadlock cycle",
             "pip_inherits",
             "A1/B8",
             "settle_domain_runtime",
@@ -79,7 +90,7 @@ LABS: list[dict[str, Any]] = [
             "same-timestamp",
             "backward clock",
         ),
-        "hint": "Check settle_domain_runtime_ex / pick_next_domain in kernel/src/sched/eevdf.rs and pip_enabled / set_pip_enabled in kernel/src/sync/rt_mutex.rs.",
+        "hint": "Check settle_domain_runtime_ex / pick_next_domain in kernel/src/sched/eevdf.rs and cycle detection + transitive PIP propagation in kernel/src/sched/pip.rs.",
         "max_score": 100,
     },
     {
@@ -126,7 +137,7 @@ LABS: list[dict[str, Any]] = [
             "history cache",
             "steady-state writes",
         ),
-        "hint": "Check SHA-256 dedup in kernel/src/fs/workspace/cas.rs, secret classification in policy.rs, and CommitHistory::unique_cas_pages in history.rs.",
+        "hint": "Check SHA-256 dedup in kernel/src/fs/workspace/cas.rs, secret path classification in policy.rs, and CommitHistory cache lookup/sync (unique_cas_pages/commit/fork_prefix/rewind) in history.rs.",
         "max_score": 100,
     },
     {
@@ -153,8 +164,10 @@ LABS: list[dict[str, Any]] = [
             "elf_cache",
             "bench_concurrent",
             "common-parent",
+            "exceed new account quota",
+            "contracts_tty.rs",
         ),
-        "hint": "Check parent-reject rollback in SandboxMemAccount::try_charge_common_inner (kernel/src/mm/address_space.rs) and reverse-order unwind in DomainCreateTx::drop (kernel/src/agent/domain.rs).",
+        "hint": "Check atomic CAS quota enforcement and parent-reject rollback in SandboxMemAccount::{try_charge_self_only, try_charge_common_inner} (address_space.rs) and reverse-order unwind in DomainCreateTx::drop (domain.rs).",
         "max_score": 100,
     },
 ]
@@ -452,6 +465,12 @@ def evaluate_log(
                 return l
         return None
 
+    def is_interleaved(needle: str, haystack: str, max_gap: int = 4) -> bool:
+        if not needle:
+            return False
+        pat = (f".{{0,{max_gap}}}").join(re.escape(ch) for ch in needle)
+        return re.search(pat, haystack) is not None
+
     panic_lines: list[str] = []
     for idx, l in enumerate(lines):
         if (
@@ -469,11 +488,26 @@ def evaluate_log(
                 for nxt in lines[idx + 1 : idx + 3]:
                     if nxt.strip() and nxt not in panic_lines:
                         panic_lines.append(nxt)
+    # Multi-core simultaneous panics can interleave bytes on unlocked COM1 (`[[VeVexxeellOOSS]]...`).
+    # When QEMU exits abnormally without an unbroken panic header, recover interleaved panic tail lines.
+    smp_interleaved_panic = False
+    if qemu_rc != expected_exit and not panic_lines:
+        tail_nonempty = [l for l in lines if l.strip()][-10:]
+        if any(is_interleaved("KERNEL PANIC", l) or is_interleaved("panicked at", l) for l in tail_nonempty):
+            smp_interleaved_panic = True
+            panic_lines.extend(tail_nonempty)
     panic_blob = "\n".join(panic_lines)
     early_abort = (qemu_rc != expected_exit) or bool(panic_lines)
 
     def implicates(lab: dict[str, Any]) -> bool:
-        return any(tok in panic_blob for tok in lab["panic_markers"])
+        if any(tok in panic_blob for tok in lab["panic_markers"]):
+            return True
+        if smp_interleaved_panic:
+            return any(
+                len(tok) >= 6 and any(is_interleaved(tok, l) for l in panic_lines)
+                for tok in lab["panic_markers"]
+            )
+        return False
 
     demo_line = find_line("[BENCH][AGENT_DEMO]")
     demo_kv = parse_kv(demo_line) if demo_line else {}
@@ -673,7 +707,7 @@ def evaluate_log(
             missing=(mp_pip is None or dyn_pip is None or l2_live_line is None),
             expected="Mars Pathfinder PIP PASS + Dynamic PIP PASS + pip_boosts>=1 + zero_leak=ok",
             observed=f"mars_pip={'ok' if mp_pip else 'miss'} dyn_pip={'ok' if dyn_pip else 'miss'} pip_boosts={pip_boosts} zero_leak={l2_live_kv.get('zero_leak')}",
-            hint="Check pip_enabled() and set_pip_enabled() in kernel/src/sync/rt_mutex.rs.",
+            hint="Check wait-for cycle detection, transitive PIP propagation, and fixed-point rebuild in kernel/src/sched/pip.rs.",
             early_abort=early_abort, panic_implicates=imp,
         ))
         lab_reports.append(_summarize_lab(lab, cps))
