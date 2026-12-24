@@ -1,1484 +1,1111 @@
 #!/usr/bin/env bash
-# Offline Markdown -> HTML -> PDF compiler for VexelOS System Design Document.
-# Implements the A x B Fusion Monograph Layout (Classical Academic Booktabs Skeleton
-# x Restrained Oxford Slate-Blue Modern Whitepaper Palette) with:
-#   - Dedicated Academic Monograph Cover Page (Page 1)
-#   - Dedicated 2-Level Dotted-Leader TOC Page with 2-Pass Real Page-Number Backfill
-#   - 100% Open-Source Embedded Fonts (Noto Sans, Source Han Sans SC, DejaVu Sans Mono, Noto Sans Math)
-#   - Auto-numbered <figure> captions, borderless 100%-width white-background SVGs, 2x2 HUD Grid
-#   - Fail-closed dual-layer file:// URI audit (raw + all FlateDecode zlib streams) & pdffonts allowlist gate
-# Note: Chromium/Skia PDF output contains renderer/timestamp metadata and is NOT
-# guaranteed to be byte-identical across environments or repeated builds.
+# Offline XeLaTeX PDF builder for VexelOS System Design Document.
+# Converts docs/DESIGN.md + 13 vector SVGs + 4 HUD PNGs (with zoomed cutouts)
+# -> docs/VexelOS-系统设计文档.pdf using pure open-source fonts (Source Han Sans SC,
+# Noto Sans, Hack, TeX Gyre Termes Math) and Pandoc native syntax highlighting.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+INPUT_MD="${REPO_ROOT}/docs/DESIGN.md"
+TEMPLATE_TEX="${REPO_ROOT}/scripts/pdf-template.tex"
+THEME_JSON="${REPO_ROOT}/scripts/vexel-editorial.theme"
+OUTPUT_PDF="${REPO_ROOT}/docs/VexelOS-系统设计文档.pdf"
 
-INPUT_MD="${1:-${REPO_ROOT}/docs/DESIGN.md}"
-OUTPUT_PDF="${2:-${REPO_ROOT}/docs/VexelOS-系统设计文档.pdf}"
-
-if [[ ! -f "${INPUT_MD}" ]]; then
-    echo "ERROR: Input Markdown not found: ${INPUT_MD}" >&2
-    exit 1
-fi
-
-for tool in pandoc python3 pdffonts pdftotext pdfinfo; do
+for tool in xelatex pandoc rsvg-convert python3 pdffonts pdfinfo pdftotext; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
-        echo "ERROR: '${tool}' not found in PATH (required for 2-pass PDF build & fail-closed audits)" >&2
+        echo "ERROR: required tool '${tool}' not found in PATH." >&2
         exit 1
     fi
 done
 
-BROWSER_BIN=""
-for cand in chromium google-chrome-stable google-chrome chromium-browser; do
-    if command -v "${cand}" >/dev/null 2>&1; then
-        BROWSER_BIN="$(command -v "${cand}")"
-        break
+for req in "${INPUT_MD}" "${TEMPLATE_TEX}" "${THEME_JSON}"; do
+    if [[ ! -f "${req}" ]]; then
+        echo "ERROR: required file not found: ${req}" >&2
+        exit 1
     fi
 done
 
-if [[ -z "${BROWSER_BIN}" ]]; then
-    echo "ERROR: Neither chromium nor google-chrome found in PATH" >&2
-    exit 1
-fi
-
-DOCS_DIR="$(cd "$(dirname "${INPUT_MD}")" && pwd)"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vexel-docs-pdf.XXXXXX")"
+TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-RAW_HTML="${TMP_DIR}/raw.html"
-PASS1_HTML="${TMP_DIR}/pass1.html"
-PASS2_HTML="${TMP_DIR}/pass2.html"
-PASS1_PDF="${TMP_DIR}/pass1.pdf"
-TMP_PDF="${TMP_DIR}/out.pdf"
-CSS_FILE="${TMP_DIR}/print.css"
-TOC_META_JSON="${TMP_DIR}/toc_meta.json"
-CHROME_PROFILE="${TMP_DIR}/chrome-profile"
-
-cat >"${CSS_FILE}" <<'CSS'
-@page {
-    size: A4 portrait;
-    margin: 19mm 16mm 18mm 16mm;
-    @top-left {
-        content: "VexelOS 系统设计文档";
-        font-family: "Noto Sans", "Source Han Sans SC";
-        font-size: 7.6pt;
-        font-weight: 600;
-        color: #1e3a5f;
-        border-bottom: 0.45pt solid #cbd5e1;
-        padding-bottom: 3.5pt;
-        margin-bottom: 6pt;
-    }
-    @top-center {
-        content: "";
-        border-bottom: 0.45pt solid #cbd5e1;
-        padding-bottom: 3.5pt;
-        margin-bottom: 6pt;
-    }
-    @top-right {
-        content: "VexelOS v0.7.0 · 26OS_HDK · T2026102699913644";
-        font-family: "Noto Sans", "Source Han Sans SC";
-        font-size: 7.5pt;
-        color: #64748b;
-        border-bottom: 0.45pt solid #cbd5e1;
-        padding-bottom: 3.5pt;
-        margin-bottom: 6pt;
-    }
-    @bottom-center {
-        content: "— 第 " counter(page) " 页 / 共 " counter(pages) " 页 —";
-        font-family: "Noto Sans", "Source Han Sans SC";
-        font-size: 7.8pt;
-        color: #475569;
-        padding-top: 4pt;
-    }
-}
-
-@page :first {
-    margin: 22mm 18mm 18mm 18mm;
-    @top-left { content: none; border: none; }
-    @top-center { content: none; border: none; }
-    @top-right { content: none; border: none; }
-    @bottom-center { content: none; }
-}
-
-* {
-    box-sizing: border-box;
-}
-
-html, body {
-    margin: 0;
-    padding: 0;
-    background: #ffffff;
-    color: #1e293b;
-    font-family: "Noto Sans", "Source Han Sans SC";
-    font-size: 9.35pt;
-    line-height: 1.64;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-}
-
-em, i, cite {
-    font-family: "Noto Sans", "Source Han Sans SC";
-    font-style: italic;
-}
-
-math, math * {
-    font-family: "Noto Sans Math", "Noto Sans", "Source Han Sans SC" !important;
-}
-
-svg, svg text, svg tspan {
-    font-family: "Noto Sans", "Source Han Sans SC" !important;
-}
-
-/* ==================== PAGE 1: ACADEMIC MONOGRAPH COVER ==================== */
-.cover-page {
-    display: flex;
-    flex-direction: column;
-    min-height: 248mm;
-    page-break-after: always;
-    break-after: page;
-}
-
-.cover-top-rule {
-    border-top: 1.6pt solid #1e3a5f;
-    border-bottom: 0.45pt solid #64748b;
-    height: 3.8pt;
-    margin-bottom: 14pt;
-}
-
-.cover-kicker {
-    text-align: center;
-    font-size: 8.4pt;
-    font-weight: 600;
-    letter-spacing: 0.6pt;
-    color: #475569;
-    margin-bottom: 12pt;
-}
-
-.cover-title {
-    text-align: center;
-    font-size: 25.5pt;
-    font-weight: 700;
-    color: #1e3a5f;
-    letter-spacing: 1pt;
-    margin: 0 0 8pt 0;
-    padding: 0;
-    border: none;
-    line-height: 1.2;
-}
-
-.cover-subtitle {
-    text-align: center;
-    font-size: 10.6pt;
-    font-weight: 400;
-    color: #334155;
-    margin: 0 auto 12pt auto;
-    max-width: 92%;
-    line-height: 1.5;
-}
-
-.cover-accent-bar {
-    width: 68pt;
-    height: 2pt;
-    background: #1e3a5f;
-    margin: 0 auto 14pt auto;
-}
-
-.cover-summary-box {
-    margin: 0 auto 14pt auto;
-    padding: 9pt 12pt;
-    background: #f8fafc;
-    border-top: 0.8pt solid #cbd5e1;
-    border-bottom: 0.8pt solid #cbd5e1;
-    font-size: 8.6pt;
-    line-height: 1.58;
-    color: #334155;
-    text-align: left;
-}
-
-.cover-summary-title {
-    font-size: 8pt;
-    font-weight: 700;
-    letter-spacing: 0.9pt;
-    color: #1e3a5f;
-    margin-bottom: 3pt;
-}
-
-table.cover-meta-table {
-    width: 100%;
-    border-collapse: collapse;
-    border-top: 1.2pt solid #1e3a5f;
-    border-bottom: 1.2pt solid #1e3a5f;
-    margin: 0 0 12pt 0;
-    font-size: 8.3pt;
-    line-height: 1.46;
-}
-
-table.cover-meta-table td {
-    padding: 4.5pt 6pt;
-    vertical-align: top;
-    border: none;
-    border-bottom: 0.45pt solid #e2e8f0;
-    background: transparent;
-}
-
-table.cover-meta-table tr:last-child td {
-    border-bottom: none;
-}
-
-table.cover-meta-table td.cm-k {
-    width: 22%;
-    font-weight: 700;
-    color: #1e3a5f;
-    white-space: nowrap;
-}
-
-table.cover-meta-table td.cm-v {
-    color: #1e293b;
-}
-
-.cover-spacer {
-    flex: 1;
-}
-
-.cover-foot {
-    padding-top: 10pt;
-    border-top: 0.5pt solid #cbd5e1;
-    text-align: center;
-    font-size: 8.2pt;
-    color: #475569;
-    line-height: 1.6;
-}
-
-/* ==================== PAGE 2: DOTTED-LEADER TOC ==================== */
-.toc-page {
-    page-break-after: always;
-    break-after: page;
-}
-
-.toc-header {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    border-bottom: 1.2pt solid #1e3a5f;
-    padding-bottom: 5pt;
-    margin: 0 0 10pt 0;
-}
-
-.toc-header-title {
-    font-size: 14.5pt;
-    font-weight: 700;
-    color: #1e3a5f;
-    letter-spacing: 3pt;
-}
-
-.toc-header-sub {
-    font-family: "DejaVu Sans Mono", "Noto Sans", "Source Han Sans SC";
-    font-size: 7.6pt;
-    color: #64748b;
-    letter-spacing: 0.9pt;
-}
-
-.toc-list {
-    padding: 0 2pt;
-}
-
-.toc-row {
-    display: flex;
-    align-items: baseline;
-    text-decoration: none;
-    font-variant-numeric: tabular-nums;
-}
-
-.toc-l1 {
-    margin-top: 4.4pt;
-    font-size: 8.95pt;
-    font-weight: 700;
-    color: #111827;
-    line-height: 1.35;
-}
-
-.toc-l1 .toc-prefix {
-    color: #1e3a5f;
-    margin-right: 0.5em;
-    flex-shrink: 0;
-}
-
-.toc-l2 {
-    margin-top: 1pt;
-    padding-left: 16pt;
-    font-size: 8.15pt;
-    font-weight: 400;
-    color: #334155;
-    line-height: 1.32;
-}
-
-.toc-l2 code {
-    font-size: 7.75pt;
-}
-
-.toc-l2 .toc-prefix {
-    color: #1e3a5f;
-    font-weight: 600;
-    width: 24pt;
-    flex-shrink: 0;
-}
-
-.toc-label {
-    flex-shrink: 1;
-}
-
-.toc-dots {
-    flex: 1;
-    min-width: 14pt;
-    border-bottom: 0.6pt dotted #94a3b8;
-    margin: 0 6pt 2.5pt 6pt;
-}
-
-.toc-p {
-    flex-shrink: 0;
-    font-family: "DejaVu Sans Mono", "Noto Sans", "Source Han Sans SC";
-    font-size: 8.1pt;
-    color: #334155;
-    text-align: right;
-    min-width: 16pt;
-}
-
-/* ==================== BODY HEADINGS & PROSE ==================== */
-.chapter-wrap {
-    margin-top: 16pt;
-    break-after: avoid;
-    page-break-after: avoid;
-}
-
-.chapter-wrap.first-chapter {
-    margin-top: 0;
-}
-
-.chapter-kicker {
-    font-family: "DejaVu Sans Mono", "Noto Sans", "Source Han Sans SC";
-    font-size: 7.6pt;
-    font-weight: 700;
-    letter-spacing: 1.3pt;
-    color: #1e3a5f;
-    margin-bottom: 1.5pt;
-    break-after: avoid;
-    page-break-after: avoid;
-}
-
-h2 {
-    font-size: 14.2pt;
-    font-weight: 700;
-    color: #111827;
-    margin: 0 0 8.5pt 0;
-    padding: 0 0 4.5pt 0;
-    border: none;
-    border-bottom: 1.1pt solid #1e3a5f;
-    background: transparent;
-    letter-spacing: 0.2pt;
-    break-after: avoid;
-    page-break-after: avoid;
-}
-
-h3 {
-    font-size: 11pt;
-    font-weight: 700;
-    color: #111827;
-    margin: 12pt 0 5pt 0;
-    break-after: avoid;
-    page-break-after: avoid;
-}
-
-h4 {
-    font-size: 9.8pt;
-    font-weight: 700;
-    color: #1e3a5f;
-    margin: 9pt 0 4pt 0;
-    break-after: avoid;
-    page-break-after: avoid;
-}
-
-.sec-no {
-    display: inline-block;
-    color: #1e3a5f;
-    font-weight: 700;
-    margin-right: 0.58em;
-    font-variant-numeric: tabular-nums;
-}
-
-p {
-    margin: 0 0 6pt 0;
-    text-align: left;
-    overflow-wrap: break-word;
-    word-break: normal;
-}
-
-p.keep-with-next {
-    break-after: avoid;
-    page-break-after: avoid;
-}
-
-.keep-block {
-    break-inside: avoid;
-    page-break-inside: avoid;
-}
-
-.keep-block > p:first-child,
-.keep-block > ol:first-child,
-.keep-block > ul:first-child {
-    margin-bottom: 4pt;
-}
-
-ul, ol {
-    margin: 2.5pt 0 6.5pt 0;
-    padding-left: 17pt;
-}
-
-li {
-    margin-bottom: 2.5pt;
-}
-
-blockquote {
-    margin: 6pt 0 9pt 0;
-    padding: 7pt 11pt;
-    background: #f8fafc;
-    border-left: 2.4pt solid #1e3a5f;
-    color: #334155;
-    font-size: 8.9pt;
-    break-inside: avoid;
-}
-
-blockquote p {
-    margin: 0;
-}
-
-hr {
-    border: none;
-    border-top: 0.5pt solid #cbd5e1;
-    margin: 10pt 0;
-}
-
-a {
-    color: #0f4c81;
-    text-decoration: none;
-}
-
-.doc-ref {
-    color: #0f4c81;
-    font-weight: 500;
-}
-
-/* ==================== INLINE CODE & CODE LISTINGS ==================== */
-code {
-    font-family: "DejaVu Sans Mono", "Noto Sans", "Source Han Sans SC";
-    font-size: 8.45pt;
-    background: none;
-    color: #0f4c81;
-    padding: 0;
-    border-radius: 0;
-    overflow-wrap: break-word;
-    word-break: normal;
-}
-
-h1 code, h2 code, h3 code, h4 code {
-    font-size: 0.92em;
-    font-weight: inherit;
-    color: inherit;
-    background: none;
-    padding: 0;
-}
-
-pre {
-    margin: 5.5pt 0 8.5pt 0;
-    padding: 6pt 9pt;
-    background: #f8fafc;
-    color: #0f172a;
-    border-top: 0.9pt solid #1e3a5f;
-    border-bottom: 0.9pt solid #1e3a5f;
-    border-left: 0.5pt solid #cbd5e1;
-    border-right: 0.5pt solid #cbd5e1;
-    border-radius: 2pt;
-    overflow-x: hidden;
-    white-space: pre-wrap;
-    word-break: break-word;
-    break-inside: avoid;
-    page-break-inside: avoid;
-}
-
-pre code {
-    font-family: "DejaVu Sans Mono", "Noto Sans", "Source Han Sans SC";
-    background: transparent;
-    color: #0f172a;
-    padding: 0;
-    font-size: 7.75pt;
-    line-height: 1.38;
-    overflow-wrap: break-word;
-}
-
-pre code span.co { color: #64748b !important; font-style: italic; }
-pre code span.kw, pre code span.cf, pre code span.ex, pre code span.bu { color: #1e3a5f !important; font-weight: 700; }
-pre code span.dt, pre code span.fu { color: #0f766e !important; font-weight: 600; }
-pre code span.st, pre code span.vs, pre code span.ch { color: #0f766e !important; }
-pre code span.dv, pre code span.fl, pre code span.bn, pre code span.cn { color: #0f4c81 !important; font-weight: 600; }
-pre code span.at, pre code span.pp { color: #475569 !important; }
-pre code span.op { color: #334155 !important; }
-
-/* ==================== BOOKTABS THREE-LINE TABLES ==================== */
-table {
-    width: 100%;
-    border-collapse: collapse;
-    border-top: 1.2pt solid #1e3a5f;
-    border-bottom: 1.2pt solid #1e3a5f;
-    margin: 6pt 0 9pt 0;
-    font-family: "Noto Sans", "Source Han Sans SC";
-    font-size: 8.15pt;
-    line-height: 1.42;
-    font-variant-numeric: tabular-nums;
-    table-layout: auto;
-    break-inside: auto;
-}
-
-thead {
-    display: table-header-group;
-}
-
-tr {
-    break-inside: avoid;
-    page-break-inside: avoid;
-}
-
-th {
-    background: #f8fafc;
-    color: #1e3a5f;
-    font-weight: 700;
-    text-align: left;
-    padding: 4.5pt 5pt;
-    border: none;
-    border-bottom: 0.75pt solid #475569;
-    overflow-wrap: break-word;
-    word-break: normal;
-}
-
-th code {
-    color: #1e3a5f;
-    font-size: 7.8pt;
-}
-
-td {
-    padding: 4pt 5pt;
-    border: none;
-    border-bottom: 0.4pt solid #e2e8f0;
-    vertical-align: top;
-    color: #1e293b;
-    overflow-wrap: break-word;
-    word-break: normal;
-}
-
-tbody tr:last-child td {
-    border-bottom: none;
-}
-
-td code {
-    font-size: 7.7pt;
-    color: #0f4c81;
-    overflow-wrap: break-word;
-    word-break: normal;
-}
-
-td[style*="text-align: right"],
-th[style*="text-align: right"] {
-    text-align: right;
-    white-space: nowrap;
-}
-
-td[style*="text-align: center"],
-th[style*="text-align: center"] {
-    text-align: center;
-}
-
-th[style*="text-align: center"] {
-    white-space: nowrap;
-}
-
-table.compact-table {
-    break-inside: avoid;
-    page-break-inside: avoid;
-}
-
-table.wide-table {
-    font-size: 7.65pt;
-}
-
-table.wide-table th,
-table.wide-table td {
-    padding: 4.2pt 5.5pt;
-}
-
-table.wide-table th:first-child,
-table.wide-table td:first-child {
-    white-space: nowrap;
-}
-
-/* ==================== FIGURES, BORDERLESS SVGs & 2x2 HUD GRID ==================== */
-figure.doc-fig {
-    margin: 8pt 0 10pt 0;
-    padding: 0;
-    text-align: center;
-    break-inside: avoid;
-    page-break-inside: avoid;
-}
-
-figure.doc-fig img {
-    display: block;
-    margin: 0 auto;
-    max-width: 100%;
-    height: auto;
-    border: 0.5pt solid #cbd5e1;
-    border-radius: 2pt;
-}
-
-figure.doc-fig.is-svg img {
-    width: 100%;
-    max-width: 100%;
-    max-height: 145mm;
-    border: none;
-    border-radius: 0;
-}
-
-figure.doc-fig figcaption,
-figure.hud-figure figcaption {
-    margin-top: 4.5pt;
-    font-size: 8.2pt;
-    color: #475569;
-    text-align: center;
-    line-height: 1.45;
-}
-
-figure.doc-fig figcaption .fig-no,
-figure.hud-figure figcaption .fig-no {
-    color: #1e3a5f;
-    font-weight: 700;
-    margin-right: 0.35em;
-}
-
-figure.hud-figure {
-    margin: 7pt 0 10pt 0;
-    padding: 0;
-    break-inside: avoid;
-    page-break-inside: avoid;
-}
-
-.hud-grid-2x2 {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 7pt 9pt;
-}
-
-.hud-cell {
-    text-align: center;
-    break-inside: avoid;
-}
-
-.hud-frame {
-    border: 0.6pt solid #cbd5e1;
-    border-radius: 2pt;
-    background: #0f172a;
-    overflow: hidden;
-}
-
-.hud-frame img {
-    display: block;
-    width: 100%;
-    height: auto;
-    margin: 0;
-    border: none;
-    border-radius: 0;
-}
-
-.hud-subcap {
-    margin-top: 3pt;
-    font-size: 7.7pt;
-    color: #475569;
-    line-height: 1.35;
-}
-
-.doc-colophon {
-    margin-top: 12pt;
-    padding-top: 6pt;
-    border-top: 0.5pt solid #cbd5e1;
-    text-align: center;
-    font-size: 8pt;
-    color: #64748b;
-}
-CSS
-
-echo "==> [build-docs-pdf] Rendering raw HTML with pandoc from ${INPUT_MD}..."
-pandoc "${INPUT_MD}" \
-    --from=gfm+raw_html \
-    --to=html5 \
-    --standalone \
-    --metadata pagetitle="VexelOS 系统设计文档" \
-    --embed-resources=false \
-    -o "${RAW_HTML}"
-
-echo "==> [build-docs-pdf] Post-processing HTML (A x B monograph cover, 2-level TOC, figures, 2x2 HUD, short ASCII anchors, offline audit)..."
-python3 - "${RAW_HTML}" "${CSS_FILE}" "${PASS1_HTML}" "${DOCS_DIR}" "${REPO_ROOT}" "${TOC_META_JSON}" <<'PYEOF'
-import base64
-import html
-import json
+mkdir -p "${TMP_DIR}/images"
+
+echo "[1/5] Pre-converting vector SVGs and preparing dual-layer HUD zoom cutouts..."
+SVG_FONTCONFIG=""
+if python3 -c "import fontTools" >/dev/null 2>&1 && [[ -f /usr/share/fonts/adobe-source-han-sans/SourceHanSans.ttc ]]; then
+    mkdir -p "${TMP_DIR}/svg_fonts"
+    python3 - "${REPO_ROOT}/docs/images" "${TMP_DIR}/svg_fonts" "${TMP_DIR}/svg_fonts.conf" <<'PYEOF'
 import os
-import re
 import sys
-import urllib.parse
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from fontTools.ttLib import TTCollection
+from fontTools.subset import Subsetter, Options
 
-raw_html_path, css_path, out_html_path, docs_dir, repo_root, toc_meta_path = sys.argv[1:7]
-repo_root_real = os.path.realpath(repo_root)
-docs_dir_real = os.path.realpath(docs_dir)
+svg_dir = Path(sys.argv[1])
+font_dir = Path(sys.argv[2])
+conf_path = Path(sys.argv[3])
 
-with open(raw_html_path, "r", encoding="utf-8") as f:
-    doc = f.read()
+unicodes = set(range(0x20, 0x7F))
+for svg_file in sorted(svg_dir.glob("*.svg")):
+    try:
+        root = ET.parse(svg_file).getroot()
+        for elem in root.iter():
+            if elem.text:
+                unicodes.update(ord(c) for c in elem.text)
+            if elem.tail:
+                unicodes.update(ord(c) for c in elem.tail)
+    except Exception:
+        txt = svg_file.read_text(encoding="utf-8", errors="ignore")
+        unicodes.update(ord(c) for c in txt)
 
-with open(css_path, "r", encoding="utf-8") as f:
-    css = f.read()
-
-# 1. Fail-closed audit: forbid active/external tags & CSS @import
-forbidden_tags = re.findall(
-    r"<\s*(script|iframe|object|embed|link|base|audio|video|source|applet)\b",
-    doc,
-    flags=re.IGNORECASE,
-)
-if forbidden_tags:
-    sys.exit(f"ERROR: Forbidden HTML tag(s) detected in input: {sorted(set(forbidden_tags))}")
-if re.search(r"@import\b", doc, flags=re.IGNORECASE):
-    sys.exit("ERROR: CSS @import detected in raw HTML")
-if re.search(r"\bsrcset\s*=", doc, flags=re.IGNORECASE):
-    sys.exit("ERROR: Responsive srcset attribute is forbidden in offline PDF HTML")
-
-# 2. Audit external or file:// resource references
-if re.search(r"url\s*\(\s*['\"]?\s*(https?:|file:|ftp:|//)", doc, flags=re.IGNORECASE):
-    sys.exit("ERROR: External or file:// CSS url(...) detected in HTML")
-if re.search(r"\bxlink:href\s*=\s*['\"]?\s*(https?:|file:|ftp:|//)", doc, flags=re.IGNORECASE):
-    sys.exit("ERROR: External or file:// xlink:href detected in SVG/HTML")
-for m in re.finditer(r"<\s*(?!a\b)([a-z][a-z0-9:-]*)\b([^>]*)>", doc, flags=re.IGNORECASE):
-    tag_name, tag_attrs = m.group(1), m.group(2)
-    if re.search(r"\bhref\s*=\s*['\"]?\s*(https?:|file:|ftp:|//)", tag_attrs, flags=re.IGNORECASE):
-        sys.exit(f"ERROR: External or file:// href detected on <{tag_name}>")
-
-# 3. Inline all local <img> tags as data:<mime>;base64,... and tag SVG / HUD metadata
-mime_map = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".svg": "image/svg+xml",
+ttc_path = "/usr/share/fonts/adobe-source-han-sans/SourceHanSans.ttc"
+ttc = TTCollection(ttc_path, lazy=True)
+targets = {
+    "SourceHanSansSC-Regular": "SourceHanSansSC-Regular.otf",
+    "SourceHanSansSC-Bold": "SourceHanSansSC-Bold.otf",
 }
-images_inlined = 0
+found = {}
+for idx, f in enumerate(ttc.fonts):
+    ps = f["name"].getDebugName(6)
+    if ps in targets:
+        found[ps] = idx
 
-def inline_img(match: re.Match) -> str:
-    global images_inlined
-    tag = match.group(0)
-    if not re.search(r"\bsrc\s*=", tag, flags=re.IGNORECASE):
-        return tag
-    src_m = re.search(r'\bsrc\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', tag, flags=re.IGNORECASE)
-    if not src_m:
-        sys.exit(f"ERROR: Unquoted or malformed <img src=...> attribute: {tag[:120]}")
-    val_group = 1 if src_m.group(1) is not None else 2
-    src = html.unescape(src_m.group(val_group)).strip()
-    if re.match(r"^(https?:|file:|ftp:|//|data:)", src, flags=re.IGNORECASE):
-        if src.lower().startswith("data:"):
-            return tag
-        sys.exit(f"ERROR: Remote or file:// image src is forbidden: {src}")
-    abs_path = os.path.realpath(os.path.join(docs_dir_real, src))
-    if not (abs_path == repo_root_real or abs_path.startswith(repo_root_real + os.sep)):
-        sys.exit(f"ERROR: Image path escapes repository root: {src} -> {abs_path}")
-    if not os.path.isfile(abs_path):
-        sys.exit(f"ERROR: Referenced image not found: {src} -> {abs_path}")
-    ext = os.path.splitext(abs_path)[1].lower()
-    mime = mime_map.get(ext)
-    if not mime:
-        sys.exit(f"ERROR: Unsupported image extension for PDF embedding: {abs_path}")
-    with open(abs_path, "rb") as imgf:
-        b64 = base64.b64encode(imgf.read()).decode("ascii")
-    images_inlined += 1
-    fname = os.path.basename(abs_path)
-    kind_attr = f' data-img-ext="{ext.lstrip(".")}" data-img-name="{html.escape(fname)}"'
-    replaced = tag[:src_m.start(val_group)] + f"data:{mime};base64,{b64}" + tag[src_m.end(val_group):]
-    if replaced.endswith("/>"):
-        return replaced[:-2] + kind_attr + " />"
-    return replaced[:-1] + kind_attr + ">"
+if len(found) != len(targets):
+    raise SystemExit(f"ERROR: Could not locate {list(targets)} in {ttc_path}, found={found}")
 
-doc = re.sub(r"<img\b[^>]*>", inline_img, doc, flags=re.IGNORECASE)
+for ps, out_name in targets.items():
+    font = ttc.fonts[found[ps]]
+    opts = Options()
+    opts.desubroutinize = True
+    opts.notdef_outline = True
+    opts.hinting = False
+    subsetter = Subsetter(options=opts)
+    subsetter.populate(unicodes=unicodes)
+    subsetter.subset(font)
+    font.save(str(font_dir / out_name))
 
-# 4. Extract body interior so we can construct Cover Page + 2-Level TOC Page + Body
-body_m = re.search(r"(<body\b[^>]*>)(.*?)(</body>)", doc, flags=re.IGNORECASE | re.DOTALL)
-if not body_m:
-    sys.exit("ERROR: Missing <body> in Pandoc HTML")
-body_open, body_inner, body_close = body_m.group(1), body_m.group(2), body_m.group(3)
+for src in (
+    "/usr/share/fonts/TTF/Hack-Regular.ttf",
+    "/usr/share/fonts/TTF/Hack-Bold.ttf",
+    "/usr/share/fonts/TTF/Hack-Italic.ttf",
+    "/usr/share/fonts/TTF/Hack-BoldItalic.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+):
+    if os.path.exists(src):
+        os.symlink(src, font_dir / os.path.basename(src))
 
-# Remove Pandoc's <header id="title-block-header"> if present
-body_inner = re.sub(r"<header\b[^>]*id=\"title-block-header\"[^>]*>.*?</header>", "", body_inner, count=1, flags=re.DOTALL)
-
-# Extract leading <h1> and metadata <blockquote> and markdown ## 目录 section
-h1_m = re.search(r"<h1\b[^>]*>(.*?)</h1>", body_inner, flags=re.DOTALL)
-doc_title_text = re.sub(r"<[^>]+>", "", h1_m.group(1)).strip() if h1_m else "VexelOS 系统设计文档"
-if h1_m:
-    body_inner = body_inner[:h1_m.start()] + body_inner[h1_m.end():]
-
-# Extract metadata blockquote right at start (split strictly on <br>, NOT soft-wrapped \n)
-meta_rows: list[tuple[str, str]] = []
-bq_m = re.search(r"^\s*<blockquote>(.*?)</blockquote>", body_inner, flags=re.DOTALL)
-if bq_m:
-    bq_html = bq_m.group(1)
-    for raw_line in re.split(r"<br\s*/?>", bq_html, flags=re.IGNORECASE):
-        line = re.sub(r"</?p[^>]*>", "", raw_line)
-        line = re.sub(r"\s+", " ", line).strip()
-        if not line:
-            continue
-        kv_m = re.match(r"<strong>([^<]+)</strong>[：:]\s*(.+)", line)
-        if kv_m:
-            meta_rows.append((kv_m.group(1).strip(), kv_m.group(2).strip()))
-    body_inner = body_inner[:bq_m.start()] + body_inner[bq_m.end():]
-
-# Strip markdown "## 目录" + its following <ul> or <ol>
-body_inner = re.sub(
-    r"<h2\b[^>]*>\s*目录\s*</h2>\s*<(?:ul|ol)\b[^>]*>.*?</(?:ul|ol)>",
-    "",
-    body_inner,
-    count=1,
-    flags=re.DOTALL,
-)
-
-# 5. Rewrite heading IDs to short ASCII IDs (sec-01, sec-02, ...), add chapter kickers,
-#    wrap h3/h4 leading section numbers in <span class="sec-no">, and collect TOC entries.
-heading_id_map: dict[str, str] = {}
-toc_entries: list[dict] = []
-sec_counter = 0
-chapter_counter = 0
-
-def strip_tags(s: str) -> str:
-    s = re.sub(r"<annotation\b[^>]*>.*?</annotation>", "", s, flags=re.IGNORECASE | re.DOTALL)
-    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", s))).strip()
-
-def process_heading(match: re.Match) -> str:
-    global sec_counter, chapter_counter
-    tag = match.group(1).lower()
-    attrs = match.group(2)
-    inner = match.group(3)
-
-    id_m = re.search(r'\bid\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attrs, flags=re.IGNORECASE)
-    sec_counter += 1
-    short_id = f"sec-{sec_counter:02d}"
-    if id_m:
-        val_group = 1 if id_m.group(1) is not None else 2
-        orig_id = html.unescape(id_m.group(val_group))
-        heading_id_map[orig_id] = short_id
-        new_attrs = attrs[:id_m.start(val_group)] + short_id + attrs[id_m.end(val_group):]
-    else:
-        new_attrs = attrs + f' id="{short_id}"'
-
-    plain = strip_tags(inner)
-
-    if tag == "h2":
-        chapter_counter += 1
-        ch_m = re.match(r"^(第\s*\d+\s*章)\s+(.+)$", plain)
-        if ch_m:
-            ch_prefix, ch_title = ch_m.group(1), ch_m.group(2)
-        else:
-            ch_prefix, ch_title = f"第 {chapter_counter} 章", plain
-        toc_entries.append({
-            "level": 1,
-            "chapter_num": chapter_counter,
-            "id": short_id,
-            "prefix": ch_prefix,
-            "label": ch_title,
-            "search_text": plain,
-        })
-        first_cls = " first-chapter" if chapter_counter == 1 else ""
-        return (
-            f'<div class="chapter-wrap{first_cls}">'
-            f'<div class="chapter-kicker">CHAPTER {chapter_counter:02d}</div>'
-            f'<h2{new_attrs}>{inner}</h2>'
-            f'</div>'
-        )
-
-    if tag in ("h3", "h4"):
-        num_m = re.match(r"^(\d+\.\d+(?:\.\d+)?)\s+(.+)$", inner.strip(), flags=re.DOTALL)
-        if num_m:
-            num_str, rest_html = num_m.group(1), num_m.group(2)
-            inner_fmt = f'<span class="sec-no">{num_str}</span>{rest_html}'
-            if tag == "h3":
-                toc_entries.append({
-                    "level": 2,
-                    "id": short_id,
-                    "prefix": num_str,
-                    "label": strip_tags(rest_html),
-                    "label_html": rest_html.strip(),
-                    "search_text": plain,
-                })
-            return f"<{tag}{new_attrs}>{inner_fmt}</{tag}>"
-        if tag == "h3":
-            toc_entries.append({
-                "level": 2,
-                "id": short_id,
-                "prefix": "",
-                "label": plain,
-                "label_html": inner.strip(),
-                "search_text": plain,
-            })
-        return f"<{tag}{new_attrs}>{inner}</{tag}>"
-
-    return f"<{tag}{new_attrs}>{inner}</{tag}>"
-
-body_inner = re.sub(
-    r"<(h[2-4])\b([^>]*)>(.*?)</\1>",
-    process_heading,
-    body_inner,
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
-# 6. Group 4 consecutive HUD screenshots into a single 2x2 figure grid, and convert
-#    remaining standalone <p><img ...></p> into auto-numbered <figure> elements.
-hud_pattern = re.compile(
-    r'(?:<p>\s*<img\b[^>]*data-img-name="hud-f1-[^"]*"[^>]*>\s*</p>\s*)'
-    r'(?:<p>\s*<img\b[^>]*data-img-name="hud-f2-[^"]*"[^>]*>\s*</p>\s*)'
-    r'(?:<p>\s*<img\b[^>]*data-img-name="hud-f3-[^"]*"[^>]*>\s*</p>\s*)'
-    r'(?:<p>\s*<img\b[^>]*data-img-name="hud-f4-[^"]*"[^>]*>\s*</p>)',
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
-def build_hud_2x2(m: re.Match) -> str:
-    imgs = re.findall(r"<img\b[^>]*>", m.group(0), flags=re.IGNORECASE)
-    sub_tags = ["(a)", "(b)", "(c)", "(d)"]
-    cells = []
-    for idx, img_tag in enumerate(imgs[:4]):
-        alt_m = re.search(r'\balt\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', img_tag, flags=re.IGNORECASE)
-        alt_txt = html.unescape(alt_m.group(1) if alt_m and alt_m.group(1) is not None else (alt_m.group(2) if alt_m else ""))
-        # Shorten subcaption nicely
-        short_cap = alt_txt.replace("：", " — ")
-        cells.append(
-            f'<div class="hud-cell">'
-            f'<div class="hud-frame">{img_tag}</div>'
-            f'<div class="hud-subcap">{sub_tags[idx]} {html.escape(short_cap)}</div>'
-            f'</div>'
-        )
-    return (
-        '<figure class="hud-figure">'
-        '<div class="hud-grid-2x2">' + "".join(cells) + '</div>'
-        '<figcaption><span class="fig-no">图 7-1</span>开中断（IF=1）四面板 GOP 实时白盒教学 HUD 实机画面（1280×800，4 核 SMP + PCI AHCI SATA DMA + Intel e1000）</figcaption>'
-        '</figure>'
-    )
-
-body_inner = hud_pattern.sub(build_hud_2x2, body_inner)
-
-# Convert remaining standalone <p><img ...></p> to auto-numbered <figure> tracking chapter number
-cur_ch = 0
-fig_in_ch: dict[int, int] = {}
-
-token_re = re.compile(
-    r'(<div class="chapter-kicker">CHAPTER (\d+)</div>|<p>\s*(<img\b[^>]*>)\s*</p>)',
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
-def replace_figures(m: re.Match) -> str:
-    global cur_ch
-    if m.group(2) is not None:
-        cur_ch = int(m.group(2))
-        return m.group(0)
-    img_tag = m.group(3)
-    ch = cur_ch if cur_ch > 0 else 1
-    fig_in_ch[ch] = fig_in_ch.get(ch, 0) + 1
-    fnum = fig_in_ch[ch]
-    alt_m = re.search(r'\balt\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', img_tag, flags=re.IGNORECASE)
-    alt_txt = html.unescape(alt_m.group(1) if alt_m and alt_m.group(1) is not None else (alt_m.group(2) if alt_m else ""))
-    is_svg = 'data-img-ext="svg"' in img_tag
-    cls = "doc-fig is-svg" if is_svg else "doc-fig"
-    cap_html = f'<figcaption><span class="fig-no">图 {ch}-{fnum}</span>{html.escape(alt_txt)}</figcaption>' if alt_txt else ""
-    return f'<figure class="{cls}">{img_tag}{cap_html}</figure>'
-
-body_inner = token_re.sub(replace_figures, body_inner)
-
-# 7. Prevent orphaned colon lead-in paragraphs (ending with ： or :)
-def mark_keep_with_next(m: re.Match) -> str:
-    attrs, inner = m.group(1), m.group(2)
-    plain = strip_tags(inner)
-    if plain.endswith("：") or plain.endswith(":"):
-        if "class=" in attrs:
-            attrs = re.sub(r'class="([^"]*)"', r'class="\1 keep-with-next"', attrs, count=1)
-        else:
-            attrs = attrs + ' class="keep-with-next"'
-    return f"<p{attrs}>{inner}</p>"
-
-body_inner = re.sub(r"<p(\b[^>]*)>(.*?)</p>", mark_keep_with_next, body_inner, flags=re.DOTALL)
-
-# 7b. Tag compact tables (<= 5 tbody rows) with compact-table (keep together) and wide tables (>= 7 cols) with wide-table
-def enhance_table(m: re.Match) -> str:
-    attrs, inner = m.group(1), m.group(2)
-    classes = []
-    tbody_m = re.search(r"<tbody\b[^>]*>(.*?)</tbody>", inner, flags=re.IGNORECASE | re.DOTALL)
-    row_cnt = len(re.findall(r"<tr\b", tbody_m.group(1), flags=re.IGNORECASE)) if tbody_m else 0
-    thead_m = re.search(r"<thead\b[^>]*>(.*?)</thead>", inner, flags=re.IGNORECASE | re.DOTALL)
-    col_cnt = len(re.findall(r"<th\b", thead_m.group(1), flags=re.IGNORECASE)) if thead_m else 0
-    if 1 <= row_cnt <= 4:
-        classes.append("compact-table")
-    if col_cnt >= 7:
-        classes.append("wide-table")
-    if classes:
-        cls_str = " ".join(classes)
-        if "class=" in attrs:
-            attrs = re.sub(r'class="([^"]*)"', rf'class="\1 {cls_str}"', attrs, count=1)
-        else:
-            attrs = attrs + f' class="{cls_str}"'
-    return f"<table{attrs}>{inner}</table>"
-
-body_inner = re.sub(r"<table([^>]*)>(.*?)</table>", enhance_table, body_inner, flags=re.IGNORECASE | re.DOTALL)
-
-# 7c. Prevent orphaned colon lead-in paragraphs AND list items in Chromium print engine
-#     (Chromium reliably honors `break-inside: avoid` on wrapper divs even when it ignores `break-after: avoid` on <p>/<li>).
-# Case A: <p class="...keep-with-next...">...</p> followed directly by a compact-table, <div class="sourceCode">, or <pre>
-body_inner = re.sub(
-    r'(<p\b[^>]*class="[^"]*keep-with-next[^"]*"[^>]*>(?:(?!</p>).)*</p>\s*'
-    r'(?:<table\b[^>]*class="[^"]*compact-table[^"]*"[^>]*>(?:(?!</table>).)*</table>'
-    r'|<div\b[^>]*class="sourceCode"[^>]*>(?:(?!</div>).)*</div>'
-    r'|<pre\b[^>]*>(?:(?!</pre>).)*</pre>))',
-    r'<div class="keep-block">\1</div>',
-    body_inner,
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
-# Case B: <ol ...>...</ol> or <ul ...>...</ul> whose final <li> ends with ： or : followed directly by <div class="sourceCode"> or <pre>
-def keep_list_lead_with_code(m: re.Match) -> str:
-    list_tag = m.group(1).lower()
-    list_attrs = m.group(2)
-    list_body = m.group(3)
-    code_blk = m.group(4)
-    items = re.findall(r"<li\b[^>]*>(?:(?!</li>).)*</li>", list_body, flags=re.IGNORECASE | re.DOTALL)
-    if not items:
-        return m.group(0)
-    last_plain = strip_tags(items[-1])
-    if not (last_plain.endswith("：") or last_plain.endswith(":")):
-        return m.group(0)
-    if len(items) == 1:
-        return f'<div class="keep-block"><{list_tag}{list_attrs}>{list_body}</{list_tag}>\n{code_blk}</div>'
-    head_items = "\n".join(items[:-1])
-    tail_item = items[-1]
-    if list_tag == "ol":
-        start_m = re.search(r'\bstart\s*=\s*"(\d+)"', list_attrs)
-        base_start = int(start_m.group(1)) if start_m else 1
-        next_start = base_start + len(items) - 1
-        tail_open = f'<ol start="{next_start}">'
-    else:
-        tail_open = f'<ul{list_attrs}>'
-    return (
-        f'<{list_tag}{list_attrs}>\n{head_items}\n</{list_tag}>\n'
-        f'<div class="keep-block">{tail_open}\n{tail_item}\n</{list_tag}>\n{code_blk}</div>'
-    )
-
-body_inner = re.sub(
-    r'<(ol|ul)([^>]*)>((?:(?!</\1>).)*)</\1>\s*(<div\b[^>]*class="sourceCode"[^>]*>(?:(?!</div>).)*</div>|<pre\b[^>]*>(?:(?!</pre>).)*</pre>)',
-    keep_list_lead_with_code,
-    body_inner,
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
-# Convert trailing <hr /><p><em>...</em></p> colophon into subtle .doc-colophon
-body_inner = re.sub(
-    r"<hr\s*/?>\s*<p><em>(.*?)</em></p>\s*$",
-    r'<div class="doc-colophon">\1</div>',
-    body_inner,
-    flags=re.DOTALL,
-)
-
-# 8. Build Dedicated Academic Monograph Cover Page (Page 1)
-cover_table_rows = []
-for k, v in meta_rows:
-    cover_table_rows.append(f'<tr><td class="cm-k">{html.escape(k)}</td><td class="cm-v">{v}</td></tr>')
-# Add architecture & verification summary rows cleanly
-cover_table_rows.extend([
-    '<tr><td class="cm-k">双架构与硬件底座</td><td class="cm-v"><code>x86_64</code>（BIOS/UEFI、xAPIC/IOAPIC、4 级 PML4+PCID）&amp; <code>RISC-V 64</code>（UEFI、OpenSBI/PLIC、3 级 Sv39+ASID+软 A/D）· PCI/PCIe ECAM 跨双架构复用零 VirtIO 驱动（<code>ich9-ahci</code>、<code>e1000</code>、GOP/<code>ramfb</code>）</td></tr>',
-    '<tr><td class="cm-k">执行域与核心子系统</td><td class="cm-v">真实 on-CPU 域记账（72B 回执 + 56B <code>DomainCpuStats</code>）· 外层 Stride + 内层 EEVDF + 跨域 PIP · 事务化域归属状态机与独占写租约 · 逻辑/物理双口径分账与 <code>mm::elf_cache</code> 只读共享 · <code>ext4</code> + JBD2 物理块 WAL</td></tr>',
-    '<tr><td class="cm-k">工作空间与能力隔离</td><td class="cm-v">内存态工作空间引擎（<code>fs/workspace</code>：整文件 SHA-256 CAS、历史页数缓存零全扫、文件级三路冲突预检）· 单调纪元 OCC · 受 Capsicum 启发能力模式与 <code>CAP_NET</code> 单端点隔离</td></tr>',
-    '<tr><td class="cm-k">透明代码规模与教学</td><td class="cm-v">全仓 161 文件 98,526 Raw / 84,682 SLOC（非验证内核 69,844 Raw / 59,650 SLOC；<code>verify/</code> 20,809 Raw；<code>user/src/</code> 7,841 Raw；9 个双架构静态 W^X ELF；单一直接依赖 <code>limine 0.5.0</code>）· 5 套 100 分双架构实验（500 分制）</td></tr>',
-])
-
-cover_html = (
-    '<section class="cover-page">'
-    '<div class="cover-top-rule"></div>'
-    '<div class="cover-kicker">2026 全国大学生计算机系统能力大赛 · 操作系统设计赛 · 华东区域赛 · OS 原理赛道（26OS_HDK）</div>'
-    f'<h1 class="cover-title">{html.escape(doc_title_text)}</h1>'
-    '<p class="cover-subtitle">基于 <code>no_std</code> Rust 的 <code>x86_64</code> &amp; <code>RISC-V 64</code> 双架构多核白盒教学操作系统内核</p>'
-    '<div class="cover-accent-bar"></div>'
-    '<div class="cover-summary-box">'
-    '<div class="cover-summary-title">摘要 · ABSTRACT</div>'
-    '本文档系统阐述 VexelOS v0.7.0 的双架构内核设计、执行域统一资源管理机制、核心数据结构布局、多核并发协议、实证性能评测与零侵入教学体系。'
-    'VexelOS 在同一份 <code>no_std</code> Rust 源树上正式支持 <code>x86_64</code> 与 <code>RISC-V 64</code>（Sv39）双架构 4 核 SMP，经 PCI/PCIe ECAM 跨双架构复用零 VirtIO 硬件驱动栈（<code>ich9-ahci</code> SATA DMA、Intel <code>e1000</code>、GOP/<code>ramfb</code>），'
-    '以<strong>执行域（Execution Domain）</strong>统一治理真实 on-CPU 记账与两层公平调度（外层 Stride + 内层 EEVDF + 跨域 PIP）、事务化归属状态机与独占写租约、'
-    '层次资源账本与 <code>mm::elf_cache</code> 不可变只读页共享、<code>ext4 + JBD2</code> 持久底座及内存态工作空间引擎（<code>fs/workspace</code>），'
-    '并配套开中断四面板实时教学 HUD 与 5 套 100 分制（500 分）双架构自动判分实验。'
-    '</div>'
-    '<table class="cover-meta-table"><tbody>' + "".join(cover_table_rows) + '</tbody></table>'
-    '<div class="cover-spacer"></div>'
-    '<div class="cover-foot">'
-    '参赛队伍：VexelOS Team（队伍 ID：T2026102699913644）· 华东区域赛 OS 原理赛道<br />'
-    '源代码采用 MIT License · 本文档与原创插图采用 CC BY-SA 4.0 · 离线开源字体排版交付版'
-    '</div>'
-    '</section>'
-)
-
-# 9. Build Dedicated 2-Level Dotted-Leader TOC Page (Page 2) with placeholders for 2-pass real page backfill
-toc_rows_html = []
-for ent in toc_entries:
-    cls = "toc-row toc-l1" if ent["level"] == 1 else "toc-row toc-l2"
-    pref = f'<span class="toc-prefix">{html.escape(ent["prefix"])}</span>' if ent["prefix"] else ""
-    label_render = ent.get("label_html") if ent["level"] == 2 else html.escape(ent["label"])
-    toc_rows_html.append(
-        f'<a class="{cls}" href="#{ent["id"]}">'
-        f'{pref}<span class="toc-label">{label_render}</span>'
-        f'<span class="toc-dots"></span>'
-        f'<span class="toc-p" data-toc-id="{ent["id"]}">00</span>'
-        f'</a>'
-    )
-
-toc_html = (
-    '<section class="toc-page">'
-    '<div class="toc-header">'
-    '<span class="toc-header-title">目 录</span>'
-    f'<span class="toc-header-sub">CONTENTS · {chapter_counter} CHAPTERS</span>'
-    '</div>'
-    '<div class="toc-list">' + "\n".join(toc_rows_html) + '</div>'
-    '</section>'
-)
-
-full_body = cover_html + "\n" + toc_html + "\n" + body_inner
-doc = doc[:body_m.start()] + body_open + full_body + body_close + doc[body_m.end():]
-
-# 10. Rewrite internal #anchors & de-linkify relative repository links
-rel_links_rewritten = 0
-toc_links_remapped = 0
-internal_targets: list[str] = []
-
-def rewrite_anchor(match: re.Match) -> str:
-    global rel_links_rewritten, toc_links_remapped
-    attrs = match.group(1)
-    inner = match.group(2)
-    if not re.search(r"\bhref\s*=", attrs, flags=re.IGNORECASE):
-        return match.group(0)
-    href_m = re.search(r'\bhref\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attrs, flags=re.IGNORECASE)
-    if not href_m:
-        sys.exit(f"ERROR: Unquoted or malformed <a href=...> attribute: {attrs[:120]}")
-    val_group = 1 if href_m.group(1) is not None else 2
-    href = html.unescape(href_m.group(val_group)).strip()
-    if href.startswith("#"):
-        frag = href[1:]
-        unquoted = urllib.parse.unquote(frag)
-        mapped = heading_id_map.get(frag) or heading_id_map.get(unquoted)
-        if mapped is not None:
-            toc_links_remapped += 1
-            internal_targets.append(mapped)
-            new_attrs = attrs[:href_m.start(val_group)] + f"#{mapped}" + attrs[href_m.end(val_group):]
-            return f"<a{new_attrs}>{inner}</a>"
-        internal_targets.append(frag)
-        return match.group(0)
-    if href.startswith("https://"):
-        return match.group(0)
-    if re.match(r"^(file:|http:|ftp:|javascript:|data:)", href, flags=re.IGNORECASE):
-        sys.exit(f"ERROR: Disallowed href scheme in document: {href}")
-    rel_links_rewritten += 1
-    return f'<span class="doc-ref">{inner}</span>'
-
-doc = re.sub(r"<a\b([^>]*)>(.*?)</a>", rewrite_anchor, doc, flags=re.IGNORECASE | re.DOTALL)
-
-# 11. Fail-closed audit of HTML IDs & internal #anchor targets & zero file://
-all_ids = {
-    html.unescape(m.group(1) if m.group(1) is not None else m.group(2))
-    for m in re.finditer(r'\bid\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', doc, flags=re.IGNORECASE)
-}
-bad_ids = [i for i in sorted(all_ids) if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", i)]
-if bad_ids:
-    sys.exit(f"ERROR: Non-ASCII or oversized HTML id(s) remain after rewrite: {bad_ids[:5]}")
-broken_targets = [t for t in internal_targets if t not in all_ids]
-if broken_targets:
-    sys.exit(f"ERROR: Broken internal #anchor target(s) in PDF HTML: {broken_targets[:5]}")
-if re.search(r"file://", doc, flags=re.IGNORECASE):
-    sys.exit("ERROR: Residual file:// URI found in processed HTML")
-
-# 12. Inject print CSS inline (stripping Pandoc default style)
-doc = re.sub(
-    r"<style>\s*/\*\s*Default styles provided by pandoc\..*?</style>",
-    "",
-    doc,
-    count=1,
-    flags=re.DOTALL,
-)
-style_block = f"<style>\n{css}\n</style>\n</head>"
-if "</head>" not in doc:
-    sys.exit("ERROR: Missing </head> in Pandoc HTML output")
-doc = doc.replace("</head>", style_block, 1)
-
-with open(out_html_path, "w", encoding="utf-8") as f:
-    f.write(doc)
-with open(toc_meta_path, "w", encoding="utf-8") as f:
-    json.dump(toc_entries, f, ensure_ascii=False, indent=2)
-
-print(
-    f"==> [build-docs-pdf] Inlined {images_inlined} image(s), built cover + {len(toc_entries)}-item 2-level TOC, "
-    f"rewrote {len(heading_id_map)} heading IDs & {rel_links_rewritten} relative links (0 file:// URIs)"
-)
+conf_xml = f"""<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>{font_dir}</dir>
+  <cachedir>{font_dir}/fc-cache</cachedir>
+  <alias>
+    <family>sans-serif</family>
+    <prefer>
+      <family>Source Han Sans SC</family>
+      <family>Noto Sans</family>
+    </prefer>
+  </alias>
+  <alias>
+    <family>monospace</family>
+    <prefer>
+      <family>Hack</family>
+      <family>DejaVu Sans Mono</family>
+      <family>Source Han Sans SC</family>
+    </prefer>
+  </alias>
+</fontconfig>
+"""
+conf_path.write_text(conf_xml, encoding="utf-8")
+print(f"      Pre-subsetted Source Han Sans SC (Regular+Bold, {len(unicodes)} unique codepoints) + Hack.")
 PYEOF
-
-mkdir -p "${CHROME_PROFILE}" "$(dirname "${OUTPUT_PDF}")"
-
-CHROME_ARGS=(
-    --headless
-    --disable-gpu
-    --disable-dev-shm-usage
-    --disable-extensions
-    --disable-background-networking
-    --host-resolver-rules="MAP * ~NOTFOUND"
-    --user-data-dir="${CHROME_PROFILE}"
-    --no-pdf-header-footer
-)
-if [[ "${VEXEL_PDF_NO_SANDBOX:-0}" == "1" ]]; then
-    echo "==> [build-docs-pdf] Note: VEXEL_PDF_NO_SANDBOX=1 requested (container userns fallback)" >&2
-    CHROME_ARGS+=(--no-sandbox)
+    SVG_FONTCONFIG="${TMP_DIR}/svg_fonts.conf"
+else
+    echo "WARNING: fontTools or SourceHanSans.ttc not found; falling back to system fontconfig for rsvg-convert." >&2
 fi
 
-echo "==> [build-docs-pdf] Pass 1: rendering layout PDF to measure exact physical page numbers..."
-"${BROWSER_BIN}" "${CHROME_ARGS[@]}" --print-to-pdf="${PASS1_PDF}" "file://${PASS1_HTML}"
-if [[ ! -s "${PASS1_PDF}" ]]; then
-    echo "ERROR: Pass 1 PDF generation produced an empty file" >&2
-    exit 1
-fi
+SVG_COUNT=0
+for svg in "${REPO_ROOT}"/docs/images/*.svg; do
+    [[ -f "${svg}" ]] || continue
+    base="$(basename "${svg}" .svg)"
+    if [[ -n "${SVG_FONTCONFIG}" ]]; then
+        FONTCONFIG_FILE="${SVG_FONTCONFIG}" rsvg-convert -f pdf "${svg}" -o "${TMP_DIR}/images/${base}.pdf"
+    else
+        rsvg-convert -f pdf "${svg}" -o "${TMP_DIR}/images/${base}.pdf"
+    fi
+    SVG_COUNT=$((SVG_COUNT + 1))
+done
+for png in "${REPO_ROOT}"/docs/images/*.png; do
+    [[ -f "${png}" ]] || continue
+    cp "${png}" "${TMP_DIR}/images/"
+done
 
-echo "==> [build-docs-pdf] Backfilling exact 2-pass real TOC page numbers from Pass 1 text..."
-python3 - "${PASS1_HTML}" "${PASS2_HTML}" "${PASS1_PDF}" "${TOC_META_JSON}" <<'PYEOF'
-import json
+# Generate high-legibility HUD zoom cutouts from the 1280x800 512p screenshots
+python3 - "${TMP_DIR}/images" <<'PYEOF'
+import sys
+from pathlib import Path
+from PIL import Image
+
+img_dir = Path(sys.argv[1])
+f1_path = img_dir / "hud-f1-memory.png"
+f3_path = img_dir / "hud-f3-sched-pip.png"
+f4_path = img_dir / "hud-f4-fs-audit.png"
+if f1_path.exists() and f3_path.exists() and f4_path.exists():
+    f1 = Image.open(f1_path)
+    # F1 dual accounting + ELF-ROCache band (verified pixel-exact on 1280x800 512p capture)
+    f1.crop((14, 390, 920, 438)).save(img_dir / "hud-f1-acct-zoom.png", optimize=True)
+    f3 = Image.open(f3_path)
+    # F3 4-CPU SMP load + Domain CPU Share bands
+    f3.crop((10, 126, 1270, 228)).save(img_dir / "hud-f3-domain-zoom.png", optimize=True)
+    # F3 top-right Mars Pathfinder PIP compare card (572x78, symmetrical twin with ZOOM D)
+    f3.crop((698, 44, 1270, 122)).save(img_dir / "hud-f3-pip-zoom.png", optimize=True)
+    f4 = Image.open(f4_path)
+    # F4 512-page cache Hit/Miss + Occupancy: 9/512 pages (36 KiB) | Dirty: 0 (576x80)
+    f4.crop((12, 102, 588, 182)).save(img_dir / "hud-f4-cache-zoom.png", optimize=True)
+    print("      Generated 4 lossless HUD zoom cutouts (F1 acct, F3 domain share, F3 PIP, F4 512p cache).")
+PYEOF
+echo "      Converted ${SVG_COUNT} SVGs to vector PDFs."
+
+echo "[2/5] Preprocessing Markdown -> Pandoc Highlighted LaTeX -> Editorial LaTeX..."
+python3 - "${INPUT_MD}" "${TEMPLATE_TEX}" "${THEME_JSON}" "${TMP_DIR}" <<'PYEOF'
 import re
 import subprocess
 import sys
+from pathlib import Path
 
-pass1_html_path, pass2_html_path, pass1_pdf_path, toc_meta_path = sys.argv[1:5]
+input_md = Path(sys.argv[1])
+template_tex = Path(sys.argv[2])
+theme_json = Path(sys.argv[3])
+tmp_dir = Path(sys.argv[4])
 
-with open(pass1_html_path, "r", encoding="utf-8") as f:
-    html_text = f.read()
-with open(toc_meta_path, "r", encoding="utf-8") as f:
-    toc_entries = json.load(f)
+# Detect Pandoc highlight flag (--syntax-highlighting in Pandoc 3.8+, fallback --highlight-style)
+pandoc_help = subprocess.check_output(["pandoc", "--help"], text=True)
+if "--syntax-highlighting" in pandoc_help:
+    hl_flag = f"--syntax-highlighting={theme_json}"
+else:
+    hl_flag = f"--highlight-style={theme_json}"
 
-raw_txt = subprocess.check_output(["pdftotext", pass1_pdf_path, "-"], text=True, errors="replace")
-# pdftotext appends trailing form-feed after last page
-pages = raw_txt.split("\x0c")
-if pages and pages[-1].strip() == "":
-    pages.pop()
+# Auto-extract 31 Skylighting *Tok macros directly from scripts/vexel-editorial.theme (single source of truth)
+sample_tex = subprocess.check_output(
+    ["pandoc", "-f", "markdown", "-t", "latex", "-s", hl_flag],
+    input="```rust\nfn main() { let x: u32 = 1; }\n```\n",
+    text=True,
+)
+tok_lines = []
+for ln in sample_tex.splitlines():
+    if re.match(r"^\\newcommand\{\\[A-Za-z]+Tok\}", ln) or re.match(r"^\\newcommand\{\\NormalTok\}", ln):
+        tok_lines.append(ln)
+if len(tok_lines) < 20:
+    raise SystemExit(f"ERROR: Failed to extract Pandoc *Tok macros from {theme_json} (got {len(tok_lines)})")
+highlight_defs = "\n".join(tok_lines)
 
-def norm(s: str) -> str:
-    return re.sub(r"[\s\u00a0]+", "", s).lower()
+md_text = input_md.read_text(encoding="utf-8")
 
-def heading_tokens(s: str) -> list[str]:
-    cjk = re.findall(r"[\u4e00-\u9fff]{2,}", s)
-    if cjk:
-        return cjk
-    return re.findall(r"[a-z0-9_]{3,}", s.lower())
-
-norm_pages = [norm(p) for p in pages]
-total_pages = len(norm_pages)
-
-# Locate the first body page (the page containing CHAPTER 01)
-body_start_page = 3
-for idx, np in enumerate(norm_pages, 1):
-    if idx >= 2 and "chapter01" in np:
-        body_start_page = idx
+# 1. Strip top title, metadata blockquote, and manual ## 目录 list (handled by cover + \tableofcontents)
+lines = md_text.splitlines()
+start_idx = 0
+for idx, line in enumerate(lines):
+    if re.match(r"^## 第\s*1\s*章", line):
+        start_idx = idx
         break
+body_md = "\n".join(lines[start_idx:])
 
-page_map: dict[str, int] = {}
-search_cursor = body_start_page
+# 2. Strip trailing CC BY-SA footer line from body (replaced by styled colophon at end)
+body_md = re.sub(r"\n---\s*\n\*本文档依据.*$", "\n", body_md, flags=re.S)
 
-def page_matches(ent: dict, pno: int) -> bool:
-    np = norm_pages[pno - 1]
-    if ent["level"] == 1 and "chapter_num" in ent:
-        kicker = f"chapter{ent['chapter_num']:02d}"
-        if kicker in np:
-            return True
-    cand_full = norm(ent["search_text"])
-    cand_label = norm(ent["label"])
-    if cand_full in np or (len(cand_label) >= 6 and cand_label in np):
+# 3. Replace relative .md links like [docs/BENCHMARKS.md](./BENCHMARKS.md) with clean monospace text
+def replace_md_link(m):
+    label = m.group(1)
+    target = m.group(2)
+    if target.startswith(("http://", "https://")):
+        return m.group(0)
+    if target.endswith((".svg", ".png", ".pdf")):
+        return m.group(0)
+    clean_lbl = label.strip("`")
+    return f"`{clean_lbl}`"
+
+body_md = re.sub(r"(?<!!)\[([^\]]+)\]\(([^)]+)\)", replace_md_link, body_md)
+
+# 4. Replace the 4 consecutive HUD PNGs with a two-tier showcase (2x2 overview + full-width zoomed bands)
+hud_block_re = re.compile(
+    r"!\[([^\]]*)\]\(\./images/hud-f1-memory\.png\)\s+"
+    r"!\[([^\]]*)\]\(\./images/hud-f2-vmm\.png\)\s+"
+    r"!\[([^\]]*)\]\(\./images/hud-f3-sched-pip\.png\)\s+"
+    r"!\[([^\]]*)\]\(\./images/hud-f4-fs-audit\.png\)",
+    flags=re.M,
+)
+
+HUD_GRID_TEX = r"""
+```{=latex}
+\par\vspace{4pt}\noindent
+\begin{minipage}{\linewidth}
+  \begin{singlespace}
+  \centering
+  \begin{minipage}[t]{0.488\linewidth}
+    \centering
+    {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.45pt}\fcolorbox{VexelBorder}{VexelInk}{\includegraphics[width=\dimexpr\linewidth-0.9pt\relax]{images/hud-f1-memory.png}}}\\[3pt]
+    {\bfseries\fontsize{8.0pt}{10.5pt}\selectfont\color{VexelTitle}F1 · Memory}\hspace{0.4em}{\fontsize{7.2pt}{10pt}\selectfont\color{VexelMuted}Buddy、SLUB、逻辑与物理分账与 ELF-ROCache}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.488\linewidth}
+    \centering
+    {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.45pt}\fcolorbox{VexelBorder}{VexelInk}{\includegraphics[width=\dimexpr\linewidth-0.9pt\relax]{images/hud-f2-vmm.png}}}\\[3pt]
+    {\bfseries\fontsize{8.0pt}{10.5pt}\selectfont\color{VexelTitle}F2 · VMM/PT}\hspace{0.4em}{\fontsize{7.2pt}{10pt}\selectfont\color{VexelMuted}4K/2M 混合页表遍历与内核 VMA 全览}
+  \end{minipage}
+  \par\vspace{6pt}
+  \begin{minipage}[t]{0.488\linewidth}
+    \centering
+    {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.45pt}\fcolorbox{VexelBorder}{VexelInk}{\includegraphics[width=\dimexpr\linewidth-0.9pt\relax]{images/hud-f3-sched-pip.png}}}\\[3pt]
+    {\bfseries\fontsize{8.0pt}{10.5pt}\selectfont\color{VexelTitle}F3 · Sched/PIP}\hspace{0.4em}{\fontsize{7.2pt}{10pt}\selectfont\color{VexelMuted}4 核负载、执行域份额与 PIP 甘特图}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.488\linewidth}
+    \centering
+    {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.45pt}\fcolorbox{VexelBorder}{VexelInk}{\includegraphics[width=\dimexpr\linewidth-0.9pt\relax]{images/hud-f4-fs-audit.png}}}\\[3pt]
+    {\bfseries\fontsize{8.0pt}{10.5pt}\selectfont\color{VexelTitle}F4 · FS/Audit}\hspace{0.4em}{\fontsize{7.2pt}{10pt}\selectfont\color{VexelMuted}512 页缓存（9/512）、CAS 去重与审计环}
+  \end{minipage}
+
+  \par\vspace{5pt}
+  {\color{VexelRule}\rule{\linewidth}{0.45pt}}\par\vspace{4.5pt}
+
+  % Lower Tier: High-Legibility Quad Zoom Cutouts (full-width + symmetrical twin bottom cards)
+  \raggedright
+  {\bfseries\fontsize{7.3pt}{9.5pt}\selectfont\color{VexelTeal}ZOOM A · F1 逻辑与物理分账、ELF-ROCache 状态条（原图 y=390–438）}\\[2pt]
+  {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.55pt}\fcolorbox{VexelTeal}{VexelInk}{\includegraphics[width=\dimexpr\linewidth-1.1pt\relax]{images/hud-f1-acct-zoom.png}}}\\[4.5pt]
+
+  {\bfseries\fontsize{7.3pt}{9.5pt}\selectfont\color{VexelBrandMid}ZOOM B · F3 四核 SMP 负载与执行域 CPU 份额（原图 y=126–228）}\\[2pt]
+  {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.55pt}\fcolorbox{VexelBrandMid}{VexelInk}{\includegraphics[width=\dimexpr\linewidth-1.1pt\relax]{images/hud-f3-domain-zoom.png}}}\\[4.5pt]
+
+  \begin{minipage}[t]{0.488\linewidth}
+    {\bfseries\fontsize{7.2pt}{9.4pt}\selectfont\color{VexelAmber}ZOOM C · F3 优先级反转 PIP（22t → 2t）}\\[2pt]
+    {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.55pt}\fcolorbox{VexelAmber}{VexelInk}{\includegraphics[width=\dimexpr\linewidth-1.1pt\relax]{images/hud-f3-pip-zoom.png}}}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.488\linewidth}
+    {\bfseries\fontsize{7.2pt}{9.4pt}\selectfont\color{VexelTealDeep}ZOOM D · F4 512 页缓存（9/512 pages）}\\[2pt]
+    {\setlength{\fboxsep}{0pt}\setlength{\fboxrule}{0.55pt}\fcolorbox{VexelTealDeep}{VexelInk}{\includegraphics[width=\dimexpr\linewidth-1.1pt\relax]{images/hud-f4-cache-zoom.png}}}
+  \end{minipage}
+
+  \par\vspace{4pt}
+  {\fontsize{7.3pt}{10.2pt}\selectfont\color{VexelSlate}%
+  \textbf{\color{VexelTitle}采集环境：}x86\_64 4 核 SMP · UEFI/OVMF + KVM · 256 MiB · AHCI DMA + e1000 · 1280×800（提交边界 \texttt{IF=1}）；F4 同时展示 512 页缓存（\texttt{9/512}）与 64 槽安全审计环（\texttt{Tot=41}）。}
+
+  \par\vspace{5pt}
+  \centering
+  {\fontsize{8.3pt}{11.8pt}\selectfont{\bfseries\color{VexelBrand}图 7-1}\hspace{0.45em}{\color{VexelKicker}4 核 SMP UEFI/KVM 实机采集的 F1–F4 实时观测面板总览与四项关键判据局部放大}}
+  \end{singlespace}
+\end{minipage}\par\vspace{6pt}
+```
+"""
+
+if hud_block_re.search(body_md):
+    body_md = hud_block_re.sub(lambda _: HUD_GRID_TEX, body_md, count=1)
+
+# 5. Shift Markdown headings up by 1, inject chapter/appendix kickers, normalize fenced code blocks
+#    with explicit language markers while letting Pandoc highlight real source languages natively!
+LANG_BADGE_MAP = {
+    "rust": ("code", "Rust"),
+    "rs": ("code", "Rust"),
+    "bash": ("code", "Shell"),
+    "sh": ("code", "Shell"),
+    "shell": ("code", "Shell"),
+    "c": ("code", "C"),
+    "make": ("code", "Makefile"),
+    "makefile": ("code", "Makefile"),
+    "python": ("code", "Python"),
+    "py": ("code", "Python"),
+    "json": ("code", "JSON"),
+}
+
+fig_chap = 0
+fig_sub = 0
+out_lines = []
+in_fence = False
+fence_lang = ""
+fence_buf = []
+
+def flush_fence(lang: str, buf: list[str], target: list[str]):
+    low = lang.lower().strip()
+    if low == "{=latex}":
+        target.append("```{=latex}")
+        target.extend(buf)
+        target.append("```")
+        return
+    keep_together = len(buf) <= 30
+    if low in LANG_BADGE_MAP:
+        kind, badge = LANG_BADGE_MAP[low]
+        env = "vexelcodekeep" if keep_together else "vexelcode"
+        target.append("")
+        target.append("```{=latex}")
+        if not keep_together:
+            target.append(r"\par\Needspace*{8\baselineskip}")
+        target.append(f"\\begin{{{env}}}[{badge}]")
+        target.append("```")
+        target.append(f"```{low}")
+        target.extend(buf)
+        target.append("```")
+        target.append("```{=latex}")
+        target.append(f"\\end{{{env}}}")
+        target.append("```")
+        target.append("")
+    else:
+        # Plain text / walkthrough / console output -> fvextra Verbatim inside vexelplain/vexelplainkeep
+        code_joined = "\n".join(buf)
+        badge = "Console" if any(k in code_joined for k in ("vexel-sh>", "vexel>", "[EXP-E4]", "Scoreboard", "[ FAIL", "[ PASS", "TOTAL:")) else "Walkthrough"
+        env = "vexelplainkeep" if keep_together else "vexelplain"
+        target.append("")
+        target.append("```{=latex}")
+        if not keep_together:
+            target.append(r"\par\Needspace*{8\baselineskip}")
+        target.append(f"\\begin{{{env}}}[{badge}]")
+        target.append(r"\begin{Verbatim}[fontsize=\fontsize{7.5pt}{10.2pt}\selectfont,breaklines=true,breakanywhere=true,breaksymbolleft={\color{VexelMuted}\tiny$\hookrightarrow$\,},breaksymbolright={},breakindent=1.5em,tabsize=4]")
+        target.extend(buf)
+        target.append(r"\end{Verbatim}")
+        target.append(f"\\end{{{env}}}")
+        target.append("```")
+        target.append("")
+
+for line in body_md.splitlines():
+    m_fence = re.match(r"^```(.*)$", line.strip())
+    if m_fence:
+        if not in_fence:
+            in_fence = True
+            fence_lang = m_fence.group(1).strip()
+            fence_buf = []
+        else:
+            in_fence = False
+            flush_fence(fence_lang, fence_buf, out_lines)
+            fence_lang = ""
+            fence_buf = []
+        continue
+    if in_fence:
+        fence_buf.append(line)
+        continue
+
+    m_ch = re.match(r"^## (第\s*(\d+)\s*章)\s+(.+)$", line)
+    if m_ch:
+        fig_chap = int(m_ch.group(2))
+        fig_sub = 0
+        out_lines.append("")
+        out_lines.append("```{=latex}")
+        if fig_chap == 6:
+            out_lines.append(r"\addtocontents{toc}{\protect\clearpage}")
+        out_lines.append(f"\\setvexelkicker{{CHAPTER {fig_chap:02d}}}")
+        out_lines.append("```")
+        out_lines.append("# " + m_ch.group(1) + " " + m_ch.group(3))
+        continue
+
+    m_app = re.match(r"^## (附录\s*([A-Z]))\s+(.+)$", line)
+    if m_app:
+        fig_sub = 0
+        out_lines.append("")
+        out_lines.append("```{=latex}")
+        out_lines.append(f"\\setvexelkicker{{APPENDIX {m_app.group(2)}}}")
+        out_lines.append("```")
+        out_lines.append("# " + m_app.group(1) + " " + m_app.group(3))
+        continue
+
+    if line.startswith("#### "):
+        out_lines.append("### " + line[5:])
+        continue
+    if line.startswith("### "):
+        out_lines.append("## " + line[4:])
+        continue
+    # Ensure blank line before bullet list item when preceded by normal paragraph prose
+    if re.match(r"^- ", line) and out_lines and out_lines[-1].strip() and not re.match(r"^(\s*-\s|\s*\d+\.\s|#|\||>)", out_lines[-1]):
+        out_lines.append("")
+    m_img = re.match(r"^!\[([^\]]+)\]\(\./images/([^)]+)\.svg\)\s*$", line)
+    if m_img:
+        fig_sub += 1
+        alt = m_img.group(1)
+        base = m_img.group(2)
+        esc = (
+            alt.replace("\\", r"\textbackslash{}")
+            .replace("&", r"\&")
+            .replace("%", r"\%")
+            .replace("#", r"\#")
+            .replace("_", r"\_")
+            .replace("^", r"\^{}")
+        )
+        fig_width_opt = ""
+        if base == "vexelos-arch":
+            fig_width_opt = r"[0.78\linewidth]"
+        elif base == "labs-teaching-closed-loop":
+            fig_width_opt = r"[0.86\linewidth]"
+        out_lines.append("")
+        out_lines.append("```{=latex}")
+        out_lines.append(f"\\vexelfigure{fig_width_opt}{{images/{base}.pdf}}{{图 {fig_chap}-{fig_sub}}}{{{esc}}}")
+        out_lines.append("```")
+        out_lines.append("")
+        continue
+    out_lines.append(line)
+
+body_md = "\n".join(out_lines)
+
+# Write preprocessed markdown and run Pandoc WITH native syntax highlighting
+prep_md = tmp_dir / "design_prep.md"
+prep_md.write_text(body_md, encoding="utf-8")
+
+raw_tex = subprocess.check_output(
+    [
+        "pandoc",
+        str(prep_md),
+        "--from=markdown+tex_math_dollars+pipe_tables+fenced_code_blocks+backtick_code_blocks+strikeout+raw_tex-auto_identifiers",
+        "--to=latex",
+        "--top-level-division=section",
+        hl_flag,
+        "--wrap=none",
+    ],
+    text=True,
+)
+
+# 6. Post-process Pandoc LaTeX
+raw_tex = raw_tex.replace(r"\begin{quote}", r"\begin{vexelquote}")
+raw_tex = raw_tex.replace(r"\end{quote}", r"\end{vexelquote}")
+
+# Inject \texorpdfstring{\enspace{}}{ } AFTER Pandoc so PDF bookmarks keep a real ASCII space
+# (Pandoc strips raw TeX when creating its own outer \texorpdfstring if placed in Markdown headings)
+raw_tex = re.sub(
+    r"\\section\{(第\s*\d+\s*章)\s+",
+    r"\\section{\1\\texorpdfstring{\\enspace{}}{ }",
+    raw_tex,
+)
+raw_tex = re.sub(
+    r"\\section\{(附录\s*[A-Z])\s+",
+    r"\\section{\1\\texorpdfstring{\\enspace{}}{ }",
+    raw_tex,
+)
+
+# Upgrade Pandoc longtables: singlespace + Editorial header tint + subtle zebra striping + right-aligned numbers
+lt_pattern = re.compile(r"\\begin\{longtable\}\[\]\{@\{\}(.*?)@\{\}\}(.*?)\\end\{longtable\}", flags=re.S)
+
+def strip_tex_for_len(s: str) -> str:
+    s = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\[a-zA-Z]+", "", s)
+    s = re.sub(r"[{}$\\]", "", s)
+    return s.strip()
+
+def visual_len(s: str) -> float:
+    plain = strip_tex_for_len(s)
+    w = 0.0
+    for ch in plain:
+        w += 1.75 if ord(ch) > 127 else 1.0
+    return max(w, 3.0)
+
+def looks_numeric(s: str) -> bool:
+    plain = strip_tex_for_len(s)
+    if not plain or plain in ("—", "-", "N/A"):
         return True
-    pref = norm(ent.get("prefix", ""))
-    toks = heading_tokens(ent["label"])
-    if pref and pref not in np:
-        return False
-    return bool(toks) and all(t in np for t in toks)
+    # Match numbers, signed percentages, cycles, multipliers, counts like 12,345 / -43.5% / 4.79x / 30/30
+    return bool(re.fullmatch(r"[+\-−~≈<>]*[\d,.\s/]+(?:[%×xBMKkG]|pp|cyc|B|KiB|MiB|s|ms|ticks|p|f)?(?:\s*\([+\-−\d.,%×x\s]+\))?", plain))
 
-for ent in toc_entries:
-    key = ent["id"]
-    found = None
-    for pno in range(search_cursor, total_pages + 1):
-        if page_matches(ent, pno):
-            found = pno
-            break
-    if found is None:
-        for pno in range(body_start_page, total_pages + 1):
-            if page_matches(ent, pno):
-                found = pno
+def process_longtable(m):
+    colspec_raw = m.group(1)
+    body = m.group(2)
+
+    aligns = re.findall(r">\{\\(raggedright|raggedleft|centering)\\arraybackslash\}", colspec_raw)
+    ncols = len(aligns)
+    if ncols == 0:
+        return m.group(0)
+
+    head_m = re.search(r"\\toprule\\noalign\{\}\s*(.*?)\\midrule\\noalign\{\}", body, flags=re.S)
+    body_part_m = re.search(r"\\endlastfoot\s*(.*)$", body, flags=re.S)
+    if not body_part_m:
+        body_part_m = re.search(r"\\endhead\s*(.*)$", body, flags=re.S)
+
+    col_weights = [4.0] * ncols
+    head_max_tok = [4.0] * ncols
+    row_count = 0
+    rows = []
+
+    if head_m:
+        hrow = re.sub(r"(\\tabularnewline|\\\\)\s*$", "", head_m.group(1).strip()).strip()
+        hcells = [c.strip() for c in re.split(r"(?<!\\)&", hrow)]
+        for i, c in enumerate(hcells[:ncols]):
+            col_weights[i] = max(col_weights[i], min(visual_len(c) * 0.90, 22.0))
+            plain_h = strip_tex_for_len(c)
+            toks = re.split(r"[\s/（()）+·]+", plain_h)
+            if toks:
+                head_max_tok[i] = max(head_max_tok[i], max(len(t) for t in toks) * 1.35)
+
+    if body_part_m:
+        rows = [r.strip() for r in re.split(r"\\tabularnewline|\\\\", body_part_m.group(1)) if r.strip()]
+        row_count = len(rows)
+        col_lens = [[] for _ in range(ncols)]
+        col_num_hits = [0] * ncols
+        for r in rows:
+            cells = [c.strip() for c in re.split(r"(?<!\\)&", r)]
+            for i, c in enumerate(cells[:ncols]):
+                col_lens[i].append(visual_len(c))
+                if looks_numeric(c):
+                    col_num_hits[i] += 1
+        for i in range(ncols):
+            if col_lens[i]:
+                col_lens[i].sort()
+                # For compact tables (<=4 rows, e.g. Appendix A.1 ISO fingerprints), use max length so no filename wraps
+                p80 = col_lens[i][-1] if (row_count <= 4 and ncols <= 4) else col_lens[i][int(0.8 * (len(col_lens[i]) - 1))]
+                if p80 <= 8.5 and col_weights[i] > 11.0:
+                    col_weights[i] = min(col_weights[i], max(13.5, head_max_tok[i]))
+                else:
+                    # Allow wide SHA-256 hex columns enough width for single-line hashes alongside single-line filenames
+                    max_cap = 82.0 if p80 >= 60.0 else 54.0
+                    # Give compact "190.43M (4.90M)" value(P95) columns a uniform boost so all 10 Exp E2 rows stay single-line
+                    if head_m and i < len(hcells) and "中位 (P95)" in strip_tex_for_len(hcells[i]):
+                        col_weights[i] = max(col_weights[i], max(p80, 14.5) * 1.78)
+                    else:
+                        col_weights[i] = max(col_weights[i], min(p80 * 1.22, max_cap))
+            # Auto right-align numeric columns (except first column and explicitly centered columns)
+            if i > 0 and row_count >= 2 and aligns[i] == "raggedright" and col_num_hits[i] >= row_count * 0.8:
+                aligns[i] = "raggedleft"
+
+    min_frac = 0.064 if ncols >= 7 else 0.085
+    total_w = sum(col_weights)
+    fracs = [max(min_frac, w / total_w) for w in col_weights]
+    s_frac = sum(fracs)
+    fracs = [f / s_frac for f in fracs]
+
+    tabcolsep_pt = 3.0 if ncols >= 8 else (3.8 if ncols >= 6 else 4.5)
+    font_size_cmd = (
+        r"\fontsize{7.3pt}{9.5pt}\selectfont"
+        if ncols >= 8
+        else (r"\fontsize{7.8pt}{10.2pt}\selectfont" if ncols >= 6 else r"\fontsize{8.2pt}{10.8pt}\selectfont")
+    )
+
+    deduct_pt = 2.0 * (ncols - 1) * tabcolsep_pt
+    new_cols = []
+    for al, fr in zip(aligns, fracs):
+        new_cols.append(
+            f">{{\\{al}\\arraybackslash\\hspace{{0pt}}\\rule{{0pt}}{{0.96\\baselineskip}}}}p{{\\dimexpr {fr:.4f}\\linewidth - {deduct_pt * fr:.2f}pt\\relax}}<{{\\rule[-0.32\\baselineskip]{{0pt}}{{0pt}}}}"
+        )
+    new_colspec = "@{}" + "".join(new_cols) + "@{}"
+
+    def style_head(hm):
+        hcontent = hm.group(1).strip()
+        hcontent = re.sub(r"\\begin\{minipage\}\[[bt]\]\{\\linewidth\}\\(?:raggedright|raggedleft|centering)\s*", "", hcontent)
+        hcontent = hcontent.replace("\\end{minipage}", "").strip()
+        row_end = ""
+        m_end = re.search(r"(\\tabularnewline|\\\\)\s*$", hcontent)
+        if m_end:
+            row_end = m_end.group(1)
+            hcontent = hcontent[: m_end.start()].strip()
+        cells = [c.strip() for c in re.split(r"(?<!\\)&", hcontent)]
+        styled_cells = [f"{{\\bfseries\\color{{VexelTitle}}{c.replace('+', '+\\allowbreak{}')}}}" for c in cells]
+        return (
+            r"\arrayrulecolor{VexelTableEdge}\specialrule{0.8pt}{0pt}{0pt}\arrayrulecolor{VexelBorder}\noalign{}"
+            + "\n\\rowcolor{VexelHeadBg}\n"
+            + " & ".join(styled_cells)
+            + f" {row_end}\n"
+            + r"\arrayrulecolor{VexelTableEdge}\specialrule{0.5pt}{0pt}{0pt}\arrayrulecolor{VexelBorder}\noalign{}"
+        )
+
+    new_body = re.sub(r"\\toprule\\noalign\{\}(.*?)\\midrule\\noalign\{\}", style_head, body, flags=re.S)
+    new_body = new_body.replace(
+        r"\bottomrule\noalign{}",
+        r"\arrayrulecolor{VexelTableEdge}\specialrule{0.8pt}{0pt}{0pt}\arrayrulecolor{VexelBorder}\noalign{}",
+    )
+    new_body = re.sub(r"\\begin\{minipage\}\[[bt]\]\{\\linewidth\}\\(?:raggedright|raggedleft|centering)\s*", "", new_body)
+    new_body = new_body.replace("\\end{minipage}", "")
+
+    # Pure white Swiss table data rows + 0.35pt #D1D1D6 hairline between rows
+    m_split = re.search(r"(\\endlastfoot\s*)(.*)$", new_body, flags=re.S)
+    if m_split:
+        prefix = new_body[: m_split.start()] + m_split.group(1)
+        data_sec = m_split.group(2)
+        data_rows = [r.strip() for r in re.split(r"\\tabularnewline|\\\\", data_sec) if r.strip()]
+        if data_rows:
+            styled_rows = [r"\rowcolor{white}" + "\n" + dr for dr in data_rows]
+            joined_rows = " \\\\\n\\arrayrulecolor{VexelBorder}\\hline\n".join(styled_rows) + " \\\\\n"
+            new_body = prefix + joined_rows
+
+    need_guard = ""
+    if 1 <= row_count <= 5 and body_part_m:
+        est_body_lines = 0
+        for r in rows:
+            cells = [c.strip() for c in re.split(r"(?<!\\)&", r)]
+            row_lines = 1
+            for i, c in enumerate(cells[:ncols]):
+                col_chars = max(12.0, fracs[i] * 88.0)
+                row_lines = max(row_lines, int(visual_len(c) / col_chars) + 1)
+            est_body_lines += row_lines
+        if est_body_lines <= 12:
+            need_guard = f"\\par\\Needspace*{{{min(est_body_lines + 4, 15)}\\baselineskip}}\n"
+
+    return (
+        f"\n{need_guard}\\begin{{singlespace}}\n{{\\sffamily{font_size_cmd}\\renewcommand{{\\arraystretch}}{{1.22}}\\setlength{{\\tabcolsep}}{{{tabcolsep_pt}pt}}\\setlength{{\\arrayrulewidth}}{{0.35pt}}\n"
+        f"\\begin{{longtable}}[]{{{new_colspec}}}{new_body}\\end{{longtable}}}}\n\\end{{singlespace}}\n"
+    )
+
+raw_tex = lt_pattern.sub(process_longtable, raw_tex)
+
+# Flush any pending near-full page deterministically before every Pandoc longtable enters \LT@start
+raw_tex = raw_tex.replace(
+    r"{\def\LTcaptype{none}",
+    "\\par\\Needspace*{7\\baselineskip}\n{\\def\\LTcaptype{none}",
+)
+
+# Keep Chapter 9 crisp on 2 balanced pages (pulling the 2-line §9.3 tail onto p.2 of Chapter 9)
+def compact_chapter_9(m):
+    blk = m.group(1)
+    blk = blk.replace(r"\begin{vexelplainkeep}[Console]", r"\vspace{-4pt}\begin{vexelplainkeep}[Console]")
+    blk = blk.replace(r"\end{vexelplainkeep}", r"\end{vexelplainkeep}\vspace{-4pt}")
+    return (
+        "{\\setstretch{1.29}\\setlength{\\parskip}{3.0pt plus 0.6pt minus 0.4pt}"
+        "\\setlength{\\LTpre}{3.0pt}\\setlength{\\LTpost}{3.5pt}"
+        "\\titlespacing*{\\subsection}{0pt}{7.0pt plus 1.2pt minus 1pt}{2.8pt}\n"
+        + blk
+        + "\n}\n"
+    )
+
+raw_tex = re.sub(
+    r"(\\section\{第\s*9\s*章.*?)(?=\\setvexelkicker\{CHAPTER 10\})",
+    compact_chapter_9,
+    raw_tex,
+    count=1,
+    flags=re.S,
+)
+
+# Slightly tighten §10.3 + compact §10.4 bibliography so all 20 references fit cleanly on one page
+raw_tex = re.sub(
+    r"(\\subsection\{10\.3 许可、第三方组件与 AI 使用说明\}.*?)(?=\\subsection\{10\.4 参考文献\})",
+    lambda m: "{\\setstretch{1.34}\\setlength{\\parskip}{3.6pt}\\def\\tightlist{\\setlength{\\itemsep}{1.0pt}\\setlength{\\parskip}{0pt}}\n" + m.group(1) + "\n}\n",
+    raw_tex,
+    count=1,
+    flags=re.S,
+)
+raw_tex = re.sub(
+    r"(\\subsection\{10\.4 参考文献\}\s*)(\\begin\{enumerate\}.*?\\end\{enumerate\})",
+    r"\\vspace{-3pt}\1\\begin{singlespace}{\\fontsize{7.85pt}{10.2pt}\\selectfont\\def\\tightlist{\\setlength{\\itemsep}{0.6pt}\\setlength{\\parskip}{0pt}}\\setlist[enumerate]{leftmargin=1.8em,itemsep=0.6pt,topsep=1.2pt,parsep=0pt}\n\2\n}\\end{singlespace}",
+    raw_tex,
+    count=1,
+    flags=re.S,
+)
+
+# Keep Appendix A (A.1 + A.2 + external-c-cmp note) crisp on one single page without a 2-3 row widow tail
+def compact_appendix_a(m):
+    blk = m.group(1)
+    blk = blk.replace(r"\renewcommand{\arraystretch}{1.22}", r"\renewcommand{\arraystretch}{1.04}")
+    blk = blk.replace(r"\fontsize{8.2pt}{10.8pt}\selectfont", r"\fontsize{7.5pt}{9.6pt}\selectfont")
+    return (
+        "{\\setstretch{1.28}\\setlength{\\parskip}{3.2pt plus 0.8pt minus 0.5pt}"
+        "\\setlength{\\LTpre}{3.0pt}\\setlength{\\LTpost}{4.0pt}"
+        "\\def\\tightlist{\\setlength{\\itemsep}{0.8pt}\\setlength{\\parskip}{0pt}}"
+        "\\titlespacing*{\\subsection}{0pt}{7.5pt plus 1.5pt minus 1pt}{3.0pt}\n"
+        + blk
+        + "\n}\n"
+    )
+
+raw_tex = re.sub(
+    r"(\\section\{附录\s*A.*?)(?=\\setvexelkicker\{APPENDIX B\})",
+    compact_appendix_a,
+    raw_tex,
+    count=1,
+    flags=re.S,
+)
+
+# Guard against LaTeX \@afterheading + longtable ghost header
+raw_tex = re.sub(
+    r"(\\subsection\{[^\n]+\})\s*\n(\s*\\par\\Needspace\*\{[^\n]+\}\n\{\\def\\LTcaptype\{none\}|\s*\{\\def\\LTcaptype\{none\})",
+    r"\1\n\n\\leavevmode\\par\\vspace{-\\baselineskip}\n\2",
+    raw_tex,
+)
+
+# 7. Inline code dual-mode (\vexelpill for short prose tokens, breakable \texttt elsewhere) + Unicode math symbols
+# Protect Highlighting and Verbatim environments from prose post-processing!
+protected_re = re.compile(r"(\\begin\{(?:Highlighting|Verbatim)\}.*?\\end\{(?:Highlighting|Verbatim)\})", flags=re.S)
+parts = protected_re.split(raw_tex)
+
+sym_map = {
+    "→": r"\ensuremath{\rightarrow}",
+    "←": r"\ensuremath{\leftarrow}",
+    "↔": r"\ensuremath{\leftrightarrow}",
+    "≥": r"\ensuremath{\ge}",
+    "≤": r"\ensuremath{\le}",
+    "≈": r"\ensuremath{\approx}",
+    "≠": r"\ensuremath{\neq}",
+    "×": r"\ensuremath{\times}",
+    "±": r"\ensuremath{\pm}",
+    "∈": r"\ensuremath{\in}",
+    "∅": r"\ensuremath{\varnothing}",
+    "µ": r"\ensuremath{\mu}",
+    "²": r"\ensuremath{^2}",
+    "³": r"\ensuremath{^3}",
+    "₀": r"\ensuremath{_0}",
+    "₁": r"\ensuremath{_1}",
+    "₂": r"\ensuremath{_2}",
+}
+
+def transform_texttt_in_segment(seg: str) -> str:
+    # Split further so headings and longtable environments never receive \vexelpill (keep breakable \texttt)
+    sub_re = re.compile(
+        r"(\\begin\{longtable\}.*?\\end\{longtable\}|\\(?:section|subsection|subsubsection|vexelfigure)\{[^\n]*\})",
+        flags=re.S,
+    )
+    subparts = sub_re.split(seg)
+
+    def make_breakable_tt(m):
+        inner = m.group(1)
+        plain = re.sub(r"\\([_#%&$^{} ])", r"\1", inner)
+        plain = plain.replace(r"\/", "")
+        if re.fullmatch(r"[0-9a-fA-F]{32,}", inner):
+            inner = r"\allowbreak{}".join(inner[j : j + 16] for j in range(0, len(inner), 16))
+            return r"\texttt{" + inner + "}"
+        # Keep compact numeric ratios (e.g. 30/0/0, 29/1/0, 17/11/2, 9/512) unbroken inside \mbox
+        if re.fullmatch(r"\d+(?:/\d+)+", plain):
+            return r"\mbox{\texttt{" + inner + "}}"
+        # Convert Pandoc's escaped spaces inside \texttt into breakable spaces
+        inner = inner.replace(r"\ ", " ")
+        # Only allow underscore breaks on longer identifiers (>12 chars) so short tokens like ELF_CACHE stay intact
+        if len(plain) > 12:
+            inner = inner.replace(r"\_", r"\_\allowbreak{}")
+        # Never split italic correction \/ or digit/digit ratios like 29/1/0
+        inner = re.sub(r"(?<!\\)(?<!\d)/(?!\d)", r"/\\allowbreak{}", inner)
+        # Never split thousands separators inside numbers like 6,825 or 1,108.7k
+        inner = re.sub(r",(?!\d)", r",\\allowbreak{}", inner)
+        inner = inner.replace("::", r"::\allowbreak{}")
+        inner = inner.replace(r"\{", r"\{\allowbreak{}")
+        inner = inner.replace("{[}", r"{[}\allowbreak{}")
+        return r"\texttt{" + inner + "}"
+
+    def inject_cjk_code_sep(s: str) -> str:
+        # Balanced-brace scanner for \texttt{...} and \vexelpill{...} adjacent to CJK characters
+        out = []
+        pos = 0
+        n = len(s)
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        while pos < n:
+            m_cmd = re.search(r"\\(texttt|vexelpill)\{", s[pos:])
+            if not m_cmd:
+                out.append(s[pos:])
                 break
-    if found is None:
-        sys.exit(f"ERROR: Could not locate TOC heading '{ent['search_text']}' in Pass 1 PDF pages {body_start_page}..{total_pages}")
-    page_map[key] = found
-    search_cursor = found
+            cmd_start = pos + m_cmd.start()
+            cmd_name = m_cmd.group(1)
+            sep_macro = r"\vexelpillsep{}" if cmd_name == "vexelpill" else r"\vexelttsep{}"
+            # Find matching closing brace
+            brace_start = pos + m_cmd.end() - 1
+            depth = 1
+            j = brace_start + 1
+            while j < n and depth > 0:
+                if s[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if s[j] == "{":
+                    depth += 1
+                elif s[j] == "}":
+                    depth -= 1
+                j += 1
+            cmd_end = j  # one past closing '}'
 
-def replace_toc_p(m: re.Match) -> str:
-    tid = m.group(1)
-    pno = page_map[tid]
-    return f'<span class="toc-p" data-toc-id="{tid}">{pno}</span>'
+            # Prefix before command: check if ends with CJK (+ optional spaces)
+            prefix = s[pos:cmd_start]
+            m_pre = re.search(r"([\u4e00-\u9fff])[ \t]*$", prefix)
+            if m_pre:
+                prefix = prefix[: m_pre.start() + 1] + sep_macro
+            out.append(prefix)
+            out.append(s[cmd_start:cmd_end])
 
-html_pass2 = re.sub(
-    r'<span class="toc-p" data-toc-id="([^"]+)">00</span>',
-    replace_toc_p,
-    html_text,
+            # Suffix after command: check if starts with optional spaces + CJK
+            m_post = re.match(r"[ \t]*([\u4e00-\u9fff])", s[cmd_end:])
+            if m_post:
+                out.append(sep_macro)
+                pos = cmd_end + m_post.start(1)
+            else:
+                pos = cmd_end
+        return "".join(out)
+
+    def make_dual_tt(m):
+        inner = m.group(1)
+        plain = re.sub(r"\\([_#%&$^{} ])", r"\1", inner)
+        plain = re.sub(r"\{\[\}", "[", plain).replace("{]}", "]").replace(r"\textbackslash{}", "\\")
+        # Upgrade short prose code tokens (<=16 visible chars, no newline/math/hash) to crisp \vexelpill
+        if (
+            1 <= len(plain) <= 16
+            and "\n" not in inner
+            and r"\allowbreak" not in inner
+            and r"\ensuremath" not in inner
+            and not re.fullmatch(r"[0-9a-fA-F]{32,}", plain)
+            and "http" not in plain
+        ):
+            return r"\vexelpill{" + inner + "}"
+        return make_breakable_tt(m)
+
+    tt_re = re.compile(r"\\texttt\{((?:[^{}]|\\[{}]|\{[^{}]*\})*)\}")
+    for idx in range(len(subparts)):
+        chunk = subparts[idx]
+        if idx % 2 == 1:
+            # Inside heading or longtable: breakable \texttt only
+            chunk = tt_re.sub(make_breakable_tt, chunk)
+        else:
+            # Normal prose: short tokens -> \vexelpill, long identifiers -> breakable \texttt
+            chunk = tt_re.sub(make_dual_tt, chunk)
+        # Wrap bare http(s) URLs in \url{...}, leaving trailing sentence punctuation (. : ;) outside \url
+        chunk = re.sub(
+            r"(?<!\{)(https?://[^\s\)\],;。，）]+?)([.:;]*)(?=\s|$|[\)\],;。，）])",
+            r"\\url{\1}\2",
+            chunk,
+        )
+        # Restore crisp CJK-to-code spacing for both \texttt and \vexelpill
+        chunk = inject_cjk_code_sep(chunk)
+        for ch, rep in sym_map.items():
+            chunk = chunk.replace(ch, rep)
+        subparts[idx] = chunk
+    return "".join(subparts)
+
+for i in range(0, len(parts), 2):
+    parts[i] = transform_texttt_in_segment(parts[i])
+raw_tex = "".join(parts)
+
+colophon = r"""
+\vspace{8pt}
+{\color{VexelRule}\rule{\linewidth}{0.5pt}}
+\vspace{4pt}
+{\fontsize{8.2pt}{12pt}\selectfont\color{VexelMuted}
+本文档依据 \textbf{CC BY-SA 4.0} 协议发布 · 源代码与构建脚本依据 \textbf{MIT License} 开源 · Copyright © 2026 VexelOS Team（T2026102699913644）。}
+"""
+
+# Style subsection numbers in muted Swiss gray (#86868B) while keeping ToC & bookmarks clean
+def style_subsection_nums(tex_str: str) -> str:
+    pat = re.compile(r"\\subsection\{((?:[0-9]+|[A-Z])\.[0-9]+)\s+")
+    out = []
+    pos = 0
+    while True:
+        m = pat.search(tex_str, pos)
+        if not m:
+            out.append(tex_str[pos:])
+            break
+        out.append(tex_str[pos:m.start()])
+        num = m.group(1)
+        idx = m.end()
+        depth = 1
+        while idx < len(tex_str) and depth > 0:
+            if tex_str[idx] == "\\" and idx + 1 < len(tex_str):
+                idx += 2
+                continue
+            if tex_str[idx] == "{":
+                depth += 1
+            elif tex_str[idx] == "}":
+                depth -= 1
+            idx += 1
+        rest = tex_str[m.end():idx - 1]
+        out.append(f"\\subsection[{num} {rest}]{{\\vexelsubsecnum{{{num}}}\\hspace{{0.48em}}{rest}}}")
+        pos = idx
+    return "".join(out)
+
+raw_tex = style_subsection_nums(raw_tex)
+
+full_tex = (
+    template_tex.read_text(encoding="utf-8")
+    .replace("__VEXEL_HIGHLIGHT_DEFS__", highlight_defs)
+    .replace("__VEXEL_BODY__", raw_tex + "\n" + colophon)
 )
-
-with open(pass2_html_path, "w", encoding="utf-8") as f:
-    f.write(html_pass2)
-
-print(
-    f"==> [build-docs-pdf] Mapped all {len(page_map)} TOC entries across pages "
-    f"{body_start_page}..{total_pages} (cover=1, TOC=2..{body_start_page - 1})"
-)
+(tmp_dir / "design.tex").write_text(full_tex, encoding="utf-8")
 PYEOF
 
-echo "==> [build-docs-pdf] Pass 2: printing final PDF with verified real TOC page numbers..."
-"${BROWSER_BIN}" "${CHROME_ARGS[@]}" --print-to-pdf="${TMP_PDF}" "file://${PASS2_HTML}"
-if [[ ! -s "${TMP_PDF}" ]]; then
-    echo "ERROR: Pass 2 PDF generation produced an empty file" >&2
+echo "[3/5] Running two-pass XeLaTeX compilation..."
+(
+    cd "${TMP_DIR}"
+    xelatex -interaction=nonstopmode -halt-on-error design.tex > xelatex-pass1.log 2>&1 || {
+        echo "ERROR: XeLaTeX pass 1 failed! Tail of log:" >&2
+        tail -n 60 xelatex-pass1.log >&2
+        exit 1
+    }
+    xelatex -interaction=nonstopmode -halt-on-error design.tex > xelatex-pass2.log 2>&1 || {
+        echo "ERROR: XeLaTeX pass 2 failed! Tail of log:" >&2
+        tail -n 60 xelatex-pass2.log >&2
+        exit 1
+    }
+)
+
+STAGED_PDF="${TMP_DIR}/design.pdf"
+MAX_PDF_BYTES=2097152
+
+echo "[4/5] Running fail-closed typography, font, size (< 2 MiB), URI and full ToC audit gates..."
+if grep -q "Missing character:" "${TMP_DIR}/xelatex-pass2.log"; then
+    echo "ERROR: Missing character glyphs detected in XeLaTeX log:" >&2
+    grep "Missing character:" "${TMP_DIR}/xelatex-pass2.log" | head -n 30 >&2
     exit 1
 fi
 
-PASS1_PAGES="$(pdfinfo "${PASS1_PDF}" | awk '/^Pages:/ {print $2}')"
-PASS2_PAGES="$(pdfinfo "${TMP_PDF}" | awk '/^Pages:/ {print $2}')"
-if [[ "${PASS1_PAGES}" != "${PASS2_PAGES}" ]]; then
-    echo "ERROR: Pass 1 (${PASS1_PAGES} pages) and Pass 2 (${PASS2_PAGES} pages) page count diverged!" >&2
+OVERFULL_BIG="$(grep -E 'Overfull \\hbox \([0-9]+\.[0-9]+pt too wide\)' "${TMP_DIR}/xelatex-pass2.log" | awk -F'[()]' '{gsub(/pt too wide/,"",$2); if ($2+0 > 12.0) print $0}' || true)"
+if [[ -n "${OVERFULL_BIG}" ]]; then
+    echo "ERROR: Overfull hbox (>12pt) detected:" >&2
+    echo "${OVERFULL_BIG}" >&2
     exit 1
 fi
-echo "==> [build-docs-pdf] 2-pass page count parity verified: ${PASS2_PAGES} pages"
 
-echo "==> [build-docs-pdf] Verifying zero file:// URIs (raw + zlib streams) and strict open-source font allowlist..."
-python3 - "${TMP_PDF}" <<'PYEOF'
+PDFFONTS_OUT="${TMP_DIR}/pdffonts.txt"
+PDFFONTS_ERR="${TMP_DIR}/pdffonts.err"
+pdffonts "${STAGED_PDF}" > "${PDFFONTS_OUT}" 2> "${PDFFONTS_ERR}"
+if [[ -s "${PDFFONTS_ERR}" ]]; then
+    echo "ERROR: pdffonts emitted warnings/errors:" >&2
+    cat "${PDFFONTS_ERR}" >&2
+    exit 1
+fi
+
+python3 - "${PDFFONTS_OUT}" "${STAGED_PDF}" "${MAX_PDF_BYTES}" <<'PYEOF'
 import re
 import sys
 import zlib
+from pathlib import Path
 
-pdf_path = sys.argv[1]
-data = open(pdf_path, "rb").read()
-file_uri_re = re.compile(rb"file://[^\s\)\]>]*", flags=re.IGNORECASE)
+pf_lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+pdf_bytes = Path(sys.argv[2]).read_bytes()
+max_bytes = int(sys.argv[3])
 
-# Layer 1: Raw PDF byte scan
-raw_hits = file_uri_re.findall(data)
-if raw_hits:
-    sample = [h.decode("latin1", errors="replace") for h in raw_hits[:5]]
-    sys.exit(f"ERROR: Found {len(raw_hits)} file:// URI(s) in raw PDF bytes: {sample}")
+if len(pdf_bytes) > max_bytes:
+    raise SystemExit(
+        f"ERROR: PDF size {len(pdf_bytes)} bytes exceeds fail-closed limit {max_bytes} bytes (< 2 MiB)!"
+    )
 
-# Layer 2: Decompress all FlateDecode streams and scan all streams
-obj_count = len(re.findall(rb"\b\d+\s+\d+\s+obj\b", data))
-stream_count = 0
-flate_decompressed = 0
-raw_streams = 0
-pos = 0
-
-for m in re.finditer(rb"(?<![A-Za-z])stream(?:\r\n|\n)", data):
-    if m.start() < pos:
-        continue
-    stream_count += 1
-    body_start = m.end()
-    last_obj = data.rfind(b" obj", 0, m.start())
-    obj_dict = data[last_obj:m.start()] if last_obj != -1 else b""
-
-    length_m = re.search(rb"/Length\s+(\d+)(?!\s+\d+\s+R\b)", obj_dict)
-    if length_m:
-        stream_len = int(length_m.group(1))
-        body = data[body_start : body_start + stream_len]
-        end_idx = data.find(b"endstream", body_start + stream_len)
-        pos = (end_idx + len(b"endstream")) if end_idx != -1 else (body_start + stream_len)
-    else:
-        end_idx = data.find(b"endstream", body_start)
-        if end_idx == -1:
-            sys.exit(f"ERROR: Unterminated PDF stream at byte offset {m.start()}")
-        raw_chunk = data[body_start:end_idx]
-        if raw_chunk.endswith(b"\r\n"):
-            body = raw_chunk[:-2]
-        elif raw_chunk.endswith(b"\n"):
-            body = raw_chunk[:-1]
-        else:
-            body = raw_chunk
-        pos = end_idx + len(b"endstream")
-
-    if b"/FlateDecode" in obj_dict:
-        try:
-            decoded = zlib.decompress(body)
-        except zlib.error as exc:
-            sys.exit(f"ERROR: Failed to zlib-decompress FlateDecode stream #{stream_count} at offset {m.start()}: {exc}")
-        flate_decompressed += 1
-        hits = file_uri_re.findall(decoded)
-        if hits:
-            sample = [h.decode("latin1", errors="replace") for h in hits[:5]]
-            sys.exit(f"ERROR: Found {len(hits)} file:// URI(s) inside decompressed PDF stream #{stream_count}: {sample}")
-    else:
-        raw_streams += 1
-        hits = file_uri_re.findall(body)
-        if hits:
-            sample = [h.decode("latin1", errors="replace") for h in hits[:5]]
-            sys.exit(f"ERROR: Found {len(hits)} file:// URI(s) inside uncompressed PDF stream #{stream_count}: {sample}")
-
-if obj_count == 0 or flate_decompressed == 0:
-    sys.exit(f"ERROR: Unexpected PDF structure (objects={obj_count}, flate_decompressed={flate_decompressed})")
-
-print(
-    f"==> [build-docs-pdf] PDF dual-layer URI audit: 0 file:// URIs "
-    f"(objects={obj_count}, streams={stream_count}, zlib_decoded={flate_decompressed}, raw_streams={raw_streams}, PASS)"
+allow_re = re.compile(
+    r"^(SourceHanSerif|SourceHanSans|TeXGyreTermes|LatinModernMath|NotoSans|NotoSerif|DejaVuSansMono|DejaVuMathTeXGyre|Hack)[A-Za-z0-9_.-]*$"
 )
+banned_re = re.compile(r"(Cambria|Calibri|TimesNewRoman|Arial|SimSun|SimHei|Microsoft|WPS|FangSong|KaiTi)", re.I)
+
+fonts = []
+type3_cnt = 0
+for line in pf_lines[2:]:
+    if not line.strip():
+        continue
+    parts = line.split()
+    raw_name = parts[0]
+    clean_name = raw_name.split("+", 1)[-1]
+    if "Type 3" in line:
+        type3_cnt += 1
+    if banned_re.search(clean_name):
+        raise SystemExit(f"ERROR: Proprietary/banned font embedded: {raw_name}")
+    if not allow_re.match(clean_name):
+        raise SystemExit(f"ERROR: Non-allowlisted font embedded: {raw_name} (clean={clean_name})")
+    m_emb = re.search(r"\s+(yes|no)\s+(yes|no)\s+(yes|no)\s+\d+\s+\d+\s*$", line)
+    if not m_emb or m_emb.group(1) != "yes":
+        raise SystemExit(f"ERROR: Non-embedded font found: {line}")
+    fonts.append((clean_name, line))
+
+if type3_cnt != 0:
+    raise SystemExit(f"ERROR: Expected 0 Type 3 font objects, found {type3_cnt}")
+
+print(f"      Font & size gate PASS: {len(pdf_bytes):,} B (< 2 MiB), {len(fonts)} embedded open-source font objects, 0 Type 3, 0 warnings.")
+
+forbidden_patterns = [b"file://", b"/home/", b"/tmp/", b"/Users/"]
+for pat in forbidden_patterns:
+    if pat in pdf_bytes:
+        raise SystemExit(f"ERROR: Forbidden raw byte sequence {pat!r} found in PDF!")
+
+uri_set = set()
+for m_uri in re.finditer(rb"/URI\s*\(([^)]+)\)", pdf_bytes):
+    uri_set.add(m_uri.group(1).decode("latin1", errors="replace"))
+
+for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, flags=re.S):
+    raw_stream = m.group(1)
+    try:
+        dec = zlib.decompress(raw_stream)
+    except Exception:
+        continue
+    for pat in forbidden_patterns:
+        if pat in dec:
+            raise SystemExit(f"ERROR: Forbidden sequence {pat!r} found in decompressed PDF stream!")
+    for m_uri in re.finditer(rb"/URI\s*\(([^)]+)\)", dec):
+        uri_set.add(m_uri.group(1).decode("latin1", errors="replace"))
+
+bad_uris = sorted(u for u in uri_set if u.endswith((".", ";", ":")))
+if bad_uris:
+    raise SystemExit(f"ERROR: /URI link(s) end with trailing punctuation: {bad_uris}")
+
+print(f"      URI & host-path gate PASS: 0 file:// URIs, 0 host absolute paths, {len(uri_set)} clean /URI links (0 trailing punctuation).")
 PYEOF
 
-PDFFONTS_OUT="${TMP_DIR}/pdffonts.out"
-PDFFONTS_ERR="${TMP_DIR}/pdffonts.err"
-if ! pdffonts "${TMP_PDF}" >"${PDFFONTS_OUT}" 2>"${PDFFONTS_ERR}"; then
-    echo "ERROR: pdffonts failed on generated PDF:" >&2
-    cat "${PDFFONTS_ERR}" >&2
-    exit 1
-fi
-if [[ -s "${PDFFONTS_ERR}" ]]; then
-    echo "ERROR: Poppler warnings/errors reported by pdffonts:" >&2
-    cat "${PDFFONTS_ERR}" >&2
-    exit 1
-fi
+PAGES="$(pdfinfo "${STAGED_PDF}" | awk '/^Pages:/{print $2}')"
+BYTES="$(stat -c '%s' "${STAGED_PDF}")"
+SHA256="$(sha256sum "${STAGED_PDF}" | awk '{print $1}')"
 
-ALL_FONTS="$(awk 'NR>2 && NF>0 {print $1}' "${PDFFONTS_OUT}" | sed 's/^[A-Z]*+//' | sort -u)"
-if [[ -z "${ALL_FONTS}" ]]; then
-    echo "ERROR: pdffonts returned zero embedded fonts" >&2
-    exit 1
-fi
-UNEXPECTED_FONTS="$(printf '%s\n' "${ALL_FONTS}" | grep -Ev '^(SourceHanSansSC|NotoSans|DejaVuSansMono)[A-Za-z0-9_-]*$' || true)"
-if [[ -n "${UNEXPECTED_FONTS}" ]]; then
-    echo "ERROR: Proprietary or non-allowlisted font(s) detected in PDF:" >&2
-    printf '%s\n' "${UNEXPECTED_FONTS}" >&2
-    exit 1
-fi
-UNIQUE_FONTS="$(printf '%s\n' "${ALL_FONTS}" | paste -sd ',' - | sed 's/,/, /g')"
-echo "==> [build-docs-pdf] PDF font audit: 0 Poppler warnings, 0 non-allowlisted fonts (embedded: ${UNIQUE_FONTS})"
+python3 - "${TMP_DIR}/design.toc" "${STAGED_PDF}" <<'PYEOF'
+import re, subprocess, sys
+from pathlib import Path
 
-PDFINFO_OUT="${TMP_DIR}/pdfinfo.out"
-PDFINFO_ERR="${TMP_DIR}/pdfinfo.err"
-if ! pdfinfo "${TMP_PDF}" >"${PDFINFO_OUT}" 2>"${PDFINFO_ERR}"; then
-    echo "ERROR: pdfinfo failed on generated PDF:" >&2
-    cat "${PDFINFO_ERR}" >&2
-    exit 1
-fi
-if [[ -s "${PDFINFO_ERR}" ]]; then
-    echo "ERROR: Poppler warnings/errors reported by pdfinfo:" >&2
-    cat "${PDFINFO_ERR}" >&2
-    exit 1
-fi
-PDF_PAGES="$(awk '/^Pages:/ {print $2}' "${PDFINFO_OUT}")"
+toc_text = Path(sys.argv[1]).read_text(encoding="utf-8")
+pdf_path = sys.argv[2]
 
-mv -f "${TMP_PDF}" "${OUTPUT_PDF}"
+chap_pages = {}
+for m in re.finditer(r"\\contentsline\s*\{section\}\{(第\s*(\d+)\s*章.*?)\}\{(\d+)\}\{", toc_text):
+    chap_pages[int(m.group(2))] = int(m.group(3))
 
-PDF_SIZE="$(stat -c '%s' "${OUTPUT_PDF}")"
-PDF_SHA256="$(sha256sum "${OUTPUT_PDF}" | awk '{print $1}')"
-echo "==> [build-docs-pdf] Generated: ${OUTPUT_PDF} (${PDF_SIZE} bytes, ${PDF_PAGES} pages)"
-echo "==> [build-docs-pdf] Single-build reference SHA-256: ${PDF_SHA256} (non-deterministic across builds/hosts)"
+app_pages = []
+for m in re.finditer(r"\\contentsline\s*\{section\}\{(附录\s*([A-Z]).*?)\}\{(\d+)\}\{", toc_text):
+    app_pages.append((m.group(2), int(m.group(3))))
+
+sub_pages = []
+for m in re.finditer(r"\\contentsline\s*\{subsection\}\{(([0-9A-Z]+\.\d+)\s+.*?)\}\{(\d+)\}\{", toc_text):
+    sub_pages.append((m.group(2), int(m.group(3))))
+
+if len(chap_pages) != 10:
+    raise SystemExit(f"ERROR: Expected 10 chapters in ToC, found {len(chap_pages)}: {sorted(chap_pages)}")
+if len(sub_pages) < 35:
+    raise SystemExit(f"ERROR: Unexpectedly few subsections in ToC: {len(sub_pages)}")
+
+prev = 0
+for ch in range(1, 11):
+    pg = chap_pages[ch]
+    if pg <= prev:
+        raise SystemExit(f"ERROR: Non-monotonic ToC chapter pages: ch {ch} -> {pg} (prev {prev})")
+    prev = pg
+for app_id, pg in app_pages:
+    if pg <= prev:
+        raise SystemExit(f"ERROR: Non-monotonic ToC appendix page: {app_id} -> {pg} (prev {prev})")
+    prev = pg
+
+body_start_pdf_page = None
+total_pages = int(re.search(r"Pages:\s*(\d+)", subprocess.check_output(["pdfinfo", pdf_path], text=True)).group(1))
+for p in range(2, min(8, total_pages + 1)):
+    txt = subprocess.check_output(["pdftotext", "-f", str(p), "-l", str(p), pdf_path, "-"], text=True)
+    if re.search(r"第\s*1\s*页\s*/\s*共", txt):
+        body_start_pdf_page = p
+        break
+if body_start_pdf_page is None:
+    raise SystemExit("ERROR: Could not locate body page 1 in PDF!")
+
+page_cache = {}
+def get_page_txt(pdf_p: int) -> str:
+    if pdf_p not in page_cache:
+        page_cache[pdf_p] = subprocess.check_output(["pdftotext", "-f", str(pdf_p), "-l", str(pdf_p), pdf_path, "-"], text=True)
+    return page_cache[pdf_p]
+
+for ch in range(1, 11):
+    expected_pdf_p = body_start_pdf_page + chap_pages[ch] - 1
+    if not re.search(rf"第\s*{ch}\s*章", get_page_txt(expected_pdf_p)):
+        raise SystemExit(f"ERROR: ToC says Chapter {ch} is on body page {chap_pages[ch]} (PDF p.{expected_pdf_p}), not found!")
+
+for app_id, pg in app_pages:
+    expected_pdf_p = body_start_pdf_page + pg - 1
+    if not re.search(rf"附录\s*{re.escape(app_id)}", get_page_txt(expected_pdf_p)):
+        raise SystemExit(f"ERROR: ToC says Appendix {app_id} is on body page {pg} (PDF p.{expected_pdf_p}), not found!")
+
+for sec_id, pg in sub_pages:
+    expected_pdf_p = body_start_pdf_page + pg - 1
+    if not re.search(rf"(?m)^\s*{re.escape(sec_id)}\s+", get_page_txt(expected_pdf_p)):
+        raise SystemExit(f"ERROR: ToC says Subsection {sec_id} is on body page {pg} (PDF p.{expected_pdf_p}), not found!")
+
+total_toc = len(chap_pages) + len(app_pages) + len(sub_pages)
+print(f"      ToC gate PASS: {total_toc}/{total_toc} entries verified exact (10 chapters + {len(app_pages)} appendices + {len(sub_pages)} subsections; body starts PDF p.{body_start_pdf_page}).")
+
+# Gate 5: Full-book per-page duplicate table-header fail-closed regression guard
+for pdf_p in range(body_start_pdf_page, total_pages + 1):
+    layout_txt = subprocess.check_output(["pdftotext", "-layout", "-f", str(pdf_p), "-l", str(pdf_p), pdf_path, "-"], text=True)
+    raw_lines = [x for x in layout_txt.splitlines() if x.strip()]
+    norm_lines = [" ".join(x.split()) for x in raw_lines]
+    for i, (raw_l, norm_l) in enumerate(zip(raw_lines, norm_lines)):
+        is_multi_col = bool(re.search(r"\S\s{2,}\S", raw_l.strip()))
+        if is_multi_col and len(norm_l) >= 12 and not norm_l.startswith(("#[", "if ", "return ", "(root,")):
+            if norm_l in norm_lines[i + 1 : i + 8]:
+                raise SystemExit(f"ERROR: Duplicate table header/row on PDF p.{pdf_p}: {norm_l}")
+
+print(f"      Duplicate-header gate PASS: 0 duplicate table headers across all {total_pages - body_start_pdf_page + 1} body pages.")
+PYEOF
+
+cp "${STAGED_PDF}" "${OUTPUT_PDF}.tmp.$$"
+mv -f "${OUTPUT_PDF}.tmp.$$" "${OUTPUT_PDF}"
+
+echo "[5/5] Build succeeded!"
+echo "      Output : ${OUTPUT_PDF}"
+echo "      Pages  : ${PAGES}"
+echo "      Bytes  : ${BYTES}"
+echo "      SHA256 : ${SHA256}"

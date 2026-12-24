@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 344" width="920" height="344" role="img" aria-label="ext4 + JBD2 两趟日志恢复与块层掉电一致性">
+  <defs>
+    <style>
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #18181B; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #71717A; }
+      .grp    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .acc    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #52525B; }
+      .bk     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 700; fill: #18181B; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #71717A; }
+      .mono   { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 10px; font-weight: 600; fill: #18181B; }
+      .monos  { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 9.5px; font-weight: 400; fill: #52525B; }
+      .seg    { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 10px; font-weight: 400; fill: #3F3F46; }
+      .segk   { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 10px; font-weight: 700; fill: #18181B; }
+      .dot    { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 9.5px; font-weight: 700; fill: #FFFFFF; }
+    </style>
+    <marker id="m-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#18181B"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="344" fill="#FFFFFF"/>
+  <text x="24" y="30" class="title">ext4 + JBD2 两趟日志恢复与块层掉电一致性</text>
+  <text x="24" y="48" class="sub">Pass 1 收集已提交事务与撤销记录，Pass 2 跳过被撤销的块并还原转义魔数；65 个软件块层掉电场景均恢复到一致状态</text>
+  <line x1="24" y1="58" x2="896" y2="58" stroke="#18181B" stroke-width="1.5"/>
+
+  <!-- Pass 1 -->
+  <rect x="24" y="72" width="268" height="122" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="72.5" width="267" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="96" x2="291.5" y2="96" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="44" cy="84.5" r="8" fill="#18181B"/>
+  <text x="44" y="88" text-anchor="middle" class="dot">1</text>
+  <text x="58" y="88.5" class="grp">Pass 1 · 扫描已提交事务与撤销表</text>
+  <text x="36" y="114" class="bb">① 读取日志超级块 s_start / s_sequence</text>
+  <text x="36" y="130" class="bb">② DESC + 数据块 + 完整 COMMIT 才入队</text>
+  <text x="36" y="146" class="bb">③ 遇 JBD2_REVOKE 记录最大撤销序号</text>
+  <text x="36" y="162" class="monos">revoke_map[target_blk] = max(seq)</text>
+  <text x="36" y="180" class="bk">④ 未见完整 COMMIT 或遇撕裂块即停止扫描</text>
+
+  <line x1="292" y1="133" x2="314" y2="133" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+
+  <!-- Pass 2 -->
+  <rect x="316" y="72" width="300" height="122" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <rect x="316.6" y="72.6" width="298.8" height="23.4" rx="1.5" fill="#F7F7F5"/>
+  <line x1="316.6" y1="96" x2="615.4" y2="96" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="336" cy="84.5" r="8" fill="#18181B"/>
+  <text x="336" y="88" text-anchor="middle" class="dot">2</text>
+  <text x="350" y="88.5" class="grp">Pass 2 · 按撤销记录重放并还原魔数</text>
+  <text x="328" y="114" class="bb">对每笔已提交事务的 (jblk, target, esc)：</text>
+  <text x="328" y="131" class="mono">if seq_le(txn.seq, rev_seq) { continue; }</text>
+  <text x="328" y="147" class="mono">if esc { payload[0..4] = 0xC03B3998; }</text>
+  <text x="328" y="163" class="bb">写回目标 ext4 块 → 全部刷盘 → 清 s_start</text>
+  <text x="328" y="180" class="bm">seq_le 处理 32 位序号回绕，旧日志不会覆盖已复用的块</text>
+
+  <line x1="616" y1="133" x2="638" y2="133" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+
+  <!-- Fault injection -->
+  <rect x="640" y="72" width="256" height="122" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="640.5" y="72.5" width="255" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="640.5" y1="96" x2="895.5" y2="96" stroke="#E4E4E7" stroke-width="1"/>
+  <circle cx="660" cy="84.5" r="8" fill="#18181B"/>
+  <text x="660" y="88" text-anchor="middle" class="dot">3</text>
+  <text x="674" y="88.5" class="grp">65 个软件块层掉电场景</text>
+  <text x="652" y="114" class="bh">41 个整块写边界 + 24 个扇区中途撕裂</text>
+  <text x="652" y="131" class="bb">• S0（基线前像 α=V0）：24 次</text>
+  <text x="652" y="147" class="bb">• S1（Txn1 提交 α/β=V1）：32 次</text>
+  <text x="652" y="163" class="bb">• S2（Txn2 提交 α/γ=V2）：9 次</text>
+  <text x="652" y="181" class="acc">corruptions = 0 · e2fsck 退出码 0</text>
+
+  <!-- Timeline -->
+  <rect x="24" y="210" width="872" height="114" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="210.5" width="871" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="234" x2="895.5" y2="234" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="36" y="226.5" class="grp">两笔特制事务的 40 次块写 / 12 次刷盘时间轴，以及各掉电位置恢复后的状态</text>
+
+  <rect x="38" y="246" width="190" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="133" y="263" text-anchor="middle" class="seg">Txn1 Data + JBD2 Write</text>
+  <rect x="232" y="246" width="92" height="26" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="278" y="263" text-anchor="middle" class="segk">COMMIT #1</text>
+  <rect x="328" y="246" width="132" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="394" y="263" text-anchor="middle" class="seg">Checkpoint #1</text>
+  <rect x="464" y="246" width="184" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="556" y="263" text-anchor="middle" class="seg">Txn2 Data+REVOKE+JBD2</text>
+  <rect x="652" y="246" width="92" height="26" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="698" y="263" text-anchor="middle" class="segk">COMMIT #2</text>
+  <rect x="748" y="246" width="134" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="815" y="263" text-anchor="middle" class="seg">Checkpoint #2</text>
+
+  <!-- Recovery brackets -->
+  <path d="M 39 280 L 39 286 L 227 286 L 227 280" fill="none" stroke="#A1A1AA" stroke-width="1"/>
+  <path d="M 233 280 L 233 286 L 647 286 L 647 280" fill="none" stroke="#A1A1AA" stroke-width="1"/>
+  <path d="M 653 280 L 653 286 L 881 286 L 881 280" fill="none" stroke="#A1A1AA" stroke-width="1"/>
+  <text x="39" y="306" class="bb">在此掉电 → 恢复为 S0（24 次，含 4 次撕裂回滚）</text>
+  <text x="440" y="306" text-anchor="middle" class="bk">在此掉电 → JBD2 重放后恢复为 S1（32 次）</text>
+  <text x="881" y="306" text-anchor="end" class="bb">在此掉电 → 恢复为 S2（9 次）</text>
+</svg>

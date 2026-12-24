@@ -1,0 +1,204 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 522" width="920" height="522" role="img" aria-label="Exp C2 域间 CPU 份额与 Exp E2 配对变化率（512 页缓存）">
+  <defs>
+    <style>
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 15.5px; font-weight: 700; fill: #18181B; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #71717A; }
+      .grp    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 700; fill: #18181B; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #52525B; }
+      .bk     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #3F3F46; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 9.5px; font-weight: 400; fill: #71717A; }
+      .call   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #71717A; }
+      .mono   { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 9.2px; font-weight: 700; fill: #18181B; }
+      .monot  { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 8.8px; font-weight: 700; fill: #18181B; }
+      .monor  { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 8.8px; font-weight: 700; fill: #18181B; }
+      .monos  { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 8.8px; font-weight: 400; fill: #71717A; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="522" fill="#FFFFFF"/>
+  <text x="24" y="29" class="title">Exp C2 域间 CPU 份额与 Exp E2 配对变化率（512 页缓存）</text>
+  <text x="24" y="47" class="sub">x86_64 KVM 512 MiB 串行实测 · 左：Exp C2，每组 30 对交错 ABBA · 右：Exp E2 同负载配对，分层调度相对平铺 EEVDF 的变化率，负值表示耗时缩短</text>
+  <line x1="24" y1="57" x2="896" y2="57" stroke="#18181B" stroke-width="1.5"/>
+
+  <!-- ===================== A. Exp C2 ===================== -->
+  <rect x="24" y="69" width="388" height="440" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="69.5" width="387" height="21.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="91" x2="411.5" y2="91" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="36" y="84.5" class="grp">A. Exp C2：域间 CPU 份额（吞吐变化 0.0%）</text>
+
+  <!-- Legend -->
+  <rect x="44" y="102" width="11" height="9" fill="#A1A1AA"/>
+  <text x="59" y="110" class="bm">平铺 Flat EEVDF</text>
+  <rect x="150" y="102" width="11" height="9" fill="#1F6E65"/>
+  <text x="165" y="110" class="bm">分层 Stride+EEVDF</text>
+  <line x1="274" y1="106.5" x2="294" y2="106.5" stroke="#18181B" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="299" y="110" class="bm">理论目标份额</text>
+
+  <!-- Grid: 0% at y=376, 4 px per 1% -->
+  <line x1="56" y1="136" x2="398" y2="136" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="50" y="139" text-anchor="end" class="monos">60%</text>
+  <line x1="56" y1="176" x2="398" y2="176" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="50" y="179" text-anchor="end" class="monos">50%</text>
+  <line x1="56" y1="216" x2="398" y2="216" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="50" y="219" text-anchor="end" class="monos">40%</text>
+  <line x1="56" y1="256" x2="398" y2="256" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="50" y="259" text-anchor="end" class="monos">30%</text>
+  <line x1="56" y1="296" x2="398" y2="296" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="50" y="299" text-anchor="end" class="monos">20%</text>
+  <line x1="56" y1="336" x2="398" y2="336" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="50" y="339" text-anchor="end" class="monos">10%</text>
+  <line x1="56" y1="376" x2="398" y2="376" stroke="#18181B" stroke-width="1"/>
+  <text x="50" y="379" text-anchor="end" class="monos">0%</text>
+  <line x1="56" y1="130" x2="56" y2="376" stroke="#71717A" stroke-width="0.8"/>
+
+  <!-- 1C A1/B8 (100:100): 11.0% vs 49.9%, target 50% -->
+  <rect x="72" y="332.0" width="24" height="44.0" fill="#A1A1AA"/>
+  <text x="84" y="327.0" text-anchor="middle" class="monos">11.0%</text>
+  <rect x="100" y="176.4" width="24" height="199.6" fill="#1F6E65"/>
+  <text x="112" y="169.5" text-anchor="middle" class="mono">49.9%</text>
+  <line x1="68" y1="176.0" x2="128" y2="176.0" stroke="#18181B" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="98" y="392" text-anchor="middle" class="bb">1C A1/B8</text>
+  <text x="98" y="405" text-anchor="middle" class="bm">(100:100)</text>
+
+  <!-- 1C A1/B8 (100:300): 11.0% vs 25.0%, target 25% -->
+  <rect x="156" y="332.0" width="24" height="44.0" fill="#A1A1AA"/>
+  <text x="168" y="327.0" text-anchor="middle" class="monos">11.0%</text>
+  <rect x="184" y="276.0" width="24" height="100.0" fill="#1F6E65"/>
+  <text x="196" y="269.0" text-anchor="middle" class="mono">25.0%</text>
+  <line x1="152" y1="276.0" x2="212" y2="276.0" stroke="#18181B" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="182" y="392" text-anchor="middle" class="bb">1C A1/B8</text>
+  <text x="182" y="405" text-anchor="middle" class="bm">(100:300)</text>
+
+  <!-- 4C A1/B8 (1:3 borrow): 10.4% vs 24.9%, target 25% -->
+  <rect x="240" y="334.4" width="24" height="41.6" fill="#A1A1AA"/>
+  <text x="252" y="329.4" text-anchor="middle" class="monos">10.4%</text>
+  <rect x="268" y="276.4" width="24" height="99.6" fill="#1F6E65"/>
+  <text x="280" y="269.4" text-anchor="middle" class="mono">24.9%</text>
+  <line x1="236" y1="276.0" x2="296" y2="276.0" stroke="#18181B" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="266" y="392" text-anchor="middle" class="bb">4C A1/B8</text>
+  <text x="266" y="405" text-anchor="middle" class="bm">(1:3 核借用)</text>
+
+  <!-- 4C A2/B8 (2:2): 19.0% vs 48.7%, target 50% -->
+  <rect x="324" y="300.0" width="24" height="76.0" fill="#A1A1AA"/>
+  <text x="336" y="295.0" text-anchor="middle" class="monos">19.0%</text>
+  <rect x="352" y="181.2" width="24" height="194.8" fill="#1F6E65"/>
+  <line x1="320" y1="176.0" x2="380" y2="176.0" stroke="#18181B" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="364" y="169.5" text-anchor="middle" class="mono" paint-order="stroke" stroke="#FFFFFF" stroke-width="3">48.7%</text>
+  <text x="350" y="392" text-anchor="middle" class="bb">4C A2/B8</text>
+  <text x="350" y="405" text-anchor="middle" class="bm">(2:2 核)</text>
+
+  <!-- Left summary -->
+  <rect x="38" y="446" width="360" height="50" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="48" y="463" class="bb">• 1C 等权 A1/B8：A 份额由 11.0% 提至 <tspan font-weight="700" fill="#18181B">49.9%</tspan>（偏差 0.1 pp）</text>
+  <text x="48" y="481" class="bb">• 4C A1/B8 占满单核（24.9%），余量供 B 借用；A2/B8 达 48.7%</text>
+
+  <!-- ===================== B. Exp E2 ===================== -->
+  <rect x="426" y="69" width="470" height="440" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="426.5" y="69.5" width="469" height="21.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="426.5" y1="91" x2="895.5" y2="91" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="438" y="84.5" class="grp">B. Exp E2：前台总耗时与 P95 的配对变化率（分层 vs 平铺，%）</text>
+
+  <!-- Legend -->
+  <rect x="444" y="100" width="11" height="9" fill="#1F6E65"/>
+  <text x="459" y="108" class="bm">总耗时缩短</text>
+  <rect x="528" y="100" width="11" height="9" fill="#9A4A3E"/>
+  <text x="543" y="108" class="bm">总耗时延长（四核额外开销）</text>
+  <rect x="690" y="100" width="11" height="9" fill="#D4D4D8" stroke="#71717A" stroke-width="0.7"/>
+  <text x="705" y="108" class="bm">P95 变化</text>
+
+  <text x="884" y="135" text-anchor="end" class="call">↑ 正值：分层耗时延长</text>
+  <text x="884" y="384" text-anchor="end" class="call">↓ 负值：分层耗时缩短</text>
+
+  <!-- Grid: 0% at y=207, 3 px per 1% -->
+  <line x1="468" y1="147" x2="884" y2="147" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="462" y="150" text-anchor="end" class="monos">+20%</text>
+  <line x1="468" y1="177" x2="884" y2="177" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="462" y="180" text-anchor="end" class="monos">+10%</text>
+  <line x1="468" y1="237" x2="884" y2="237" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="462" y="240" text-anchor="end" class="monos">-10%</text>
+  <line x1="468" y1="267" x2="884" y2="267" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="462" y="270" text-anchor="end" class="monos">-20%</text>
+  <line x1="468" y1="297" x2="884" y2="297" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="462" y="300" text-anchor="end" class="monos">-30%</text>
+  <line x1="468" y1="327" x2="884" y2="327" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="462" y="330" text-anchor="end" class="monos">-40%</text>
+  <line x1="468" y1="357" x2="884" y2="357" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="462" y="360" text-anchor="end" class="monos">-50%</text>
+  <line x1="468" y1="387" x2="884" y2="387" stroke="#EFEFEA" stroke-width="0.8"/>
+  <text x="462" y="390" text-anchor="end" class="monos">-60%</text>
+  <line x1="468" y1="130" x2="468" y2="390" stroke="#71717A" stroke-width="0.8"/>
+
+  <!-- Group separators -->
+  <line x1="650" y1="132" x2="650" y2="388" stroke="#D4D4D8" stroke-width="0.8" stroke-dasharray="3 3"/>
+  <line x1="768" y1="132" x2="768" y2="388" stroke="#D4D4D8" stroke-width="0.8" stroke-dasharray="3 3"/>
+
+  <!-- pi 1C W=1 (-43.5 / -1.4) -->
+  <rect x="480" y="207.0" width="20" height="130.5" fill="#1F6E65"/>
+  <text x="490" y="350" text-anchor="middle" class="monot">-43.5</text>
+  <rect x="503" y="207.0" width="18" height="4.2" fill="#D4D4D8" stroke="#71717A" stroke-width="0.7"/>
+  <text x="512" y="223" text-anchor="middle" class="monos">-1.4</text>
+  <text x="501" y="403" text-anchor="middle" class="bb">W=1</text>
+
+  <!-- pi 1C W=2 (-36.0 / +0.9) -->
+  <rect x="538" y="207.0" width="20" height="108.0" fill="#1F6E65"/>
+  <text x="548" y="328" text-anchor="middle" class="monot">-36.0</text>
+  <rect x="561" y="204.3" width="18" height="2.7" fill="#D4D4D8" stroke="#71717A" stroke-width="0.7"/>
+  <text x="570" y="199" text-anchor="middle" class="monos">+0.9</text>
+  <text x="559" y="403" text-anchor="middle" class="bb">W=2</text>
+
+  <!-- pi 1C W=4 (-25.2 / +1.7) -->
+  <rect x="596" y="207.0" width="20" height="75.6" fill="#1F6E65"/>
+  <text x="606" y="295" text-anchor="middle" class="monot">-25.2</text>
+  <rect x="619" y="201.9" width="18" height="5.1" fill="#D4D4D8" stroke="#71717A" stroke-width="0.7"/>
+  <text x="628" y="197" text-anchor="middle" class="monos">+1.7</text>
+  <text x="617" y="403" text-anchor="middle" class="bb">W=4</text>
+
+  <!-- TraceLab 1C W=1 (-46.2 / +0.1) -->
+  <rect x="660" y="207.0" width="20" height="138.6" fill="#1F6E65"/>
+  <text x="670" y="358" text-anchor="middle" class="monot">-46.2</text>
+  <rect x="683" y="206.0" width="18" height="1.0" fill="#D4D4D8" stroke="#71717A" stroke-width="0.6"/>
+  <text x="692" y="200" text-anchor="middle" class="monos">+0.1</text>
+  <text x="681" y="403" text-anchor="middle" class="bb">W=1</text>
+
+  <!-- TraceLab 1C W=4 (-50.8 / +0.4) -->
+  <rect x="716" y="207.0" width="20" height="152.4" fill="#1F6E65"/>
+  <text x="726" y="372" text-anchor="middle" class="monot">-50.8</text>
+  <rect x="739" y="205.8" width="18" height="1.2" fill="#D4D4D8" stroke="#71717A" stroke-width="0.6"/>
+  <text x="748" y="200" text-anchor="middle" class="monos">+0.4</text>
+  <text x="737" y="403" text-anchor="middle" class="bb">W=4</text>
+
+  <!-- pi 4C W=1 (+12.4 / +13.2) -->
+  <rect x="778" y="169.8" width="20" height="37.2" fill="#9A4A3E"/>
+  <text x="788" y="164" text-anchor="middle" class="monor">+12.4</text>
+  <rect x="801" y="167.4" width="18" height="39.6" fill="#D4D4D8" stroke="#71717A" stroke-width="0.7"/>
+  <text x="811" y="154" text-anchor="middle" class="monos">+13.2</text>
+  <text x="799" y="403" text-anchor="middle" class="bb">W=1</text>
+
+  <!-- pi 4C W=4 (+12.9 / +13.3) -->
+  <rect x="836" y="168.3" width="20" height="38.7" fill="#9A4A3E"/>
+  <text x="846" y="163" text-anchor="middle" class="monor">+12.9</text>
+  <rect x="859" y="167.1" width="18" height="39.9" fill="#D4D4D8" stroke="#71717A" stroke-width="0.7"/>
+  <text x="869" y="153" text-anchor="middle" class="monos">+13.3</text>
+  <text x="857" y="403" text-anchor="middle" class="bb">W=4</text>
+
+  <!-- Zero axis drawn last, above bars -->
+  <line x1="468" y1="207" x2="884" y2="207" stroke="#18181B" stroke-width="1"/>
+  <text x="462" y="210" text-anchor="end" class="mono">0%</text>
+
+  <!-- Workload group labels -->
+  <path d="M 474 410 L 474 414 L 644 414 L 644 410" fill="none" stroke="#A1A1AA" stroke-width="0.8"/>
+  <path d="M 656 410 L 656 414 L 762 414 L 762 410" fill="none" stroke="#A1A1AA" stroke-width="0.8"/>
+  <path d="M 774 410 L 774 414 L 880 414 L 880 410" fill="none" stroke="#A1A1AA" stroke-width="0.8"/>
+  <text x="559" y="427" text-anchor="middle" class="bk">本地会话分布 · 单核</text>
+  <text x="559" y="439" text-anchor="middle" class="bm">(pi) req_a=48</text>
+  <text x="709" y="427" text-anchor="middle" class="bk">公开数据集分布 · 单核</text>
+  <text x="709" y="439" text-anchor="middle" class="bm">(TraceLab) req_a=24</text>
+  <text x="827" y="427" text-anchor="middle" class="bk">本地会话分布 · 四核</text>
+  <text x="827" y="439" text-anchor="middle" class="bm">(pi) req_a=48</text>
+
+  <!-- Right summary -->
+  <rect x="440" y="446" width="444" height="50" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="450" y="463" class="bb">• 单核：pi 缩短 <tspan font-weight="700" fill="#18181B">25.2%–43.5%</tspan>（88/90 对占优），TraceLab 缩短 <tspan font-weight="700" fill="#18181B">46.2%–50.8%</tspan>（30/30）</text>
+  <text x="450" y="481" class="bb">• 四核 pi 前台耗时增加 <tspan font-weight="700" fill="#18181B">12.4%–13.0%</tspan>（W=1 时 switches_a 867→1,726）· 3e2eccbd</text>
+</svg>

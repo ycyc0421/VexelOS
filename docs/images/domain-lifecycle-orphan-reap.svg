@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 572" width="920" height="572" role="img" aria-label="执行域的五个状态、创建失败的逆序撤销与跨核回收残留进程">
+  <defs>
+    <style>
+      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #18181B; }
+      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #71717A; }
+      .grp    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .st     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .acc    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #52525B; }
+      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #71717A; }
+      .mono   { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 10px; font-weight: 600; fill: #18181B; }
+      .monos  { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 9.5px; font-weight: 400; fill: #52525B; }
+      .lbl    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 700; fill: #18181B; }
+      .life   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
+    </style>
+    <marker id="m-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#18181B"/>
+    </marker>
+    <marker id="m-mute" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717A"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="572" fill="#FFFFFF"/>
+  <text x="24" y="30" class="title">执行域的五个状态、创建失败的逆序撤销与跨核回收残留进程</text>
+  <text x="24" y="48" class="sub">Closing 状态封锁新成员入域；reaping_pids[256] 与 IPI_RESCHED 回收两次 fork 后脱离父进程的孙进程</text>
+  <line x1="24" y1="58" x2="896" y2="58" stroke="#18181B" stroke-width="1.5"/>
+
+  <!-- A. State machine + DomainCreateTx -->
+  <rect x="24" y="70" width="872" height="218" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="70.5" width="871" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="94" x2="895.5" y2="94" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="36" y="86.5" class="grp">A. AgentDomain 五态状态机与 DomainCreateTx 逆序撤销</text>
+
+  <rect x="44" y="108" width="128" height="44" rx="22" fill="#F7F7F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="108" y="128" text-anchor="middle" class="st">1. Creating</text>
+  <text x="108" y="143" text-anchor="middle" class="bm">事务装配中</text>
+
+  <line x1="172" y1="130" x2="210" y2="130" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+
+  <rect x="212" y="108" width="136" height="44" rx="22" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="280" y="128" text-anchor="middle" class="st">2. Active</text>
+  <text x="280" y="143" text-anchor="middle" class="bm">运行，允许 fork</text>
+
+  <line x1="348" y1="130" x2="386" y2="130" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+
+  <rect x="388" y="108" width="140" height="44" rx="22" fill="#FFFFFF" stroke="#52525B" stroke-width="1.1" stroke-dasharray="4 3"/>
+  <text x="458" y="128" text-anchor="middle" class="st">3. Closing</text>
+  <text x="458" y="143" text-anchor="middle" class="bm">封锁入域，回收成员</text>
+
+  <line x1="528" y1="130" x2="566" y2="130" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+
+  <rect x="568" y="108" width="140" height="44" rx="22" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="638" y="128" text-anchor="middle" class="st">4. Draining</text>
+  <text x="638" y="143" text-anchor="middle" class="bm">排空退费，冻结回执</text>
+
+  <line x1="708" y1="130" x2="746" y2="130" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+
+  <rect x="748" y="108" width="130" height="44" rx="22" fill="#EFEFEA" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="813" y="128" text-anchor="middle" class="st">5. Closed</text>
+  <text x="813" y="143" text-anchor="middle" class="bm">可安全 destroy</text>
+
+  <rect x="44" y="168" width="834" height="106" rx="2" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="56" y="186" class="sec">DomainCreateTx 的四个步骤：任一步失败时，按 4 → 3 → 2 → 1 逆序撤销已完成的步骤</text>
+
+  <rect x="58" y="198" width="184" height="36" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="150" y="213" text-anchor="middle" class="lbl">① 预留带代次的 Creating 槽</text>
+  <text x="150" y="227" text-anchor="middle" class="bm">64 槽已满 → 立即返回 ENOSPC</text>
+
+  <line x1="242" y1="216" x2="262" y2="216" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
+
+  <rect x="264" y="198" width="184" height="36" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="356" y="213" text-anchor="middle" class="lbl">② 获取分支独占写租约</text>
+  <text x="356" y="227" text-anchor="middle" class="bm">同分支第二个写域 → EBUSY</text>
+
+  <line x1="448" y1="216" x2="468" y2="216" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
+
+  <rect x="470" y="198" width="192" height="36" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="566" y="213" text-anchor="middle" class="lbl">③ 派生工具调用账本并净额改绑</text>
+  <text x="566" y="227" text-anchor="middle" class="bm">共同父级净额转账，避免虚假 OOM</text>
+
+  <line x1="662" y1="216" x2="682" y2="216" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
+
+  <rect x="684" y="198" width="180" height="36" rx="2" fill="#F7F7F5" stroke="#D4D4D8"/>
+  <text x="774" y="213" text-anchor="middle" class="lbl">④ 分配 SCHED CPU 槽</text>
+  <text x="774" y="227" text-anchor="middle" class="bm">先置 Active，再 commit()</text>
+
+  <path d="M 774 234 L 774 256 L 150 256 L 150 238" fill="none" stroke="#71717A" stroke-width="1.1" stroke-dasharray="4 3" marker-end="url(#m-mute)"/>
+  <rect x="296" y="247" width="332" height="18" fill="#FFFFFF"/>
+  <text x="462" y="260" text-anchor="middle" class="lbl" style="font-size:10.5px">失败时：持锁清空 Creating 槽，放锁后释放账本引用</text>
+
+  <!-- B. Cross-core orphan reaping -->
+  <rect x="24" y="302" width="872" height="254" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="24.5" y="302.5" width="871" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="24.5" y1="326" x2="895.5" y2="326" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="36" y="318.5" class="grp">B. 跨四核回收两次 fork 后的残留进程（close_and_reap_domain）</text>
+
+  <rect x="44" y="338" width="146" height="26" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="117" y="355" text-anchor="middle" class="life">Coordinator (CPU 0)</text>
+  <line x1="117" y1="364" x2="117" y2="532" stroke="#A1A1AA" stroke-width="1" stroke-dasharray="4 3"/>
+
+  <rect x="244" y="338" width="154" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="321" y="355" text-anchor="middle" class="life">DOMAIN_REGISTRY</text>
+  <line x1="321" y1="364" x2="321" y2="532" stroke="#A1A1AA" stroke-width="1" stroke-dasharray="4 3"/>
+
+  <rect x="462" y="338" width="166" height="26" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="545" y="355" text-anchor="middle" class="life">Worker + 孙进程 (CPU 1–3)</text>
+  <line x1="545" y1="364" x2="545" y2="532" stroke="#A1A1AA" stroke-width="1" stroke-dasharray="4 3"/>
+
+  <rect x="692" y="338" width="184" height="26" rx="2" fill="#F7F7F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="784" y="355" text-anchor="middle" class="life">SCHED / 退费队列 / 回执</text>
+  <line x1="784" y1="364" x2="784" y2="532" stroke="#A1A1AA" stroke-width="1" stroke-dasharray="4 3"/>
+
+  <!-- 1 -->
+  <line x1="117" y1="384" x2="315" y2="384" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+  <text x="216" y="378" text-anchor="middle" class="mono">1. 置 Closing，封锁入域</text>
+
+  <!-- concurrent fork -->
+  <line x1="545" y1="406" x2="327" y2="406" stroke="#71717A" stroke-width="1.2" marker-end="url(#m-mute)"/>
+  <text x="436" y="400" text-anchor="middle" class="lbl" style="font-size:10.5px">并发的两次 fork 遇到 Closing</text>
+  <rect x="242" y="412" width="180" height="28" rx="2" fill="#F7F7F5" stroke="#52525B" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="332" y="424" text-anchor="middle" class="monos">进入 reaping_pids[256]</text>
+  <text x="332" y="436" text-anchor="middle" class="monos">标记 killed(-9), reaped++</text>
+
+  <!-- 2 -->
+  <line x1="117" y1="466" x2="539" y2="466" stroke="#18181B" stroke-width="1.4" marker-end="url(#m-ink)"/>
+  <rect x="216" y="451" width="248" height="14" fill="#FFFFFF"/>
+  <text x="340" y="462" text-anchor="middle" class="st">2. 锁外 kill_user_task(-9) + IPI_RESCHED</text>
+
+  <!-- 3 -->
+  <line x1="545" y1="496" x2="123" y2="496" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+  <rect x="218" y="481" width="256" height="14" fill="#FFFFFF"/>
+  <text x="346" y="492" text-anchor="middle" class="acc">3. sched::join(pid) 离核屏障 + 析构清槽</text>
+
+  <!-- 4 -->
+  <line x1="117" y1="526" x2="778" y2="526" stroke="#18181B" stroke-width="1.4" marker-end="url(#m-ink)"/>
+  <rect x="236" y="511" width="448" height="15" fill="#FFFFFF"/>
+  <text x="460" y="523" text-anchor="middle" class="sec" style="font-size:11.5px">4. Draining 排空 R₁/R₂ → 转回账目、释放写租约 → 冻结 56B 统计 → Closed，返回 72B 回执（残留 = 0）</text>
+</svg>

@@ -1,149 +1,151 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 598" width="880" height="598" role="img" aria-label="VexelOS 双架构四层模块化多核内核总体架构图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 598" width="880" height="598" role="img" aria-label="VexelOS 内核的四层结构与跨层数据流">
   <defs>
     <style>
-      .t-title { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
-      .t-sub   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 400; fill: #475569; }
-      .t-box-h { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #0f172a; }
-      .t-box-b { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #334155; }
-      .t-mono  { font-family: "DejaVu Sans Mono", "Noto Sans", monospace; font-size: 11px; font-weight: 600; fill: #1e3a5f; }
-      .t-tag   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0284c7; }
-      .t-teal  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f766e; }
-      .t-red   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #b91c1c; }
-      .t-edge  { font-family: "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 10.8px; font-weight: 600; fill: #334155; }
+      .t-title { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; fill: #18181B; }
+      .t-sub   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 400; fill: #71717A; }
+      .t-grp   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .t-idx   { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 11px; font-weight: 700; fill: #71717A; }
+      .t-h     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 12px; font-weight: 700; fill: #18181B; }
+      .t-b     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 400; fill: #52525B; }
+      .t-acc   { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 700; fill: #18181B; }
+      .t-mono  { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 10.8px; font-weight: 600; fill: #18181B; }
+      .t-edge  { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 10.6px; font-weight: 400; fill: #52525B; }
     </style>
-    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
+    <marker id="m-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#18181B"/>
     </marker>
-    <marker id="arr-sky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7"/>
-    </marker>
-    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
-    </marker>
-    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    <marker id="m-mute" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717A"/>
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="880" height="598" fill="#ffffff"/>
+  <rect x="0" y="0" width="880" height="598" fill="#FFFFFF"/>
 
   <!-- Header -->
-  <text x="20" y="28" class="t-title">VexelOS 双架构四层模块化多核内核总体架构与跨层控制/数据流</text>
-  <text x="20" y="46" class="t-sub">no_std Rust · x86_64 &amp; RISC-V 64 Dual-Arch HAL · 执行域统一资源管理 · Zero-VirtIO · 9 W^X ELF · 5 Labs</text>
-  <line x1="20" y1="56" x2="860" y2="56" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="20" y="28" class="t-title">VexelOS 内核的四层结构与跨层数据流</text>
+  <text x="20" y="46" class="t-sub">自上而下：用户态程序 → 执行域、工作空间与存储 → 内存管理与调度 → 双架构硬件抽象与设备驱动；上层只调用下层</text>
+  <line x1="20" y1="56" x2="860" y2="56" stroke="#18181B" stroke-width="1.5"/>
 
-  <!-- ===================== L4: User Space & Whitebox HUD ===================== -->
-  <rect x="20" y="68" width="840" height="86" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="20" y="68" width="146" height="22" rx="2" fill="#1e3a5f"/>
-  <text x="29" y="83" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">L4 · 用户态与白盒教学层</text>
+  <!-- ===================== L4 ===================== -->
+  <rect x="20" y="68" width="840" height="86" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="20.5" y="68.5" width="839" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="20.5" y1="92" x2="859.5" y2="92" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="32" y="84.5" class="t-idx">L4</text>
+  <text x="54" y="84.5" class="t-grp">用户态程序与实时观测面板</text>
 
-  <rect x="34" y="98" width="248" height="46" rx="3" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1"/>
-  <text x="46" y="117" class="t-box-h">/bin/sh.elf 交互式 Shell</text>
-  <text x="46" y="134" class="t-box-b">4 KiB 文件读 · wt 时间线 · domrun 回执</text>
+  <rect x="34" y="100" width="248" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="46" y="118" class="t-h">/bin/sh.elf 交互式 Shell</text>
+  <text x="46" y="135" class="t-b">4 KiB 文件读 · wt 时间线 · domrun 回执</text>
 
-  <rect x="298" y="98" width="276" height="46" rx="3" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1"/>
-  <text x="310" y="117" class="t-box-h">8 个同源静态 W^X ELF 验证与评测工具</text>
-  <text x="310" y="134" class="t-box-b">bench_concurrent / contract / agent / mmap / net</text>
+  <rect x="298" y="100" width="276" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="310" y="118" class="t-h">8 个静态 W^X ELF + 仓外标准 C 程序</text>
+  <text x="310" y="135" class="t-b">bench_concurrent (Exp A–E4) · 未修改 sbase cmp</text>
 
-  <rect x="590" y="98" width="256" height="46" rx="3" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.1"/>
-  <text x="602" y="117" class="t-tag">IF=1 四面板 HUD &amp; 500 分 5 实验</text>
-  <text x="602" y="134" class="t-box-b">F1 逻辑/物理分账 · F3 域份额 · 双端判分</text>
+  <rect x="590" y="100" width="256" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="602" y="118" class="t-h">F1–F4 实时观测面板（HUD）</text>
+  <text x="602" y="135" class="t-b">内存记账 · 页表 · 域份额与 PIP · 审计环</text>
 
-  <!-- User -> Kernel Privilege Boundary -->
-  <line x1="20" y1="173" x2="860" y2="173" stroke="#1e3a5f" stroke-width="1.2" stroke-dasharray="6,4"/>
-  <rect x="242" y="162" width="396" height="20" rx="2" fill="#ffffff" stroke="#1e3a5f" stroke-width="1"/>
-  <text x="440" y="176" text-anchor="middle" class="t-mono">SYSCALL/SYSRET (x86_64) | ecall/sret (RV64) · 38 ABI</text>
+  <!-- User / Kernel privilege boundary -->
+  <line x1="20" y1="173" x2="860" y2="173" stroke="#71717A" stroke-width="1" stroke-dasharray="4 3"/>
+  <rect x="226" y="162" width="428" height="20" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1"/>
+  <text x="440" y="176" text-anchor="middle" class="t-mono">SYSCALL/SYSRET (x86_64) | ecall/sret (RV64) · 38 项系统调用</text>
 
-  <!-- Vertical flow arrows L4 -> L3 -->
-  <line x1="158" y1="144" x2="158" y2="195" stroke="#1e3a5f" stroke-width="1.4" marker-end="url(#arr-slate)"/>
-  <line x1="436" y1="144" x2="436" y2="195" stroke="#0284c7" stroke-width="1.4" marker-end="url(#arr-sky)"/>
-  <line x1="718" y1="195" x2="718" y2="147" stroke="#0284c7" stroke-width="1.3" stroke-dasharray="4,2" marker-end="url(#arr-sky)"/>
+  <line x1="158" y1="144" x2="158" y2="195" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+  <line x1="436" y1="144" x2="436" y2="160" stroke="#18181B" stroke-width="1.3"/>
+  <line x1="436" y1="182" x2="436" y2="195" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+  <line x1="718" y1="195" x2="718" y2="183" stroke="#71717A" stroke-width="1.1" stroke-dasharray="3 2"/>
+  <line x1="718" y1="163" x2="718" y2="147" stroke="#71717A" stroke-width="1.1" stroke-dasharray="3 2" marker-end="url(#m-mute)"/>
 
-  <!-- ===================== L3: Execution Domain, Workspace, Storage & Network ===================== -->
-  <rect x="20" y="198" width="840" height="114" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="20" y="198" width="252" height="22" rx="2" fill="#0284c7"/>
-  <text x="29" y="213" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">L3 · 执行域治理、工作空间、存储与网络</text>
+  <!-- ===================== L3 ===================== -->
+  <rect x="20" y="198" width="840" height="114" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="20.5" y="198.5" width="839" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="20.5" y1="222" x2="859.5" y2="222" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="32" y="214.5" class="t-idx">L3</text>
+  <text x="54" y="214.5" class="t-grp">执行域、工作空间、存储与网络</text>
 
-  <rect x="34" y="228" width="218" height="74" rx="3" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.2"/>
-  <text x="46" y="247" class="t-red">执行域 (AgentDomain) &amp; 能力模式</text>
-  <text x="46" y="264" class="t-box-b">事务状态机 · 分支写租约 · 孤儿收割</text>
-  <text x="46" y="280" class="t-box-b">72B 回执 + 56B DomainCpuStats</text>
-  <text x="46" y="295" class="t-box-b">ECAPMODE · 审计环 · Cap-FD IPC</text>
+  <rect x="34" y="230" width="218" height="72" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.2"/>
+  <text x="46" y="248" class="t-h">执行域 (AgentDomain) 与能力模式</text>
+  <text x="46" y="265" class="t-b">事务状态机 · 分支写租约 · 进程树回收</text>
+  <text x="46" y="281" class="t-b">72B 回执 + 56B DomainCpuStats</text>
+  <text x="46" y="296" class="t-b">ECAPMODE · 审计环 · Cap-FD IPC</text>
 
-  <rect x="272" y="228" width="214" height="74" rx="3" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.2"/>
-  <text x="284" y="247" class="t-tag">工作空间引擎 (fs/workspace)</text>
-  <text x="284" y="264" class="t-box-b">整文件 SHA-256 CAS (4K 页承载)</text>
-  <text x="284" y="280" class="t-box-b">扁平 Manifest · 历史页数缓存 (0 重扫)</text>
-  <text x="284" y="295" class="t-box-b">文件级三路预检 · Change-Time Fence</text>
+  <rect x="272" y="230" width="214" height="72" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="284" y="248" class="t-h">工作空间引擎 (fs/workspace)</text>
+  <text x="284" y="265" class="t-b">整文件 SHA-256 CAS (4K 页承载)</text>
+  <text x="284" y="281" class="t-b">扁平 Manifest · 历史页数缓存</text>
+  <text x="284" y="296" class="t-b">文件级三路预检 · 变更纪元检查</text>
 
-  <rect x="506" y="228" width="186" height="74" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
-  <text x="518" y="247" class="t-teal">VFS · PageCache · ext4</text>
-  <text x="518" y="264" class="t-box-b">1024 桶零堆 LRU/Clock 缓存</text>
-  <text x="518" y="280" class="t-box-b">ext4 Extent + JBD2 物理块 WAL</text>
-  <text x="518" y="295" class="t-box-b">65 场景掉电零损坏 (e2fsck=0)</text>
+  <rect x="506" y="230" width="186" height="72" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="518" y="248" class="t-h">VFS · PageCache · ext4</text>
+  <text x="518" y="265" class="t-b">1024 桶零堆 LRU/Clock 缓存</text>
+  <text x="518" y="281" class="t-b">ext4 Extent + JBD2 物理块日志</text>
+  <text x="518" y="296" class="t-b">65 个掉电场景 e2fsck 通过</text>
 
-  <rect x="708" y="228" width="138" height="74" rx="3" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1"/>
-  <text x="719" y="247" class="t-box-h">精简裸机 TCP/IP</text>
-  <text x="719" y="264" class="t-box-b">Eth/ARP/IPv4/UDP</text>
-  <text x="719" y="280" class="t-box-b">16 槽 TCP · ChaCha20</text>
-  <text x="719" y="295" class="t-box-b">CAP_NET 单端点隔离</text>
+  <rect x="708" y="230" width="138" height="72" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="719" y="248" class="t-h">内置精简 TCP/IP</text>
+  <text x="719" y="265" class="t-b">Eth/ARP/IPv4/UDP</text>
+  <text x="719" y="281" class="t-b">16 槽 TCP · ChaCha20</text>
+  <text x="719" y="296" class="t-b">CAP_NET 单端点隔离</text>
 
-  <!-- Horizontal arrows inside L3 -->
-  <line x1="252" y1="265" x2="270" y2="265" stroke="#b91c1c" stroke-width="1.3" marker-end="url(#arr-red)"/>
-  <line x1="486" y1="265" x2="504" y2="265" stroke="#0f766e" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+  <line x1="252" y1="266" x2="270" y2="266" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
+  <line x1="486" y1="266" x2="504" y2="266" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
 
-  <!-- Inter-layer arrows L3 <-> L2 -->
-  <line x1="296" y1="302" x2="296" y2="350" stroke="#0284c7" stroke-width="1.4" marker-end="url(#arr-sky)"/>
-  <text x="288" y="336" text-anchor="end" class="t-edge">统一资源账本 (VM + Workspace)</text>
+  <!-- L3 <-> L2 -->
+  <line x1="296" y1="302" x2="296" y2="350" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+  <text x="288" y="336" text-anchor="end" class="t-b">两级内存配额（VM + 工作空间）</text>
 
-  <line x1="534" y1="305" x2="534" y2="350" stroke="#0f766e" stroke-width="1.5" marker-start="url(#arr-teal)" marker-end="url(#arr-teal)"/>
-  <text x="544" y="336" class="t-teal">VMM ↔ PageCache 零拷贝共享帧</text>
+  <line x1="534" y1="305" x2="534" y2="350" stroke="#18181B" stroke-width="1.4" marker-start="url(#m-ink)" marker-end="url(#m-ink)"/>
+  <text x="544" y="336" class="t-acc">VMM ↔ PageCache 零拷贝共享帧</text>
 
-  <!-- Direct L3 -> L1 hardware I/O arrows routed cleanly along right margin -->
-  <path d="M 678 302 L 678 318 L 850 318 L 850 462 L 732 462 L 732 478" fill="none" stroke="#0f766e" stroke-width="1.3" marker-end="url(#arr-teal)"/>
-  <path d="M 792 302 L 792 312 L 868 312 L 868 518 L 848 518" fill="none" stroke="#475569" stroke-width="1.3" marker-end="url(#arr-slate)"/>
+  <!-- L3 -> L1 device I/O, routed along the right margin -->
+  <path d="M 678 302 L 678 318 L 850 318 L 850 462 L 732 462 L 732 478" fill="none" stroke="#71717A" stroke-width="1.1" marker-end="url(#m-mute)"/>
+  <path d="M 792 302 L 792 312 L 868 312 L 868 518 L 848 518" fill="none" stroke="#71717A" stroke-width="1.1" marker-end="url(#m-mute)"/>
 
-  <!-- ===================== L2: Memory Management & Domain Hierarchical Scheduler ===================== -->
-  <rect x="20" y="352" width="820" height="94" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="20" y="352" width="244" height="22" rx="2" fill="#1e3a5f"/>
-  <text x="29" y="367" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">L2 · 统一资源账本、双架构 VMM 与分层调度</text>
+  <!-- ===================== L2 ===================== -->
+  <rect x="20" y="352" width="820" height="94" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="20.5" y="352.5" width="819" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="20.5" y1="376" x2="839.5" y2="376" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="32" y="368.5" class="t-idx">L2</text>
+  <text x="54" y="368.5" class="t-grp">两级内存配额、双架构 VMM 与分层调度</text>
 
-  <rect x="34" y="382" width="268" height="54" rx="3" fill="#ffffff" stroke="#0284c7" stroke-width="1.1"/>
-  <text x="46" y="401" class="t-box-h">Buddy · SLUB · 层次配额 · ELF 缓存</text>
-  <text x="46" y="419" class="t-box-b">父拒回滚 · 延迟退费 · mm::elf_cache RO 共享</text>
+  <rect x="34" y="384" width="268" height="52" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="46" y="402" class="t-h">Buddy · SLUB · 两级配额 · ELF 缓存</text>
+  <text x="46" y="420" class="t-b">父拒回滚 · 延迟退费 · mm::elf_cache 只读共享</text>
 
-  <rect x="314" y="382" width="244" height="54" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.1"/>
-  <text x="326" y="401" class="t-teal">双架构 VMM · 2M→4K 写时裂变</text>
-  <text x="326" y="419" class="t-box-b">PML4+PCID | Sv39+ASID+软A/D · 可睡眠#PF</text>
+  <rect x="314" y="384" width="244" height="52" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="326" y="402" class="t-h">双架构 VMM · 2M→4K 在线拆分</text>
+  <text x="326" y="420" class="t-b">PML4+PCID | Sv39+ASID+软A/D · 可睡眠#PF</text>
 
-  <rect x="570" y="382" width="258" height="54" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.1"/>
-  <text x="582" y="401" class="t-box-h">外层域 Stride + 内层 EEVDF + 跨域 PIP</text>
-  <text x="582" y="419" class="t-box-b">真实 on-CPU 记账 · 4 核 Switching 栈交接</text>
+  <rect x="570" y="384" width="258" height="52" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="582" y="402" class="t-h">外层域 Stride + 内层 EEVDF + 跨域 PIP</text>
+  <text x="582" y="420" class="t-b">实际 on-CPU 记账 · 4 核 Switching 栈交接</text>
 
-  <!-- Inter-layer arrows L2 <-> L1 -->
-  <line x1="168" y1="446" x2="168" y2="478" stroke="#1e3a5f" stroke-width="1.3" marker-end="url(#arr-slate)"/>
+  <!-- L2 -> L1 -->
+  <line x1="168" y1="446" x2="168" y2="478" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
   <text x="178" y="467" class="t-edge">HHDM / 页表 / MMIO 映射</text>
 
-  <line x1="452" y1="446" x2="452" y2="478" stroke="#0284c7" stroke-width="1.4" marker-end="url(#arr-sky)"/>
-  <text x="462" y="467" class="t-edge">IPI TLB Shootdown / SBI RFENCE &amp; Resched</text>
+  <line x1="452" y1="446" x2="452" y2="478" stroke="#18181B" stroke-width="1.3" marker-end="url(#m-ink)"/>
+  <text x="462" y="467" class="t-edge">IPI TLB Shootdown / SBI RFENCE 与重调度</text>
 
-  <!-- ===================== L1: Dual-Arch HAL & Shared Zero-VirtIO Drivers ===================== -->
-  <rect x="20" y="480" width="840" height="102" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="20" y="480" width="332" height="22" rx="2" fill="#334155"/>
-  <text x="29" y="495" font-family="Source Han Sans SC, Noto Sans, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">L1 · x86_64 &amp; RISC-V 64 双架构 HAL 与零 VirtIO 驱动</text>
+  <!-- ===================== L1 ===================== -->
+  <rect x="20" y="480" width="840" height="102" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="20.5" y="480.5" width="839" height="23.5" rx="1.5" fill="#F7F7F5"/>
+  <line x1="20.5" y1="504" x2="859.5" y2="504" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="32" y="496.5" class="t-idx">L1</text>
+  <text x="54" y="496.5" class="t-grp">x86_64 与 RISC-V 64 硬件抽象层、标准 PCI 设备驱动</text>
 
-  <rect x="34" y="510" width="268" height="62" rx="3" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.1"/>
-  <text x="46" y="528" class="t-box-h">x86_64 硬件抽象层 (arch/x86_64)</text>
-  <text x="46" y="545" class="t-box-b">Limine BIOS/UEFI · GS_BASE · IST1-3</text>
-  <text x="46" y="561" class="t-box-b">ACPI MADT · xAPIC/IOAPIC · i8042/COM1</text>
+  <rect x="34" y="512" width="268" height="60" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="46" y="530" class="t-h">x86_64 硬件抽象层 (arch/x86_64)</text>
+  <text x="46" y="547" class="t-b">Limine BIOS/UEFI · GS_BASE · IST1-3</text>
+  <text x="46" y="563" class="t-b">ACPI MADT · xAPIC/IOAPIC · i8042/COM1</text>
 
-  <rect x="316" y="510" width="276" height="62" rx="3" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.1"/>
-  <text x="328" y="528" class="t-tag">RISC-V 64 硬件抽象层 (arch/riscv64)</text>
-  <text x="328" y="545" class="t-box-b">UEFI BOOTRISCV64.EFI · tp/sscratch</text>
-  <text x="328" y="561" class="t-box-b">OpenSBI HSM/Timer/RFENCE · PLIC · ns16550a</text>
+  <rect x="316" y="512" width="276" height="60" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="328" y="530" class="t-h">RISC-V 64 硬件抽象层 (arch/riscv64)</text>
+  <text x="328" y="547" class="t-b">UEFI BOOTRISCV64.EFI · tp/sscratch</text>
+  <text x="328" y="563" class="t-b">OpenSBI HSM/Timer/RFENCE · PLIC · ns16550a</text>
 
-  <rect x="606" y="510" width="240" height="62" rx="3" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
-  <text x="618" y="528" class="t-teal">跨架构共享零 VirtIO 驱动栈</text>
-  <text x="618" y="545" class="t-box-b">PCI/PCIe ECAM · ich9-ahci SATA DMA</text>
-  <text x="618" y="561" class="t-box-b">Intel e1000 · GOP/ramfb 2D 脏矩形双缓冲</text>
+  <rect x="606" y="512" width="240" height="60" rx="2" fill="#F7F7F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="618" y="530" class="t-h">标准 PCI 设备驱动（双架构共用）</text>
+  <text x="618" y="547" class="t-b">PCI/PCIe ECAM · ich9-ahci SATA DMA</text>
+  <text x="618" y="563" class="t-b">Intel e1000 · GOP/ramfb 2D 脏矩形双缓冲</text>
 </svg>
