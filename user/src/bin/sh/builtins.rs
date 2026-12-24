@@ -98,29 +98,34 @@ fn acquire_grep_line_buf() -> StaticBufGuard {
 }
 
 #[inline]
-fn is_regular_file_fd(fd: u64) -> bool {
+fn regular_file_read_chunk(fd: u64, stream_default: usize) -> usize {
     let mut st = UserStat::default();
-    sys_stat(fd, &mut st) == 0 && st.file_type == 1
+    if sys_stat(fd, &mut st) != 0 || st.file_type != 1 {
+        return stream_default;
+    }
+    // 普通文件（file_type == 1）：大文件（>= 4 KiB）维持完整 4 KiB 读块以最大化 SYS_READ 缩减（16×）；
+    // 小文件（< 4 KiB）按文件体积自适应收窄至 SLUB 快速路径档位（256/512/1024/2048 B），
+    // 既保证单次数据 SYS_READ 读完整个小文件，又避免内核 bounce 缓冲触发 4 KiB Buddy 整页分配与清零。
+    if st.size >= (READ_BUF_REG_4K as u64) {
+        READ_BUF_REG_4K
+    } else if st.size <= (READ_BUF_STREAM_256 as u64) {
+        READ_BUF_STREAM_256
+    } else if st.size <= 512 {
+        512
+    } else if st.size <= 1024 {
+        1024
+    } else if st.size <= 2048 {
+        2048
+    } else {
+        READ_BUF_REG_4K
+    }
 }
 
 #[inline]
 fn select_read_chunk_size(fd: u64, pref: ReadChunkPref, stream_default: usize) -> usize {
     match pref {
         ReadChunkPref::Force256 => READ_BUF_STREAM_256,
-        ReadChunkPref::Force4k => {
-            if is_regular_file_fd(fd) {
-                READ_BUF_REG_4K
-            } else {
-                stream_default
-            }
-        }
-        ReadChunkPref::Auto => {
-            if is_regular_file_fd(fd) {
-                READ_BUF_REG_4K
-            } else {
-                stream_default
-            }
-        }
+        ReadChunkPref::Force4k | ReadChunkPref::Auto => regular_file_read_chunk(fd, stream_default),
     }
 }
 
@@ -423,8 +428,8 @@ fn builtin_echo(pipe: &Pipeline, st_idx: usize) -> i32 {
 
 fn cat_fd(fd: u64, pref: ReadChunkPref) -> i32 {
     let chunk_sz = select_read_chunk_size(fd, pref, READ_BUF_CAT_STREAM_512);
+    let mut buf = acquire_io_buf(chunk_sz);
     loop {
-        let mut buf = acquire_io_buf(chunk_sz);
         let n = sys_read(fd, &mut buf);
         if n < 0 {
             return 1;
@@ -480,12 +485,12 @@ fn builtin_cat(pipe: &Pipeline, st_idx: usize) -> i32 {
 
 fn grep_fd(fd: u64, pattern: &[u8], pref: ReadChunkPref) -> i32 {
     let chunk_sz = select_read_chunk_size(fd, pref, READ_BUF_STREAM_256);
+    let mut chunk = acquire_io_buf(chunk_sz);
+    let mut line = acquire_grep_line_buf();
     let mut line_len = 0usize;
     let mut matched = false;
 
     loop {
-        let mut chunk = acquire_io_buf(chunk_sz);
-        let mut line = acquire_grep_line_buf();
         let n = sys_read(fd, &mut chunk);
         if n < 0 {
             return 2;
@@ -563,13 +568,13 @@ fn builtin_grep(pipe: &Pipeline, st_idx: usize) -> i32 {
 
 fn wc_fd(fd: u64, pref: ReadChunkPref) -> i32 {
     let chunk_sz = select_read_chunk_size(fd, pref, READ_BUF_STREAM_256);
+    let mut chunk = acquire_io_buf(chunk_sz);
     let mut lines: u64 = 0;
     let mut words: u64 = 0;
     let mut bytes: u64 = 0;
     let mut in_word = false;
 
     loop {
-        let mut chunk = acquire_io_buf(chunk_sz);
         let n = sys_read(fd, &mut chunk);
         if n < 0 {
             return 1;
@@ -593,12 +598,14 @@ fn wc_fd(fd: u64, pref: ReadChunkPref) -> i32 {
             i += 1;
         }
     }
-    write_u64(1, lines);
-    write_all(1, b" ");
-    write_u64(1, words);
-    write_all(1, b" ");
-    write_u64(1, bytes);
-    write_all(1, b"\n");
+    let mut out = BufOut::new(1);
+    out.push_u64(lines);
+    out.push_bytes(b" ");
+    out.push_u64(words);
+    out.push_bytes(b" ");
+    out.push_u64(bytes);
+    out.push_bytes(b"\n");
+    out.flush();
     0
 }
 
@@ -735,9 +742,9 @@ fn copy_file_paths(src: &[u8], dst: &[u8], pref: ReadChunkPref) -> i32 {
         return 1;
     }
     let chunk_sz = select_read_chunk_size(sfd as u64, pref, READ_BUF_CAT_STREAM_512);
+    let mut buf = acquire_io_buf(chunk_sz);
     let mut rc = 0i32;
     loop {
-        let mut buf = acquire_io_buf(chunk_sz);
         let n = sys_read(sfd as u64, &mut buf);
         if n < 0 {
             write_all(2, b"cp: read failed (rc=");

@@ -2,6 +2,8 @@
 
 #![no_std]
 
+pub mod exp_e;
+
 use core::arch::asm;
 use core::panic::PanicInfo;
 

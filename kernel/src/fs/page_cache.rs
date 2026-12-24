@@ -26,8 +26,8 @@ use crate::mm::addr::PhysAddr;
 use crate::mm::buddy;
 use crate::sync::{IrqSpinLock, TaskMutex};
 
-/// 默认最大缓存页数（128 页 = 512 KiB）。
-pub const DEFAULT_CACHE_CAPACITY: usize = 128;
+/// 默认最大缓存页数（512 页 = 2 MiB，按需惰性分配，占 512 MiB 内存 0.4%）。
+pub const DEFAULT_CACHE_CAPACITY: usize = 512;
 /// 开放定址哈希索引槽位数（覆盖 `set_capacity(4..=512)` 时负载因子恒 ≤ 0.5，且为 WAL 弹性钉扎留足裕量）。
 const PAGE_INDEX_CAP: usize = 1024;
 /// `SYS_MMAP_FILE` 允许同时钉扎在页缓存中的独立物理块数硬上限（严格小于 `PAGE_INDEX_CAP / 2 = 512`，

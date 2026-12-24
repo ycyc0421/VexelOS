@@ -26,19 +26,48 @@ const WORKER_FD_READY: u64 = 10;
 const WORKER_FD_GO: u64 = 11;
 const WORKER_FD_TS: u64 = 12;
 
-/// 静态 `.bss` 样本与缓冲区（避免占用 16 KiB 受保护用户栈）。
+#[repr(C, align(8))]
+struct Scratch8K([u8; 8192]);
+
+/// 静态 `.bss` 样本与缓冲区（避免占用 16 KiB 受保护用户栈；Exp D 复用 `OUT_A/B` 保持 `.bss` 零增长）。
 static mut SAMPLES_A: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut SAMPLES_B: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut SAMPLES_C: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut SAMPLES_D: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut IO_SCRATCH: [u8; 4096] = [0; 4096];
-static mut OUT_A: [u8; 8192] = [0; 8192];
-static mut OUT_B: [u8; 8192] = [0; 8192];
-static mut OUT_C: [u8; 8192] = [0; 8192];
+static mut OUT_A: Scratch8K = Scratch8K([0; 8192]);
+static mut OUT_B: Scratch8K = Scratch8K([0; 8192]);
+static mut OUT_C: Scratch8K = Scratch8K([0; 8192]);
 
 #[inline]
 unsafe fn samples_mut(ptr: *mut [u64; MAX_PAIRS], len: usize) -> &'static mut [u64] {
     unsafe { core::slice::from_raw_parts_mut(ptr as *mut u64, len) }
+}
+
+/// 在 `OUT_A`/`OUT_B`（各 8 KiB，8 字节对齐）内按槽位 `slot (0..16)` 切片复用 `[u64; MAX_PAIRS]`，零额外 `.bss`。
+#[inline]
+unsafe fn phase_slot_mut(buf: *mut Scratch8K, slot: usize, len: usize) -> &'static mut [u64] {
+    unsafe {
+        let base = (buf as *mut u64).add(slot * MAX_PAIRS);
+        core::slice::from_raw_parts_mut(base, len)
+    }
+}
+
+#[inline(never)]
+fn print_kv_packed(keys_pipe: &str, vals: &[u64]) {
+    let bytes = keys_pipe.as_bytes();
+    let mut start = 0usize;
+    let mut vi = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() && vi < vals.len() {
+        if i == bytes.len() || bytes[i] == b'|' {
+            let _ = sys_write(1, &bytes[start..i]);
+            print_u64(vals[vi]);
+            vi += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
 }
 
 #[repr(C)]
@@ -109,6 +138,7 @@ fn sort_slice(arr: &mut [u64]) {
     }
 }
 
+#[inline(never)]
 fn median_and_p95(arr: &mut [u64]) -> (u64, u64, u64, u64) {
     let n = arr.len();
     if n == 0 {
@@ -127,6 +157,7 @@ fn median_and_p95(arr: &mut [u64]) -> (u64, u64, u64, u64) {
     (med, p95, min_v, max_v)
 }
 
+#[inline(never)]
 fn write_all_fd(fd: u64, data: &[u8]) -> bool {
     let mut off = 0usize;
     while off < data.len() {
@@ -139,6 +170,7 @@ fn write_all_fd(fd: u64, data: &[u8]) -> bool {
     true
 }
 
+#[inline(never)]
 fn read_exact_fd(fd: u64, buf: &mut [u8]) -> bool {
     let mut off = 0usize;
     while off < buf.len() {
@@ -366,6 +398,49 @@ fn cleanup_exp_a_files() {
 }
 
 #[inline(never)]
+fn run_exp_a_abba(
+    cmds: [&[u8]; 2],
+    pairs: usize,
+    sa: &mut [u64],
+    sb: &mut [u64],
+    out: &mut [u8],
+    tag: &str,
+    keys: &str,
+) -> bool {
+    let mut rd_last = [0u64; 2];
+    let mut p = 0usize;
+    while p < pairs {
+        let rev = (p & 1) == 1;
+        let mut cyc = [0u64; 2];
+        let mut step = 0usize;
+        while step < 2 {
+            let slot = if rev { 1 - step } else { step };
+            let (c, _, r, t) = run_sh_cmd_capture(cmds[slot], out);
+            if c != 0 {
+                return false;
+            }
+            rd_last[slot] = r;
+            cyc[slot] = t;
+            step += 1;
+        }
+        sa[p] = cyc[0];
+        sb[p] = cyc[1];
+        p += 1;
+    }
+    // 测量循环结束后再统一串口输出，杜绝串口/GOP 刷新污染循环内 L1/L2 缓存与 PIT 相位
+    let mut q = 0usize;
+    while q < pairs {
+        if pairs > 1 || q == 0 {
+            print(tag);
+            print_kv_packed(keys, &[q as u64, sa[q], sb[q], rd_last[0], rd_last[1]]);
+            print("\n");
+        }
+        q += 1;
+    }
+    true
+}
+
+#[inline(never)]
 fn run_exp_a(pairs: usize, big_kib: usize) -> bool {
     let pairs = pairs.min(MAX_PAIRS).max(1);
     print("[EXP-A][BEGIN] pairs=");
@@ -380,9 +455,9 @@ fn run_exp_a(pairs: usize, big_kib: usize) -> bool {
     }
 
     // 1. 字节级一致性验证：长行跨 4 KiB 边界 + EOF 无换行 + 管道模式
-    let out_a = unsafe { &mut *core::ptr::addr_of_mut!(OUT_A) };
-    let out_b = unsafe { &mut *core::ptr::addr_of_mut!(OUT_B) };
-    let out_c = unsafe { &mut *core::ptr::addr_of_mut!(OUT_C) };
+    let out_a = unsafe { &mut (*core::ptr::addr_of_mut!(OUT_A)).0 };
+    let out_b = unsafe { &mut (*core::ptr::addr_of_mut!(OUT_B)).0 };
+    let out_c = unsafe { &mut (*core::ptr::addr_of_mut!(OUT_C)).0 };
 
     let (rc1, len1, _, _) =
         run_sh_cmd_capture(b"grep --buf256 NEEDLE /mnt/ext4/var/expa_long.txt\0", out_a);
@@ -393,18 +468,11 @@ fn run_exp_a(pairs: usize, big_kib: usize) -> bool {
         out_c,
     );
     if rc1 != 0 || rc2 != 0 || rc3 != 0 || len1 != len2 || len1 != len3 || len1 < 5140 {
-        print("[EXP-A][FAIL] long-line/pipe grep mismatch rc=");
-        print_i64(rc1 as i64);
-        print("/");
-        print_i64(rc2 as i64);
-        print("/");
-        print_i64(rc3 as i64);
-        print(" len=");
-        print_u64(len1 as u64);
-        print("/");
-        print_u64(len2 as u64);
-        print("/");
-        print_u64(len3 as u64);
+        print("[EXP-A][FAIL] long-line/pipe grep mismatch");
+        print_kv_packed(
+            " len1=| len2=| len3=",
+            &[len1 as u64, len2 as u64, len3 as u64],
+        );
         print("\n");
         cleanup_exp_a_files();
         return false;
@@ -421,7 +489,8 @@ fn run_exp_a(pairs: usize, big_kib: usize) -> bool {
         idx += 1;
     }
 
-    // 2. 验证 wc 字节级一致性与大文件 SYS_READ 次数降幅
+    // 2. 验证 wc 字节级一致性与大/小文件 SYS_READ 拆解（数据读 vs 控制/管道读）
+    let (_, _, ctrl_reads, _) = run_sh_cmd_capture(b"echo ok\0", out_c);
     let (wrc1, wlen1, wc_reads_256, _) =
         run_sh_cmd_capture(b"wc --buf256 /mnt/ext4/var/expa_big.txt\0", out_a);
     let (wrc2, wlen2, wc_reads_4k, _) =
@@ -431,108 +500,81 @@ fn run_exp_a(pairs: usize, big_kib: usize) -> bool {
         cleanup_exp_a_files();
         return false;
     }
-    print("[EXP-A][CHECK] long_line_4k_cross=ok pipe_byte_eq=ok wc_byte_eq=ok wc_reads_256=");
-    print_u64(wc_reads_256);
-    print(" wc_reads_4k=");
-    print_u64(wc_reads_4k);
+    let (src1, slen1, sm_reads_256, _) =
+        run_sh_cmd_capture(b"wc --buf256 /mnt/ext4/var/expa_small.txt\0", out_a);
+    let (src2, slen2, sm_reads_4k, _) =
+        run_sh_cmd_capture(b"wc --buf4k /mnt/ext4/var/expa_small.txt\0", out_b);
+    if src1 != 0 || src2 != 0 || slen1 != slen2 || &out_a[..slen1] != &out_b[..slen2] {
+        print("[EXP-A][FAIL] wc small mismatch\n");
+        cleanup_exp_a_files();
+        return false;
+    }
+    print("[EXP-A][CHECK] long_line_4k_cross=ok pipe_byte_eq=ok wc_byte_eq=ok");
+    print_kv_packed(
+        " wc_reads_256=| wc_reads_4k=| sm_reads_256=| sm_reads_4k=| ctrl_reads=",
+        &[wc_reads_256, wc_reads_4k, sm_reads_256, sm_reads_4k, ctrl_reads],
+    );
     print("\n");
 
-    // 3. 交错 ABBA 实测：大文件 wc（256B vs 4KiB）与小文件 wc（256B vs 4KiB）
+    // 3. 交错 ABBA 实测：先独立测完 1 MiB 大文件，再热身并独立测 512 B 小文件，
+    //    彻底避免 1 MiB（256 页 > 128 页 Page Cache 容量）逐轮驱逐 512 B 文件导致偶/奇对冷暖混叠。
     let sa = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_A), pairs) };
     let sb = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_B), pairs) };
     let sc = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_C), pairs) };
     let sd = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_D), pairs) };
 
-    let mut p = 0usize;
-    while p < pairs {
-        let (r256, r4k) = if p % 2 == 0 {
-            let (c1, _, rd1, cyc1) =
-                run_sh_cmd_capture(b"wc --buf256 /mnt/ext4/var/expa_big.txt\0", out_a);
-            let (c2, _, rd2, cyc2) =
-                run_sh_cmd_capture(b"wc --buf4k /mnt/ext4/var/expa_big.txt\0", out_b);
-            if c1 != 0 || c2 != 0 {
-                cleanup_exp_a_files();
-                return false;
-            }
-            sa[p] = cyc1;
-            sb[p] = cyc2;
-            (rd1, rd2)
-        } else {
-            let (c2, _, rd2, cyc2) =
-                run_sh_cmd_capture(b"wc --buf4k /mnt/ext4/var/expa_big.txt\0", out_b);
-            let (c1, _, rd1, cyc1) =
-                run_sh_cmd_capture(b"wc --buf256 /mnt/ext4/var/expa_big.txt\0", out_a);
-            if c1 != 0 || c2 != 0 {
-                cleanup_exp_a_files();
-                return false;
-            }
-            sa[p] = cyc1;
-            sb[p] = cyc2;
-            (rd1, rd2)
-        };
-        // 小文件对照
-        if p % 2 == 0 {
-            let (_, _, _, s1) =
-                run_sh_cmd_capture(b"wc --buf256 /mnt/ext4/var/expa_small.txt\0", out_a);
-            let (_, _, _, s2) =
-                run_sh_cmd_capture(b"wc --buf4k /mnt/ext4/var/expa_small.txt\0", out_b);
-            sc[p] = s1;
-            sd[p] = s2;
-        } else {
-            let (_, _, _, s2) =
-                run_sh_cmd_capture(b"wc --buf4k /mnt/ext4/var/expa_small.txt\0", out_b);
-            let (_, _, _, s1) =
-                run_sh_cmd_capture(b"wc --buf256 /mnt/ext4/var/expa_small.txt\0", out_a);
-            sc[p] = s1;
-            sd[p] = s2;
-        }
-        if p == 0 || p + 1 == pairs {
-            print("[EXP-A][PAIR] idx=");
-            print_u64(p as u64);
-            print(" big_256_cyc=");
-            print_u64(sa[p]);
-            print(" big_4k_cyc=");
-            print_u64(sb[p]);
-            print(" reads_256=");
-            print_u64(r256);
-            print(" reads_4k=");
-            print_u64(r4k);
-            print("\n");
-        }
-        p += 1;
+    let big_cmds: [&[u8]; 2] = [
+        b"wc --buf256 /mnt/ext4/var/expa_big.txt\0",
+        b"wc --buf4k /mnt/ext4/var/expa_big.txt\0",
+    ];
+    let sm_cmds: [&[u8]; 2] = [
+        b"wc --buf256 /mnt/ext4/var/expa_small.txt\0",
+        b"wc --buf4k /mnt/ext4/var/expa_small.txt\0",
+    ];
+    if !run_exp_a_abba(
+        big_cmds,
+        pairs,
+        sa,
+        sb,
+        out_a,
+        "[EXP-A][PAIR]",
+        " idx=| big_256_cyc=| big_4k_cyc=| reads_256=| reads_4k=",
+    ) {
+        cleanup_exp_a_files();
+        return false;
+    }
+    // 热身 1 次 512 B 小文件使其常驻 Page Cache，随后进行独立 ABBA 配对测量
+    let _ = run_sh_cmd_capture(sm_cmds[0], out_b);
+    if !run_exp_a_abba(
+        sm_cmds,
+        pairs,
+        sc,
+        sd,
+        out_b,
+        "[EXP-A][SPAIR]",
+        " idx=| sm_256_cyc=| sm_4k_cyc=| sm_r256=| sm_r4k=",
+    ) {
+        cleanup_exp_a_files();
+        return false;
     }
 
     let (med_256, p95_256, min_256, max_256) = median_and_p95(sa);
     let (med_4k, p95_4k, min_4k, max_4k) = median_and_p95(sb);
-    let (smed_256, sp95_256, _, _) = median_and_p95(sc);
-    let (smed_4k, sp95_4k, _, _) = median_and_p95(sd);
+    let (smed_256, sp95_256, smin_256, smax_256) = median_and_p95(sc);
+    let (smed_4k, sp95_4k, smin_4k, smax_4k) = median_and_p95(sd);
 
-    print("[EXP-A][SUMMARY] big_256_med=");
-    print_u64(med_256);
-    print(" big_256_p95=");
-    print_u64(p95_256);
-    print(" big_4k_med=");
-    print_u64(med_4k);
-    print(" big_4k_p95=");
-    print_u64(p95_4k);
-    print(" big_256_min=");
-    print_u64(min_256);
-    print(" big_4k_min=");
-    print_u64(min_4k);
-    print(" big_256_max=");
-    print_u64(max_256);
-    print(" big_4k_max=");
-    print_u64(max_4k);
+    print("[EXP-A][SUMMARY]");
+    print_kv_packed(
+        " big_256_med=| big_256_p95=| big_4k_med=| big_4k_p95=| big_256_min=| big_4k_min=| big_256_max=| big_4k_max=",
+        &[med_256, p95_256, med_4k, p95_4k, min_256, min_4k, max_256, max_4k],
+    );
     print("\n");
 
-    print("[EXP-A][SMALL] small_256_med=");
-    print_u64(smed_256);
-    print(" small_256_p95=");
-    print_u64(sp95_256);
-    print(" small_4k_med=");
-    print_u64(smed_4k);
-    print(" small_4k_p95=");
-    print_u64(sp95_4k);
+    print("[EXP-A][SMALL]");
+    print_kv_packed(
+        " small_256_med=| small_256_p95=| small_4k_med=| small_4k_p95=| small_256_min=| small_4k_min=| small_256_max=| small_4k_max=",
+        &[smed_256, sp95_256, smed_4k, sp95_4k, smin_256, smin_4k, smax_256, smax_4k],
+    );
     print("\n");
 
     cleanup_exp_a_files();
@@ -676,7 +718,10 @@ fn run_exp_b(pairs: usize, commits: usize, writes_per_commit: usize) -> bool {
 
 #[derive(Clone, Copy, Default)]
 struct ExpDBatchResult {
+    /// 历史预清理总耗时（`t0` .. `domain_destroy` 完结，不含 `wt_discard`/`wt_gc_drain`）
     cycles: u64,
+    /// `[0]=e2e, [1]=create, [2]=exec, [3]=barrier, [4]=work, [5]=reclaim, [6]=wait_dom, [7]=wt_gc`
+    phases: [u64; 8],
     peak_buddy_used: u64,
     base_buddy_used: u64,
     elf_active_maps: u64,
@@ -686,8 +731,20 @@ struct ExpDBatchResult {
     overlapped: bool,
 }
 
-/// 沿真实 `domrun` 路径并发运行 `n`（1/2/4）个独立 `AgentDomain` + 显式 `fork` 分支，
-/// 管道屏障同时放行外部 ELF `/bin/bench_concurrent.elf --worker`，完整计时建域->执行->回执->销毁。
+#[inline(never)]
+fn chk_expd_zero(stage: &str, rc: i64, cleanup_ok: &mut bool) {
+    if rc != 0 {
+        print("[EXP-D][ERR] ");
+        print(stage);
+        print(" rc=");
+        print_i64(rc);
+        print("\n");
+        *cleanup_ok = false;
+    }
+}
+
+/// 沿真实 `domrun` 路径并发运行 `n`（1/2/3/4）个独立 `AgentDomain` + 显式 `fork` 分支，
+/// 管道屏障同时放行外部 ELF `/bin/bench_concurrent.elf --worker`，采集 5 段细粒度耗时并严查所有清理返回值。
 #[inline(never)]
 fn run_exp_d_batch(n: usize, cache_on: bool, cold_evict: bool, tag: usize) -> Option<ExpDBatchResult> {
     if n == 0 || n > 4 {
@@ -699,25 +756,39 @@ fn run_exp_d_batch(n: usize, cache_on: bool, cold_evict: bool, tag: usize) -> Op
     }
 
     let mut base_acct = UserMmAccountingStat::default();
-    let _ = sys_sandbox_get_mm_acct(&mut base_acct);
-
-    let mut ready_p = [0u64; 2];
-    let mut go_p = [0u64; 2];
-    let mut ts_p = [0u64; 2];
-    if sys_pipe(&mut ready_p) != 0 || sys_pipe(&mut go_p) != 0 || sys_pipe(&mut ts_p) != 0 {
+    if sys_sandbox_get_mm_acct(&mut base_acct) != 0 {
         return None;
     }
 
-    let mut base_name = [0u8; 48];
-    let blen = format_name_num(b"expd_base_", tag, &mut base_name);
-    let base_wt = sys_wt_create(&base_name[..blen], b"/mnt/ext4/var\0");
-    if base_wt <= 0 {
+    let mut ready_p = [0u64; 2];
+    if sys_pipe(&mut ready_p) != 0 {
+        return None;
+    }
+    let mut go_p = [0u64; 2];
+    if sys_pipe(&mut go_p) != 0 {
+        let _ = sys_close(ready_p[0]);
+        let _ = sys_close(ready_p[1]);
+        return None;
+    }
+    let mut ts_p = [0u64; 2];
+    if sys_pipe(&mut ts_p) != 0 {
         let _ = sys_close(ready_p[0]);
         let _ = sys_close(ready_p[1]);
         let _ = sys_close(go_p[0]);
         let _ = sys_close(go_p[1]);
-        let _ = sys_close(ts_p[0]);
-        let _ = sys_close(ts_p[1]);
+        return None;
+    }
+
+    let pfds = [ready_p[0], ready_p[1], go_p[0], go_p[1], ts_p[0], ts_p[1]];
+    let mut base_name = [0u8; 48];
+    let blen = format_name_num(b"expd_base_", tag, &mut base_name);
+    let base_wt = sys_wt_create(&base_name[..blen], b"/mnt/ext4/var\0");
+    if base_wt <= 0 {
+        let mut f = 0usize;
+        while f < pfds.len() {
+            let _ = sys_close(pfds[f]);
+            f += 1;
+        }
         return None;
     }
 
@@ -725,8 +796,8 @@ fn run_exp_d_batch(n: usize, cache_on: bool, cold_evict: bool, tag: usize) -> Op
     let mut doms = [0u64; 4];
     let mut pids = [0i64; 4];
 
-    let t0 = rdtsc_start();
-    // 1. 显式 fork N 条独立分支并建立 N 个独立 AgentDomain
+    let t0 = read_sync_time();
+    // Phase 1 (create): 显式 fork N 条独立分支并建立 N 个独立 AgentDomain
     let mut i = 0usize;
     while i < n {
         let mut bname = [0u8; 48];
@@ -743,9 +814,10 @@ fn run_exp_d_batch(n: usize, cache_on: bool, cold_evict: bool, tag: usize) -> Op
         doms[i] = did as u64;
         i += 1;
     }
+    let t_create = read_sync_time();
     let ok_setup = i == n;
 
-    // 2. 派生 N 个子进程，各自入域并 execve 不可变 InitRD 外部 ELF
+    // Phase 2 (exec): 派生 N 个子进程，各自入域并 execve 不可变 InitRD 外部 ELF，等待首路 worker 到达入口
     let mut spawned = 0usize;
     if ok_setup {
         let mut k = 0usize;
@@ -780,17 +852,32 @@ fn run_exp_d_batch(n: usize, cache_on: bool, cold_evict: bool, tag: usize) -> Op
         }
     }
 
-    // 3. 等待全部 N 个外部 ELF 加载完毕到达就绪屏障 -> 采样峰值物理帧与 ELF 缓存统计 -> 同时放行
+    // Phase 2 -> 3 (barrier) -> 4 (work):
+    // 先接收首字节 'R' 标记 exec 完结，再汇合其余 N-1 路 worker 并采样峰值，最后释放 GO 并回收 N 份时间戳。
     let mut peak_acct = UserMmAccountingStat::default();
     let mut overlapped = n == 1;
+    let mut io_ok = ok_setup && spawned == n;
+    let mut t_exec = t_create;
+    let mut t_barrier = t_create;
+    let mut t_work = t_create;
     if ok_setup && spawned == n {
         let mut rbuf = [0u8; 4];
-        let got_ready = read_exact_fd(ready_p[0], &mut rbuf[..n]);
-        let _ = sys_sandbox_get_mm_acct(&mut peak_acct);
+        let got_first = read_exact_fd(ready_p[0], &mut rbuf[..1]);
+        t_exec = read_sync_time();
+        let got_rest = if got_first && n > 1 {
+            read_exact_fd(ready_p[0], &mut rbuf[1..n])
+        } else {
+            got_first
+        };
+        let acct_rc = sys_sandbox_get_mm_acct(&mut peak_acct);
+        t_barrier = read_sync_time();
         let go_bytes = [b'G'; 4];
-        let _ = write_all_fd(go_p[1], &go_bytes[..n]);
+        let sent_go = write_all_fd(go_p[1], &go_bytes[..n]);
+        if !got_rest || acct_rc != 0 || !sent_go {
+            io_ok = false;
+        }
 
-        if got_ready {
+        if got_rest && sent_go {
             let mut max_start = 0u64;
             let mut min_end = u64::MAX;
             let mut ts_ok = true;
@@ -815,52 +902,94 @@ fn run_exp_d_batch(n: usize, cache_on: bool, cold_evict: bool, tag: usize) -> Op
                 }
                 k += 1;
             }
-            if ts_ok && n >= 2 {
+            if !ts_ok {
+                io_ok = false;
+            } else if n >= 2 {
                 overlapped = max_start < min_end;
             }
         }
+        t_work = read_sync_time();
     }
 
-    // 4. 等待子进程退出、拉取不可伪造 ExecutionReceipt 并销毁域与分支
+    // Phase 5 (reclaim): 等待子进程退出、拉取回执、销毁域与分支、GC 排空与管道关闭（逐一核验返回值）
+    // 异常早退路径先关闭全部管道并 ABORT 活跃域，杜绝子进程阻塞于 WORKER_FD_GO 导致 waitpid 永久死锁。
+    let mut pfds_closed = false;
+    if !ok_setup || spawned != n || !io_ok {
+        let mut f = 0usize;
+        while f < pfds.len() {
+            let _ = sys_close(pfds[f]);
+            f += 1;
+        }
+        pfds_closed = true;
+        let mut d = 0usize;
+        while d < n {
+            if doms[d] != 0 {
+                let _ = sys_domain_close(doms[d], vexel_user::DOMAIN_CLOSE_ABORT, None);
+            }
+            d += 1;
+        }
+    }
+
+    let mut cleanup_ok = true;
     let mut k = 0usize;
     while k < spawned {
-        let mut st = 0i32;
-        let _ = sys_waitpid(pids[k], &mut st);
+        let mut st = -1i32;
+        let wrc = sys_waitpid(pids[k], &mut st);
+        chk_expd_zero(
+            "waitpid",
+            if wrc != pids[k] { wrc } else { st as i64 },
+            &mut cleanup_ok,
+        );
         k += 1;
     }
     let mut d = 0usize;
     while d < n {
         if doms[d] != 0 {
-            let mut rcpt = ExecutionReceipt::default();
-            let _ = sys_domain_close(doms[d], 0, Some(&mut rcpt));
-            let _ = sys_domain_destroy(doms[d]);
+            if !pfds_closed {
+                let mut rcpt = ExecutionReceipt::default();
+                chk_expd_zero("dom_close", sys_domain_close(doms[d], 0, Some(&mut rcpt)), &mut cleanup_ok);
+            }
+            chk_expd_zero("dom_destroy", sys_domain_destroy(doms[d]), &mut cleanup_ok);
         }
         d += 1;
     }
-    let t1 = rdtsc_end();
+    let t_pre_gc = read_sync_time();
 
     let mut w = 0usize;
     while w < n {
         if wts[w] != 0 {
-            let _ = sys_wt_discard(wts[w], WT_DISCARD_SYNC_FREE, 0);
+            chk_expd_zero("wt_discard_w", sys_wt_discard(wts[w], WT_DISCARD_SYNC_FREE, 0), &mut cleanup_ok);
         }
         w += 1;
     }
-    let _ = sys_wt_discard(base_wt as u64, WT_DISCARD_SYNC_FREE, 0);
-    let _ = sys_wt_gc_drain();
+    chk_expd_zero("wt_discard_b", sys_wt_discard(base_wt as u64, WT_DISCARD_SYNC_FREE, 0), &mut cleanup_ok);
+    let grc = sys_wt_gc_drain();
+    chk_expd_zero("wt_gc", if grc < 0 { grc } else { 0 }, &mut cleanup_ok);
 
-    let _ = sys_close(ready_p[0]);
-    let _ = sys_close(ready_p[1]);
-    let _ = sys_close(go_p[0]);
-    let _ = sys_close(go_p[1]);
-    let _ = sys_close(ts_p[0]);
-    let _ = sys_close(ts_p[1]);
+    if !pfds_closed {
+        let mut f = 0usize;
+        while f < pfds.len() {
+            chk_expd_zero("close", sys_close(pfds[f]), &mut cleanup_ok);
+            f += 1;
+        }
+    }
+    let t_end = read_sync_time();
 
-    if !ok_setup || spawned != n {
+    if !ok_setup || spawned != n || !io_ok || !cleanup_ok {
         return None;
     }
     Some(ExpDBatchResult {
-        cycles: t1.saturating_sub(t0).max(1),
+        cycles: t_pre_gc.saturating_sub(t0).max(1),
+        phases: [
+            t_end.saturating_sub(t0).max(1),
+            t_create.saturating_sub(t0),
+            t_exec.saturating_sub(t_create),
+            t_barrier.saturating_sub(t_exec),
+            t_work.saturating_sub(t_barrier),
+            t_end.saturating_sub(t_work),
+            t_pre_gc.saturating_sub(t_work),
+            t_end.saturating_sub(t_pre_gc),
+        ],
         peak_buddy_used: peak_acct.buddy_used_frames,
         base_buddy_used: base_acct.buddy_used_frames,
         elf_active_maps: peak_acct.elf_cache_active_mappings,
@@ -871,10 +1000,301 @@ fn run_exp_d_batch(n: usize, cache_on: bool, cold_evict: bool, tag: usize) -> Op
     })
 }
 
+#[inline(never)]
+fn print_expd_round_from_buf(
+    mode: &str,
+    n: usize,
+    pair: usize,
+    side: &str,
+    pre: u64,
+    buf: *mut Scratch8K,
+    pairs: usize,
+) {
+    let mut ph = [0u64; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        ph[i] = unsafe { phase_slot_mut(buf, i, pairs)[pair] };
+        i += 1;
+    }
+    print("[EXP-D][R] m=");
+    print(mode);
+    print_kv_packed(" n=| p=", &[n as u64, pair as u64]);
+    print(" s=");
+    print(side);
+    print(" pre=");
+    print_u64(pre);
+    print_kv_packed(" e2e=| cr=| ex=| br=| wk=| rc=| wd=| gc=", &ph);
+    print("\n");
+}
+
+#[inline(never)]
+fn store_expd_phases(buf: *mut Scratch8K, idx: usize, pairs: usize, r: &ExpDBatchResult) {
+    let mut i = 0usize;
+    while i < 8 {
+        unsafe {
+            phase_slot_mut(buf, i, pairs)[idx] = r.phases[i];
+        }
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn print_expd_phase_line(mode: &str, n: usize, side: &str, buf: *mut Scratch8K, pairs: usize) -> (u64, u64) {
+    let mut vals = [0u64; 14];
+    let mut i = 0usize;
+    while i < 8 {
+        let (m, p95, _, _) = median_and_p95(unsafe { phase_slot_mut(buf, i, pairs) });
+        if i < 6 {
+            vals[i * 2] = m;
+            vals[i * 2 + 1] = p95;
+        } else {
+            vals[12 + (i - 6)] = m;
+        }
+        i += 1;
+    }
+    print("[EXP-D][PHASE] m=");
+    print(mode);
+    print(" n=");
+    print_u64(n as u64);
+    print(" s=");
+    print(side);
+    print_kv_packed(
+        " e2e_m=| e2e_p=| cr_m=| cr_p=| ex_m=| ex_p=| br_m=| br_p=| wk_m=| wk_p=| rc_m=| rc_p=| wd_m=| gc_m=",
+        &vals,
+    );
+    print("\n");
+    (vals[0], vals[1])
+}
+
+#[inline(never)]
+fn run_exp_d_mode(
+    tag_hdr: &str,
+    mode: &str,
+    n: usize,
+    pairs: usize,
+    cold_evict: bool,
+    tag_base: usize,
+) -> bool {
+    let sa = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_A), pairs) };
+    let sb = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_B), pairs) };
+    let sc = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_C), pairs) };
+    let sd = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_D), pairs) };
+    let ph_off = core::ptr::addr_of_mut!(OUT_A);
+    let ph_on = core::ptr::addr_of_mut!(OUT_B);
+
+    let mut last_off = ExpDBatchResult::default();
+    let mut last_on = ExpDBatchResult::default();
+    let mut overlap_cnt = 0usize;
+    let mut p = 0usize;
+    while p < pairs {
+        let (r_off, r_on) = if (p & 1) == 0 {
+            let a = run_exp_d_batch(n, false, cold_evict, tag_base + p * 2);
+            let b = run_exp_d_batch(n, true, cold_evict, tag_base + p * 2 + 1);
+            (a, b)
+        } else {
+            let b = run_exp_d_batch(n, true, cold_evict, tag_base + p * 2 + 1);
+            let a = run_exp_d_batch(n, false, cold_evict, tag_base + p * 2);
+            (a, b)
+        };
+        let (Some(a), Some(b)) = (r_off, r_on) else {
+            print("[EXP-D][FAIL] batch failed n=");
+            print_u64(n as u64);
+            print("\n");
+            return false;
+        };
+        sa[p] = a.cycles;
+        sb[p] = b.cycles;
+        sc[p] = a.peak_buddy_used.saturating_sub(a.base_buddy_used);
+        sd[p] = b.peak_buddy_used.saturating_sub(b.base_buddy_used);
+        store_expd_phases(ph_off, p, pairs, &a);
+        store_expd_phases(ph_on, p, pairs, &b);
+        if b.overlapped {
+            overlap_cnt += 1;
+        }
+        last_off = a;
+        last_on = b;
+        p += 1;
+    }
+
+    // 测量循环结束后再统一串口输出逐轮 5 段数据，避免串口/GOP 刷新扰动调度与缓存相位
+    if pairs > 1 {
+        let mut q = 0usize;
+        while q < pairs {
+            print_expd_round_from_buf(mode, n, q, "off", sa[q], ph_off, pairs);
+            print_expd_round_from_buf(mode, n, q, "on", sb[q], ph_on, pairs);
+            q += 1;
+        }
+    }
+
+    let (med_off, p95_off, _, _) = median_and_p95(sa);
+    let (med_on, p95_on, _, _) = median_and_p95(sb);
+    let (pdelta_off, _, _, _) = median_and_p95(sc);
+    let (pdelta_on, _, _, _) = median_and_p95(sd);
+    let (e2e_off_m, e2e_off_p) = print_expd_phase_line(mode, n, "off", ph_off, pairs);
+    let (e2e_on_m, e2e_on_p) = print_expd_phase_line(mode, n, "on", ph_on, pairs);
+
+    print(tag_hdr);
+    print_kv_packed(
+        " n=| H=| saved_frames=| meta_bytes=| meta_pages=| peak_delta_off=| peak_delta_on=| off_med=| off_p95=| on_med=| on_p95=| e2e_off_med=| e2e_off_p95=| e2e_on_med=| e2e_on_p95=| overlaps=",
+        &[
+            n as u64,
+            last_on.elf_active_maps / (n as u64),
+            last_on.elf_saved_frames,
+            last_on.elf_meta_bytes,
+            last_on.elf_meta_pages,
+            pdelta_off,
+            pdelta_on,
+            med_off,
+            p95_off,
+            med_on,
+            p95_on,
+            e2e_off_m,
+            e2e_off_p,
+            e2e_on_m,
+            e2e_on_p,
+            overlap_cnt as u64,
+        ],
+    );
+    print("/");
+    print_u64(pairs as u64);
+    print_kv_packed(
+        " raw_peak_off=| raw_peak_on=",
+        &[last_off.peak_buddy_used, last_on.peak_buddy_used],
+    );
+    print("\n");
+    true
+}
+
+/// 零栈写单块内联汇编探针：在 `SYS_FORK` 前初始化 `st = -1`，确保 SMP 下父进程进入 `SYS_WAITPID` 前
+/// 与子进程跨 `DOMAIN_OP_ENTER -> SYS_EXECVE -> SYS_EXIT` 全程严格 0 次用户态栈写，彻底根除 CoW +1 页竞态。
+#[inline(never)]
+fn fork_enter_exec_probe(
+    dom: u64,
+    path_ptr: *const u8,
+    argv_ptr: *const *const u8,
+    envp_ptr: *const *const u8,
+) -> i32 {
+    let mut st: i32 = -1;
+    let st_ptr = &mut st as *mut i32;
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "mov rax, 57",          // SYS_FORK
+            "syscall",
+            "test rax, rax",
+            "jz 2f",
+            "js 4f",
+            // Parent: zero user-memory writes before blocking in SYS_WAITPID
+            "mov rdi, rax",
+            "mov rsi, {st_ptr}",
+            "mov rax, 61",          // SYS_WAITPID
+            "syscall",
+            "jmp 4f",
+            // Child: zero stack writes across DOMAIN_OP_ENTER -> SYS_EXECVE -> SYS_EXIT
+            "2:",
+            "mov rax, 212",         // SYS_AGENT_DOMAIN
+            "mov rdi, 2",           // DOMAIN_OP_ENTER
+            "mov rsi, {dom}",
+            "xor edx, edx",
+            "xor r10d, r10d",
+            "xor r8d, r8d",
+            "syscall",
+            "test rax, rax",
+            "jnz 3f",
+            "mov rax, 59",          // SYS_EXECVE
+            "mov rdi, {path}",
+            "mov rsi, {argv}",
+            "mov rdx, {envp}",
+            "syscall",
+            "mov edi, 12",
+            "jmp 5f",
+            "3:",
+            "mov edi, 99",
+            "5:",
+            "mov rax, 60",          // SYS_EXIT
+            "syscall",
+            "ud2",
+            "4:",
+            dom = in(reg) dom,
+            path = in(reg) path_ptr,
+            argv = in(reg) argv_ptr,
+            envp = in(reg) envp_ptr,
+            st_ptr = in(reg) st_ptr,
+            out("rax") _,
+            out("rdi") _,
+            out("rsi") _,
+            out("rdx") _,
+            out("r10") _,
+            out("r8") _,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!(
+            "li a7, 57",            // SYS_FORK
+            "ecall",
+            "beqz a0, 2f",
+            "bltz a0, 4f",
+            // Parent: zero user-memory writes before blocking in SYS_WAITPID
+            "mv a1, {st_ptr}",
+            "li a7, 61",            // SYS_WAITPID
+            "ecall",
+            "j 4f",
+            // Child: zero stack writes across DOMAIN_OP_ENTER -> SYS_EXECVE -> SYS_EXIT
+            "2:",
+            "li a7, 212",           // SYS_AGENT_DOMAIN
+            "li a0, 2",             // DOMAIN_OP_ENTER
+            "mv a1, {dom}",
+            "li a2, 0",
+            "li a3, 0",
+            "li a4, 0",
+            "ecall",
+            "bnez a0, 3f",
+            "li a7, 59",            // SYS_EXECVE
+            "mv a0, {path}",
+            "mv a1, {argv}",
+            "mv a2, {envp}",
+            "ecall",
+            "li a0, 12",
+            "j 5f",
+            "3:",
+            "li a0, 99",
+            "5:",
+            "li a7, 60",            // SYS_EXIT
+            "ecall",
+            "unimp",
+            "4:",
+            dom = in(reg) dom,
+            path = in(reg) path_ptr,
+            argv = in(reg) argv_ptr,
+            envp = in(reg) envp_ptr,
+            st_ptr = in(reg) st_ptr,
+            out("a0") _,
+            out("a1") _,
+            out("a2") _,
+            out("a3") _,
+            out("a4") _,
+            out("a7") _,
+            options(nostack),
+        );
+    }
+
+    st
+}
+
 /// 探测外部 ELF 在指定 `tool_quota_pages` 下是否成功加载执行（用于验证 off vs on 配额拒绝点一致）。
 #[inline(never)]
 fn probe_elf_quota_threshold(cache_on: bool) -> u32 {
     let _ = sys_sandbox_perf_ctl(0, u64::from(cache_on));
+    let elf_path = b"/bin/bench_concurrent.elf\0";
+    let arg1 = b"--exit0\0";
+    let argv: [*const u8; 3] = [elf_path.as_ptr(), arg1.as_ptr(), core::ptr::null()];
+    let envp: [*const u8; 1] = [core::ptr::null()];
     let mut q = 4u32;
     while q <= 96 {
         let dom = sys_domain_create(0, q, 0);
@@ -882,22 +1302,7 @@ fn probe_elf_quota_threshold(cache_on: bool) -> u32 {
             q += 1;
             continue;
         }
-        let pid = sys_fork();
-        if pid == 0 {
-            if sys_domain_enter(dom as u64) != 0 {
-                sys_exit(99);
-            }
-            let elf_path = b"/bin/bench_concurrent.elf\0";
-            let arg1 = b"--exit0\0";
-            let argv: [*const u8; 3] = [elf_path.as_ptr(), arg1.as_ptr(), core::ptr::null()];
-            let envp: [*const u8; 1] = [core::ptr::null()];
-            let _ = sys_execve(elf_path, argv.as_ptr(), envp.as_ptr());
-            sys_exit(12);
-        }
-        let mut st = -1i32;
-        if pid > 0 {
-            let _ = sys_waitpid(pid, &mut st);
-        }
+        let st = fork_enter_exec_probe(dom as u64, elf_path.as_ptr(), argv.as_ptr(), envp.as_ptr());
         let _ = sys_domain_close(dom as u64, 0, None);
         let _ = sys_domain_destroy(dom as u64);
         if st == 0 {
@@ -917,161 +1322,31 @@ fn run_exp_d(pairs: usize) -> bool {
 
     // 1. 配额拒绝点一致性检查（off vs on）
     let _ = sys_sandbox_perf_ctl(0, 3);
+    let mut init_acct = UserMmAccountingStat::default();
+    let _ = sys_sandbox_get_mm_acct(&mut init_acct);
     let q_off = probe_elf_quota_threshold(false);
     let _ = sys_sandbox_perf_ctl(0, 3);
     let q_on = probe_elf_quota_threshold(true);
     let _ = sys_sandbox_perf_ctl(0, 3);
-    print("[EXP-D][QUOTA] min_quota_off=");
-    print_u64(q_off as u64);
-    print(" min_quota_on=");
-    print_u64(q_on as u64);
-    print(" parity=");
-    print(if q_off > 0 && q_off == q_on { "ok" } else { "FAIL" });
-    print("\n");
+    print("[EXP-D][QUOTA]");
+    print_kv_packed(" min_quota_off=| min_quota_on=", &[q_off as u64, q_on as u64]);
+    print(if q_off > 0 && q_off == q_on { " parity=ok\n" } else { " parity=FAIL\n" });
     if q_off == 0 || q_off != q_on {
         return false;
     }
 
-    // 2. 逐并发度 N = 1, 2, 4 实测冷暖交错 A/B（off vs on）
-    let ns: [usize; 3] = [1, 2, 4];
+    // 2. 逐并发度 N = 1, 2, 3, 4 实测冷暖交错 A/B（off vs on），含 5 段细粒度计时与端到端口径
+    let ns: [usize; 4] = [1, 2, 3, 4];
     let mut ni = 0usize;
     while ni < ns.len() {
         let n = ns[ni];
-        // 2a. 冷启动对照（每次 on 之前逐出 ELF 缓存）
-        let sa = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_A), pairs) };
-        let sb = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_B), pairs) };
-        let sc = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_C), pairs) };
-        let sd = unsafe { samples_mut(core::ptr::addr_of_mut!(SAMPLES_D), pairs) };
-
-        let mut last_off = ExpDBatchResult::default();
-        let mut last_on_cold = ExpDBatchResult::default();
-        let mut overlap_cnt = 0usize;
-        let mut p = 0usize;
-        while p < pairs {
-            let (r_off, r_on) = if p % 2 == 0 {
-                let a = run_exp_d_batch(n, false, true, ni * 200 + p * 2);
-                let b = run_exp_d_batch(n, true, true, ni * 200 + p * 2 + 1);
-                (a, b)
-            } else {
-                let b = run_exp_d_batch(n, true, true, ni * 200 + p * 2 + 1);
-                let a = run_exp_d_batch(n, false, true, ni * 200 + p * 2);
-                (a, b)
-            };
-            let (Some(a), Some(b)) = (r_off, r_on) else {
-                print("[EXP-D][FAIL] cold batch failed n=");
-                print_u64(n as u64);
-                print("\n");
-                return false;
-            };
-            sa[p] = a.cycles;
-            sb[p] = b.cycles;
-            sc[p] = a.peak_buddy_used.saturating_sub(a.base_buddy_used);
-            sd[p] = b.peak_buddy_used.saturating_sub(b.base_buddy_used);
-            if b.overlapped {
-                overlap_cnt += 1;
-            }
-            last_off = a;
-            last_on_cold = b;
-            p += 1;
+        if !run_exp_d_mode("[EXP-D][COLD]", "cold", n, pairs, true, ni * 200) {
+            return false;
         }
-        let (med_off, p95_off, _, _) = median_and_p95(sa);
-        let (med_on_c, p95_on_c, _, _) = median_and_p95(sb);
-        let (pdelta_off, _, _, _) = median_and_p95(sc);
-        let (pdelta_on_c, _, _, _) = median_and_p95(sd);
-
-        // 2b. 暖缓存对照（预先热身一次 on，保持缓存驻留，做 pairs 对交错 off vs on-warm）
         let _ = run_exp_d_batch(1, true, false, 900 + ni);
-        let mut last_on_warm = ExpDBatchResult::default();
-        let mut pw = 0usize;
-        while pw < pairs {
-            let (r_off, r_on) = if pw % 2 == 0 {
-                let a = run_exp_d_batch(n, false, false, 1000 + ni * 200 + pw * 2);
-                let b = run_exp_d_batch(n, true, false, 1000 + ni * 200 + pw * 2 + 1);
-                (a, b)
-            } else {
-                let b = run_exp_d_batch(n, true, false, 1000 + ni * 200 + pw * 2 + 1);
-                let a = run_exp_d_batch(n, false, false, 1000 + ni * 200 + pw * 2);
-                (a, b)
-            };
-            let (Some(a), Some(b)) = (r_off, r_on) else {
-                print("[EXP-D][FAIL] warm batch failed n=");
-                print_u64(n as u64);
-                print("\n");
-                return false;
-            };
-            sa[pw] = a.cycles;
-            sb[pw] = b.cycles;
-            sc[pw] = a.peak_buddy_used.saturating_sub(a.base_buddy_used);
-            sd[pw] = b.peak_buddy_used.saturating_sub(b.base_buddy_used);
-            last_on_warm = b;
-            pw += 1;
+        if !run_exp_d_mode("[EXP-D][WARM]", "warm", n, pairs, false, 1000 + ni * 200) {
+            return false;
         }
-        let (wmed_off, wp95_off, _, _) = median_and_p95(sa);
-        let (wmed_on, wp95_on, _, _) = median_and_p95(sb);
-        let (wpdelta_off, _, _, _) = median_and_p95(sc);
-        let (wpdelta_on, _, _, _) = median_and_p95(sd);
-
-        let h_pages = if n > 0 {
-            last_on_cold.elf_active_maps / (n as u64)
-        } else {
-            0
-        };
-        print("[EXP-D][COLD] n=");
-        print_u64(n as u64);
-        print(" H=");
-        print_u64(h_pages);
-        print(" saved_frames=");
-        print_u64(last_on_cold.elf_saved_frames);
-        print(" meta_bytes=");
-        print_u64(last_on_cold.elf_meta_bytes);
-        print(" meta_pages=");
-        print_u64(last_on_cold.elf_meta_pages);
-        print(" peak_delta_off=");
-        print_u64(pdelta_off);
-        print(" peak_delta_on=");
-        print_u64(pdelta_on_c);
-        print(" off_med=");
-        print_u64(med_off);
-        print(" off_p95=");
-        print_u64(p95_off);
-        print(" on_med=");
-        print_u64(med_on_c);
-        print(" on_p95=");
-        print_u64(p95_on_c);
-        print(" overlaps=");
-        print_u64(overlap_cnt as u64);
-        print("/");
-        print_u64(pairs as u64);
-        print(" raw_peak_off=");
-        print_u64(last_off.peak_buddy_used);
-        print(" raw_peak_on=");
-        print_u64(last_on_cold.peak_buddy_used);
-        print("\n");
-
-        print("[EXP-D][WARM] n=");
-        print_u64(n as u64);
-        print(" H=");
-        print_u64(last_on_warm.elf_active_maps / (n as u64));
-        print(" saved_frames=");
-        print_u64(last_on_warm.elf_saved_frames);
-        print(" peak_delta_off=");
-        print_u64(wpdelta_off);
-        print(" peak_delta_on=");
-        print_u64(wpdelta_on);
-        print(" off_med=");
-        print_u64(wmed_off);
-        print(" off_p95=");
-        print_u64(wp95_off);
-        print(" on_med=");
-        print_u64(wmed_on);
-        print(" on_p95=");
-        print_u64(wp95_on);
-        print(" raw_peak_off=");
-        print_u64(last_off.peak_buddy_used);
-        print(" raw_peak_on=");
-        print_u64(last_on_warm.peak_buddy_used);
-        print("\n");
-
         let _ = sys_sandbox_perf_ctl(0, 3);
         ni += 1;
     }
@@ -1083,16 +1358,21 @@ fn run_exp_d(pairs: usize) -> bool {
     let _ = sys_sandbox_get_mm_acct(&mut after);
     print("[EXP-D][EVICT] evicted=");
     print_i64(evicted);
-    print(" remaining_entries=");
-    print_u64(after.elf_cache_entries);
-    print(" active_mappings=");
-    print_u64(after.elf_cache_active_mappings);
+    print_kv_packed(
+        " remaining_entries=| active_mappings=",
+        &[after.elf_cache_entries, after.elf_cache_active_mappings],
+    );
     print("\n");
 
-    after.elf_cache_entries == 0 && after.elf_cache_active_mappings == 0
+    after.elf_cache_entries == init_acct.elf_cache_entries
+        && after.elf_cache_active_mappings == init_acct.elf_cache_active_mappings
 }
 
 extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *const u8) -> ! {
+    if let Some(rc) = vexel_user::exp_e::try_dispatch(argc, argv) {
+        sys_exit(rc);
+    }
+
     let mode = unsafe { get_arg(argc, argv, 1) };
     let pairs_arg = unsafe { get_arg(argc, argv, 2) }.and_then(parse_usize);
 
