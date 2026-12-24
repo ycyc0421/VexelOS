@@ -63,5 +63,5 @@ VirtIO 驱动写起来更短。考虑到还要在 VMware 上使用 SATA 磁盘�
 合入主干前需要通过以下三项自动化检查，任何一项失败都不合入；第 4 项为人工核对：
 1. **二进制洁净检查**：`make verify-iso` 与 `make verify-iso-rv64` 核验双架构内核与 9/9 用户态静态 ELF 满足页级 `W^X`、不含浮点/向量指令，且 ISO `/notices/` 与仓库许可文本一致。
 2. **双架构动态冒烟**：`make test-smoke`（x86_64 8 模式）与 `make test-smoke-rv64`（RV64 1/4 核 PCIe AHCI/e1000/ramfb）通过，测后 `e2fsck -fn` 退出码为 0。
-3. **配套实验正反验证**：`make check-solutions`（及 `--arch riscv64`）在隔离副本中验证 5 题参考解全部通过，且五份挖空版本均被检出。
+3. **配套实验正反验证**：`make check-solutions` 与 `python3 scripts/grade-labs.py --arch riscv64 --check-solutions`在隔离副本中验证 5 题参考解全部通过，且五份挖空版本均被检出。
 4. **实验与文档人工核对**：确认所有数据表都对应同一锁定提交的可复现日志，不同硬件后端的周期数不放在一起比较。

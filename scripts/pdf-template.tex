@@ -438,7 +438,7 @@ __VEXEL_HIGHLIGHT_DEFS__
 }
 \hypersetup{
   pdftitle={VexelOS v0.7.0 系统设计文档},
-  pdfauthor={VexelOS Team (T2026102699913644)},
+  pdfauthor={ycbutcher (T2026102699913644)},
   pdfsubject={面向 AI 编程助手并行工具调用的双架构操作系统内核},
   pdfkeywords={VexelOS, no\_std Rust, x86\_64, RISC-V 64, Sv39, Execution Domain, Stride, EEVDF, PIP, ext4, JBD2},
 }
@@ -485,9 +485,9 @@ __VEXEL_HIGHLIGHT_DEFS__
   {\bfseries\fontsize{7.6pt}{10pt}\selectfont\color{VexelBrandSoft}A B S T R A C T \hspace{0.5em}·\hspace{0.5em} 摘 要}\par
   \vspace{4pt}
   {\fontsize{8.9pt}{14.5pt}\selectfont\color{VexelSlate}%
-  AI 编程助手常并行启动多组工具验证候选修改。一次调用可能派生多个进程并改写临时文件，内核需要按调用分配计算与内存预算，并在放弃分支时清理全部残留状态。\par
+  AI 编程助手并行验证候选修改时，编译工具可能派生多个进程，检索工具却只用一个。VexelOS 为每次调用建立一个\textbf{执行域}，按域分配 CPU 和内存，隔离文件修改，关域时回收残留进程并返回回执。\par
   \vspace{4.5pt}
-  VexelOS 是支持 \texttt{x86\_64} 与 \texttt{RISC-V 64} 四核 SMP 的 \texttt{no\_std} Rust 操作系统内核，以\textbf{执行域}统一组织分层 CPU 调度、两级内存配额、内存态文件分支与进程树回收。在 \texttt{x86\_64} KVM 单核等权 1 对 8 进程竞争下，分层调度将单进程域的 CPU 份额从 11.0\% 提升至 49.9\%；在按真实工具调用读分布生成的后台干扰实验中，单核存在 CPU 争用时前台完成时间缩短 25.2\%–50.8\%；四核 CPU 不紧张时，前台耗时增加 12.4\%–13.0\%，同期前台上下文切换次数接近翻倍，源于跨域文件锁释放撤回旁路标记时触发的额外让权调度。}
+  在 \texttt{x86\_64} KVM 单核上，两个等权域分别运行 1 个和 8 个进程。分层调度将单进程域的 CPU 份额从 11.0\% 提高到 49.9\%。在模拟工具读请求的干扰实验中，前台耗时在单核上缩短 25.2\%–50.8\%，在四核上增加 12.4\%–13.0\%，四核前台上下文切换次数接近翻倍。}
 \end{tcolorbox}
 
 \vspace{10mm}
@@ -502,9 +502,9 @@ __VEXEL_HIGHLIGHT_DEFS__
   \arrayrulecolor{VexelTableEdge}\specialrule{0.8pt}{0pt}{0pt}\arrayrulecolor{VexelRule}
   项目与版本 & VexelOS v0.7.0（锁定代码提交 \texttt{3e2eccbd} · Rust Edition 2024 \texttt{no\_std}） \\
   \hline
-  参赛与队伍 & 队伍 \texttt{T2026102699913644} · OS 原理赛道（\texttt{26OS\_HDK}） \\
+  参赛与队伍 & 队名 \texttt{ycbutcher} · 队伍 ID \texttt{T2026102699913644} · OS 原理赛道（\texttt{26OS\_HDK}） \\
   \hline
-  架构与核心机制 & \texttt{x86\_64}（BIOS/UEFI、4 级 PML4+PCID）与 \texttt{RISC-V 64}（UEFI、3 级 Sv39+ASID）四核 SMP；执行域两层调度、两级内存配额、内存态工作空间、\texttt{ext4+JBD2}、四个实时观测面板与五套配套实验 \\
+  架构与核心机制 & \texttt{x86\_64}（BIOS/UEFI、4 级 PML4+PCID）与 \texttt{RISC-V 64}（UEFI、3 级 Sv39+ASID）四核 SMP；执行域两层调度、两级内存配额、内存态工作空间、\texttt{ext4+JBD2}、四个观测面板、五套计分实验与双候选综合实验 \\
   \hline
   开源协议 & 代码 MIT · 文档与插图 CC BY-SA 4.0 · 第三方组件见 \texttt{docs/THIRD\_PARTY.md} \\
   \hline
@@ -519,7 +519,7 @@ __VEXEL_HIGHLIGHT_DEFS__
 \vspace{3.5mm}
 \begin{center}
   {\fontsize{8.1pt}{12.5pt}\selectfont\color{VexelKicker}%
-  VexelOS Team}
+  ycbutcher}
 \end{center}
 
 \end{singlespace}

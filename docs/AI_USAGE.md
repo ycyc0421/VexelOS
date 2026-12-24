@@ -1,14 +1,14 @@
 # AI 辅助开发说明
 
-本文依据 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛**章程第八条，说明 **VexelOS v0.7.0**（队伍 ID：`T2026102699913644`，赛道：`26OS_HDK`）开发中生成式 AI 工具的使用范围、团队否决的方案、跨模型只读代码审查流程和自动化检查。
+本文依据 **2026 全国大学生计算机系统能力大赛 · 操作系统设计赛**章程第八条，说明 **VexelOS v0.7.0**（队名：`ycbutcher`，队伍 ID：`T2026102699913644`，赛道：`26OS_HDK`）开发中生成式 AI 工具的使用范围、团队否决的方案、跨模型只读代码审查流程和自动化检查。
 
 ## 一、工具、分工与提交标记
 
-开发中使用了两类 AI 工具。`Antigravity Agent (Gemini)` 在团队定下的架构与锁序约束内辅助编码，包括双架构 HAL 适配、测试与判分脚本，以及文档整理。团队还请 Anthropic Claude 和另行启动的 Gemini 实例做只读交叉审查。审查范围包括多核竞态、锁序与死锁、配额回滚、能力沙箱，以及文档中的技术表述。审查实例只提交意见，由团队决定如何处理。
+`Antigravity Agent (Gemini)` 在团队定下的架构与锁序约束内辅助编码，包括双架构 HAL 适配、测试与判分脚本，以及文档整理。团队还请 Anthropic Claude 和另行启动的 Gemini 实例做只读交叉审查。审查范围包括多核竞态、锁序与死锁、配额回滚、能力沙箱，以及文档中的技术表述。审查实例只提交意见，由团队决定如何处理。ChatGPT Astra 参与本轮文档审校，对照源码修订教学材料，调整插图与封面，并复核判分结果和定稿 PDF。
 
 以下事项由参赛团队成员决定并承担责任：系统选题、双架构路线、执行域资源模型、模块分层、14 级人工约定锁序、38 个系统调用、安全威胁模型、5 套实验题面，以及全部代码的合入与发布。
 
-仓库提供提交模板 [`.gitmessage`](../.gitmessage)。开发、审查修复和文档更新的提交末尾都附带以下标记：
+仓库提供提交模板 [`.gitmessage`](../.gitmessage)。开发、审查修复和文档更新的提交末尾都按实际使用情况填写工具名与参与范围。以下为提交示例。
 
 ```text
 AI-Assisted: yes
@@ -40,9 +40,9 @@ AI-Scope: <子系统实现 / 审查修复 / 文档修缮与核验>
 | 1. 双架构引导、4 核 SMP 与标准 PCI 驱动（`arch/`、`drivers/`、`fb.rs`、`console.rs`） | AI 按团队给定的 HAL 边界草拟双架构启动、Ticket 锁、AHCI/e1000 驱动与脏矩形刷屏代码；团队逐项核对 RVWMO 内存屏障、从核上线刷页序列与共享中断线卸载逻辑 | 仅 Limine v9.6.7（BSD-2-Clause）、Spleen 8×16（BSD-2-Clause）与 `limine 0.5.0` | 双架构 ISO 引导、4 核 SMP、无串口降级、`verify-iso` / `verify-iso-rv64` |
 | 2. 内存管理、双架构 VMM、配额与 ELF 缓存（`mm/`、`agent/quota.rs`） | AI 辅助实现分页映射、大页拆分、`mm::elf_cache` 与文件 `mmap`；团队主导设计并复核两级延迟退费交接顺序、父账本拒绝回滚、Sv39 软件脏位守卫与同 Inode `W^X` 检查 | 全部由本项目编写，无第三方分配器 | `demo mmap`、Exp D、消融组 3、`buddy_leaked=0 / slub_leaked=0` |
 | 3. 多核两层调度与同步（`sched/`、`sync/`） | AI 辅助编写 EEVDF、Stride 记账与 Dekker 等待路径；团队审查两阶段跨核栈交接、跨域 PIP 环路检测上界与不动点重建收敛条件 | 全部由本项目编写，算法依据公开论文 | 优先级反转 PIP 测试、Exp C1–C3、消融组 4 |
-| 4. 持久化存储（`fs/{vfs,page_cache,ext4}/`） | AI 辅助实现无堆 Page Cache、ext4 Extent 与 JBD2 重放代码；团队复核 `data=ordered` 事务边界、32 位序号回绕比较 `seq_le` 与 65 场景掉电注入矩阵 | 全部由本项目编写；测试侧使用 Linux `e2fsprogs` 互验 | 65 场景 `bench-crash` `corruptions=0`、宿主机 `e2fsck -fn` 退出码为 0 |
+| 4. 持久化存储（`fs/vfs.rs`、`fs/page_cache.rs`、`fs/ext4/`） | AI 辅助实现无堆 Page Cache、ext4 Extent 与 JBD2 重放代码；团队复核 `data=ordered` 事务边界、32 位序号回绕比较 `seq_le` 与 65 场景掉电注入矩阵 | 全部由本项目编写；测试侧使用 Linux `e2fsprogs` 互验 | 65 场景 `bench-crash` `corruptions=0`、宿主机 `e2fsck -fn` 退出码为 0 |
 | 5. 工作空间与执行域（`fs/workspace/`、`agent/`） | AI 按团队定义的四层接口草拟 CAS、路径策略、历史缓存与五态域状态机；团队核对了重复页是否在锁外释放、53 位文件标识中的 14 位槽位代次是否正确更新，还复核了三路合并前的逐文件冲突判定和 `DomainCreateTx` 的逆序回滚 | 全部由本项目编写；设计参考的开源项目见 `THIRD_PARTY.md` 致谢 | `demo contracts`、`demo agent`、Exp B、消融组 1/2/5 |
-| 6. 用户态 ABI、能力沙箱、网络与外部 C 验证（`user/`、`net/`、`user/src/`、`examples/external-c-cmp/`） | AI 辅助编写 38 项系统调用分发、9 个静态用户 ELF 与最小 C 适配层；团队核对 `uaccess` 边界、能力模式不可逆约束、单端点网络隔离与独立于内核的 `sbase cmp` 验证 | 在独立验证目录引入未修改 MIT `suckless sbase 0.1`（`cmp.c`/`arg.h`）；Exp E2 使用 UW SyFi TraceLab v0.0.2（CC BY 4.0）聚合分布 | Exp A/D/E2/E3/E4、`demo swarm/net`、外部 C 两种架构验证、9/9 ELF 页级 W^X |
+| 6. 用户态 ABI、能力沙箱、网络与外部 C 验证（`user/`、`net/`、`user/src/`、`examples/external-c-cmp/`） | AI 辅助编写 38 项系统调用分发、9 个静态用户 ELF 与最小 C 适配层；团队核对 `uaccess` 边界、能力模式不可逆约束、单端点网络隔离与独立于内核的 `sbase cmp` 验证 | 在独立验证目录引入未修改 MIT `suckless sbase 0.1`（`cmp.c`/`arg.h`）；Exp E2 使用 UW SyFi TraceLab v0.0.2（CC BY 4.0）聚合分布 | Exp A/D/E2/E3/E4、`demo swarm`、`demo net`、外部 C 两种架构验证、9/9 ELF 页级 W^X |
 | 7. 观测面板、五套实验与文档排版（`hud/`、`labs/`、`scripts/`、`docs/`） | AI 辅助编写四面板 HUD、判分脚本、设计文档插图与首页徽标、离线 PDF 脚本并整理文档草稿；团队审定全部实验数据边界、课堂案例、挖空题面与最终文稿 | PDF 仅嵌入开源白名单字体（含 `Hack`），无 Type 3 对象与专有字体 | 4 张 KVM 虚拟机 HUD 截图核对、双架构判分器正反例自检通过、PDF 逐页检查 |
 
 ## 四、审查与自动化检查流程
@@ -55,7 +55,7 @@ AI-Scope: <子系统实现 / 审查修复 / 文档修缮与核验>
 ### 2. 三类自动化检查
 1. **双架构二进制检查（`make verify-iso` / `make verify-iso-rv64`）**：核验引导结构、ISO `/notices/` 与仓库许可一致、双架构内核与 9/9 用户态 ELF 满足 4 KiB 页级 `W^X` 且不含浮点/向量指令。
 2. **动态冒烟与实验检查（`make test-smoke`、`make test-smoke-rv64`、`make bench`、`scripts/run-exp-e.sh`、`examples/external-c-cmp/test_dual_arch.sh`）**：覆盖双架构冒烟、Exp A/B/C/D/E2/E3/E4、外部 C 验证、65 场景掉电与测后 `e2fsck -fn` 退出码检查。
-3. **实验判分与文档检查（`make grade`、`make check-solutions`、`build-docs-pdf.sh`）**：验证双架构参考解全部通过、五份挖空补丁均被检出，以及 Markdown 链接有效性和离线 PDF 的字体、体积、目录页码与本地文件链接检查。
+3. **实验判分与文档检查（`make grade`、`make check-solutions`、`python3 scripts/grade-labs.py --arch riscv64` 及其 `--check-solutions` 模式、`bash scripts/build-docs-pdf.sh`）**：验证双架构参考解全部通过、五份挖空补丁均被检出，以及 Markdown 链接有效性和离线 PDF 的字体、体积、目录页码与本地文件链接检查。
 
 ### 3. 团队人工复核
 所有改动在通过上述只读审查与三类自动化检查后，由参赛团队成员做最终复核并决定合入与发布。

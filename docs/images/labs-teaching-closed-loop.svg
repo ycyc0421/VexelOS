@@ -1,169 +1,77 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 500" width="920" height="500" role="img" aria-label="五套可逆补丁内核实验与双架构自动判分流程">
-  <defs>
-    <style>
-      .title  { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 15.5px; font-weight: 700; fill: #18181B; }
-      .sub    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10.5px; font-weight: 400; fill: #71717A; }
-      .grp    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11.5px; font-weight: 700; fill: #18181B; }
-      .sec    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 700; fill: #18181B; }
-      .bh     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 700; fill: #18181B; }
-      .acc    { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 11px; font-weight: 700; fill: #18181B; }
-      .bb     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 10px; font-weight: 400; fill: #52525B; }
-      .bm     { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 9.5px; font-weight: 400; fill: #71717A; }
-      .mono   { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 9.2px; font-weight: 600; fill: #18181B; }
-      .monos  { font-family: "Hack", "DejaVu Sans Mono", "Source Han Sans SC", monospace; font-size: 8.8px; font-weight: 400; fill: #52525B; }
-    </style>
-    <marker id="m-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#18181B"/>
-    </marker>
-    <marker id="m-mute" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717A"/>
-    </marker>
-  </defs>
-  <rect x="0" y="0" width="920" height="500" fill="#FFFFFF"/>
-  <text x="24" y="29" class="title">五套可逆补丁内核实验与双架构自动判分流程</text>
-  <text x="24" y="47" class="sub">实验以外置可逆补丁提供（411 核心行）· x86_64 与 RISC-V 64 使用同一套判分脚本 · 参考实现与挖空版本均经过正反例核验</text>
-  <line x1="24" y1="57" x2="896" y2="57" stroke="#18181B" stroke-width="1.5"/>
-
-  <!-- Column 1: design chapters -->
-  <rect x="24" y="75" width="140" height="333" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <rect x="24.5" y="75.5" width="139" height="23.5" rx="1.5" fill="#F7F7F5"/>
-  <line x1="24.5" y1="99" x2="163.5" y2="99" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="94" y="91.5" text-anchor="middle" class="grp">1. 设计文档对应章节</text>
-
-  <rect x="34" y="111" width="120" height="44" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="94" y="129" text-anchor="middle" class="bh">第 2–3 章</text>
-  <text x="94" y="145" text-anchor="middle" class="bm">混合大页与拆分</text>
-
-  <rect x="34" y="165" width="120" height="44" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="94" y="183" text-anchor="middle" class="bh">第 4 章</text>
-  <text x="94" y="199" text-anchor="middle" class="bm">两层调度与 PIP</text>
-
-  <rect x="34" y="219" width="120" height="44" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="94" y="237" text-anchor="middle" class="bh">第 5 章（上）</text>
-  <text x="94" y="253" text-anchor="middle" class="bm">ext4 + JBD2 恢复</text>
-
-  <rect x="34" y="273" width="120" height="44" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="94" y="291" text-anchor="middle" class="bh">第 5 章（下）</text>
-  <text x="94" y="307" text-anchor="middle" class="bm">CAS / 变更纪元 / 缓存</text>
-
-  <rect x="34" y="327" width="120" height="69" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="94" y="347" text-anchor="middle" class="bh">第 3 / 6 / 8 章</text>
-  <text x="94" y="363" text-anchor="middle" class="bm">两级配额、执行域</text>
-  <text x="94" y="379" text-anchor="middle" class="bm">与并行候选核验</text>
-
-  <!-- Column 2: kernel targets -->
-  <rect x="182" y="75" width="194" height="333" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <rect x="182.5" y="75.5" width="193" height="23.5" rx="1.5" fill="#F7F7F5"/>
-  <line x1="182.5" y1="99" x2="375.5" y2="99" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="279" y="91.5" text-anchor="middle" class="grp">2. 内核源码靶点</text>
-
-  <rect x="192" y="111" width="174" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="279" y="128" text-anchor="middle" class="mono">address_space + fault.rs</text>
-  <text x="279" y="144" text-anchor="middle" class="monos">x86_64 &amp; Sv39 2M→4K</text>
-
-  <rect x="192" y="165" width="174" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="279" y="182" text-anchor="middle" class="mono">eevdf.rs + sched/pip.rs</text>
-  <text x="279" y="198" text-anchor="middle" class="monos">settle/pick/环检测与传递 PIP</text>
-
-  <rect x="192" y="219" width="174" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="279" y="236" text-anchor="middle" class="mono">fs/ext4/jbd2.rs</text>
-  <text x="279" y="252" text-anchor="middle" class="monos">replay_journal (Pass 2)</text>
-
-  <rect x="192" y="273" width="174" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="279" y="290" text-anchor="middle" class="mono">workspace/{cas,pol,hist}</text>
-  <text x="279" y="306" text-anchor="middle" class="monos">put_wb / secret / history</text>
-
-  <rect x="192" y="327" width="174" height="69" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="279" y="345" text-anchor="middle" class="mono">address_space + domain</text>
-  <text x="279" y="361" text-anchor="middle" class="monos">CAS 扣费回滚 / CreateTx</text>
-  <text x="279" y="378" text-anchor="middle" class="mono">+ exp_e/e4_harness.rs</text>
-
-  <!-- Column 3: labs -->
-  <rect x="394" y="75" width="174" height="333" rx="2" fill="#FFFFFF" stroke="#52525B" stroke-width="1"/>
-  <rect x="394.5" y="75.5" width="173" height="23.5" rx="1.5" fill="#F7F7F5"/>
-  <line x1="394.5" y1="99" x2="567.5" y2="99" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="481" y="91.5" text-anchor="middle" class="grp">3. 五套实验与候选核验</text>
-
-  <rect x="404" y="111" width="154" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="481" y="129" text-anchor="middle" class="acc">Lab 1</text>
-  <text x="481" y="145" text-anchor="middle" class="bm">双架构大页 CoW 拆分</text>
-
-  <rect x="404" y="165" width="154" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="481" y="183" text-anchor="middle" class="acc">Lab 2</text>
-  <text x="481" y="199" text-anchor="middle" class="bm">域记账、分层调度与 PIP</text>
-
-  <rect x="404" y="219" width="154" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="481" y="237" text-anchor="middle" class="acc">Lab 3</text>
-  <text x="481" y="253" text-anchor="middle" class="bm">JBD2 恢复与 65 个掉电场景</text>
-
-  <rect x="404" y="273" width="154" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="481" y="291" text-anchor="middle" class="acc">Lab 4</text>
-  <text x="481" y="307" text-anchor="middle" class="bm">CAS / 变更纪元 / 缓存维护</text>
-
-  <rect x="404" y="327" width="154" height="32" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="481" y="347" text-anchor="middle" class="bh"><tspan fill="#18181B">Lab 5</tspan> · 两级配额回滚</text>
-
-  <rect x="404" y="365" width="154" height="31" rx="2" fill="#F7F7F5" stroke="#52525B" stroke-width="1" stroke-dasharray="4 3"/>
-  <text x="481" y="385" text-anchor="middle" class="bh">并行候选核验演示</text>
-
-  <!-- Column 4: HUD -->
-  <rect x="586" y="75" width="142" height="333" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <rect x="586.5" y="75.5" width="141" height="23.5" rx="1.5" fill="#F7F7F5"/>
-  <line x1="586.5" y1="99" x2="727.5" y2="99" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="657" y="91.5" text-anchor="middle" class="grp">4. F1–F4 观测面板</text>
-
-  <rect x="596" y="111" width="122" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="657" y="129" text-anchor="middle" class="bh">F1 / F2 面板</text>
-  <text x="657" y="145" text-anchor="middle" class="bm">四级页表 vs Sv39 拆分</text>
-
-  <rect x="596" y="165" width="122" height="44" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="657" y="183" text-anchor="middle" class="bh">F3 面板</text>
-  <text x="657" y="199" text-anchor="middle" class="bm">域份额与 PIP 甘特图</text>
-
-  <rect x="596" y="219" width="122" height="98" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="657" y="255" text-anchor="middle" class="bh">F4 面板</text>
-  <text x="657" y="273" text-anchor="middle" class="bm">512 页缓存 / CAS</text>
-  <text x="657" y="289" text-anchor="middle" class="bm">64 槽安全审计环</text>
-
-  <rect x="596" y="327" width="122" height="69" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="657" y="347" text-anchor="middle" class="bh">F1 面板 + 串口</text>
-  <text x="657" y="364" text-anchor="middle" class="bm">逻辑/物理记账</text>
-  <text x="657" y="380" text-anchor="middle" class="bm">正反例 VERDICT</text>
-
-  <!-- Column 5: dual-arch grading -->
-  <rect x="746" y="75" width="150" height="333" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <rect x="746.5" y="75.5" width="149" height="23.5" rx="1.5" fill="#F7F7F5"/>
-  <line x1="746.5" y1="99" x2="895.5" y2="99" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="821" y="91.5" text-anchor="middle" class="grp">5. 双架构自动判分</text>
-
-  <rect x="756" y="113" width="130" height="64" rx="2" fill="#FFFFFF" stroke="#18181B" stroke-width="1.1"/>
-  <text x="821" y="131" text-anchor="middle" class="sec">参考实现全部通过</text>
-  <text x="821" y="147" text-anchor="middle" class="bb">x86_64 + RV64</text>
-  <text x="821" y="163" text-anchor="middle" class="monos">e2fsck -fn == 0</text>
-
-  <rect x="756" y="189" width="130" height="64" rx="2" fill="#FFFFFF" stroke="#52525B" stroke-width="1" stroke-dasharray="4 3"/>
-  <text x="821" y="207" text-anchor="middle" class="sec">挖空版本均判为失败</text>
-  <text x="821" y="223" text-anchor="middle" class="bb">两种架构一致检出</text>
-  <text x="821" y="239" text-anchor="middle" class="monos">check-solutions</text>
-
-  <rect x="756" y="265" width="130" height="60" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="821" y="283" text-anchor="middle" class="sec">判分器四项保护</text>
-  <text x="821" y="299" text-anchor="middle" class="bm">源码新鲜度检查</text>
-  <text x="821" y="313" text-anchor="middle" class="bm">三态归因与单题隔离</text>
-
-  <rect x="756" y="337" width="130" height="59" rx="2" fill="#F7F7F5" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="821" y="355" text-anchor="middle" class="sec">候选核验负例</text>
-  <text x="821" y="371" text-anchor="middle" class="bm">swap / both-wrong</text>
-  <text x="821" y="385" text-anchor="middle" class="bm">skip-check rc=1</text>
-
-  <!-- Connectors -->
-  <line x1="164" y1="242" x2="180" y2="242" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
-  <line x1="376" y1="242" x2="392" y2="242" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
-  <line x1="568" y1="242" x2="584" y2="242" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
-  <line x1="728" y1="242" x2="744" y2="242" stroke="#18181B" stroke-width="1.2" marker-end="url(#m-ink)"/>
-
-  <!-- Feedback path -->
-  <path d="M 821 408 L 821 452 L 94 452 L 94 412" fill="none" stroke="#71717A" stroke-width="1.1" stroke-dasharray="4 3" marker-end="url(#m-mute)"/>
-  <rect x="236" y="440" width="448" height="24" rx="2" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="460" y="456" text-anchor="middle" class="sec">反馈路径：失分提示定位源码 → 观测面板查看状态 → 修改后在两种架构上复验</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 434" width="920" height="434" role="img" aria-labelledby="title desc">
+  <title id="title">并行工具调用的五套计分实验与双候选综合实验</title>
+  <desc id="desc">每种架构独立判分，每题 100 分。Exp E4 通过用户态程序验证并行修改、关域回收与合并裁决，另行运行。</desc>
+  <style>
+    text { font-family: "Source Han Sans SC", "Noto Sans", sans-serif; font-size: 15px; fill: #18181B; }
+    .heading { font-size: 18px; font-weight: 700; }
+    .label { font-weight: 700; }
+    .detail { font-size: 14px; fill: #52525B; }
+    .code { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 14px; fill: #52525B; }
+    .panel { font-family: "Hack", "DejaVu Sans Mono", monospace; font-size: 14px; font-weight: 700; }
+  </style>
+  <rect width="920" height="434" fill="#FFFFFF"/>
+  <text x="12" y="24" class="heading">内核补丁实验</text>
+  <text x="908" y="24" text-anchor="end" class="label">411 行待补代码　·　每题 100 分　·　x86_64 与 RISC-V 64 各 500 分</text>
+  <rect x="2" y="39" width="916" height="34" fill="#F7F7F5"/>
+  <path d="M 2 39H918" stroke="#18181B" stroke-width="1.5"/>
+  <g class="label">
+    <text x="12" y="62">实验</text>
+    <text x="80" y="62">章节</text>
+    <text x="172" y="62">内核机制</text>
+    <text x="362" y="62">待补源码</text>
+    <text x="635" y="62">面板</text>
+    <text x="706" y="62">观测要点</text>
+  </g>
+  <path d="M 2 73H918" stroke="#E4E4E7"/>
+  <text x="12" y="98" class="label">Lab 1</text>
+  <text x="80" y="98" class="detail">§3.2</text>
+  <text x="172" y="98" class="label">共享模板写时复制</text>
+  <text x="362" y="98" class="code">address_space.rs + fault.rs</text>
+  <text x="635" y="98" class="panel">F1 / F2</text>
+  <text x="706" y="98" class="detail">观察拆分计数与页表层级</text>
+  <path d="M 2 110H918" stroke="#E4E4E7"/>
+  <text x="12" y="135" class="label">Lab 2</text>
+  <text x="80" y="135" class="detail">§4.3</text>
+  <text x="172" y="135" class="label">按域调度与优先级继承</text>
+  <text x="362" y="135" class="code">eevdf.rs + pip.rs</text>
+  <text x="635" y="135" class="panel">F3</text>
+  <text x="706" y="135" class="detail">比较 CPU 份额与 PIP 甘特图</text>
+  <path d="M 2 147H918" stroke="#E4E4E7"/>
+  <text x="12" y="172" class="label">Lab 3</text>
+  <text x="80" y="172" class="detail">§5.1</text>
+  <text x="172" y="172" class="label">合并写盘后的日志恢复</text>
+  <text x="362" y="172" class="code">ext4/jbd2.rs</text>
+  <text x="635" y="172" class="panel">F4</text>
+  <text x="706" y="172" class="detail">看页缓存，串口核对重放</text>
+  <path d="M 2 184H918" stroke="#E4E4E7"/>
+  <text x="12" y="209" class="label">Lab 4</text>
+  <text x="80" y="209" class="detail">§5.3–5.4</text>
+  <text x="172" y="209" class="label">去重、凭据隔离与缓存</text>
+  <text x="362" y="209" class="code" style="font-size:13px">cas.rs + policy.rs + history.rs</text>
+  <text x="635" y="209" class="panel">F4</text>
+  <text x="706" y="209" class="detail">检查 .env / .ssh 拒绝事件</text>
+  <path d="M 2 221H918" stroke="#E4E4E7"/>
+  <text x="12" y="246" class="label">Lab 5</text>
+  <text x="80" y="246" class="detail">§3.3 / 6.1</text>
+  <text x="172" y="246" class="label">两级配额与建域回滚</text>
+  <text x="362" y="246" class="code">address_space.rs + domain.rs</text>
+  <text x="635" y="246" class="panel">F1</text>
+  <text x="706" y="246" class="detail">对照逻辑用量与物理帧数</text>
+  <path d="M 2 258H918" stroke="#A1A1AA"/>
+  <text x="12" y="283" class="code">scripts/grade-labs.py</text>
+  <text x="235" y="283">串口检查点、QEMU 退出码与磁盘检查结果用于判分。按失分提示修改后，在两种架构上复验。</text>
+  <rect x="2" y="303" width="916" height="128" rx="3" fill="#F7F7F5" stroke="#71717A" stroke-dasharray="5 4"/>
+  <text x="15" y="332" class="heading">Exp E4　双候选并行对抗实验</text>
+  <text x="306" y="332" class="detail">§8.7　独立运行，不计分</text>
+  <text x="903" y="332" text-anchor="end" class="code">user/src/exp_e/e4_harness.rs</text>
+  <text x="15" y="364">双域并行试改　→　触发会话配额上限　→　关域并核对回执　→　合并合格分支或拒合　→　回读检出错误合并</text>
+  <path d="M15 379H905" stroke="#D4D4D8"/>
+  <text x="15" y="409" class="label">默认 / 换输入</text>
+  <text x="126" y="409" class="code">→ merged=B</text>
+  <text x="249" y="409" class="label">交换角色</text>
+  <text x="327" y="409" class="code">→ merged=A</text>
+  <text x="451" y="409" class="label">双错</text>
+  <text x="495" y="409" class="code">→ merged=NONE</text>
+  <text x="651" y="409" class="label">跳检</text>
+  <text x="692" y="409" class="code">→ fault_detected=1</text>
 </svg>
