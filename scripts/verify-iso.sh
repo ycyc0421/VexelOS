@@ -35,12 +35,19 @@ scan_objdump_asm() {
     awk -F'\t' '
     BEGIN {
         xmm = 0; x87 = 0; crc32 = 0; out_f4 = 0; in_f4 = 0; mov_f4 = 0;
+        cur_sym = "";
         # Every x86-64 mnemonic beginning with "f" is x87/FP/3DNow! (after stripping x86 segment/lock/rep/rex prefixes),
         # plus explicit x87/SSE control mnemonics (wait, fxsave*, fxrstor*, ldmxcsr, stmxcsr, emms).
         x87_re = "^(f[a-z0-9]+|wait|fxsave|fxsave64|fxrstor|fxrstor64|ldmxcsr|stmxcsr|emms)$";
         # AVX/SSE/MMX mnemonics including zero-operand AVX vector instructions (vzeroupper, vzeroall)
         # while avoiding false positives on integer string instruction `movsd`.
         simd_mnem_re = "^(v(zeroupper|zeroall|mov[a-z0-9]*|add[a-z0-9]*|sub[a-z0-9]*|mul[a-z0-9]*|div[a-z0-9]*|xor[a-z0-9]*|and[a-z0-9]*|or[a-z0-9]*|p[a-z0-9]+|broadcast[a-z0-9]*|fm[a-z0-9]*|cvt[a-z0-9]*|cmp[a-z0-9]*|comi[a-z0-9]*|shuf[a-z0-9]*|perm[a-z0-9]*|blend[a-z0-9]*|extract[a-z0-9]*|insert[a-z0-9]*|pack[a-z0-9]*|unpack[a-z0-9]*|test[a-z0-9]*|mask[a-z0-9]*|min[a-z0-9]*|max[a-z0-9]*|sqrt[a-z0-9]*|rcp[a-z0-9]*|rsqrt[a-z0-9]*|round[a-z0-9]*)|mova?ps|movu?ps|mova?pd|movu?pd|movss|movdqa|movdqu|pxor|por|pand|padd[a-z0-9]*|psub[a-z0-9]*|pmul[a-z0-9]*|fxsave|fxsave64|fxrstor|fxrstor64|ldmxcsr|stmxcsr|xsave|xsave64|xsaveopt|xsaveopt64|xsavec|xsavec64|xsaves|xsaves64|xrstor|xrstor64|xrstors|xrstors64|emms|femms)$";
+    }
+    NF == 1 && $1 ~ /^[0-9a-fA-F]+[[:space:]]+<[^>]+>:/ {
+        cur_sym = $1;
+        sub(/^[0-9a-fA-F]+[[:space:]]+</, "", cur_sym);
+        sub(/>:.*$/, "", cur_sym);
+        next;
     }
     NF >= 3 && $1 ~ /^[[:space:]]*[0-9a-fA-F]+:/ {
         ins = $3;
@@ -67,6 +74,12 @@ scan_objdump_asm() {
             break;
         }
         if (mnem == "") next;
+
+        # Allowlist ONLY the two dedicated per-task Linux Ring 3 FPU context-switch stubs for fxsave64/fxrstor64.
+        if ((cur_sym == "vexel_fpu_fxsave64" && (mnem == "fxsave64" || mnem == "fxsave")) ||
+            (cur_sym == "vexel_fpu_fxrstor64" && (mnem == "fxrstor64" || mnem == "fxrstor"))) {
+            next;
+        }
 
         # Reconstruct lowercase operand string after mnemonic
         if (idx < n) {
@@ -120,11 +133,19 @@ run_scanner_selftest() {
     printf '  400015:\tba f4 00 00 00       \tmov    edx,0xf4\n' >>"${clean_asm}"
     printf '  40001a:\t48 c7 c2 f4 00 00 00 \tmov    rdx,0xf4\n' >>"${clean_asm}"
     printf '  400021:\tc3                   \tret    \n' >>"${clean_asm}"
+    printf '0000000000400030 <vexel_fpu_fxsave64>:\n' >>"${clean_asm}"
+    printf '  400030:\t48 0f ae 07          \tfxsave64 [rdi]\n' >>"${clean_asm}"
+    printf '  400034:\tc3                   \tret    \n' >>"${clean_asm}"
+    printf '0000000000400040 <vexel_fpu_fxrstor64>:\n' >>"${clean_asm}"
+    printf '  400040:\t48 0f ae 0f          \tfxrstor64 [rdi]\n' >>"${clean_asm}"
+    printf '  400044:\tc3                   \tret    \n' >>"${clean_asm}"
 
-    printf '  400010:\t0f 28 c1             \tmovaps xmm0,xmm1\n' >"${bad_xmm}"
+    printf '0000000000400010 <regular_kernel_fn>:\n' >"${bad_xmm}"
+    printf '  400010:\t0f 28 c1             \tmovaps xmm0,xmm1\n' >>"${bad_xmm}"
     printf '  400013:\tc5 fc 57 c0          \tvxorps ymm0,ymm0,ymm0\n' >>"${bad_xmm}"
     printf '  400017:\tc5 f8 77             \tvzeroupper \n' >>"${bad_xmm}"
     printf '  40001a:\tc5 fc 77             \tvzeroall \n' >>"${bad_xmm}"
+    printf '  40001d:\t48 0f ae 07          \tfxsave64 [rdi]\n' >>"${bad_xmm}"
 
     printf '  400020:\tdd 1c 24             \tfstp   QWORD PTR [rsp]\n' >"${bad_x87}"
     printf '  400023:\td9 ee                \tfldz   \n' >>"${bad_x87}"
@@ -147,8 +168,8 @@ run_scanner_selftest() {
     fi
 
     read -r t_xmm _ _ _ _ _ < <(scan_objdump_asm "${bad_xmm}")
-    if [[ "${t_xmm}" -ne 4 ]]; then
-        echo "FAIL [verify-iso]: scanner self-test failed to detect XMM/AVX/vzeroupper fixture (got xmm=${t_xmm}, expected 4)" >&2
+    if [[ "${t_xmm}" -ne 5 ]]; then
+        echo "FAIL [verify-iso]: scanner self-test failed to detect XMM/AVX/vzeroupper/non-stub-fxsave64 fixture (got xmm=${t_xmm}, expected 5)" >&2
         exit 1
     fi
 

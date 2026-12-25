@@ -105,13 +105,23 @@ pub fn test_m3b_elf_loader_hardening() {
         "ELF64 loader must reject e_entry in page padding outside [p_vaddr, p_vaddr+p_memsz)"
     );
 
-    // 7. 超出累计页数预算的超大 .bss 段必须拒绝
+    // 7. 超出单进程常驻页预算（MAX_USER_RESIDENT_PAGES = 16 MiB）的超大 .bss 段必须拒绝，且有限沙箱配额必须返回 QuotaExceeded
     bad[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes());
-    bad[104..112].copy_from_slice(&(4u64 * 1024 * 1024).to_le_bytes()); // 4 MiB > 2 MiB budget
+    bad[104..112].copy_from_slice(&(32u64 * 1024 * 1024).to_le_bytes()); // 32 MiB > 16 MiB resident cap
     assert_eq!(
         elf::load_elf64(&bad).err(),
         Some(ElfError::OutOfMemory),
-        "ELF64 loader must enforce aggregate p_memsz page budget"
+        "ELF64 loader must enforce MAX_USER_RESIDENT_PAGES budget"
+    );
+    bad[104..112].copy_from_slice(&(16u64 * 4096).to_le_bytes()); // 16 pages > 8-page finite quota
+    let parent_acct = Arc::new(crate::mm::address_space::SandboxMemAccount::new_unlimited());
+    let small_quota =
+        crate::mm::address_space::SandboxMemAccount::derive_child(&parent_acct, 8)
+            .expect("derive 8-page quota child");
+    assert_eq!(
+        elf::load_elf64_into(&bad, small_quota, false, &[], &[]).err(),
+        Some(ElfError::QuotaExceeded),
+        "ELF64 loader must enforce SandboxMemAccount finite quota"
     );
 
     let free_after = buddy::stats().free_frames;

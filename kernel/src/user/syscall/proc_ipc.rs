@@ -480,13 +480,14 @@ fn read_elf_from_bound_fs(
 
 /// 用新加载的静态 `W^X` ELF64 映像原子替换当前进程地址空间与 `SyscallFrame`（保留 FD 表、能力模式、配额与绑定状态）。
 #[inline(never)]
-fn finish_exec_image(
+pub(super) fn finish_exec_image(
     proc: &UserProcess,
     frame: &mut SyscallFrame,
     raw_bytes: &[u8],
     argv: &[String],
     envp: &[String],
     image_identity: Option<elf::ElfImageIdentity>,
+    new_exe_path: Option<String>,
 ) -> i64 {
     let zero_on_free = proc.address_space.lock().zero_on_free_enabled();
     let loaded = match elf::load_elf64_into_with_identity(
@@ -516,6 +517,7 @@ fn finish_exec_image(
 
     let new_pml4 = loaded.address_space.pml4_phys();
     let new_pcid = loaded.address_space.pcid();
+    let new_personality = loaded.personality;
     let entry_rip = loaded.entry_rip;
     let user_rsp = loaded.user_rsp;
     let argc = loaded.argc;
@@ -527,20 +529,37 @@ fn finish_exec_image(
         let mut as_guard = proc.address_space.lock();
         core::mem::replace(&mut *as_guard, loaded.address_space)
     };
-    // 2. 在 SCHED 关中断临界区内原子更新 Task.pml4_phys/pcid 并切换硬件 CR3
-    sched::update_current_address_space(new_pml4, new_pcid);
+    // 2. 在 SCHED 关中断临界区内原子更新 Task.pml4_phys/pcid、清零 IA32_FS_BASE、按人格切换 FPU 并加载硬件 CR3
+    if sched::update_current_exec_state(new_pml4, new_pcid, new_personality).is_err() {
+        let failed_as = {
+            let mut as_guard = proc.address_space.lock();
+            core::mem::replace(&mut *as_guard, old_as)
+        };
+        drop(failed_as);
+        return ENOMEM;
+    }
     // 3. 在开中断锁外安全销毁旧 AddressSpace（触发跨核 IPI TLB Shootdown、Zero-on-Free 与零泄漏回收）
     drop(old_as);
     // 3b. 关闭所有标记了 FD_CLOEXEC 的描述符（严格在锁外析构，避免锁内 TcpSocketFd/Pipe drop）
     let cloexec_entries = proc.cap_table.lock().take_cloexec_fds();
     drop(cloexec_entries);
-    // 3c. 随新映像切换 ABI 人格
-    proc.set_personality(loaded.personality);
+    // 3c. 随新映像切换 ABI 人格并更新 /proc/self/exe
+    proc.set_personality(new_personality);
+    if let Some(p) = new_exe_path {
+        proc.set_exe_path(p);
+    }
     // 4. 擦除旧任务私有 Prompt（新映像参数经由 System V argv/envp 传递）
     proc.scrub_prompt();
 
-    // 5. 清洗全部通用寄存器防止旧映像寄存器泄漏，并配置用户态返回新入口
-    *frame = SyscallFrame::new_user_entry(entry_rip, user_rsp, argc, argv_ptr, envp_ptr);
+    // 5. 清洗全部通用寄存器防止旧映像寄存器泄漏，并按人格配置用户态返回新入口
+    *frame = SyscallFrame::new_user_entry_for_personality(
+        new_personality,
+        entry_rip,
+        user_rsp,
+        argc,
+        argv_ptr,
+        envp_ptr,
+    );
     0
 }
 
@@ -620,10 +639,6 @@ pub(super) fn sys_execve(
     if meta.file_type != FileType::File || (meta.mode & 0o111) == 0 {
         return EACCES;
     }
-    let raw_bytes = match read_elf_from_bound_fs(&resolved.fs, &resolved.rel_path, meta.ino) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
     let image_identity = if resolved.fs.fs_type() == "initrd" && meta.ino != 0 {
         Some(elf::ElfImageIdentity {
             image_generation: crate::mm::elf_cache::INITRD_IMAGE_GENERATION,
@@ -633,7 +648,31 @@ pub(super) fn sys_execve(
         None
     };
 
-    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity)
+    if let Some(static_bytes) = resolved.fs.static_slice(&resolved.rel_path) {
+        return finish_exec_image(
+            proc,
+            frame,
+            static_bytes,
+            &argv,
+            &envp,
+            image_identity,
+            Some(resolved.abs_path),
+        );
+    }
+    let raw_bytes = match read_elf_from_bound_fs(&resolved.fs, &resolved.rel_path, meta.ino) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+
+    finish_exec_image(
+        proc,
+        frame,
+        &raw_bytes,
+        &argv,
+        &envp,
+        image_identity,
+        Some(resolved.abs_path),
+    )
 }
 
 /// M12 `SYS_FEXECVE(elf_fd, argv_ptr, envp_ptr) -> 0 (不返旧映像) | -errno`（支持 `cap_mode`，要求持有 `CapRights::EXEC`）。
@@ -658,7 +697,7 @@ pub(super) fn sys_fexecve(
         Err(e) => return e,
     };
 
-    let (raw_bytes, image_identity) = {
+    let (static_slice_opt, raw_bytes_opt, image_identity, exe_path) = {
         let f = file_arc.lock();
         if proc.has_branch_ctx() && f.fs.fs_type() == "checkout" {
             cap::record_cap_event(
@@ -672,10 +711,6 @@ pub(super) fn sys_fexecve(
             );
             return EACCES;
         }
-        let bytes = match read_elf_from_bound_fs(&f.fs, &f.rel_path, f.ino) {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
         let identity = if f.fs.fs_type() == "initrd" && f.ino != 0 {
             Some(elf::ElfImageIdentity {
                 image_generation: crate::mm::elf_cache::INITRD_IMAGE_GENERATION,
@@ -684,10 +719,29 @@ pub(super) fn sys_fexecve(
         } else {
             None
         };
-        (bytes, identity)
+        let abs = if f.mountpoint == "/" {
+            alloc::format!("/{}", f.rel_path)
+        } else if f.rel_path.is_empty() {
+            f.mountpoint.clone()
+        } else {
+            alloc::format!("{}/{}", f.mountpoint, f.rel_path)
+        };
+        if let Some(sl) = f.fs.static_slice(&f.rel_path) {
+            (Some(sl), None, identity, Some(abs))
+        } else {
+            let bytes = match read_elf_from_bound_fs(&f.fs, &f.rel_path, f.ino) {
+                Ok(b) => b,
+                Err(e) => return e,
+            };
+            (None, Some(bytes), identity, Some(abs))
+        }
     };
 
-    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity)
+    if let Some(sl) = static_slice_opt {
+        return finish_exec_image(proc, frame, sl, &argv, &envp, image_identity, exe_path);
+    }
+    let raw_bytes = raw_bytes_opt.unwrap_or_default();
+    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity, exe_path)
 }
 
 /// M12 `SYS_IPC_PAIR(fds_out_ptr) -> 0 | -errno`（创建双向能力传递 IPC 通道对，允许在 `cap_mode` 下调用）。

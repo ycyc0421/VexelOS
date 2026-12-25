@@ -23,10 +23,10 @@ use crate::mm::vma::{VmaArea, VmaError, VmaFlags, VmaKind, VmaMap};
 use crate::mm::vmm::{self, PageFlags, PageSize, VmmError};
 use crate::sync::IrqSpinLock;
 
-/// 单用户进程最大 VMA 数量配额（防止恶意无限 mmap 耗尽内核堆）。
-pub const MAX_USER_VMAS: usize = 64;
-/// 单用户进程最大常驻物理页数配额（2048 页 = 8 MiB）。
-pub const MAX_USER_RESIDENT_PAGES: usize = 2048;
+/// 单用户进程最大 VMA 数量配额（128 槽位，支持静态 PIE + musl `mallocng` 分段映射）。
+pub const MAX_USER_VMAS: usize = 128;
+/// 单用户进程最大常驻物理页数配额（4096 页 = 16 MiB，覆盖静态 BusyBox + 工作堆与栈）。
+pub const MAX_USER_RESIDENT_PAGES: usize = 4096;
 /// 单用户进程最大并发 2 MiB 共享模板 VMA 数（防止反复映射模板消耗页表帧）。
 const MAX_USER_TEMPLATE_VMAS: usize = 4;
 /// 单次文件 `SYS_MMAP_FILE` 允许映射的最大字节数（2 MiB）。
@@ -1416,6 +1416,9 @@ pub struct AddressSpace {
     vmas: VmaMap,
     file_mappings: BTreeMap<u64, FileVmaMeta>,
     next_mmap_va: u64,
+    brk_base: u64,
+    brk_current: u64,
+    brk_max: u64,
     resident_pages: usize,
     mem_account: Arc<SandboxMemAccount>,
     charged_vm_pages: u32,
@@ -1451,6 +1454,9 @@ impl AddressSpace {
             vmas: VmaMap::new(),
             file_mappings: BTreeMap::new(),
             next_mmap_va: USER_MMAP_BASE,
+            brk_base: 0,
+            brk_current: 0,
+            brk_max: USER_MMAP_BASE,
             resident_pages: 0,
             mem_account,
             charged_vm_pages: 0,
@@ -1464,6 +1470,20 @@ impl AddressSpace {
     #[inline]
     pub fn mem_account(&self) -> Arc<SandboxMemAccount> {
         Arc::clone(&self.mem_account)
+    }
+
+    /// 初始化用户态 `brk` 堆边界（由 ELF 加载器在映射完全部 `PT_LOAD` 与可选 `AT_PHDR` 段后调用）。
+    pub fn init_brk(&mut self, base: u64, max: u64) {
+        let aligned = align_up(base, PAGE_SIZE_4K);
+        self.brk_base = aligned;
+        self.brk_current = aligned;
+        self.brk_max = max.max(aligned);
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn brk_current(&self) -> u64 {
+        self.brk_current
     }
 
     /// 在 `ToolCall` 子域入域时将本地址空间原子切换至域专属子账本：
@@ -2359,6 +2379,9 @@ impl AddressSpace {
             .map(|a| (a.start, a.end))
             .collect();
         child.next_mmap_va = self.next_mmap_va;
+        child.brk_base = self.brk_base;
+        child.brk_current = self.brk_current;
+        child.brk_max = self.brk_max;
         child.resident_pages = self.resident_pages;
         child.shared_elf_pages = self.shared_elf_pages;
         child.shared_elf_charge = self.shared_elf_charge.clone();

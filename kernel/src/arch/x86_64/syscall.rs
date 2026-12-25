@@ -110,7 +110,7 @@ const _: () = {
 };
 
 impl SyscallFrame {
-    /// 构造用于 ELF 首次入口或 `execve` 替换的干净用户态入口帧。
+    /// 构造用于原生 `VexelNative` ELF 首次入口或 `execve` 替换的干净用户态入口帧（`rdi=argc, rsi=argv, rdx=envp`）。
     #[inline]
     pub fn new_user_entry(ip: u64, sp: u64, argc: u64, argv_ptr: u64, envp_ptr: u64) -> Self {
         Self {
@@ -121,6 +121,36 @@ impl SyscallFrame {
             rsi: argv_ptr,
             rdx: envp_ptr,
             ..Self::default()
+        }
+    }
+
+    /// 构造用于 `AbiPersonality::Linux` ELF 首次入口或 `execve` 替换的干净用户态入口帧：
+    /// 严格遵循 Linux x86_64 ABI，全部通用寄存器清零（尤其 `rdx = 0` 防止 musl/glibc 把 `rdx` 当作 `rtld_fini` 函数指针）。
+    #[inline]
+    pub fn new_linux_user_entry(ip: u64, sp: u64) -> Self {
+        Self {
+            rcx: ip,
+            user_rsp: sp,
+            r11: 0x0202,
+            ..Self::default()
+        }
+    }
+
+    /// 按 `AbiPersonality` 分流构造用户态入口帧。
+    #[inline]
+    pub fn new_user_entry_for_personality(
+        personality: crate::user::AbiPersonality,
+        ip: u64,
+        sp: u64,
+        argc: u64,
+        argv_ptr: u64,
+        envp_ptr: u64,
+    ) -> Self {
+        match personality {
+            crate::user::AbiPersonality::VexelNative => {
+                Self::new_user_entry(ip, sp, argc, argv_ptr, envp_ptr)
+            }
+            crate::user::AbiPersonality::Linux => Self::new_linux_user_entry(ip, sp),
         }
     }
 

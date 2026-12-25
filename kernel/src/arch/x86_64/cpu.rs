@@ -572,3 +572,100 @@ pub fn verify_fp_trap_hw() -> bool {
     (cr0 & (CR0_TS | CR0_EM | CR0_MP)) == (CR0_TS | CR0_EM | CR0_MP)
         && (cr4 & (CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE)) == 0
 }
+
+/// 实时校验当前逻辑核已开启 `AbiPersonality::Linux` 用户态 SSE2/x87 支持且未开放 AVX (`OSXSAVE=0`)。
+#[inline]
+pub fn verify_linux_fpu_hw() -> bool {
+    let cr0 = read_cr0();
+    let cr4 = read_cr4();
+    (cr0 & (CR0_TS | CR0_EM)) == 0
+        && (cr4 & (CR4_OSFXSR | CR4_OSXMMEXCPT)) == (CR4_OSFXSR | CR4_OSXMMEXCPT)
+        && (cr4 & CR4_OSXSAVE) == 0
+}
+
+/// 写当前逻辑核 `IA32_FS_BASE (0xC000_0100)`（严格校验地址位于低半规范用户空间 `< USER_LIMIT`）。
+#[inline]
+pub unsafe fn write_fs_base(addr: u64) -> bool {
+    if addr >= crate::mm::addr::USER_LIMIT {
+        return false;
+    }
+    unsafe {
+        wrmsr(crate::arch::x86_64::percpu::IA32_FS_BASE_MSR, addr);
+    }
+    true
+}
+
+/// 512 字节 16 字节对齐 x87/SSE2 `FXSAVE64` 保存区（仅分配给 `AbiPersonality::Linux` 用户任务）。
+#[repr(C, align(16))]
+#[derive(Clone)]
+pub struct FxSaveArea {
+    pub data: [u8; 512],
+}
+
+impl FxSaveArea {
+    /// 可失败堆分配 16 字节对齐的初始 `FxSaveArea`（`FCW = 0x037F`, `MXCSR = 0x1F80`，零内核栈中转）。
+    pub fn try_new_clean() -> Option<alloc::boxed::Box<Self>> {
+        let layout = core::alloc::Layout::new::<Self>();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut Self };
+        if raw.is_null() {
+            return None;
+        }
+        unsafe {
+            (*raw).data[0] = 0x7F;
+            (*raw).data[1] = 0x03;
+            (*raw).data[24] = 0x80;
+            (*raw).data[25] = 0x1F;
+            (*raw).data[28] = 0xFF;
+            (*raw).data[29] = 0xFF;
+            Some(alloc::boxed::Box::from_raw(raw))
+        }
+    }
+}
+
+/// 专有裸上下文保存桩（仅允许 `scripts/verify-iso.sh` 对此唯一符号放行 `fxsave64`）。
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn vexel_fpu_fxsave64(area: *mut FxSaveArea) {
+    unsafe {
+        asm!(
+            "fxsave64 [{0}]",
+            in(reg) area,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// 专有裸上下文恢复桩（仅允许 `scripts/verify-iso.sh` 对此唯一符号放行 `fxrstor64`）。
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn vexel_fpu_fxrstor64(area: *const FxSaveArea) {
+    unsafe {
+        asm!(
+            "fxrstor64 [{0}]",
+            in(reg) area,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// 开启当前逻辑核的硬件 x87/SSE2 访问（仅供切入 `AbiPersonality::Linux` 用户任务；严禁置位 `CR4.OSXSAVE`）。
+#[inline]
+pub unsafe fn enable_linux_user_fpu() {
+    unsafe {
+        let cr0 = (read_cr0() & !(CR0_EM | CR0_TS)) | CR0_MP;
+        write_cr0(cr0);
+        let cr4 = (read_cr4() & !CR4_OSXSAVE) | CR4_OSFXSR | CR4_OSXMMEXCPT;
+        write_cr4(cr4);
+    }
+}
+
+/// 恢复当前逻辑核严格 FP/SIMD 硬件陷阱策略（切入内核线程或 `VexelNative` 任务时调用）。
+#[inline]
+pub unsafe fn restore_fp_trap_hw() {
+    unsafe {
+        let cr4 = read_cr4() & !(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE);
+        write_cr4(cr4);
+        let cr0 = read_cr0() | CR0_MP | CR0_EM | CR0_TS;
+        write_cr0(cr0);
+    }
+}

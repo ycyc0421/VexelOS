@@ -249,6 +249,15 @@ where
 {
     reap_exited();
     let cfg = SpawnConfig::for_role(role);
+    #[cfg(target_arch = "x86_64")]
+    let mut prealloc_fpu = if user_proc.personality() == crate::user::AbiPersonality::Linux {
+        Some(
+            crate::arch::x86_64::cpu::FxSaveArea::try_new_clean()
+                .ok_or(VmmError::OutOfMemory)?,
+        )
+    } else {
+        None
+    };
     let task_slot = RawTaskSlot::alloc()?;
     let stack = GuardedStack::alloc()?;
     let tramp = task_entry_trampoline as *const () as usize as u64;
@@ -321,6 +330,19 @@ where
             user_proc,
             initial_frame,
         );
+        #[cfg(target_arch = "x86_64")]
+        if let Some(mut child_fx) = prealloc_fpu.take() {
+            let parent_tid = sched.current_tid_on(cpu_id);
+            if let Some(pt) = sched.tasks.get(&parent_tid)
+                && pt.fpu_state.is_some()
+            {
+                // Linux 进程 fork()：继承父任务 IA32_FS_BASE 并直接快照当前核活跃硬件 FPU/SSE2 状态
+                raw_task.user_fs_base = pt.user_fs_base;
+                crate::arch::x86_64::cpu::enable_linux_user_fpu();
+                crate::arch::x86_64::cpu::vexel_fpu_fxsave64(child_fx.as_mut() as *mut _);
+            }
+            raw_task.fpu_state = Some(child_fx);
+        }
         if let Some((slot_idx, slot_gen)) = inherited_domain_ref {
             raw_task.domain_sched_ref = Some((slot_idx, slot_gen));
             let slot = &mut sched.domain_slots[slot_idx as usize];
@@ -808,19 +830,108 @@ pub fn current_user_proc() -> Option<Arc<crate::user::UserProcess>> {
         .and_then(|t| t.user_proc.as_ref().map(Arc::clone))
 }
 
-/// 供 `SYS_EXECVE` / `SYS_FEXECVE` 原子切换当前任务的 `pml4_phys`、`pcid` 并立即加载新 `CR3`（关中断持 `SCHED` 锁执行，杜绝中途抢占回载旧页表）。
-pub fn update_current_address_space(new_pml4: PhysAddr, new_pcid: u16) {
+/// 供 `SYS_EXECVE` / `SYS_FEXECVE` 原子切换当前任务的 `pml4_phys`、`pcid`、TLS (`IA32_FS_BASE = 0`) 与按人格差异化 FP/SSE2 状态。
+pub fn update_current_exec_state(
+    new_pml4: PhysAddr,
+    new_pcid: u16,
+    new_personality: crate::user::AbiPersonality,
+) -> Result<(), VmmError> {
     if !is_active() {
-        return;
+        return Ok(());
+    }
+    #[cfg(target_arch = "x86_64")]
+    let mut new_fpu = if new_personality == crate::user::AbiPersonality::Linux {
+        Some(
+            crate::arch::x86_64::cpu::FxSaveArea::try_new_clean()
+                .ok_or(VmmError::OutOfMemory)?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = new_personality;
+
+    #[cfg(target_arch = "x86_64")]
+    let old_fpu;
+    {
+        let mut sched = SCHED.lock();
+        let cpu_id = percpu::current_cpu_id();
+        let cur_tid = sched.current_tid_on(cpu_id);
+        if let Some(task) = sched.tasks.get_mut(&cur_tid) {
+            task.pml4_phys = new_pml4;
+            task.pcid = new_pcid;
+            #[cfg(target_arch = "x86_64")]
+            {
+                task.user_fs_base = 0;
+                old_fpu = core::mem::replace(&mut task.fpu_state, new_fpu.take());
+                unsafe {
+                    let _ = crate::arch::x86_64::cpu::write_fs_base(0);
+                    if let Some(ref fx) = task.fpu_state {
+                        crate::arch::x86_64::cpu::enable_linux_user_fpu();
+                        crate::arch::x86_64::cpu::vexel_fpu_fxrstor64(fx.as_ref() as *const _);
+                    } else {
+                        crate::arch::x86_64::cpu::restore_fp_trap_hw();
+                    }
+                }
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            {
+                old_fpu = None;
+            }
+        }
+        vmm::switch_cr3(new_pml4, new_pcid, true);
+    }
+    #[cfg(target_arch = "x86_64")]
+    drop(old_fpu);
+    Ok(())
+}
+
+/// 兼容封装：仅切换当前任务地址空间（保持 `VexelNative` 语义）。
+#[allow(dead_code)]
+pub fn update_current_address_space(new_pml4: PhysAddr, new_pcid: u16) {
+    let _ = update_current_exec_state(
+        new_pml4,
+        new_pcid,
+        crate::user::AbiPersonality::VexelNative,
+    );
+}
+
+/// 设置当前用户任务的 `IA32_FS_BASE`（`arch_prctl(ARCH_SET_FS)`），校验 `< USER_LIMIT` 并立即写入硬件 MSR。
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+pub fn set_current_user_fs_base(addr: u64) -> bool {
+    if addr >= crate::mm::addr::USER_LIMIT || !is_active() {
+        return false;
     }
     let mut sched = SCHED.lock();
     let cpu_id = percpu::current_cpu_id();
     let cur_tid = sched.current_tid_on(cpu_id);
     if let Some(task) = sched.tasks.get_mut(&cur_tid) {
-        task.pml4_phys = new_pml4;
-        task.pcid = new_pcid;
+        task.user_fs_base = addr;
+        unsafe {
+            let _ = crate::arch::x86_64::cpu::write_fs_base(addr);
+        }
+        true
+    } else {
+        false
     }
-    vmm::switch_cr3(new_pml4, new_pcid, true);
+}
+
+/// 读取当前用户任务的 `IA32_FS_BASE`（`arch_prctl(ARCH_GET_FS)`）。
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+pub fn current_user_fs_base() -> u64 {
+    if !is_active() {
+        return 0;
+    }
+    let sched = SCHED.lock();
+    let cpu_id = percpu::current_cpu_id();
+    let cur_tid = sched.current_tid_on(cpu_id);
+    sched
+        .tasks
+        .get(&cur_tid)
+        .map_or(0, |task| task.user_fs_base)
 }
 
 /// 供 `#PF` 异常处理程序在关中断上下文中非阻塞访问本核当前用户地址空间并处理 CoW / Demand Paging。

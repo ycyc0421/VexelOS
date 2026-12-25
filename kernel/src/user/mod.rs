@@ -933,8 +933,14 @@ pub fn exec_elf_from_bytes_with_args_and_prompt(
         let _ = proc.set_prompt(p);
     }
 
-    let initial_frame =
-        UserEntryFrame::new_user_entry(entry_rip, user_rsp, loaded.argc, loaded.argv_ptr, loaded.envp_ptr);
+    let initial_frame = UserEntryFrame::new_user_entry_for_personality(
+        loaded.personality,
+        entry_rip,
+        user_rsp,
+        loaded.argc,
+        loaded.argv_ptr,
+        loaded.envp_ptr,
+    );
 
     let mut exit_res = if parent_pid != 0 {
         Some(reserve_exit_slot(parent_pid, false).ok_or("EXIT_TABLE full")?)
@@ -972,9 +978,11 @@ pub fn exec_elf_from_vfs_with_args_and_prompt(
     argv: &[alloc::string::String],
     prompt: Option<&str>,
 ) -> Result<Tid, &'static str> {
+    if let Some(static_bytes) = vfs::read_static_slice(path) {
+        return exec_elf_from_bytes_with_args_and_prompt(path, static_bytes, argv, prompt);
+    }
     let raw = vfs::read_to_vec(path).map_err(|_| "failed to read ELF binary from VFS")?;
-    let short_name = path.rsplit('/').next().unwrap_or("user-elf");
-    let res = exec_elf_from_bytes_with_args_and_prompt(short_name, &raw, argv, prompt);
+    let res = exec_elf_from_bytes_with_args_and_prompt(path, &raw, argv, prompt);
     drop(raw);
     res
 }
