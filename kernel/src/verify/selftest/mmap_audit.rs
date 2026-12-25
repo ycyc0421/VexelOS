@@ -496,6 +496,8 @@ pub(super) fn run_m14_audit_regressions(ext4: &Arc<Ext4Fs>) {
                 offset: 0,
                 open_flags: 0,
                 proc_snapshot: None,
+                dir_cursor: 0,
+                virtual_path: None,
             };
             let (mut h_a, mut h_b) = (mk(), mk());
             let (mut stream_a, mut tmp_a, mut tmp_b) = (alloc::vec::Vec::new(), [0u8; 17], [0u8; 13]);

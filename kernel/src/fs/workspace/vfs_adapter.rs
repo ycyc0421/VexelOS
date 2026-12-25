@@ -75,6 +75,104 @@ pub fn open_file_by_id(
     })
 }
 
+/// 打开 Checkout 内的文件或目录（支持 `rel_path == ""` 表示分支根目录 `/workspace`；目录仅允许只读打开）。
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub fn open_node_by_id(
+    wt_id: u64,
+    rel_path: &str,
+    want_write: bool,
+    want_creat: bool,
+    want_excl: bool,
+    want_trunc: bool,
+    allow_dir: bool,
+    mode: u16,
+    enforce_secret: bool,
+) -> Result<OpenedCheckoutFile, CheckoutError> {
+    let norm = super::policy::normalize_rel_path_allow_root(rel_path)?;
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    if !norm.is_empty() {
+        let class = classify_path(&norm);
+        if class.is_hidden() {
+            return Err(CheckoutError::NotFound);
+        }
+        if class.is_secret() && enforce_secret {
+            wt.secret_denials = wt.secret_denials.saturating_add(1);
+            STAT_SECRET_DENIALS.fetch_add(1, Ordering::AcqRel);
+            return Err(CheckoutError::AccessDenied);
+        }
+    }
+    let meta = match wt.lookup(&norm, enforce_secret) {
+        Ok(mut m) => {
+            if want_creat && want_excl {
+                return Err(CheckoutError::AlreadyExists);
+            }
+            if m.file_type == FileType::Dir {
+                if !allow_dir || want_write || want_creat || want_trunc {
+                    return Err(CheckoutError::IsDir);
+                }
+            } else if want_write && want_trunc {
+                wt.truncate(&norm, 0, enforce_secret)?;
+                m.size = 0;
+            }
+            m
+        }
+        Err(CheckoutError::NotFound) if want_creat && !norm.is_empty() => {
+            wt.create(&norm, if mode == 0 { 0o644 } else { mode & 0o777 }, enforce_secret)?
+        }
+        Err(e) => return Err(e),
+    };
+    let full_rel = if norm.is_empty() {
+        wt.name.clone()
+    } else {
+        alloc::format!("{}/{}", wt.name, norm)
+    };
+    Ok(OpenedCheckoutFile {
+        fs: mounted_worktree_fs(),
+        rel_path: full_rel,
+        meta,
+    })
+}
+
+#[allow(dead_code)]
+pub fn stat_in_checkout(
+    wt_id: u64,
+    rel: &str,
+    enforce_secret: bool,
+) -> Result<Metadata, CheckoutError> {
+    let norm = super::policy::normalize_rel_path_allow_root(rel)?;
+    REGISTRY.lock().get_by_id_mut(wt_id)?.lookup(&norm, enforce_secret)
+}
+
+#[allow(dead_code)]
+pub fn mkdir_in_checkout(
+    wt_id: u64,
+    rel: &str,
+    mode: u16,
+    enforce_secret: bool,
+) -> Result<Metadata, CheckoutError> {
+    let norm = normalize_rel_path(rel)?;
+    REGISTRY
+        .lock()
+        .get_by_id_mut(wt_id)?
+        .mkdir(&norm, if mode == 0 { 0o755 } else { mode & 0o777 }, enforce_secret)
+}
+
+#[allow(dead_code)]
+pub fn truncate_in_checkout(
+    wt_id: u64,
+    rel: &str,
+    new_size: u64,
+    enforce_secret: bool,
+) -> Result<(), CheckoutError> {
+    let norm = normalize_rel_path(rel)?;
+    REGISTRY
+        .lock()
+        .get_by_id_mut(wt_id)?
+        .truncate(&norm, new_size, enforce_secret)
+}
+
 #[allow(dead_code)]
 pub fn name_for_id(wt_id: u64) -> Result<String, CheckoutError> {
     Ok(REGISTRY.lock().get_by_id_mut(wt_id)?.name.clone())

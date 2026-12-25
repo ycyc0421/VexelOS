@@ -993,6 +993,8 @@ fn sys_wt_open(proc: &UserProcess, wt_id: u64, rel_ptr: u64, flags: u32, mode: u
         offset: 0,
         open_flags: flags,
         proc_snapshot: None,
+        dir_cursor: 0,
+        virtual_path: None,
     })));
     proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
     fd as i64

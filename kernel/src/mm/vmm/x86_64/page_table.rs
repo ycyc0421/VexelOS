@@ -444,13 +444,12 @@ pub fn unmap_user_2m_in(pml4_phys: PhysAddr, va: VirtAddr) -> Result<PhysAddr, V
 }
 
 
-/// 修改单个已映射 4 KiB 页的访问权限并刷新 TLB。
-///
-/// 严格：
-/// - 校验祖先表项（PML4E/PDPTE/PDE）的有效权限（`W`/`U`/`NX`），防止发布无法生效或越权的叶项；
-/// - 完整保留原 PTE 中的内存类型/PAT 位（`PWT`、`PCD`、`PAT`）而不将其清零；
-/// - 禁止在用户或低半空间映射上设置 `GLOBAL`。
-pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
+/// 修改指定 PML4 页表中单个已映射 4 KiB 页的访问权限并执行本地 + 跨核 TLB Shootdown。
+pub fn protect_4k_in(
+    pml4_phys: PhysAddr,
+    va: VirtAddr,
+    new_flags: PageFlags,
+) -> Result<(), VmmError> {
     if !va.is_canonical() {
         return Err(VmmError::NonCanonicalAddress);
     }
@@ -461,7 +460,7 @@ pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
 
     let _guard = VMM_LOCK.lock();
     unsafe {
-        let pml4 = table_at(active_pml4_phys());
+        let pml4 = table_at(pml4_phys);
         let pml4e = pml4.entries[va.pml4_index()];
         if (pml4e & PageFlags::PRESENT.bits()) == 0 {
             return Err(VmmError::NotMapped);
@@ -510,15 +509,22 @@ pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
         *pte = pa | existing_memtype | updated_perms;
     }
 
-    invlpg(va);
+    if pml4_phys == active_pml4_phys() {
+        invlpg(va);
+    }
     invalidate_all_pcids();
     let target_pml4 = if va.is_higher_half() {
         0
     } else {
-        active_pml4_phys().as_u64()
+        pml4_phys.as_u64()
     };
     crate::arch::smp::tlb_shootdown_range(target_pml4, va.as_u64(), 1);
     Ok(())
+}
+
+/// 修改单个已映射 4 KiB 页的访问权限并刷新 TLB。
+pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
+    protect_4k_in(active_pml4_phys(), va, new_flags)
 }
 
 /// 建立单个 2 MiB 大页映射（`PDE.PS = 1`），OOM/冲突时回滚本次新建的空祖先页表。

@@ -129,6 +129,57 @@ pub(super) fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) 
                 ipc::pipe_read(proc, token_id, &pipe, buf_ptr, len)
             }
         }
+        FdTarget::PseudoDev(kind) => {
+            use crate::user::cap::PseudoDevKind;
+            match kind {
+                PseudoDevKind::Null => 0,
+                PseudoDevKind::Zero => {
+                    let alloc_sz = len.min(IO_BOUNCE_SIZE);
+                    let mut zbuf = Vec::new();
+                    if zbuf.try_reserve_exact(alloc_sz).is_err() {
+                        return ENOMEM;
+                    }
+                    zbuf.resize(alloc_sz, 0);
+                    let mut total = 0usize;
+                    while total < len {
+                        let chunk = (len - total).min(alloc_sz);
+                        let Some(dst_va) = buf_ptr.checked_add(total as u64) else {
+                            return if total > 0 { total as i64 } else { EFAULT };
+                        };
+                        if let Err(e) =
+                            uaccess::copy_to_user(&proc.address_space, dst_va, &zbuf[..chunk])
+                        {
+                            return if total > 0 { total as i64 } else { e };
+                        }
+                        total += chunk;
+                    }
+                    total as i64
+                }
+                PseudoDevKind::Urandom => {
+                    let alloc_sz = len.min(IO_BOUNCE_SIZE);
+                    let mut rbuf = Vec::new();
+                    if rbuf.try_reserve_exact(alloc_sz).is_err() {
+                        return ENOMEM;
+                    }
+                    rbuf.resize(alloc_sz, 0);
+                    let mut total = 0usize;
+                    while total < len {
+                        let chunk = (len - total).min(alloc_sz);
+                        crate::arch::random::fill_bytes(&mut rbuf[..chunk]);
+                        let Some(dst_va) = buf_ptr.checked_add(total as u64) else {
+                            return if total > 0 { total as i64 } else { EFAULT };
+                        };
+                        if let Err(e) =
+                            uaccess::copy_to_user(&proc.address_space, dst_va, &rbuf[..chunk])
+                        {
+                            return if total > 0 { total as i64 } else { e };
+                        }
+                        total += chunk;
+                    }
+                    total as i64
+                }
+            }
+        }
         FdTarget::IpcChannel(_) | FdTarget::EventPoll(_) => EINVAL,
     }
 }
@@ -206,6 +257,7 @@ pub(super) fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64)
                 ipc::pipe_write(proc, token_id, &pipe, buf_ptr, len)
             }
         }
+        FdTarget::PseudoDev(_) => len as i64,
         FdTarget::IpcChannel(_) | FdTarget::EventPoll(_) => EINVAL,
     }
 }
@@ -331,6 +383,8 @@ pub(super) fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16)
                     offset: 0,
                     open_flags: flags,
                     proc_snapshot: None,
+                    dir_cursor: 0,
+                    virtual_path: None,
                 })));
                 proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
                 return fd as i64;
@@ -338,6 +392,37 @@ pub(super) fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16)
             BranchRoute::ReadOnlySysBin => {
                 // 允许分支内进程只读打开 InitRD `/bin/*.elf`（不写不改）
             }
+            BranchRoute::ReadOnlyInputs { .. } => {
+                if want_write || want_creat || want_trunc {
+                    return EROFS;
+                }
+                return EACCES;
+            }
+            BranchRoute::PseudoDev(kind) => {
+                let mut rights = CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE;
+                if want_read {
+                    rights |= CapRights::READ;
+                }
+                if want_write {
+                    rights |= CapRights::WRITE;
+                }
+                let fd = match proc.cap_table.lock().reserve_fd() {
+                    Ok(fd) => fd,
+                    Err(e) => return cap_err_to_errno(e),
+                };
+                let token_id = match cap::create_root_token(rights) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        proc.cap_table.lock().cancel_reserved_fd(fd);
+                        return cap_err_to_errno(e);
+                    }
+                };
+                proc.cap_table
+                    .lock()
+                    .commit_reserved_fd(fd, token_id, FdTarget::PseudoDev(kind));
+                return fd as i64;
+            }
+            BranchRoute::ProcSelfExe => return EACCES,
             BranchRoute::EscapeDenied(reason) => {
                 cap::record_cap_event(
                     proc.pid(),
@@ -475,6 +560,8 @@ pub(super) fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16)
         offset: 0,
         open_flags: flags,
         proc_snapshot: None,
+        dir_cursor: 0,
+        virtual_path: None,
     })));
     proc.cap_table.lock().commit_reserved_fd(fd, token_id, target);
     fd as i64
@@ -546,6 +633,12 @@ pub(super) fn sys_stat(proc: &UserProcess, fd_raw: u64, stat_buf_ptr: u64) -> i6
             size: ep.watch_count() as u64,
             mode: 0o600,
             file_type: 8, // EventPoll
+        },
+        FdTarget::PseudoDev(_) => UserStat {
+            ino: 0,
+            size: 0,
+            mode: 0o666,
+            file_type: 3, // CharDev
         },
     };
 
@@ -623,6 +716,8 @@ pub(super) fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -
                 );
                 EACCES
             }
+            BranchRoute::ReadOnlyInputs { .. } => EROFS,
+            BranchRoute::PseudoDev(_) | BranchRoute::ProcSelfExe => EACCES,
             BranchRoute::ReadOnlySysBin => {
                 cap::record_cap_event(
                     proc.pid(),

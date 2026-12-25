@@ -43,6 +43,7 @@
 mod agent;
 mod domain;
 mod fs;
+mod linux;
 mod mm;
 mod net;
 mod proc_ipc;
@@ -446,6 +447,18 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         user::terminate_current_user_task(code);
     }
 
+    // 按 AbiPersonality 零锁分流：Linux 进程走独立 Linux x86_64 分发器，绝不暴露 VexelOS 200..=235 特权号
+    if proc.personality() == crate::user::AbiPersonality::Linux {
+        let ret = linux::dispatch_linux(&proc, frame);
+        if proc.is_killed() {
+            let code = proc.kill_exit_code();
+            drop(proc);
+            user::terminate_current_user_task(code);
+        }
+        frame.set_ret(ret);
+        return;
+    }
+
     let nr = frame.nr();
     let a1 = frame.arg1();
     let a2 = frame.arg2();
@@ -552,6 +565,18 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         let code = proc.kill_exit_code();
         drop(proc);
         user::terminate_current_user_task(code);
+    }
+
+    // 按 AbiPersonality 零锁分流：Linux 进程走独立 Linux x86_64 分发器，绝不暴露 VexelOS 200..=235 特权号
+    if proc.personality() == crate::user::AbiPersonality::Linux {
+        let ret = linux::dispatch_linux(&proc, frame);
+        if proc.is_killed() {
+            let code = proc.kill_exit_code();
+            drop(proc);
+            user::terminate_current_user_task(code);
+        }
+        frame.set_ret(ret);
+        return;
     }
     frame.set_ret(ret);
 }

@@ -189,6 +189,8 @@ pub(super) fn sys_cap_derive(proc: &UserProcess, fd_raw: u64, mask_bits: u32) ->
                 offset: 0,
                 open_flags: orig.open_flags,
                 proc_snapshot: None,
+                dir_cursor: 0,
+                virtual_path: orig.virtual_path.clone(),
             })))
         }
         other => other,
@@ -431,7 +433,7 @@ fn copy_user_str_array(
 }
 
 /// 在修改当前进程地址空间之前完整提取并校验 `argv` / `envp`。
-fn copy_exec_argv_envp(
+pub(super) fn copy_exec_argv_envp(
     proc: &UserProcess,
     argv_ptr: u64,
     envp_ptr: u64,
@@ -443,7 +445,7 @@ fn copy_exec_argv_envp(
 }
 
 /// 在不修改共享文件偏移的前提下从指定 VFS 绑定文件读入完整 ELF64 字节（受 `MAX_EXEC_ELF_BYTES` 约束）。
-fn read_elf_from_bound_fs(
+pub(super) fn read_elf_from_bound_fs(
     fs: &Arc<dyn crate::fs::vfs::Filesystem>,
     rel_path: &str,
     ino: u64,
@@ -597,7 +599,10 @@ pub(super) fn sys_execve(
     if let Some(bctx) = proc.branch_ctx() {
         match branch::route_posix_path(&bctx, &raw_path, true) {
             BranchRoute::ReadOnlySysBin => {}
-            BranchRoute::BranchRel { .. } => {
+            BranchRoute::BranchRel { .. }
+            | BranchRoute::ReadOnlyInputs { .. }
+            | BranchRoute::PseudoDev(_)
+            | BranchRoute::ProcSelfExe => {
                 cap::record_cap_event(
                     proc.pid(),
                     AuditEventKind::CapDenied,
@@ -912,6 +917,8 @@ pub(super) fn sys_ipc_send(
                     offset: 0,
                     open_flags: orig.open_flags,
                     proc_snapshot: None,
+                    dir_cursor: 0,
+                    virtual_path: orig.virtual_path.clone(),
                 })))
             }
             other => other,

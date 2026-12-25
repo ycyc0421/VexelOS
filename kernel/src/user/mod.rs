@@ -992,13 +992,13 @@ pub fn exec_elf_from_vfs(path: &str) -> Result<Tid, &'static str> {
     exec_elf_from_vfs_with_args_and_prompt(path, &[], None)
 }
 
-/// 阻塞等待指定直系子进程（`target_pid > 0`，严禁 `u64->u32` 静默截断）或任意直系子进程（`target_pid == -1`），
-/// 仅只读窥视并返回 `(child_pid, exit_code)`，保留僵尸记录直到调用方完成 `copy_to_user` 后再调用 [`consume_zombie`]。
-pub fn waitpid_peek_for_parent(
+/// 支持可选非阻塞（`WNOHANG`）的子进程状态窥视（供 Linux `wait4` 与原生 `waitpid` 共用）。
+pub fn waitpid_peek_for_parent_ex(
     parent_pid: Tid,
     target_pid: i64,
     parent_proc: Option<&Arc<UserProcess>>,
-) -> Result<(Tid, i32), i64> {
+    nonblocking: bool,
+) -> Result<Option<(Tid, i32)>, i64> {
     let exact_child: Option<Tid> = if target_pid == -1 {
         None
     } else if target_pid > 0 {
@@ -1008,7 +1008,6 @@ pub fn waitpid_peek_for_parent(
         return Err(EINVAL);
     };
 
-    // 校验直系父子归属（正 PID 必须属于本父进程，通配 -1 必须存在至少一个直系子进程或已就绪僵尸）
     loop {
         if let Some(p) = parent_proc
             && p.is_killed()
@@ -1016,7 +1015,7 @@ pub fn waitpid_peek_for_parent(
             return Err(EINTR);
         }
         if let Some(res) = EXIT_TABLE.lock().peek(parent_pid, exact_child) {
-            return Ok(res);
+            return Ok(Some(res));
         }
 
         let has_matching_child = match (exact_child, parent_proc) {
@@ -1027,19 +1026,34 @@ pub fn waitpid_peek_for_parent(
         };
 
         if !has_matching_child {
-            // 二次核验：防止子进程恰好在两次检查之间完成退出登记
             if let Some(res) = EXIT_TABLE.lock().peek(parent_pid, exact_child) {
-                return Ok(res);
+                return Ok(Some(res));
             }
             return Err(ECHILD);
         }
 
-        // 在 SCHED 锁保护下原子复核僵尸表与 `is_killed()`，阻塞于 `ChildExit(parent_pid)` 杜绝漏唤醒竞态
+        if nonblocking {
+            return Ok(None);
+        }
+
         sched::block_current_if(WaitReason::ChildExit(parent_pid), |_| {
             !parent_proc.is_some_and(|p| p.is_killed())
                 && EXIT_TABLE.lock().peek(parent_pid, exact_child).is_none()
         });
         sched::reap_exited();
+    }
+}
+
+/// 阻塞等待指定直系子进程（`target_pid > 0`，严禁 `u64->u32` 静默截断）或任意直系子进程（`target_pid == -1`），
+/// 仅只读窥视并返回 `(child_pid, exit_code)`，保留僵尸记录直到调用方完成 `copy_to_user` 后再调用 [`consume_zombie`]。
+pub fn waitpid_peek_for_parent(
+    parent_pid: Tid,
+    target_pid: i64,
+    parent_proc: Option<&Arc<UserProcess>>,
+) -> Result<(Tid, i32), i64> {
+    match waitpid_peek_for_parent_ex(parent_pid, target_pid, parent_proc, false)? {
+        Some(pair) => Ok(pair),
+        None => Err(ECHILD),
     }
 }
 

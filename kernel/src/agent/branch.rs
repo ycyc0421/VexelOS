@@ -40,10 +40,14 @@ pub struct BranchContext {
     pub branch_group_id: u64,
     pub base_root: String,
     pub wt_name: String,
+    /// 是否启用标准会话路径视图（`/workspace` -> `/wt` RW overlay、`/inputs` -> 只读冻结输入根、`/tmp` -> `.tmp` RW）。
+    pub session_view: bool,
+    /// 可选只读冻结输入资产根路径（如 `"/mnt/ext4/sessions/<id>/inputs"`）。
+    pub inputs_root: Option<String>,
 }
 
 impl BranchContext {
-    /// 基于活跃 Checkout `wt_id` 构造不可逃逸分支上下文。
+    /// 基于活跃 Checkout `wt_id` 构造不可逃逸分支上下文（传统分支视图）。
     pub fn from_wt_id(wt_id: u64) -> Result<Self, CheckoutError> {
         let (wt_name, base_root, branch_group_id, _gen, status) =
             checkout::checkout_branch_meta(wt_id)?;
@@ -55,31 +59,51 @@ impl BranchContext {
             branch_group_id,
             base_root,
             wt_name,
+            session_view: false,
+            inputs_root: None,
         })
+    }
+
+    /// 基于活跃 Checkout `wt_id` 与可选只读冻结输入根构造标准会话隔离视图上下文（`/workspace` + `/inputs` + `/tmp`）。
+    #[allow(dead_code)]
+    pub fn from_wt_id_session(
+        wt_id: u64,
+        inputs_root: Option<String>,
+    ) -> Result<Self, CheckoutError> {
+        let mut ctx = Self::from_wt_id(wt_id)?;
+        ctx.session_view = true;
+        ctx.inputs_root = inputs_root.map(|r| {
+            let trimmed = r.trim_end_matches('/');
+            if trimmed.is_empty() {
+                String::from("/")
+            } else {
+                String::from(trimmed)
+            }
+        });
+        Ok(ctx)
     }
 }
 
 /// 分支域内标准 POSIX 路径路由结果。
 #[derive(Debug)]
 pub enum BranchRoute {
-    /// 透明落入绑定 Checkout 内的规范相对路径（如 `"src/app.rs"`）。
+    /// 透明落入绑定 Checkout 内的规范相对路径（如 `"src/app.rs"`；`""` 表示分支根 `/workspace`）。
     BranchRel { branch_id: u64, rel_path: String },
-    /// 仅允许只读执行系统 `/bin/*.elf` 静态工具镜像（不可写、不可删）。
+    /// 只读冻结输入资产路径（仅允许只读打开/stat/readdir，任何写/创建/删除/改名必须返回 `-EROFS`）。
+    ReadOnlyInputs { abs_path: String },
+    /// 仅允许只读执行系统 `/bin/*` 或 `/usr/bin/*` 静态工具镜像（不可写、不可删）。
     ReadOnlySysBin,
+    /// 安全无副作用伪字符设备（`/dev/null`, `/dev/zero`, `/dev/urandom`）。
+    PseudoDev(crate::user::cap::PseudoDevKind),
+    /// 只读 `/proc/self/exe`（供 `readlink`/`readlinkat` 返回当前可执行路径）。
+    ProcSelfExe,
     /// 企图逃逸出分支视图（越界 `..`、宿主机主树或其他 `/wt/<other>`），须拒绝并计入 `sec_denies` 与审计环。
     EscapeDenied(&'static str),
-    /// 路径格式非法（如空串、NUL 字节或指向分支根目录本身）。
+    /// 路径格式非法（如空串、NUL 字节或传统模式下指向分支根目录本身）。
     Invalid,
 }
 
 /// 将分支域内普通 POSIX 路径解析为严格受限于本分支的相对路径，或拦截越界逃逸。
-///
-/// 规则：
-/// 1. 相对路径（不以 `/` 开头）：逐分量解析 `.` / `..`，一旦企图跳出分支根立即判 `EscapeDenied`；
-/// 2. 绝对路径落于 `ctx.base_root/...`：逐分量解析且不得越过 `ctx.base_root` 边界，剥离前缀后落入分支；
-/// 3. 绝对路径落于 `/wt/<ctx.wt_name>/...`：逐分量解析且不得越过该分支根，剥离前缀后落入分支；
-/// 4. 当 `allow_ro_sys_bin == true` 且为规范只读 `/bin/<name>.elf` 路径：放行只读工具二进制；
-/// 5. 其余所有宿主机路径（含 `/mnt/ext4` 主树其他路径、`/wt/<other>`、`/etc`、`/` 等）：一律 `EscapeDenied`！
 pub fn route_posix_path(
     ctx: &BranchContext,
     raw_path: &str,
@@ -104,7 +128,14 @@ pub fn route_posix_path(
             }
         }
         if parts.is_empty() {
-            return BranchRoute::Invalid;
+            return if ctx.session_view {
+                BranchRoute::BranchRel {
+                    branch_id: ctx.branch_id,
+                    rel_path: String::new(),
+                }
+            } else {
+                BranchRoute::Invalid
+            };
         }
         let rel = join_segments(&parts);
         return BranchRoute::BranchRel {
@@ -137,7 +168,71 @@ pub fn route_posix_path(
         s
     };
 
-    // 额外防范 `..` 穿越检查：若原始绝对路径包含 `..` 且最终未留在分支基准或 `/wt/<self>` 内，立即拒斥
+    // 标准会话视图（`/workspace` RW + `/inputs` RO + `/tmp` RW + `/dev/{null,zero,urandom}` + `/proc/self/exe` + `/bin` & `/usr/bin` RO）
+    if ctx.session_view {
+        match norm_abs.as_str() {
+            "/dev/null" => return BranchRoute::PseudoDev(crate::user::cap::PseudoDevKind::Null),
+            "/dev/zero" => return BranchRoute::PseudoDev(crate::user::cap::PseudoDevKind::Zero),
+            "/dev/urandom" | "/dev/random" => {
+                return BranchRoute::PseudoDev(crate::user::cap::PseudoDevKind::Urandom);
+            }
+            "/proc/self/exe" => return BranchRoute::ProcSelfExe,
+            "/workspace" => {
+                return BranchRoute::BranchRel {
+                    branch_id: ctx.branch_id,
+                    rel_path: String::new(),
+                };
+            }
+            "/tmp" => {
+                return BranchRoute::BranchRel {
+                    branch_id: ctx.branch_id,
+                    rel_path: String::from(".tmp"),
+                };
+            }
+            _ => {}
+        }
+        if let Some(rel) = norm_abs.strip_prefix("/workspace/") {
+            return BranchRoute::BranchRel {
+                branch_id: ctx.branch_id,
+                rel_path: String::from(rel),
+            };
+        }
+        if let Some(rel) = norm_abs.strip_prefix("/tmp/") {
+            return BranchRoute::BranchRel {
+                branch_id: ctx.branch_id,
+                rel_path: alloc::format!(".tmp/{}", rel),
+            };
+        }
+        if norm_abs == "/inputs" || norm_abs.starts_with("/inputs/") {
+            if let Some(ref root) = ctx.inputs_root {
+                let rel = norm_abs.strip_prefix("/inputs").unwrap_or("");
+                let abs_path = if rel.is_empty() {
+                    root.clone()
+                } else {
+                    alloc::format!("{}{}", root, rel)
+                };
+                return BranchRoute::ReadOnlyInputs { abs_path };
+            }
+            return BranchRoute::EscapeDenied("session inputs_root not configured");
+        }
+        if (norm_abs == "/bin"
+            || norm_abs.starts_with("/bin/")
+            || norm_abs == "/usr/bin"
+            || norm_abs.starts_with("/usr/bin/"))
+            && !raw_path.contains("..")
+        {
+            if allow_ro_sys_bin {
+                return BranchRoute::ReadOnlySysBin;
+            }
+            return BranchRoute::EscapeDenied("session sysbin write denied");
+        }
+        if norm_abs == "/wt" || norm_abs.starts_with("/wt/") {
+            return BranchRoute::EscapeDenied("session cross-worktree escape");
+        }
+        return BranchRoute::EscapeDenied("session host-tree escape");
+    }
+
+    // 传统分支视图：额外防范 `..` 穿越检查
     if let Some(rest) = norm_abs.strip_prefix(ctx.base_root.as_str()) {
         if rest.is_empty() {
             return BranchRoute::Invalid;

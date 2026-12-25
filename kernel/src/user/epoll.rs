@@ -199,7 +199,8 @@ impl EventPoll {
                     FdTarget::EventPoll(_)
                     | FdTarget::VfsFile(_)
                     | FdTarget::ConsoleStdout
-                    | FdTarget::ConsoleStderr => return EINVAL,
+                    | FdTarget::ConsoleStderr
+                    | FdTarget::PseudoDev(_) => return EINVAL,
                 };
                 let mut g = self.entries.lock();
                 // M12 P2-2 / M13 P1-4: 清理所有已关闭/弱引用失效的陈旧监视槽，避免未调用 EPOLL_CTL_DEL 的 FD 阻塞复用或误报 EEXIST/ENOSPC

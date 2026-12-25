@@ -467,6 +467,12 @@ pub struct OpenFileInner {
     #[allow(dead_code)]
     pub open_flags: u32,
     pub proc_snapshot: Option<String>,
+    /// 目录读取游标（供 Linux `getdents64` 分页枚举使用）。
+    #[allow(dead_code)]
+    pub dir_cursor: usize,
+    /// 可选会话虚拟路径（如 `"/workspace/sub"` 或 `"/inputs"`，供 `fchdir` / `openat(dirfd, ...)` 保持隔离视图一致）。
+    #[allow(dead_code)]
+    pub virtual_path: Option<String>,
 }
 
 /// 跨 `fork()` 安全共享的稳定打开文件描述句柄。
@@ -520,6 +526,14 @@ impl Drop for TcpSocketFd {
     }
 }
 
+/// 安全无副作用伪字符设备类别（`/dev/null`, `/dev/zero`, `/dev/urandom`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PseudoDevKind {
+    Null,
+    Zero,
+    Urandom,
+}
+
 /// 文件描述符底层指向目标。
 #[derive(Clone)]
 pub enum FdTarget {
@@ -531,6 +545,7 @@ pub enum FdTarget {
     Pipe(crate::user::ipc::PipeEnd),
     IpcChannel(crate::user::ipc::IpcChannelEnd),
     EventPoll(Arc<crate::user::epoll::EventPoll>),
+    PseudoDev(PseudoDevKind),
 }
 
 /// 单个带能力令牌的进程文件描述符槽位。

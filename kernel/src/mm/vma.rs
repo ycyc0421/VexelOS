@@ -26,6 +26,7 @@ pub enum VmaKind {
     HugePage,
     UserCode,
     UserData,
+    UserHeap,
     UserStack,
     FileShared,
     FilePrivate,
@@ -45,6 +46,7 @@ impl fmt::Display for VmaKind {
             Self::HugePage => "hugepage",
             Self::UserCode => "user-text",
             Self::UserData => "user-data",
+            Self::UserHeap => "user-heap",
             Self::UserStack => "user-stack",
             Self::FileShared => "file-shared",
             Self::FilePrivate => "file-private",
@@ -218,6 +220,30 @@ impl VmaMap {
     /// 按起址移除指定 VMA。
     pub fn remove(&mut self, start: u64) -> Option<VmaArea> {
         self.areas.remove(&start)
+    }
+
+    /// 收集与半开区间 `[start, end)` 相交的全部有序 VMA（供部分 `munmap` / `mprotect` 使用）。
+    #[allow(dead_code)]
+    pub fn overlapping(&self, start: u64, end: u64) -> Vec<VmaArea> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((_, prev)) = self.areas.range(..start).next_back()
+            && prev.end > start
+        {
+            out.push(*prev);
+        }
+        for (_, area) in self.areas.range(start..end) {
+            out.push(*area);
+        }
+        out
+    }
+
+    /// 原地更新已登记 VMA（保持 `area.start` 不变）。
+    #[allow(dead_code)]
+    pub fn replace_at(&mut self, area: VmaArea) {
+        self.areas.insert(area.start, area);
     }
 
     /// 零分配直接迭代当前全部有序 VMA（供 `fork()` 避免构造大 `Vec` 快照）。

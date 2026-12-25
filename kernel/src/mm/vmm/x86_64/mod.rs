@@ -23,9 +23,9 @@ pub use fault::{
     try_remap_cow_4k_in_from_pf, try_split_user_2m_in_from_pf,
 };
 pub use page_table::{
-    map_2m, map_4k, map_4k_in, map_user_2m_in, protect_4k, test_and_clear_dirty_4k_in,
-    try_walk_va, try_walk_va_in, unmap_2m, unmap_4k, unmap_4k_in, unmap_user_2m_in, walk_va,
-    walk_va_in,
+    map_2m, map_4k, map_4k_in, map_user_2m_in, protect_4k, protect_4k_in,
+    test_and_clear_dirty_4k_in, try_walk_va, try_walk_va_in, unmap_2m, unmap_4k, unmap_4k_in,
+    unmap_user_2m_in, walk_va, walk_va_in,
 };
 
 use super::{FbCacheMode, PageSize, VmmError};
