@@ -121,6 +121,17 @@ struct GoodReport {
     bytes_written: u64,
 }
 
+#[inline(never)]
+fn warm_cow_stack_pages() {
+    let mut probe = [0u8; 4096];
+    unsafe {
+        core::ptr::write_volatile(&mut probe[0], 1);
+        core::ptr::write_volatile(&mut probe[2048], 2);
+        core::ptr::write_volatile(&mut probe[4095], 3);
+        let _ = core::ptr::read_volatile(&probe[0]);
+    }
+}
+
 fn as_bytes<T>(val: &T) -> &[u8] {
     unsafe { core::slice::from_raw_parts((val as *const T) as *const u8, core::mem::size_of::<T>()) }
 }
@@ -268,6 +279,8 @@ fn run_fail_branch_worker(
     }
     // 父进程关闭自身 orphan_w 副本，确保只有等待后代持有该写端
     let _ = sys_close(orphan_w);
+    // fork() 后立即预热当前及下探 1 页用户栈，强制在父配额锁零前完成全部 CoW 栈页分裂
+    warm_cow_stack_pages();
 
     // 在限额内真实分配并触碰 4 页私有匿名页（关域后将完整归还父 Session 供同级分支继续使用）
     let mut anon_ok = 0u64;
@@ -749,6 +762,9 @@ fn run_e4_session(cfg: &E4Config) -> bool {
         && a_p1[0] == b'P';
     let _ = sys_close(phase_f[0]);
     let _ = sys_close(phase_g[0]);
+
+    // 两次 fork() 后显式预热协调者自身用户栈页，消除父配额锁零后跨页 CoW 缺页竞态
+    warm_cow_stack_pages();
 
     // 动态读取当前父 Session 真实用量，收紧为 `parent_before.used_pages`（父级 0 余量，子级仍剩十余页）：
     // 1) 失败分支的 1 页标准 POSIX sys_write 确定性触发内核真实父级 ENOMEM (-12) 与原子回滚；
