@@ -23,6 +23,8 @@ mod domain_cpu_sched;
 mod fs_crash;
 #[cfg(feature = "qemu-test")]
 mod hud_m7;
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+mod linux_abi;
 #[cfg(feature = "qemu-test")]
 mod mem_perf_audit;
 #[cfg(feature = "qemu-test")]
@@ -53,6 +55,8 @@ pub use fs_crash::{
 };
 #[cfg(feature = "qemu-test")]
 pub use hud_m7::run_all_m4_selftests;
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+pub use linux_abi::test_m1_linux_abi_and_busybox;
 #[cfg(feature = "qemu-test")]
 pub use mem_perf_audit::test_mem_perf_audit;
 #[cfg(feature = "qemu-test")]

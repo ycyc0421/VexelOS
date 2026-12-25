@@ -272,6 +272,7 @@ run_case() {
         "[PASS] Domain CPU Accounting & Hierarchical Stride+EEVDF Scheduler:"
         "[BENCH_CONCURRENT] SMOKE PASS"
         "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
+        "[PASS] M1 Linux ABI (musl-static + musl-static-pie + busybox-static + session_view + zero-leak): domains=0 cas=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -412,6 +413,7 @@ run_net_case() {
         "[PASS] Domain CPU Accounting & Hierarchical Stride+EEVDF Scheduler:"
         "[BENCH_CONCURRENT] SMOKE PASS"
         "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
+        "[PASS] M1 Linux ABI (musl-static + musl-static-pie + busybox-static + session_view + zero-leak): domains=0 cas=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 
@@ -561,6 +563,7 @@ run_ahci_smp4_net_case() {
         "[PASS] Domain CPU Accounting & Hierarchical Stride+EEVDF Scheduler:"
         "[BENCH_CONCURRENT] SMOKE PASS"
         "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
+        "[PASS] M1 Linux ABI (musl-static + musl-static-pie + busybox-static + session_view + zero-leak): domains=0 cas=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
 

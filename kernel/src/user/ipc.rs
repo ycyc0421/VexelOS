@@ -221,6 +221,30 @@ impl PipeEnd {
     pub fn buffered_len(&self) -> usize {
         self.core.buffered_len()
     }
+
+    /// 仅限 x86_64 `qemu-test`：非阻塞排空当前管道可读数据到内核缓冲，唤醒阻塞写端；返回 `true` 表示所有写端已关闭且缓冲已排空。
+    #[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+    pub fn drain_to_vec(&self, out: &mut Vec<u8>) -> bool {
+        let mut tmp = [0u8; 512];
+        loop {
+            let (n, eof) = {
+                let mut g = self.core.ring.lock();
+                let n = g.peek(&mut tmp);
+                if n > 0 {
+                    g.consume(n);
+                }
+                (n, g.writers == 0 && g.len == 0)
+            };
+            if n > 0 {
+                out.extend_from_slice(&tmp[..n]);
+                self.core.event_seq.fetch_add(1, Ordering::AcqRel);
+                self.core.wake_writers();
+            }
+            if n < tmp.len() {
+                return eof;
+            }
+        }
+    }
 }
 
 impl Clone for PipeEnd {

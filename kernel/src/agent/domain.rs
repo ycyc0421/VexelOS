@@ -601,6 +601,21 @@ pub fn register_forked_member(domain_id: u64, child_pid: Tid) -> bool {
     true
 }
 
+/// 仅限 x86_64 `qemu-test`：在 `SCHED` 派生钩子中将新创建的域根任务登记到活跃 `AgentDomain`（设置 `root_pid` 以精确记录 `receipt.exit_code`）。
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+pub fn register_root_member(domain_id: u64, root_pid: Tid) -> bool {
+    if !register_forked_member(domain_id, root_pid) {
+        return false;
+    }
+    let mut reg = DOMAIN_REGISTRY.lock();
+    if let Some(dom) = reg.get_mut(domain_id)
+        && dom.root_pid.is_none()
+    {
+        dom.root_pid = Some(root_pid);
+    }
+    true
+}
+
 /// 由安全审计环或分支拦截钩子调用：在 `AUDIT_RING` 锁外递增目标进程所属域的 `sec_denies`（4 核 SMP 零漏计）。
 pub fn note_sec_deny_for_pid(pid: Tid) {
     if pid == 0 {

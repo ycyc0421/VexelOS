@@ -265,6 +265,11 @@ fi
 # 3. Verify all Ring 3 user ELFs inside /boot/initrd.tar
 tar -xf "${WORK_DIR}/boot/initrd.tar" -C "${WORK_DIR}/initrd"
 
+if find "${WORK_DIR}/initrd" -iname '*busybox*' | grep -q .; then
+    echo "FAIL [verify-iso]: Production MIT ISO must NOT contain GPLv2 busybox!" >&2
+    exit 1
+fi
+
 EXPECTED_ELFS=(hello.elf bench_syscall.elf bench_concurrent.elf agent_demo.elf net_demo.elf swarm_demo.elf mmap_demo.elf contract_demo.elf sh.elf)
 ACTUAL_ELF_COUNT="$(find "${WORK_DIR}/initrd/bin" -maxdepth 1 -type f -name '*.elf' | wc -l | tr -d '[:space:]')"
 if [[ "${ACTUAL_ELF_COUNT}" -ne "${#EXPECTED_ELFS[@]}" ]]; then
