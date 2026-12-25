@@ -38,7 +38,7 @@ EOF
 
 USER_BIN_SRC="${USER_BIN_DIR:-target/user/x86_64-unknown-none/release}"
 PACKED_ELFS=0
-for bin in hello bench_syscall bench_concurrent agent_demo net_demo swarm_demo mmap_demo contract_demo sh; do
+for bin in hello bench_syscall bench_concurrent agent_demo net_demo swarm_demo mmap_demo contract_demo sh vexel_brokerd; do
     if [[ -f "${USER_BIN_SRC}/${bin}" ]]; then
         cp "${USER_BIN_SRC}/${bin}" "${INITRD_ROOT}/bin/${bin}.elf"
         chmod 0755 "${INITRD_ROOT}/bin/${bin}.elf"

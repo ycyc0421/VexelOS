@@ -167,7 +167,7 @@ fi
 # 3. Verify all 9 Ring 3 RV64 user ELFs inside /boot/initrd.tar
 tar -xf "${WORK_DIR}/boot/initrd.tar" -C "${WORK_DIR}/initrd"
 
-EXPECTED_ELFS=(hello.elf bench_syscall.elf bench_concurrent.elf agent_demo.elf net_demo.elf swarm_demo.elf mmap_demo.elf contract_demo.elf sh.elf)
+EXPECTED_ELFS=(hello.elf bench_syscall.elf bench_concurrent.elf agent_demo.elf net_demo.elf swarm_demo.elf mmap_demo.elf contract_demo.elf sh.elf vexel_brokerd.elf)
 ACTUAL_ELF_COUNT="$(find "${WORK_DIR}/initrd/bin" -maxdepth 1 -type f -name '*.elf' | wc -l | tr -d '[:space:]')"
 if [[ "${ACTUAL_ELF_COUNT}" -ne "${#EXPECTED_ELFS[@]}" ]]; then
     echo "FAIL [verify-iso-rv64]: Expected exactly ${#EXPECTED_ELFS[@]} user ELFs in /bin/, found ${ACTUAL_ELF_COUNT}" >&2
@@ -265,5 +265,5 @@ done
 
 ISO_SHA256="$(sha256sum "${ISO_PATH}" | awk '{print $1}')"
 ISO_SIZE="$(stat -c '%s' "${ISO_PATH}")"
-echo "PASS [verify-iso-rv64]: All ${USER_COUNT}/9 EM_RISCV W^X user ELFs clean (fp=0, vec=0), UEFI BOOTRISCV64.EFI & /notices/ verified!"
+echo "PASS [verify-iso-rv64]: All ${USER_COUNT}/${#EXPECTED_ELFS[@]} EM_RISCV W^X user ELFs clean (fp=0, vec=0), UEFI BOOTRISCV64.EFI & /notices/ verified!"
 echo "INFO [verify-iso-rv64]: ${ISO_PATH} size=${ISO_SIZE} bytes sha256=${ISO_SHA256}"
