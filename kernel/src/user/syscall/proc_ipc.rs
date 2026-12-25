@@ -49,7 +49,13 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
     };
     let child_pml4 = child_as.pml4_phys();
     let child_pcid = child_as.pcid();
-    let child_caps = parent.cap_table.lock().clone_for_fork();
+    let child_caps = match parent.cap_table.lock().clone_for_fork() {
+        Ok(c) => c,
+        Err(_) => {
+            parent.cancel_child_slot();
+            return ENOMEM;
+        }
+    };
 
     let child_proc = Arc::new(UserProcess::new_full(
         parent_pid,
@@ -62,6 +68,9 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
         parent.allowed_net_endpoint(),
         parent.child_lineage_pids(),
     ));
+    child_proc.set_personality(parent.personality());
+    child_proc.set_cwd(parent.cwd());
+    child_proc.set_exe_path(parent.exe_path());
     let mut child_frame = *parent_frame;
     child_frame.set_ret(0); // fork() 在子进程中返回 0
 
@@ -522,6 +531,11 @@ fn finish_exec_image(
     sched::update_current_address_space(new_pml4, new_pcid);
     // 3. 在开中断锁外安全销毁旧 AddressSpace（触发跨核 IPI TLB Shootdown、Zero-on-Free 与零泄漏回收）
     drop(old_as);
+    // 3b. 关闭所有标记了 FD_CLOEXEC 的描述符（严格在锁外析构，避免锁内 TcpSocketFd/Pipe drop）
+    let cloexec_entries = proc.cap_table.lock().take_cloexec_fds();
+    drop(cloexec_entries);
+    // 3c. 随新映像切换 ABI 人格
+    proc.set_personality(loaded.personality);
     // 4. 擦除旧任务私有 Prompt（新映像参数经由 System V argv/envp 传递）
     proc.scrub_prompt();
 

@@ -398,16 +398,16 @@ pub(super) fn run_m14_audit_regressions(ext4: &Arc<Ext4Fs>) {
     {
         let big_elf_path = "/mnt/ext4/.m14_probe_big.elf";
         let _ = vfs::unlink(big_elf_path);
-        // 复用单段合成 ELF 再追加第 2 个 16 页 .bss PT_LOAD（1p text + 16p bss + 4p stack = 21p > quota 8）
+        // 复用合成 ELF（PHDR 0 = PT_LOAD, PHDR 1 = PT_NOTE）再追加 PHDR 2（16 页 .bss PT_LOAD：1p text + 16p bss + 4p stack = 21p > quota 8）
         let mut big_img = super::build_synthetic_elf64(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]);
-        big_img[56..58].copy_from_slice(&2u16.to_le_bytes());
-        big_img[120..124].copy_from_slice(&1u32.to_le_bytes());
-        big_img[124..128].copy_from_slice(&6u32.to_le_bytes());
-        big_img[128..136].copy_from_slice(&0x1000u64.to_le_bytes());
-        big_img[136..144].copy_from_slice(&0x0041_0000u64.to_le_bytes());
-        big_img[144..152].copy_from_slice(&0x0041_0000u64.to_le_bytes());
-        big_img[160..168].copy_from_slice(&(16u64 * 4096).to_le_bytes());
-        big_img[168..176].copy_from_slice(&0x1000u64.to_le_bytes());
+        big_img[56..58].copy_from_slice(&3u16.to_le_bytes());
+        big_img[176..180].copy_from_slice(&1u32.to_le_bytes());
+        big_img[180..184].copy_from_slice(&6u32.to_le_bytes());
+        big_img[184..192].copy_from_slice(&0x1000u64.to_le_bytes());
+        big_img[192..200].copy_from_slice(&0x0041_0000u64.to_le_bytes());
+        big_img[200..208].copy_from_slice(&0x0041_0000u64.to_le_bytes());
+        big_img[216..224].copy_from_slice(&(16u64 * 4096).to_le_bytes());
+        big_img[224..232].copy_from_slice(&0x1000u64.to_le_bytes());
         vfs::write_all_with_mode(big_elf_path, &big_img, 0o755).expect("M14 P1-03 write big_elf");
 
         let audit_before_p13 = cap::audit_stats();

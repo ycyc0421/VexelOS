@@ -195,6 +195,10 @@ for elf_name in "${EXPECTED_ELFS[@]}"; do
         echo "FAIL [verify-iso-rv64]: /bin/${elf_name} contains disallowed INTERP/DYNAMIC segment" >&2
         exit 1
     fi
+    if ! readelf -nW "${USER_ELF}" | grep -q "VexelOS"; then
+        echo "FAIL [verify-iso-rv64]: /bin/${elf_name} is missing native VexelOS PT_NOTE" >&2
+        exit 1
+    fi
     if ! echo "${PHDRS}" | awk '
         function parse_hex(s,    i, c, v, n) {
             gsub(/^0[xX]/, "", s);

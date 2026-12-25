@@ -14,9 +14,31 @@ pub mod ipc;
 pub mod syscall;
 pub mod uaccess;
 
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// 用户态进程 ABI 人格（按 ELF `PT_NOTE` `"VexelOS\0"` 自动识别，跨 `fork()` 继承，跨 `execve()`/`fexecve()` 随新镜像切换）。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbiPersonality {
+    /// 原生 VexelOS ABI（带 `.note.vexelos` `PT_NOTE`）：38 个原生系统调用、16 KiB 栈、硬禁 Ring 3 FP/SSE。
+    VexelNative = 0,
+    /// Linux x86_64 静态 ABI（无 `.note.vexelos` `PT_NOTE`，如静态 musl / BusyBox）：Linux syscall 分发、256 KiB 按需栈、per-task TLS/SSE2。
+    Linux = 1,
+}
+
+impl AbiPersonality {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Linux,
+            _ => Self::VexelNative,
+        }
+    }
+}
 
 use crate::agent::branch::BranchContext;
 use crate::arch::syscall::UserEntryFrame;
@@ -382,6 +404,8 @@ impl Drop for DomainProcDropGuard {
 pub struct UserProcess {
     pid: AtomicU32,
     parent_pid: AtomicU32,
+    /// 用户态 ABI 人格（`VexelNative = 0`, `Linux = 1`）。
+    personality: AtomicU8,
     /// FreeBSD Capsicum 不可逆能力模式标志（一旦由 `SYS_CAP_ENTER` 置位则禁止退出，且 `fork()` 强制继承）。
     cap_mode: AtomicBool,
     /// 进程绑定的内核 Checkout 句柄（`0` 表示未绑定；`fork()` 继承，限制 `cap_mode` 子沙箱仅可访问自有 Checkout）。
@@ -390,13 +414,17 @@ pub struct UserProcess {
     domain_id: AtomicU64,
     /// 进程树级不可逃逸分支视图（跨 `fork()`/`execve()` 自动继承；启用后数据面标准 POSIX 透明路由至绑定分支）。
     branch_ctx: IrqSpinLock<Option<BranchContext>>,
+    /// 当前工作目录（默认 `"/"`，进入带会话视图的域后默认为 `"/workspace"`；跨 `fork()`/`execve()` 继承）。
+    cwd: IrqSpinLock<String>,
+    /// 当前进程可执行映像路径（供 `/proc/self/exe` 与 `readlink` 查询，如 BusyBox 多 applet 识别）。
+    exe_path: IrqSpinLock<String>,
     /// 不可忽略强制终止标记（由 `AgentDomain` 原子收割或 `First-Commit-Wins` 落败置位，在陷阱/系统调用出口安全离核）。
     killed: AtomicBool,
     kill_exit_code: AtomicI32,
     /// M8a Capsicum 能力模式下唯一允许外连的 `(ipv4_be, port)` 白名单端点（`fork()` 强制继承，进入 `cap_mode` 后不可篡改）。
     allowed_net_endpoint: IrqSpinLock<Option<(u32, u16)>>,
-    /// 每进程隔离的私有任务 Prompt（不被 `fork()` 继承，退出或 `Drop` 时确定性清零）。
-    prompt: IrqSpinLock<ProcessPrompt>,
+    /// 每进程隔离的私有任务 Prompt（堆按需分配，不被 `fork()` 继承，退出或 `Drop` 时确定性清零）。
+    prompt: IrqSpinLock<Option<Box<ProcessPrompt>>>,
     /// `fork()` 继承血缘祖先 PID 链（按创建顺序，用于校验 Checkout 属主血缘，防无关进程凭数字 `wt_id` 越权劫持）。
     lineage_pids: Vec<Tid>,
     /// 与 `AddressSpace` 共享的无锁统一沙箱内存配额账本（虚存按需/CoW 页 + Checkout Memory Tier 写缓冲页合一记账）。
@@ -470,14 +498,17 @@ impl UserProcess {
         Self {
             pid: AtomicU32::new(0),
             parent_pid: AtomicU32::new(parent_pid),
+            personality: AtomicU8::new(AbiPersonality::VexelNative as u8),
             cap_mode: AtomicBool::new(cap_mode),
             bound_wt_id: AtomicU64::new(bound_wt_id),
             domain_id: AtomicU64::new(domain_id),
             branch_ctx: IrqSpinLock::new(branch_ctx),
+            cwd: IrqSpinLock::new(String::from("/")),
+            exe_path: IrqSpinLock::new(String::new()),
             killed: AtomicBool::new(false),
             kill_exit_code: AtomicI32::new(-9),
             allowed_net_endpoint: IrqSpinLock::new(allowed_net_endpoint),
-            prompt: IrqSpinLock::new(ProcessPrompt::empty()),
+            prompt: IrqSpinLock::new(None),
             lineage_pids,
             mem_account: IrqSpinLock::new(mem_account),
             address_space: IrqSpinLock::new(address_space),
@@ -534,23 +565,32 @@ impl UserProcess {
             cap::release_token(t0);
             return None;
         };
+        let Some(cap_table_empty) = CapTable::try_new_empty_for_test() else {
+            cap::release_token(t2);
+            cap::release_token(t1);
+            cap::release_token(t0);
+            return None;
+        };
         let ptr = uninit_ref.as_mut_ptr();
         let proc = unsafe {
             core::ptr::addr_of_mut!((*ptr).pid).write(AtomicU32::new(pid));
             core::ptr::addr_of_mut!((*ptr).parent_pid).write(AtomicU32::new(parent_pid));
+            core::ptr::addr_of_mut!((*ptr).personality)
+                .write(AtomicU8::new(AbiPersonality::VexelNative as u8));
             core::ptr::addr_of_mut!((*ptr).cap_mode).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*ptr).bound_wt_id).write(AtomicU64::new(0));
             core::ptr::addr_of_mut!((*ptr).domain_id).write(AtomicU64::new(0));
             core::ptr::addr_of_mut!((*ptr).branch_ctx).write(IrqSpinLock::new(None));
+            core::ptr::addr_of_mut!((*ptr).cwd).write(IrqSpinLock::new(String::from("/")));
+            core::ptr::addr_of_mut!((*ptr).exe_path).write(IrqSpinLock::new(String::new()));
             core::ptr::addr_of_mut!((*ptr).killed).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*ptr).kill_exit_code).write(AtomicI32::new(-9));
             core::ptr::addr_of_mut!((*ptr).allowed_net_endpoint).write(IrqSpinLock::new(None));
-            core::ptr::addr_of_mut!((*ptr).prompt).write(IrqSpinLock::new(ProcessPrompt::empty()));
+            core::ptr::addr_of_mut!((*ptr).prompt).write(IrqSpinLock::new(None));
             core::ptr::addr_of_mut!((*ptr).lineage_pids).write(lineage_pids);
             core::ptr::addr_of_mut!((*ptr).mem_account).write(IrqSpinLock::new(mem_account));
             core::ptr::addr_of_mut!((*ptr).address_space).write(IrqSpinLock::new(address_space));
-            core::ptr::addr_of_mut!((*ptr).cap_table)
-                .write(IrqSpinLock::new(CapTable::new_empty_for_test()));
+            core::ptr::addr_of_mut!((*ptr).cap_table).write(IrqSpinLock::new(cap_table_empty));
             core::ptr::addr_of_mut!((*ptr).children).write(IrqSpinLock::new(ChildSlots::new()));
             let guard = DomainProcDropGuard::new(0);
             guard.pid.store(pid, Ordering::Release);
@@ -664,22 +704,59 @@ impl UserProcess {
         *self.allowed_net_endpoint.lock() = endpoint;
     }
 
+    #[inline]
+    pub fn personality(&self) -> AbiPersonality {
+        AbiPersonality::from_u8(self.personality.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn set_personality(&self, p: AbiPersonality) {
+        self.personality.store(p as u8, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn cwd(&self) -> String {
+        self.cwd.lock().clone()
+    }
+
+    #[inline]
+    pub fn set_cwd(&self, new_cwd: String) {
+        *self.cwd.lock() = new_cwd;
+    }
+
+    #[inline]
+    pub fn exe_path(&self) -> String {
+        self.exe_path.lock().clone()
+    }
+
+    #[inline]
+    pub fn set_exe_path(&self, path: String) {
+        *self.exe_path.lock() = path;
+    }
+
     /// 写入本进程私有任务 Prompt（返回 `true` 表示超出 512 字节已按 UTF-8 边界截断）。
     pub fn set_prompt(&self, prompt: &str) -> bool {
-        self.prompt.lock().set_str(prompt)
+        let mut g = self.prompt.lock();
+        let p = g.get_or_insert_with(|| Box::new(ProcessPrompt::empty()));
+        p.set_str(prompt)
     }
 
     /// 读取本进程私有任务 Prompt 到目标缓冲区并返回字节数。
     pub fn read_prompt(&self, out: &mut [u8; MAX_AGENT_PROMPT_LEN]) -> usize {
         let g = self.prompt.lock();
-        let n = g.len.min(MAX_AGENT_PROMPT_LEN);
-        out[..n].copy_from_slice(&g.data[..n]);
+        let Some(p) = g.as_ref() else {
+            return 0;
+        };
+        let n = p.len.min(MAX_AGENT_PROMPT_LEN);
+        out[..n].copy_from_slice(&p.data[..n]);
         n
     }
 
     /// 显式清零本进程私有任务 Prompt（进程退出时立即擦除）。
     pub fn scrub_prompt(&self) {
-        self.prompt.lock().scrub();
+        if let Some(p) = self.prompt.lock().as_mut() {
+            p.scrub();
+        }
     }
 
     /// 为 `fork()` 子进程构造继承血缘祖先列表（父祖先链 + 父进程自身 PID）。
@@ -841,6 +918,15 @@ pub fn exec_elf_from_bytes_with_args_and_prompt(
     let cap_table =
         CapTable::new_with_stdio().map_err(|_| "failed to allocate stdio capability table")?;
     let proc = Arc::new(UserProcess::new(parent_pid, loaded.address_space, cap_table));
+    proc.set_personality(loaded.personality);
+    if !name.is_empty() {
+        let exe = if name.starts_with('/') {
+            String::from(name)
+        } else {
+            alloc::format!("/bin/{}", name)
+        };
+        proc.set_exe_path(exe);
+    }
     if let Some(p) = prompt
         && !p.is_empty()
     {

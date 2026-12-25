@@ -36,6 +36,10 @@ const EM_TARGET: u16 = 243; // EM_RISCV
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
+
+const NT_VEXEL_ABI: u32 = 1;
+const VEXEL_NOTE_NAME: &[u8; 8] = b"VexelOS\0";
 
 const PF_X: u32 = 1 << 0;
 const PF_W: u32 = 1 << 1;
@@ -93,6 +97,7 @@ pub struct ElfImageIdentity {
 /// 加载完毕的静态 ELF64 进程映像（持有隔离 `AddressSpace` 与 System V AMD64 初始入口上下文）。
 pub struct LoadedElf {
     pub address_space: AddressSpace,
+    pub personality: crate::user::AbiPersonality,
     pub entry_rip: u64,
     pub user_rsp: u64,
     pub argc: u64,
@@ -104,6 +109,59 @@ pub struct LoadedElf {
     pub pages_mapped: usize,
     #[allow(dead_code)]
     pub shared_ro_pages: usize,
+}
+
+fn has_vexel_abi_note(bytes: &[u8], p_offset: u64, p_filesz: u64) -> bool {
+    let Ok(start) = usize::try_from(p_offset) else {
+        return false;
+    };
+    let Ok(len) = usize::try_from(p_filesz) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if end > bytes.len() {
+        return false;
+    }
+    let mut cur = start;
+    while cur + 12 <= end {
+        let namesz = read_u32_le(bytes, cur) as usize;
+        let descsz = read_u32_le(bytes, cur + 4) as usize;
+        let note_type = read_u32_le(bytes, cur + 8);
+        let Some(name_start) = cur.checked_add(12) else {
+            break;
+        };
+        let Some(name_aligned) = namesz.checked_add(3).map(|n| n & !3) else {
+            break;
+        };
+        let Some(desc_start) = name_start.checked_add(name_aligned) else {
+            break;
+        };
+        let Some(desc_aligned) = descsz.checked_add(3).map(|n| n & !3) else {
+            break;
+        };
+        let Some(next) = desc_start.checked_add(desc_aligned) else {
+            break;
+        };
+        if name_start.checked_add(namesz).is_none_or(|e| e > end)
+            || desc_start.checked_add(descsz).is_none_or(|e| e > end)
+        {
+            break;
+        }
+        if namesz == VEXEL_NOTE_NAME.len()
+            && note_type == NT_VEXEL_ABI
+            && descsz >= 4
+            && &bytes[name_start..name_start + VEXEL_NOTE_NAME.len()] == VEXEL_NOTE_NAME
+        {
+            return true;
+        }
+        if next <= cur {
+            break;
+        }
+        cur = next;
+    }
+    false
 }
 
 #[inline]
@@ -306,6 +364,7 @@ pub fn load_elf64_into_with_identity(
     let mut shared_ro_pages = 0usize;
     let mut total_budget_pages = 0usize;
     let mut entry_in_exec_segment = false;
+    let mut personality = crate::user::AbiPersonality::Linux;
 
     let alloc_elf_frame = |as_ref: &AddressSpace| -> Result<crate::mm::addr::PhysAddr, ElfError> {
         if charge_quota {
@@ -332,6 +391,14 @@ pub fn load_elf64_into_with_identity(
         // 拒绝动态链接器/解释器段（仅支持静态 ELF64）
         if p_type == PT_INTERP || p_type == PT_DYNAMIC {
             return Err(ElfError::DynamicNotSupported);
+        }
+        if p_type == PT_NOTE {
+            let p_offset = read_u64_le(bytes, ph + 8);
+            let p_filesz = read_u64_le(bytes, ph + 32);
+            if has_vexel_abi_note(bytes, p_offset, p_filesz) {
+                personality = crate::user::AbiPersonality::VexelNative;
+            }
+            continue;
         }
         if p_type != PT_LOAD {
             continue;
@@ -598,6 +665,7 @@ pub fn load_elf64_into_with_identity(
 
     Ok(LoadedElf {
         address_space: addr_space,
+        personality,
         entry_rip: e_entry,
         user_rsp,
         argc,

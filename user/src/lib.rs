@@ -7,6 +7,28 @@ pub mod exp_e;
 use core::arch::asm;
 use core::panic::PanicInfo;
 
+/// 原生 VexelOS ABI 标识 ELF Note（24 字节，4 字节对齐，`.note.vexelos` -> `PT_NOTE`）。
+/// 内核 ELF 加载器据此将原生用户态程序识别为 `AbiPersonality::VexelNative`；
+/// 不含此 Note 的静态 ELF64（如 musl / BusyBox）自动分流至 `AbiPersonality::Linux`。
+#[repr(C, align(4))]
+pub struct VexelAbiNote {
+    pub namesz: u32,
+    pub descsz: u32,
+    pub note_type: u32,
+    pub name: [u8; 8],
+    pub abi_version: u32,
+}
+
+#[used]
+#[unsafe(link_section = ".note.vexelos")]
+pub static VEXEL_ABI_NOTE: VexelAbiNote = VexelAbiNote {
+    namesz: 8,
+    descsz: 4,
+    note_type: 1,
+    name: *b"VexelOS\0",
+    abi_version: 1,
+};
+
 // 系统调用号（与 kernel/src/user/syscall/mod.rs 严格对齐，共 38 个）
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;

@@ -437,7 +437,7 @@ fn build_g5_orphan_elf() -> Vec<u8> {
     img[32..40].copy_from_slice(&64u64.to_le_bytes());
     img[52..54].copy_from_slice(&64u16.to_le_bytes());
     img[54..56].copy_from_slice(&56u16.to_le_bytes());
-    img[56..58].copy_from_slice(&1u16.to_le_bytes());
+    img[56..58].copy_from_slice(&2u16.to_le_bytes());
     img[64..68].copy_from_slice(&1u32.to_le_bytes());
     img[68..72].copy_from_slice(&5u32.to_le_bytes());
     img[72..80].copy_from_slice(&0x1000u64.to_le_bytes());
@@ -446,6 +446,18 @@ fn build_g5_orphan_elf() -> Vec<u8> {
     img[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes());
     img[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes());
     img[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    // PT_NOTE @ 0x200: VexelOS native ABI note
+    img[120..124].copy_from_slice(&4u32.to_le_bytes());
+    img[124..128].copy_from_slice(&4u32.to_le_bytes());
+    img[128..136].copy_from_slice(&0x200u64.to_le_bytes());
+    img[152..160].copy_from_slice(&24u64.to_le_bytes());
+    img[160..168].copy_from_slice(&24u64.to_le_bytes());
+    img[168..176].copy_from_slice(&4u64.to_le_bytes());
+    img[0x200..0x204].copy_from_slice(&8u32.to_le_bytes());
+    img[0x204..0x208].copy_from_slice(&4u32.to_le_bytes());
+    img[0x208..0x20c].copy_from_slice(&1u32.to_le_bytes());
+    img[0x20c..0x214].copy_from_slice(b"VexelOS\0");
+    img[0x214..0x218].copy_from_slice(&1u32.to_le_bytes());
     img[0x1000..0x1000 + code.len()].copy_from_slice(&code);
     img
 }
@@ -647,7 +659,7 @@ fn build_g5_orphan_elf() -> Vec<u8> {
     img[32..40].copy_from_slice(&64u64.to_le_bytes());
     img[52..54].copy_from_slice(&64u16.to_le_bytes());
     img[54..56].copy_from_slice(&56u16.to_le_bytes());
-    img[56..58].copy_from_slice(&1u16.to_le_bytes());
+    img[56..58].copy_from_slice(&2u16.to_le_bytes());
     img[64..68].copy_from_slice(&1u32.to_le_bytes());
     img[68..72].copy_from_slice(&5u32.to_le_bytes());
     img[72..80].copy_from_slice(&0x1000u64.to_le_bytes());
@@ -656,6 +668,18 @@ fn build_g5_orphan_elf() -> Vec<u8> {
     img[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes());
     img[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes());
     img[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    // PT_NOTE @ 0x200: VexelOS native ABI note
+    img[120..124].copy_from_slice(&4u32.to_le_bytes());
+    img[124..128].copy_from_slice(&4u32.to_le_bytes());
+    img[128..136].copy_from_slice(&0x200u64.to_le_bytes());
+    img[152..160].copy_from_slice(&24u64.to_le_bytes());
+    img[160..168].copy_from_slice(&24u64.to_le_bytes());
+    img[168..176].copy_from_slice(&4u64.to_le_bytes());
+    img[0x200..0x204].copy_from_slice(&8u32.to_le_bytes());
+    img[0x204..0x208].copy_from_slice(&4u32.to_le_bytes());
+    img[0x208..0x20c].copy_from_slice(&1u32.to_le_bytes());
+    img[0x20c..0x214].copy_from_slice(b"VexelOS\0");
+    img[0x214..0x218].copy_from_slice(&1u32.to_le_bytes());
     img[0x1000..0x1000 + code.len()].copy_from_slice(&code);
     img
 }
