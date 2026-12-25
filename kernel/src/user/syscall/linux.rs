@@ -173,8 +173,8 @@ struct LinuxRlimit64 {
     rlim_max: u64,
 }
 
-/// Linux x86_64 系统调用分发入口（由 `syscall_dispatch` 在 `proc.personality() == Linux` 时调用）。
-pub(super) fn dispatch_linux(proc: &Arc<UserProcess>, frame: &mut SyscallFrame) -> i64 {
+/// Linux x86_64 系统调用分发入口（由 `syscall_dispatch` 在 `proc.personality() == Linux` 时按值移交 `Arc<UserProcess>` 调用）。
+pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) -> i64 {
     let nr = frame.nr();
     let a1 = frame.arg1();
     let a2 = frame.arg2();
@@ -183,97 +183,120 @@ pub(super) fn dispatch_linux(proc: &Arc<UserProcess>, frame: &mut SyscallFrame) 
     let a5 = frame.arg5();
     let a6 = frame.arg6();
 
-    match nr {
+    // 显式在栈上释放 `proc: Arc<UserProcess>` 后再进入永不返回的 `terminate_current_user_task`，
+    // 否则 `Arc<UserProcess>` 强引用永远停留在被切换离核的内核栈帧上导致地址空间/FD/DomainProcDropGuard 泄漏！
+    if nr == 60 || nr == 231 {
+        let status = a1 as i32;
+        drop(proc);
+        user::terminate_current_user_task(status);
+    }
+    if nr == 62 {
+        let sig = a2 as i32;
+        if let Ok(tpid) = u32::try_from(a1 as i64)
+            && tpid == proc.pid()
+            && sig > 0
+            && sig <= 64
+        {
+            drop(proc);
+            user::terminate_current_user_task(-sig);
+        }
+    }
+
+    let ret = match nr {
         // --- I/O & FD ---
         0 => {
             READ_SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
-            fs::sys_read(proc, a1, a2, a3)
+            fs::sys_read(&proc, a1, a2, a3)
         }
-        1 => linux_write(proc, a1, a2, a3),
-        2 => linux_openat(proc, AT_FDCWD as u64, a1, a2 as u32, a3 as u16),
-        3 => fs::sys_close(proc, a1),
-        4 | 6 => linux_stat_path(proc, AT_FDCWD as u64, a1, a2, 0),
-        5 => linux_fstat(proc, a1, a2),
-        7 => linux_poll(proc, a1, a2, a3 as i32),
-        8 => linux_lseek(proc, a1, a2 as i64, a3),
-        16 => linux_ioctl(proc, a1, a2, a3),
-        17 => linux_pread64(proc, a1, a2, a3, a4 as i64),
-        18 => linux_pwrite64(proc, a1, a2, a3, a4 as i64),
-        19 => linux_readv(proc, a1, a2, a3),
-        20 => linux_writev(proc, a1, a2, a3),
-        21 => linux_faccessat(proc, AT_FDCWD as u64, a1, a2 as u32),
-        22 => linux_pipe2(proc, a1, 0),
-        32 => linux_dup(proc, a1),
-        33 => linux_dup2(proc, a1, a2),
-        72 => linux_fcntl(proc, a1, a2, a3),
-        77 => linux_ftruncate(proc, a1, a2 as i64),
-        79 => linux_getcwd(proc, a1, a2),
-        80 => linux_chdir(proc, a1),
-        81 => linux_fchdir(proc, a1),
-        82 => linux_renameat2(proc, AT_FDCWD as u64, a1, AT_FDCWD as u64, a2, 0),
-        83 => linux_mkdirat(proc, AT_FDCWD as u64, a1, a2 as u16),
-        84 => linux_unlinkat(proc, AT_FDCWD as u64, a1, AT_REMOVEDIR),
-        87 => linux_unlinkat(proc, AT_FDCWD as u64, a1, 0),
-        89 => linux_readlinkat(proc, AT_FDCWD as u64, a1, a2, a3),
-        90 => linux_chmod(proc, a1, a2 as u16),
+        1 => linux_write(&proc, a1, a2, a3),
+        2 => linux_openat(&proc, AT_FDCWD as u64, a1, a2 as u32, a3 as u16),
+        3 => fs::sys_close(&proc, a1),
+        4 | 6 => linux_stat_path(&proc, AT_FDCWD as u64, a1, a2, 0),
+        5 => linux_fstat(&proc, a1, a2),
+        7 => linux_poll(&proc, a1, a2, a3 as i32),
+        8 => linux_lseek(&proc, a1, a2 as i64, a3),
+        16 => linux_ioctl(&proc, a1, a2, a3),
+        17 => linux_pread64(&proc, a1, a2, a3, a4 as i64),
+        18 => linux_pwrite64(&proc, a1, a2, a3, a4 as i64),
+        19 => linux_readv(&proc, a1, a2, a3),
+        20 => linux_writev(&proc, a1, a2, a3),
+        21 => linux_faccessat(&proc, AT_FDCWD as u64, a1, a2 as u32),
+        22 => linux_pipe2(&proc, a1, 0),
+        32 => linux_dup(&proc, a1),
+        33 => linux_dup2(&proc, a1, a2),
+        72 => linux_fcntl(&proc, a1, a2, a3),
+        77 => linux_ftruncate(&proc, a1, a2 as i64),
+        79 => linux_getcwd(&proc, a1, a2),
+        80 => linux_chdir(&proc, a1),
+        81 => linux_fchdir(&proc, a1),
+        82 => linux_renameat2(&proc, AT_FDCWD as u64, a1, AT_FDCWD as u64, a2, 0),
+        83 => linux_mkdirat(&proc, AT_FDCWD as u64, a1, a2 as u16),
+        84 => linux_unlinkat(&proc, AT_FDCWD as u64, a1, AT_REMOVEDIR),
+        87 => linux_unlinkat(&proc, AT_FDCWD as u64, a1, 0),
+        89 => linux_readlinkat(&proc, AT_FDCWD as u64, a1, a2, a3),
+        90 => linux_chmod(&proc, a1, a2 as u16),
         95 => 0o022, // umask: 返回默认 0o022
-        217 => linux_getdents64(proc, a1, a2, a3),
-        257 => linux_openat(proc, a1, a2, a3 as u32, a4 as u16),
-        258 => linux_mkdirat(proc, a1, a2, a3 as u16),
-        262 => linux_stat_path(proc, a1, a2, a3, a4 as u32),
-        263 => linux_unlinkat(proc, a1, a2, a3 as u32),
-        264 => linux_renameat2(proc, a1, a2, a3, a4, 0),
-        267 => linux_readlinkat(proc, a1, a2, a3, a4),
-        269 | 439 => linux_faccessat(proc, a1, a2, a3 as u32),
-        292 => linux_dup3(proc, a1, a2, a3 as u32),
-        293 => linux_pipe2(proc, a1, a2 as u32),
-        316 => linux_renameat2(proc, a1, a2, a3, a4, a5 as u32),
+        217 => linux_getdents64(&proc, a1, a2, a3),
+        257 => linux_openat(&proc, a1, a2, a3 as u32, a4 as u16),
+        258 => linux_mkdirat(&proc, a1, a2, a3 as u16),
+        262 => linux_stat_path(&proc, a1, a2, a3, a4 as u32),
+        263 => linux_unlinkat(&proc, a1, a2, a3 as u32),
+        264 => linux_renameat2(&proc, a1, a2, a3, a4, 0),
+        267 => linux_readlinkat(&proc, a1, a2, a3, a4),
+        269 | 439 => linux_faccessat(&proc, a1, a2, a3 as u32),
+        280 => linux_utimensat(&proc, a1, a2, a3, a4 as u32),
+        292 => linux_dup3(&proc, a1, a2, a3 as u32),
+        293 => linux_pipe2(&proc, a1, a2 as u32),
+        316 => linux_renameat2(&proc, a1, a2, a3, a4, a5 as u32),
 
         // --- 内存管理 ---
-        9 => linux_mmap(proc, a1, a2, a3, a4, a5 as i64, a6),
-        10 => linux_mprotect(proc, a1, a2, a3),
-        11 => linux_munmap(proc, a1, a2),
-        12 => linux_brk(proc, a1),
+        9 => linux_mmap(&proc, a1, a2, a3, a4, a5 as i64, a6),
+        10 => linux_mprotect(&proc, a1, a2, a3),
+        11 => linux_munmap(&proc, a1, a2),
+        12 => linux_brk(&proc, a1),
         25 => ENOMEM, // mremap: 返回 -ENOMEM 引导 musl 安全回退至 mmap+memcpy
-        26 => mm::sys_msync(proc, a1, a2, a3),
+        26 => mm::sys_msync(&proc, a1, a2, a3),
         28 => linux_madvise(a1, a2, a3),
 
         // --- 信号、调度、时间、身份、进程、TLS、随机 ---
-        13 => linux_rt_sigaction(proc, a1, a2, a3, a4),
-        14 => linux_rt_sigprocmask(proc, a1, a2, a3, a4),
+        13 => linux_rt_sigaction(&proc, a1, a2, a3, a4),
+        14 => linux_rt_sigprocmask(&proc, a1, a2, a3, a4),
         24 => {
             sched::yield_now();
             0
         }
-        35 => linux_nanosleep(proc, a1, a2),
+        35 => linux_nanosleep(&proc, a1, a2),
         39 => proc.pid() as i64,
-        56 => linux_clone(proc, frame, a1, a2),
-        57 | 58 => proc_ipc::sys_fork(proc, frame),
-        59 => linux_execve(proc, frame, a1, a2, a3),
-        60 | 231 => {
-            let status = a1 as i32;
-            user::terminate_current_user_task(status);
-        }
-        61 => linux_wait4(proc, a1 as i64, a2, a3, a4),
-        62 => linux_kill(proc, a1 as i64, a2 as i32),
-        63 => linux_uname(proc, a1),
+        56 => linux_clone(&proc, frame, a1, a2),
+        57 | 58 => proc_ipc::sys_fork(&proc, frame),
+        59 => linux_execve(&proc, frame, a1, a2, a3),
+        61 => linux_wait4(&proc, a1 as i64, a2, a3, a4),
+        62 => linux_kill(&proc, a1 as i64, a2 as i32),
+        63 => linux_uname(&proc, a1),
         102 | 104 | 107 | 108 => 0, // getuid/getgid/geteuid/getegid
         110 => proc.parent_pid() as i64,
         111 | 121 => proc.pid() as i64, // getpgrp/getpgid
-        158 => linux_arch_prctl(proc, a1, a2),
+        158 => linux_arch_prctl(&proc, a1, a2),
         186 => proc.pid() as i64, // gettid
         218 => proc.pid() as i64, // set_tid_address
-        228 => linux_clock_gettime(proc, a1 as i32, a2),
+        228 => linux_clock_gettime(&proc, a1 as i32, a2),
         273 => {
             // set_robust_list(head, len)
             if a2 == 24 { 0 } else { EINVAL }
         }
-        302 => linux_prlimit64(proc, a1 as i32, a2 as u32, a3, a4),
-        318 => linux_getrandom(proc, a1, a2, a3 as u32),
+        302 => linux_prlimit64(&proc, a1 as i32, a2 as u32, a3, a4),
+        318 => linux_getrandom(&proc, a1, a2, a3 as u32),
 
         // 所有未实现 Linux syscall 一律明确返回 -ENOSYS，严禁伪装成功
         _ => ENOSYS,
+    };
+
+    if proc.is_killed() {
+        let code = proc.kill_exit_code();
+        drop(proc);
+        user::terminate_current_user_task(code);
     }
+    ret
 }
 
 // ============================================================================
@@ -1767,6 +1790,79 @@ fn linux_renameat2(
     }
     let _ = vfs::unlink(&old_full);
     0
+}
+
+fn linux_utimensat(
+    proc: &UserProcess,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    _times_ptr: u64,
+    _flags: u32,
+) -> i64 {
+    if path_ptr == 0 {
+        // futimens(dirfd, times)
+        let (_, target) = match lookup_and_check_fd(proc, dirfd_raw, CapRights::WRITE, "linux_utimensat") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        return match target {
+            FdTarget::VfsFile(fa) => {
+                if fa.lock().fs.read_only() { EROFS } else { 0 }
+            }
+            _ => 0,
+        };
+    }
+    if proc.in_cap_mode() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapModeDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "LINUX_CAPMODE_UTIMENSAT",
+        );
+        return ECAPMODE;
+    }
+    let raw_path =
+        match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+    let full = match resolve_dirfd_path(proc, dirfd_raw, &raw_path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Some(bctx) = proc.branch_ctx() {
+        return match branch::route_posix_path(&bctx, &full, false) {
+            BranchRoute::BranchRel {
+                branch_id,
+                rel_path,
+            } => match checkout::stat_in_checkout(branch_id, &rel_path, true) {
+                Ok(_) => 0,
+                Err(e) => checkout_err_linux(e),
+            },
+            BranchRoute::ReadOnlyInputs { .. } | BranchRoute::ReadOnlySysBin => EROFS,
+            BranchRoute::PseudoDev(_) => 0,
+            BranchRoute::ProcSelfExe => EROFS,
+            BranchRoute::EscapeDenied(reason) => {
+                record_escape_deny(proc, bctx.branch_id, CapRights::WRITE, reason);
+                EACCES
+            }
+            BranchRoute::Invalid => EINVAL,
+        };
+    }
+    let resolved = match vfs::resolve_from("/", &full) {
+        Ok(r) => r,
+        Err(e) => return vfs_err_linux(e),
+    };
+    if resolved.fs.read_only() {
+        return EROFS;
+    }
+    match resolved.fs.lookup(&resolved.rel_path) {
+        Ok(_) => 0,
+        Err(e) => vfs_err_linux(e),
+    }
 }
 
 fn linux_chmod(proc: &UserProcess, path_ptr: u64, mode: u16) -> i64 {

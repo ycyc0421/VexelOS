@@ -448,13 +448,9 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     }
 
     // 按 AbiPersonality 零锁分流：Linux 进程走独立 Linux x86_64 分发器，绝不暴露 VexelOS 200..=235 特权号
+    // 注意：按值传入 `proc` 以便 `exit`/`exit_group`/`kill(self)` 在调用 `terminate_current_user_task` 前显式 `drop(proc)`！
     if proc.personality() == crate::user::AbiPersonality::Linux {
-        let ret = linux::dispatch_linux(&proc, frame);
-        if proc.is_killed() {
-            let code = proc.kill_exit_code();
-            drop(proc);
-            user::terminate_current_user_task(code);
-        }
+        let ret = linux::dispatch_linux(proc, frame);
         frame.set_ret(ret);
         return;
     }
@@ -568,13 +564,9 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     }
 
     // 按 AbiPersonality 零锁分流：Linux 进程走独立 Linux x86_64 分发器，绝不暴露 VexelOS 200..=235 特权号
+    // 注意：按值传入 `proc` 以便 `exit`/`exit_group`/`kill(self)` 在调用 `terminate_current_user_task` 前显式 `drop(proc)`！
     if proc.personality() == crate::user::AbiPersonality::Linux {
-        let ret = linux::dispatch_linux(&proc, frame);
-        if proc.is_killed() {
-            let code = proc.kill_exit_code();
-            drop(proc);
-            user::terminate_current_user_task(code);
-        }
+        let ret = linux::dispatch_linux(proc, frame);
         frame.set_ret(ret);
         return;
     }
