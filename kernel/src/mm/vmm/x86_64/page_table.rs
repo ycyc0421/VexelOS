@@ -100,7 +100,9 @@ pub(super) fn map_4k_in_locked(
     flags: PageFlags,
     nonblocking: bool,
 ) -> Result<(), VmmError> {
-    let user = flags.contains(PageFlags::USER);
+    // 低半用户空间中间页表目录（PML4E/PDPTE/PDE）恒定置位 USER 并纳入用户 Buddy 余量检查，
+    // 使 `PROT_NONE` 仅清除叶 PTE 的 USER 位而不破坏后续 `mprotect(PROT_READ)` 或 `fork()` 继承。
+    let user = flags.contains(PageFlags::USER) || !va.is_higher_half();
     let pml4_idx = va.pml4_index();
     let pdpt_idx = va.pdpt_index();
     let pd_idx = va.pd_index();
@@ -541,7 +543,9 @@ pub fn map_2m(va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> Result<(), VmmErr
     validate_global_flag(va, flags)?;
 
     let _guard = VMM_LOCK.lock();
-    let user = flags.contains(PageFlags::USER);
+    // 低半用户空间中间页表目录（PML4E/PDPTE/PDE）恒定置位 USER 并纳入用户 Buddy 余量检查，
+    // 使 `PROT_NONE` 仅清除叶 PTE 的 USER 位而不破坏后续 `mprotect(PROT_READ)` 或 `fork()` 继承。
+    let user = flags.contains(PageFlags::USER) || !va.is_higher_half();
     let pml4_idx = va.pml4_index();
     let pdpt_idx = va.pdpt_index();
     let pd_idx = va.pd_index();

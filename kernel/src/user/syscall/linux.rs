@@ -174,7 +174,8 @@ struct LinuxRlimit64 {
 }
 
 /// Linux x86_64 系统调用分发入口（由 `syscall_dispatch` 在 `proc.personality() == Linux` 时按值移交 `Arc<UserProcess>` 调用）。
-pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) -> i64 {
+#[inline(never)]
+pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
     let nr = frame.nr();
     let a1 = frame.arg1();
     let a2 = frame.arg2();
@@ -296,7 +297,11 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) -
         drop(proc);
         user::terminate_current_user_task(code);
     }
-    ret
+    // execve (59) 成功后已将新映像入口帧完整写入 frame，绝不覆写其入口寄存器（如 RV64 a0=argc 或 Linux rdx=0）
+    if nr == 59 && ret == 0 {
+        return;
+    }
+    frame.set_ret(ret);
 }
 
 // ============================================================================
@@ -442,21 +447,37 @@ fn check_host_pseudo_dev(abs_path: &str) -> Option<PseudoDevKind> {
 // I/O 与文件系统系统调用
 // ============================================================================
 
+#[inline(never)]
 fn linux_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) -> i64 {
-    // 处理 O_APPEND：写入前先将文件游标推至当前文件末尾
-    if let Ok((_, FdTarget::VfsFile(file_arc))) =
-        lookup_and_check_fd(proc, fd, CapRights::WRITE, "linux_write_append_check")
-    {
-        let mut f = file_arc.lock();
-        if (f.open_flags & LINUX_O_APPEND) != 0
-            && let Ok(meta) = f.fs.stat_bound(&f.rel_path, f.ino)
-        {
-            f.offset = meta.size;
+    // 仅轻查 FD 目标以处理 O_APPEND，将权威 Capsicum 权限校验与审计留给 fs::sys_write 单次完成，避免拒绝审计/sec_denies 双计
+    if let Ok(fd_idx) = usize::try_from(fd) {
+        let file_arc_opt = {
+            let tbl = proc.cap_table.lock();
+            match tbl.get(fd_idx) {
+                Some(entry)
+                    if cap::check_rights(entry.token_id, CapRights::WRITE).is_ok() =>
+                {
+                    match &entry.target {
+                        FdTarget::VfsFile(f) => Some(Arc::clone(f)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(file_arc) = file_arc_opt {
+            let mut f = file_arc.lock();
+            if (f.open_flags & LINUX_O_APPEND) != 0
+                && let Ok(meta) = f.fs.stat_bound(&f.rel_path, f.ino)
+            {
+                f.offset = meta.size;
+            }
         }
     }
     fs::sys_write(proc, fd, buf_ptr, len_u64)
 }
 
+#[inline(never)]
 fn linux_pread64(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64, offset: i64) -> i64 {
     if offset < 0 {
         return EINVAL;
@@ -526,6 +547,7 @@ fn linux_pread64(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64, offset
     total as i64
 }
 
+#[inline(never)]
 fn linux_pwrite64(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64, offset: i64) -> i64 {
     if offset < 0 {
         return EINVAL;
@@ -577,6 +599,7 @@ fn linux_pwrite64(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64, offse
     total as i64
 }
 
+#[inline(never)]
 fn linux_readv(proc: &UserProcess, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     let count = iovcnt as i64;
     if !(0..=1024).contains(&count) {
@@ -610,6 +633,7 @@ fn linux_readv(proc: &UserProcess, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     total
 }
 
+#[inline(never)]
 fn linux_writev(proc: &UserProcess, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     let count = iovcnt as i64;
     if !(0..=1024).contains(&count) {
@@ -643,6 +667,7 @@ fn linux_writev(proc: &UserProcess, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     total
 }
 
+#[inline(never)]
 fn linux_openat(
     proc: &UserProcess,
     dirfd_raw: u64,
@@ -985,6 +1010,7 @@ fn linux_openat(
     fd as i64
 }
 
+#[inline(never)]
 fn linux_fstat(proc: &UserProcess, fd: u64, stat_ptr: u64) -> i64 {
     let (_, target) = match lookup_and_check_fd(proc, fd, CapRights::STAT, "linux_fstat") {
         Ok(v) => v,
@@ -1115,6 +1141,7 @@ fn stat_logical_path(proc: &UserProcess, full_path: &str) -> Result<LinuxStat, i
     Ok(stat_from_meta(&meta))
 }
 
+#[inline(never)]
 fn linux_stat_path(
     proc: &UserProcess,
     dirfd_raw: u64,
@@ -1152,6 +1179,7 @@ fn linux_stat_path(
     }
 }
 
+#[inline(never)]
 fn linux_faccessat(proc: &UserProcess, dirfd_raw: u64, path_ptr: u64, mode: u32) -> i64 {
     if proc.in_cap_mode() {
         cap::record_cap_event(
@@ -1592,6 +1620,7 @@ fn linux_fchdir(proc: &UserProcess, fd: u64) -> i64 {
     0
 }
 
+#[inline(never)]
 fn linux_mkdirat(proc: &UserProcess, dirfd_raw: u64, path_ptr: u64, mode: u16) -> i64 {
     if proc.in_cap_mode() {
         cap::record_cap_event(
@@ -1646,6 +1675,7 @@ fn linux_mkdirat(proc: &UserProcess, dirfd_raw: u64, path_ptr: u64, mode: u16) -
     }
 }
 
+#[inline(never)]
 fn linux_unlinkat(proc: &UserProcess, dirfd_raw: u64, path_ptr: u64, flags: u32) -> i64 {
     if (flags & !AT_REMOVEDIR) != 0 {
         return EINVAL;
@@ -1702,6 +1732,7 @@ fn linux_unlinkat(proc: &UserProcess, dirfd_raw: u64, path_ptr: u64, flags: u32)
     }
 }
 
+#[inline(never)]
 fn linux_renameat2(
     proc: &UserProcess,
     old_dirfd: u64,
@@ -1776,24 +1807,32 @@ fn linux_renameat2(
         };
     }
 
-    // 宿主层简化 rename（通过 read_to_vec + write_all + unlink 支持常规文件同层重命名）
-    let Ok(meta) = vfs::stat(&old_full) else {
+    // 宿主层简化 rename（先检查同路径无操作避免自删数据，且检查 unlink 错误防止只读源假成功）
+    let old_norm = vfs::normalize_path(&old_full).unwrap_or_else(|_| old_full.clone());
+    let new_norm = vfs::normalize_path(&new_full).unwrap_or_else(|_| new_full.clone());
+    let Ok(meta) = vfs::stat(&old_norm) else {
         return ENOENT;
     };
     if meta.file_type != FileType::File {
         return EINVAL;
     }
-    let data = match vfs::read_to_vec(&old_full) {
+    if old_norm == new_norm {
+        return 0;
+    }
+    let data = match vfs::read_to_vec(&old_norm) {
         Ok(d) => d,
         Err(e) => return vfs_err_linux(e),
     };
-    if let Err(e) = vfs::write_all_with_mode(&new_full, &data, meta.mode) {
+    if let Err(e) = vfs::write_all_with_mode(&new_norm, &data, meta.mode) {
         return vfs_err_linux(e);
     }
-    let _ = vfs::unlink(&old_full);
+    if let Err(e) = vfs::unlink(&old_norm) {
+        return vfs_err_linux(e);
+    }
     0
 }
 
+#[inline(never)]
 fn linux_utimensat(
     proc: &UserProcess,
     dirfd_raw: u64,
@@ -1920,6 +1959,7 @@ fn linux_chmod(proc: &UserProcess, path_ptr: u64, mode: u16) -> i64 {
     }
 }
 
+#[inline(never)]
 fn linux_readlinkat(
     proc: &UserProcess,
     dirfd_raw: u64,
@@ -1927,6 +1967,11 @@ fn linux_readlinkat(
     buf_ptr: u64,
     bufsiz: u64,
 ) -> i64 {
+    // P1-1: Capsicum 能力模式下严格禁止通过全局路径探测文件存在性
+    if proc.in_cap_mode() {
+        record_escape_deny(proc, 0, CapRights::EMPTY, "LINUX_READLINK_CAPMODE");
+        return ECAPMODE;
+    }
     if bufsiz == 0 {
         return EINVAL;
     }
@@ -1939,8 +1984,40 @@ fn linux_readlinkat(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let norm = vfs::normalize_path(&full).unwrap_or(full);
-    if norm == "/proc/self/exe" {
+
+    // P1-1: 绝不在 BranchContext 路由前调用 normalize_path 吞掉 ".."，直接交由 route_posix_path 拦截逃逸并递增 sec_denies
+    if let Some(bctx) = proc.branch_ctx() {
+        match branch::route_posix_path(&bctx, &full, true) {
+            BranchRoute::ProcSelfExe => {
+                let exe = proc.exe_path();
+                if exe.is_empty() {
+                    return ENOENT;
+                }
+                let bytes = exe.as_bytes();
+                let n = bytes.len().min(bufsiz as usize);
+                return match uaccess::copy_to_user(&proc.address_space, buf_ptr, &bytes[..n]) {
+                    Ok(()) => n as i64,
+                    Err(e) => e,
+                };
+            }
+            BranchRoute::EscapeDenied(reason) => {
+                record_escape_deny(proc, bctx.branch_id, CapRights::READ, reason);
+                return EACCES;
+            }
+            BranchRoute::Invalid => return EINVAL,
+            _ => {
+                return match stat_logical_path(proc, &full) {
+                    Ok(_) => EINVAL,
+                    Err(e) => e,
+                };
+            }
+        }
+    }
+
+    if full == "/proc/self/exe"
+        || (!full.contains("..")
+            && vfs::normalize_path(&full).as_deref() == Ok("/proc/self/exe"))
+    {
         let exe = proc.exe_path();
         if exe.is_empty() {
             return ENOENT;
@@ -1953,12 +2030,13 @@ fn linux_readlinkat(
         };
     }
     // 普通文件非符号链接按 POSIX 返回 -EINVAL（不存在则返回 -ENOENT）
-    match stat_logical_path(proc, &norm) {
+    match stat_logical_path(proc, &full) {
         Ok(_) => EINVAL,
         Err(e) => e,
     }
 }
 
+#[inline(never)]
 fn linux_getdents64(proc: &UserProcess, fd: u64, dirp: u64, count: u64) -> i64 {
     let (_, target) = match lookup_and_check_fd(proc, fd, CapRights::READ, "linux_getdents64") {
         Ok(v) => v,
@@ -2064,6 +2142,7 @@ fn parse_linux_prot(prot: u64) -> Result<VmaFlags, i64> {
     Ok(flags)
 }
 
+#[inline(never)]
 fn linux_mmap(
     proc: &UserProcess,
     addr: u64,
@@ -2214,6 +2293,7 @@ fn linux_mmap(
     }
 }
 
+#[inline(never)]
 fn linux_mprotect(proc: &UserProcess, addr: u64, len: u64, prot: u64) -> i64 {
     let prot_flags = match parse_linux_prot(prot) {
         Ok(f) => f,
@@ -2370,6 +2450,7 @@ fn linux_clone(proc: &Arc<UserProcess>, frame: &SyscallFrame, flags: u64, child_
     proc_ipc::sys_fork(proc, frame)
 }
 
+#[inline(never)]
 fn linux_execve(
     proc: &UserProcess,
     frame: &mut SyscallFrame,
@@ -2549,6 +2630,7 @@ fn fill_uts_field(dst: &mut [u8; 65], s: &str) {
     dst[n] = 0;
 }
 
+#[inline(never)]
 fn linux_uname(proc: &UserProcess, buf_ptr: u64) -> i64 {
     let mut u = LinuxUtsname {
         sysname: [0; 65],
@@ -2605,6 +2687,7 @@ fn linux_arch_prctl(proc: &UserProcess, code: u64, addr: u64) -> i64 {
     }
 }
 
+#[inline(never)]
 fn linux_prlimit64(
     proc: &UserProcess,
     pid: i32,
@@ -2642,6 +2725,7 @@ fn linux_prlimit64(
     0
 }
 
+#[inline(never)]
 fn linux_getrandom(proc: &UserProcess, buf_ptr: u64, len_u64: u64, flags: u32) -> i64 {
     // 仅放行 GRND_NONBLOCK (1) | GRND_RANDOM (2) | GRND_INSECURE (4)
     if (flags & !0x7) != 0 {
@@ -2670,4 +2754,14 @@ fn linux_getrandom(proc: &UserProcess, buf_ptr: u64, len_u64: u64, flags: u32) -
         total += chunk;
     }
     total as i64
+}
+
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+pub fn test_linux_readlink_capmode(
+    proc: &UserProcess,
+    path_ptr: u64,
+    buf_ptr: u64,
+    bufsiz: u64,
+) -> i64 {
+    linux_readlinkat(proc, AT_FDCWD as u64, path_ptr, buf_ptr, bufsiz)
 }

@@ -54,6 +54,8 @@ pub use agent::{test_sandbox_allow_net, test_sandbox_bind_wt, test_sandbox_tty_f
 pub use domain::test_agent_domain;
 #[cfg(feature = "qemu-test")]
 pub use fs::{test_sys_close, test_sys_open, test_sys_read, test_sys_write};
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+pub use linux::test_linux_readlink_capmode;
 #[cfg(feature = "qemu-test")]
 pub use mm::{test_sys_mmap_file, test_sys_munmap};
 #[cfg(feature = "qemu-test")]
@@ -130,6 +132,7 @@ pub const SANDBOX_OP_PERF_CTL: u64 = 11;
 pub const SANDBOX_OP_GET_MM_ACCT: u64 = 12;
 pub const SANDBOX_OP_OPEN_BROKER_COM2: u64 = 13;
 pub const SANDBOX_OP_GET_CLOCK_INFO: u64 = 14;
+pub const SANDBOX_OP_WAITPID_NOHANG: u64 = 15;
 
 // `SYS_AGENT_DOMAIN` 子操作码
 pub const DOMAIN_OP_CREATE: u64 = 1;
@@ -453,10 +456,9 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     }
 
     // 按 AbiPersonality 零锁分流：Linux 进程走独立 Linux x86_64 分发器，绝不暴露 VexelOS 200..=235 特权号
-    // 注意：按值传入 `proc` 以便 `exit`/`exit_group`/`kill(self)` 在调用 `terminate_current_user_task` 前显式 `drop(proc)`！
+    // 注意：按值传入 `proc` 并在内部决定是否写回 `frame.set_ret(ret)`，防止 `execve` 成功后覆写新入口帧寄存器！
     if proc.personality() == crate::user::AbiPersonality::Linux {
-        let ret = linux::dispatch_linux(proc, frame);
-        frame.set_ret(ret);
+        linux::dispatch_linux(proc, frame);
         return;
     }
 
@@ -525,7 +527,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             drop(proc);
             user::terminate_current_user_task(status);
         }
-        SYS_WAITPID => proc_ipc::sys_waitpid(&proc, a1 as i64, a2, a3),
+        SYS_WAITPID => proc_ipc::sys_waitpid(&proc, a1 as i64, a2),
         SYS_MKDIR => {
             let Ok(mode) = u16::try_from(a2) else {
                 frame.set_ret(EINVAL);
@@ -545,6 +547,9 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_CAP_REVOKE => proc_ipc::sys_cap_revoke(&proc, a1),
         SYS_CAP_RIGHTS => proc_ipc::sys_cap_rights(&proc, a1),
         SYS_CAP_ENTER => proc_ipc::sys_cap_enter(&proc),
+        SYS_SANDBOX_CTL if a1 == SANDBOX_OP_WAITPID_NOHANG => {
+            proc_ipc::sys_waitpid_nohang(&proc, a2 as i64, a3)
+        }
         SYS_SANDBOX_CTL => agent::sys_sandbox_ctl(&proc, a1, a2, a3),
         SYS_FEXECVE => {
             let rc = proc_ipc::sys_fexecve(&proc, frame, a1, a2, a3);

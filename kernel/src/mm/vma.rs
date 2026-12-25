@@ -258,13 +258,14 @@ impl VmaMap {
         self.areas.values().copied().collect()
     }
 
-    /// 供 CoW `fork()` 批量为全部可写用户 VMA 附加 `VmaFlags::COW` 标志（跳过 `VmaKind::FileShared`）。
+    /// 供 CoW `fork()` 批量为全部非共享文件/非 Guard 的用户 VMA 附加 `VmaFlags::COW` 标志
+    /// （含只读与 `PROT_NONE` 映射，防止子进程经 `mprotect(PROT_READ|PROT_WRITE)` 写穿父进程共享物理帧）。
     pub fn mark_writable_user_cow(&mut self) {
         for area in self.areas.values_mut() {
-            if area.kind == VmaKind::FileShared {
+            if matches!(area.kind, VmaKind::FileShared | VmaKind::Guard) {
                 continue;
             }
-            if area.flags.contains(VmaFlags::USER | VmaFlags::WRITE) {
+            if area.flags.contains(VmaFlags::USER) {
                 area.flags |= VmaFlags::COW;
             }
         }

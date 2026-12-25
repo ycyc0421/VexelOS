@@ -104,13 +104,20 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
     child_tid as i64
 }
 
-pub(super) fn sys_waitpid(
+pub(super) fn sys_waitpid(proc: &Arc<UserProcess>, target_pid: i64, status_ptr: u64) -> i64 {
+    sys_waitpid_inner(proc, target_pid, status_ptr, false)
+}
+
+pub(super) fn sys_waitpid_nohang(proc: &Arc<UserProcess>, target_pid: i64, status_ptr: u64) -> i64 {
+    sys_waitpid_inner(proc, target_pid, status_ptr, true)
+}
+
+fn sys_waitpid_inner(
     proc: &Arc<UserProcess>,
     target_pid: i64,
     status_ptr: u64,
-    options: u64,
+    nohang: bool,
 ) -> i64 {
-    let nohang = (options & 1) != 0;
     let (waited_pid, exit_code) = match user::waitpid_peek_for_parent_ex(
         proc.pid(),
         target_pid,

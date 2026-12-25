@@ -87,6 +87,7 @@ pub const SANDBOX_OP_PERF_CTL: u64 = 11;
 pub const SANDBOX_OP_GET_MM_ACCT: u64 = 12;
 pub const SANDBOX_OP_OPEN_BROKER_COM2: u64 = 13;
 pub const SANDBOX_OP_GET_CLOCK_INFO: u64 = 14;
+pub const SANDBOX_OP_WAITPID_NOHANG: u64 = 15;
 
 // `SYS_AGENT_DOMAIN` 子操作码
 pub const DOMAIN_OP_CREATE: u64 = 1;
@@ -1215,10 +1216,10 @@ pub fn sys_rmdir(path_nul: &[u8]) -> i64 {
 pub fn sys_waitpid_nohang(pid: i64, status: &mut i32) -> i64 {
     unsafe {
         syscall3(
-            SYS_WAITPID,
+            SYS_SANDBOX_CTL,
+            SANDBOX_OP_WAITPID_NOHANG,
             pid as u64,
             (status as *mut i32) as u64,
-            WNOHANG,
         )
     }
 }

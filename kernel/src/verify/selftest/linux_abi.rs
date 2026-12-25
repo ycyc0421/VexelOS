@@ -510,6 +510,9 @@ pub fn test_m1_linux_abi_and_busybox() {
         );
     }
 
+    // 4. 第一阶段盲审 P0-1 / P0-2 / P1-1 / P1-2 / P1-3 确定性负向对抗回归验证
+    test_phase1_audit_regressions(wt_id, INPUTS_DIR, INPUT_HELLO, &session_acct);
+
     // 清理测试工作空间与 ext4 夹具（零残留）
     checkout::discard_checkout(wt_id, None, true).expect("discard m1_linux_wt");
     drop(session_acct);
@@ -536,4 +539,229 @@ pub fn test_m1_linux_abi_and_busybox() {
     kprintln!(
         "\x1b[32m[PASS]\x1b[0m M1 Linux ABI (musl-static + musl-static-pie + busybox-static + session_view + zero-leak): domains=0 cas=0"
     );
+}
+
+/// 独立对抗盲审 P0-1 / P0-2 / P1-1 / P1-2 / P1-3 确定性负向回归验证（零页泄漏）。
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+#[inline(never)]
+fn test_phase1_audit_regressions(
+    wt_id: u64,
+    inputs_dir: &str,
+    input_file: &str,
+    session_acct: &Arc<SandboxMemAccount>,
+) {
+    use crate::mm::addr::VirtAddr;
+    use crate::mm::vma::{VmaFlags, VmaKind};
+    use crate::mm::vmm::{self, PageFlags, VmmError};
+
+    // --- P0-1a: 禁止 mprotect 将共享 elf_cache 代码页 (VmaKind::UserCode) 提权为 WRITE ---
+    {
+        let img = vfs::read_static_slice("/usr/bin/musl_static")
+            .expect("read /usr/bin/musl_static for P0-1a");
+        let loaded = elf::load_elf64(img).expect("load musl_static for P0-1a");
+        let code_vma = loaded
+            .address_space
+            .find_vma(loaded.entry_rip)
+            .expect("musl_static entry_rip must reside in UserCode VMA");
+        assert_eq!(code_vma.kind, VmaKind::UserCode);
+        let mut aspace = loaded.address_space;
+        assert_eq!(
+            aspace.mprotect_range(code_vma.start, 4096, VmaFlags::READ | VmaFlags::WRITE),
+            Err(VmmError::PermissionDenied),
+            "P0-1a: mprotect(UserCode -> RW) must be denied to protect shared elf_cache"
+        );
+    }
+
+    // --- P0-1b & P1-3b: 只读 FileShared 禁止 mprotect(RW)；只读 FilePrivate 禁止 mprotect(RX)，
+    //     mprotect(RW) 强制挂载 COW 绝不写穿 PageCache；PROT_NONE -> PROT_READ 恢复 DEMAND ---
+    {
+        let resolved = vfs::resolve_from("/", input_file).expect("resolve input_file for P0-1b");
+        let meta = vfs::stat(input_file).expect("stat input_file for P0-1b");
+        let ext4 = crate::fs::mounted_ext4().expect("mounted ext4 for P0-1b");
+        let (ino_u32, dev_id, dev, file_size) = ext4
+            .open_and_pin_mmap_info(&resolved.rel_path, meta.ino, 0, 4096, false, false)
+            .expect("open_and_pin_mmap_info for FileShared");
+        let mut aspace =
+            crate::mm::address_space::AddressSpace::new_user().expect("AddressSpace for P0-1b");
+        let sh_va = aspace
+            .alloc_file_vma_prepinned(
+                &resolved.abs_path,
+                Arc::clone(&ext4),
+                dev_id,
+                Arc::clone(&dev),
+                ino_u32,
+                0,
+                4096,
+                file_size.max(1),
+                VmaFlags::READ,
+                true,
+            )
+            .expect("alloc RO FileShared");
+        assert_eq!(
+            aspace.mprotect_range(sh_va, 4096, VmaFlags::READ | VmaFlags::WRITE),
+            Err(VmmError::PermissionDenied),
+            "P0-1b: mprotect(RO FileShared -> RW) must be denied"
+        );
+
+        let (ino_p, dev_id_p, dev_p, fsz_p) = ext4
+            .open_and_pin_mmap_info(&resolved.rel_path, meta.ino, 0, 4096, false, false)
+            .expect("open_and_pin_mmap_info for FilePrivate");
+        let priv_va = aspace
+            .alloc_file_vma_prepinned(
+                &resolved.abs_path,
+                Arc::clone(&ext4),
+                dev_id_p,
+                dev_p,
+                ino_p,
+                0,
+                4096,
+                fsz_p.max(1),
+                VmaFlags::READ,
+                false,
+            )
+            .expect("alloc RO FilePrivate");
+        assert_eq!(
+            aspace.mprotect_range(priv_va, 4096, VmaFlags::READ | VmaFlags::EXEC),
+            Err(VmmError::PermissionDenied),
+            "P0-1b: mprotect(non-exec FilePrivate -> RX) must be denied"
+        );
+        // P1-3b: FilePrivate 经 PROT_NONE 再恢复 PROT_READ 必须保留 DEMAND 标志
+        aspace
+            .mprotect_range(priv_va, 4096, VmaFlags::EMPTY)
+            .expect("FilePrivate -> PROT_NONE");
+        aspace
+            .mprotect_range(priv_va, 4096, VmaFlags::READ)
+            .expect("FilePrivate PROT_NONE -> PROT_READ");
+        let priv_vma_ro = aspace.find_vma(priv_va).expect("find FilePrivate VMA");
+        assert!(
+            priv_vma_ro.flags.contains(VmaFlags::DEMAND),
+            "P1-3b: FilePrivate PROT_NONE -> PROT_READ must restore VmaFlags::DEMAND"
+        );
+        // P0-1b: FilePrivate 提权 WRITE 必须强制置位 COW
+        aspace
+            .mprotect_range(priv_va, 4096, VmaFlags::READ | VmaFlags::WRITE)
+            .expect("FilePrivate -> RW (CoW)");
+        let priv_vma_rw = aspace.find_vma(priv_va).expect("find FilePrivate RW VMA");
+        assert!(
+            priv_vma_rw.flags.contains(VmaFlags::COW),
+            "P0-1b: FilePrivate mprotect(RW) must force VmaFlags::COW to protect PageCache"
+        );
+    }
+
+    // --- P0-2 & P1-3a: mprotect(RO) + clone_cow + mprotect(RW) 保持 COW 与硬件 RO；
+    //     PROT_NONE 映射经 clone_cow 后 mprotect(PROT_READ) 必须成功且置位 USER ---
+    {
+        let mut parent_as = crate::mm::address_space::AddressSpace::new_user()
+            .expect("parent AddressSpace for P0-2");
+        let va = parent_as
+            .alloc_private_bytes_vma_linux(
+                0,
+                4096,
+                VmaFlags::READ | VmaFlags::WRITE,
+                false,
+                false,
+                b"PARENT_SECRET_DATA",
+            )
+            .expect("alloc parent private page");
+        parent_as
+            .mprotect_range(va, 4096, VmaFlags::READ)
+            .expect("parent mprotect(RO)");
+
+        let none_va = parent_as
+            .alloc_private_bytes_vma_linux(0, 4096, VmaFlags::EMPTY, false, false, b"HIDDEN_DATA")
+            .expect("alloc parent PROT_NONE page");
+
+        let mut child_as = parent_as.clone_cow().expect("clone_cow for P0-2/P1-3a");
+
+        // P0-2: 子进程将继承的 RO 映射提权为 RW 后，仍必须携带 COW 且硬件 PTE 不得置位 WRITABLE
+        child_as
+            .mprotect_range(va, 4096, VmaFlags::READ | VmaFlags::WRITE)
+            .expect("child mprotect(RW)");
+        let child_vma = child_as.find_vma(va).expect("child VMA");
+        assert!(
+            child_vma.flags.contains(VmaFlags::COW),
+            "P0-2: child VMA must keep VmaFlags::COW after RO+fork+RW"
+        );
+        let walk = vmm::walk_va_in(child_as.pml4_phys(), VirtAddr::new(va));
+        assert!(
+            walk.mapped && !walk.flags.contains(PageFlags::WRITABLE),
+            "P0-2: child hardware PTE must remain read-only until CoW #PF"
+        );
+
+        // P1-3a: 子进程继承的 PROT_NONE 页经 mprotect(PROT_READ) 必须成功（祖先 USER 位完整）且叶 PTE 置位 USER
+        child_as
+            .mprotect_range(none_va, 4096, VmaFlags::READ)
+            .expect("P1-3a: child mprotect(PROT_NONE -> PROT_READ) must succeed");
+        let walk_none = vmm::walk_va_in(child_as.pml4_phys(), VirtAddr::new(none_va));
+        assert!(
+            walk_none.mapped && walk_none.flags.contains(PageFlags::USER),
+            "P1-3a: restored PROT_NONE page must have hardware USER bit"
+        );
+    }
+
+    // --- P1-2: set_brk 中段 mprotect 分裂后继续增长 + clone_cow 不重叠 + 收缩零幽灵堆段 ---
+    {
+        let synth =
+            super::build_synthetic_linux_elf64(&[0xB8, 0xE7, 0, 0, 0, 0x31, 0xFF, 0x0F, 0x05]);
+        let mut aspace = elf::load_elf64(&synth)
+            .expect("load synth Linux ELF for P1-2")
+            .address_space;
+        let base = aspace.set_brk(0);
+        assert!(base > 0);
+        assert_eq!(aspace.set_brk(base + 8192), base + 8192);
+        aspace
+            .mprotect_range(base + 4096, 4096, VmaFlags::READ)
+            .expect("split UserHeap via mprotect");
+        assert_eq!(aspace.set_brk(base + 12288), base + 12288);
+        let cloned = aspace
+            .clone_cow()
+            .expect("P1-2: clone_cow must succeed (no overlapping VMAs after split+grow)");
+        drop(cloned);
+        assert_eq!(aspace.set_brk(base), base);
+        assert!(
+            !aspace.has_vma_overlap(base, base + 12288),
+            "P1-2: shrinking brk back to base must leave zero ghost UserHeap VMAs"
+        );
+    }
+
+    // --- P1-1: linux_readlinkat 在 cap_mode 下返回 ECAPMODE，且 session_view 下不吞掉 ".." 逃逸 ---
+    {
+        let (rc_rl, _, rcpt_rl) = run_linux_in_session_domain(
+            "/usr/bin/busybox",
+            &["busybox", "readlink", "/workspace/../../bin/busybox"],
+            wt_id,
+            inputs_dir,
+            session_acct,
+            3072,
+        );
+        assert_ne!(rc_rl, 0, "P1-1: readlink /workspace/../../bin/busybox must fail");
+        assert!(
+            rcpt_rl.sec_denies > 0,
+            "P1-1: readlink .. escape must increment ExecutionReceipt.sec_denies (got {})",
+            rcpt_rl.sec_denies
+        );
+
+        let mut cap_as = crate::mm::address_space::AddressSpace::new_user()
+            .expect("AddressSpace for P1-1 cap_mode readlink");
+        let scratch_va = cap_as
+            .alloc_anon_vma(4096, VmaFlags::READ | VmaFlags::WRITE, "selftest.p1_1")
+            .expect("alloc scratch for P1-1");
+        let cap_tbl = CapTable::new_with_stdio().expect("CapTable for P1-1");
+        let proc_cap = UserProcess::new(0, cap_as, cap_tbl);
+        proc_cap.enter_cap_mode();
+        let pbytes = b"/proc/self/exe\0";
+        crate::user::uaccess::copy_to_user(&proc_cap.address_space, scratch_va, pbytes)
+            .expect("copy path to user");
+        let rc_cap = crate::user::syscall::test_linux_readlink_capmode(
+            &proc_cap,
+            scratch_va,
+            scratch_va + 64,
+            64,
+        );
+        assert_eq!(
+            rc_cap,
+            crate::user::syscall::ECAPMODE,
+            "P1-1: readlink in cap_mode must return ECAPMODE"
+        );
+    }
 }

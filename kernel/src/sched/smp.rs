@@ -385,7 +385,8 @@ pub(super) unsafe fn switch_locked(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if next_fs_base != prev_fs_base {
+        // 凡涉及非零 TLS 基址均显式同步硬件 IA32_FS_BASE，防范 Ring 3 执行 `mov fs, 0` 清零硬件寄存器后切入同基址子进程失步
+        if next_fs_base != 0 || prev_fs_base != 0 {
             // SAFETY: `next_fs_base` 写入前已经由 `arch_prctl` 严格校验 `< USER_LIMIT`
             unsafe {
                 let _ = arch::x86_64::cpu::write_fs_base(next_fs_base);
