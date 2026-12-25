@@ -9,6 +9,7 @@
 pub mod ahci;
 pub mod ata;
 pub mod block;
+pub mod com2;
 pub mod e1000;
 pub mod pci;
 pub mod ps2;

@@ -12,6 +12,7 @@
 //! - `DOMAIN_OP_WRITE_IF_GEN (9)`：OCC 预期代数护栏原子条件写入（陈旧返回 `ECONFLICT`）；
 //! - `DOMAIN_OP_APPLY_IF_GEN (10)`：OCC 预期代数护栏 + `First-Commit-Wins` 提交。
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::agent::branch::{self, BranchContext};
@@ -19,8 +20,9 @@ use crate::agent::checkout;
 use crate::agent::domain::{self, DOMAIN_CLOSE_ABORT, DomainError};
 use crate::agent::receipt::{
     DOMAIN_SCHED_CTL_GET_FLAGS, DOMAIN_SCHED_CTL_SET_ACCOUNTING, DOMAIN_SCHED_CTL_SET_MODE,
-    DomainCpuStats, ExecutionReceipt,
+    DomainCpuStats, DomainQuotaSnapshot, ExecutionReceipt,
 };
+use crate::mm::address_space::SandboxMemAccount;
 use crate::sched;
 use crate::user::cap::{self, AuditEventKind, CapRights};
 use crate::user::{UserProcess, uaccess};
@@ -28,9 +30,9 @@ use crate::user::{UserProcess, uaccess};
 use super::{
     DOMAIN_OP_APPLY_IF_GEN, DOMAIN_OP_BRANCH_GROUP_CREATE, DOMAIN_OP_BRANCH_JOIN_GROUP,
     DOMAIN_OP_CLOSE, DOMAIN_OP_CREATE, DOMAIN_OP_DESTROY, DOMAIN_OP_ENTER, DOMAIN_OP_GET_GEN,
-    DOMAIN_OP_RECEIPT, DOMAIN_OP_SCHED_CTL, DOMAIN_OP_SET_CPU_WEIGHT, DOMAIN_OP_STATS_V1,
-    DOMAIN_OP_WRITE_IF_GEN, EACCES, EBUSY, ECAPMODE, ECONFLICT, EINVAL, ENOENT, ENOMEM, EPERM,
-    GenWriteReq, MAX_IO_CHUNK, checkout_err_to_errno,
+    DOMAIN_OP_QUOTA_SNAPSHOT, DOMAIN_OP_RECEIPT, DOMAIN_OP_SCHED_CTL, DOMAIN_OP_SET_CPU_WEIGHT,
+    DOMAIN_OP_STATS_V1, DOMAIN_OP_WRITE_IF_GEN, EACCES, EBUSY, ECAPMODE, ECONFLICT, EINVAL, ENOENT,
+    ENOMEM, EPERM, GenWriteReq, MAX_IO_CHUNK, checkout_err_to_errno,
 };
 
 #[inline]
@@ -76,6 +78,20 @@ fn copy_cpu_stats_to_user(
     uaccess::copy_to_user(&proc.address_space, out_ptr, raw)
 }
 
+fn copy_quota_snapshot_to_user(
+    proc: &UserProcess,
+    out_ptr: u64,
+    snap: &DomainQuotaSnapshot,
+) -> Result<(), i64> {
+    let raw = unsafe {
+        core::slice::from_raw_parts(
+            (snap as *const DomainQuotaSnapshot) as *const u8,
+            core::mem::size_of::<DomainQuotaSnapshot>(),
+        )
+    };
+    uaccess::copy_to_user(&proc.address_space, out_ptr, raw)
+}
+
 #[inline(never)]
 pub(super) fn sys_agent_domain(
     proc: &UserProcess,
@@ -83,7 +99,7 @@ pub(super) fn sys_agent_domain(
     a1: u64,
     a2: u64,
     a3: u64,
-    _a4: u64,
+    a4: u64,
 ) -> i64 {
     match op {
         DOMAIN_OP_CREATE => {
@@ -122,13 +138,29 @@ pub(super) fn sys_agent_domain(
                     return EACCES;
                 }
             }
-            let session_acct = proc.mem_account();
-            match domain::create_domain(
+            let (session_acct, dedicated_session) = if a4 != 0 {
+                // 仅允许无配额限制的宿主特权守护进程（例如 vexel-brokerd）为每个并发会话创建独立父 Session 账本
+                let Ok(sess_quota_pages) = u32::try_from(a4) else {
+                    return EINVAL;
+                };
+                if proc.mem_account().quota_pages().is_some() {
+                    return EPERM;
+                }
+                let fresh = Arc::new(SandboxMemAccount::new_unlimited());
+                if fresh.tighten_quota(sess_quota_pages).is_err() {
+                    return EINVAL;
+                }
+                (fresh, true)
+            } else {
+                (proc.mem_account(), false)
+            };
+            match domain::create_domain_ex(
                 proc.pid(),
                 &session_acct,
                 branch_id,
                 tool_quota_pages,
                 flags_cfg,
+                dedicated_session,
             ) {
                 Ok(id) => id as i64,
                 Err(e) => domain_err_to_errno(e),
@@ -184,8 +216,33 @@ pub(super) fn sys_agent_domain(
                 );
                 return EACCES;
             }
+            let inputs_root_opt = if a2 != 0 {
+                let s = match uaccess::copy_user_str(
+                    &proc.address_space,
+                    a2,
+                    uaccess::MAX_USER_STR_LEN,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        domain::abort_enter_domain(domain_id, proc.pid());
+                        return e;
+                    }
+                };
+                if !s.starts_with("/mnt/ext4/") || s.contains("..") {
+                    domain::abort_enter_domain(domain_id, proc.pid());
+                    return EINVAL;
+                }
+                Some(s)
+            } else {
+                None
+            };
             let branch_ctx_opt = if branch_id != 0 {
-                match BranchContext::from_wt_id(branch_id) {
+                let res = if let Some(inputs_root) = inputs_root_opt {
+                    BranchContext::from_wt_id_session(branch_id, Some(inputs_root))
+                } else {
+                    BranchContext::from_wt_id(branch_id)
+                };
+                match res {
                     Ok(c) => Some(c),
                     Err(e) => {
                         domain::abort_enter_domain(domain_id, proc.pid());
@@ -648,8 +705,74 @@ pub(super) fn sys_agent_domain(
                     let prev = sched::set_hierarchical_sched_enabled(val != 0);
                     i64::from(prev)
                 }
-                _ => EINVAL,
+                DOMAIN_OP_QUOTA_SNAPSHOT => {
+            if proc.in_cap_mode() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::READ,
+                    "DOMAIN_QUOTA_SNAP_CAPMODE_DENIED",
+                );
+                return ECAPMODE;
             }
+            let domain_id = a1;
+            let snap_out_ptr = a2;
+            if domain_id == 0 || snap_out_ptr == 0 {
+                return EINVAL;
+            }
+            if let Err(e) = uaccess::validate_user_range(
+                snap_out_ptr,
+                core::mem::size_of::<DomainQuotaSnapshot>(),
+            ) {
+                return e;
+            }
+            let snap = match domain::get_quota_snapshot(domain_id, proc.pid()) {
+                Ok(s) => s,
+                Err(e) => return domain_err_to_errno(e),
+            };
+            if let Err(e) = copy_quota_snapshot_to_user(proc, snap_out_ptr, &snap) {
+                return e;
+            }
+            0
+        }
+        _ => EINVAL,
+            }
+        }
+        DOMAIN_OP_QUOTA_SNAPSHOT => {
+            if proc.in_cap_mode() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    a1,
+                    CapRights::EMPTY,
+                    CapRights::READ,
+                    "DOMAIN_QUOTA_SNAP_CAPMODE_DENIED",
+                );
+                return ECAPMODE;
+            }
+            let domain_id = a1;
+            let snap_out_ptr = a2;
+            if domain_id == 0 || snap_out_ptr == 0 {
+                return EINVAL;
+            }
+            if let Err(e) = uaccess::validate_user_range(
+                snap_out_ptr,
+                core::mem::size_of::<DomainQuotaSnapshot>(),
+            ) {
+                return e;
+            }
+            let snap = match domain::get_quota_snapshot(domain_id, proc.pid()) {
+                Ok(s) => s,
+                Err(e) => return domain_err_to_errno(e),
+            };
+            if let Err(e) = copy_quota_snapshot_to_user(proc, snap_out_ptr, &snap) {
+                return e;
+            }
+            0
         }
         _ => EINVAL,
     }

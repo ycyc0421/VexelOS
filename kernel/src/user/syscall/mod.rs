@@ -91,6 +91,8 @@ pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
+pub const SYS_MKDIR: u64 = 83;
+pub const SYS_RMDIR: u64 = 84;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_CAP_DERIVE: u64 = 200;
 pub const SYS_CAP_REVOKE: u64 = 201;
@@ -126,6 +128,8 @@ pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
 pub const SANDBOX_OP_TTY_FG: u64 = 10;
 pub const SANDBOX_OP_PERF_CTL: u64 = 11;
 pub const SANDBOX_OP_GET_MM_ACCT: u64 = 12;
+pub const SANDBOX_OP_OPEN_BROKER_COM2: u64 = 13;
+pub const SANDBOX_OP_GET_CLOCK_INFO: u64 = 14;
 
 // `SYS_AGENT_DOMAIN` 子操作码
 pub const DOMAIN_OP_CREATE: u64 = 1;
@@ -141,6 +145,7 @@ pub const DOMAIN_OP_APPLY_IF_GEN: u64 = 10;
 pub const DOMAIN_OP_STATS_V1: u64 = 11;
 pub const DOMAIN_OP_SET_CPU_WEIGHT: u64 = 12;
 pub const DOMAIN_OP_SCHED_CTL: u64 = 13;
+pub const DOMAIN_OP_QUOTA_SNAPSHOT: u64 = 14;
 
 // `SYS_WT_CTL` 子操作码
 pub const WT_OP_OPEN: u64 = 1;
@@ -520,7 +525,15 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             drop(proc);
             user::terminate_current_user_task(status);
         }
-        SYS_WAITPID => proc_ipc::sys_waitpid(&proc, a1 as i64, a2),
+        SYS_WAITPID => proc_ipc::sys_waitpid(&proc, a1 as i64, a2, a3),
+        SYS_MKDIR => {
+            let Ok(mode) = u16::try_from(a2) else {
+                frame.set_ret(EINVAL);
+                return;
+            };
+            fs::sys_mkdir(&proc, a1, mode)
+        }
+        SYS_RMDIR => fs::sys_rmdir(&proc, a1),
         SYS_UNLINK => fs::sys_unlink(&proc, a1, a2),
         SYS_CAP_DERIVE => {
             let Ok(mask_bits) = u32::try_from(a2) else {
@@ -561,14 +574,6 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         let code = proc.kill_exit_code();
         drop(proc);
         user::terminate_current_user_task(code);
-    }
-
-    // 按 AbiPersonality 零锁分流：Linux 进程走独立 Linux x86_64 分发器，绝不暴露 VexelOS 200..=235 特权号
-    // 注意：按值传入 `proc` 以便 `exit`/`exit_group`/`kill(self)` 在调用 `terminate_current_user_task` 前显式 `drop(proc)`！
-    if proc.personality() == crate::user::AbiPersonality::Linux {
-        let ret = linux::dispatch_linux(proc, frame);
-        frame.set_ret(ret);
-        return;
     }
     frame.set_ret(ret);
 }

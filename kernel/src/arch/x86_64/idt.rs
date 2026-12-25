@@ -751,6 +751,16 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                             crate::sched::on_input_irq();
                         }
                     }
+                    3 => {
+                        let (rx_ev, tx_ev) = drivers::com2::on_irq();
+                        // 严格在唤醒等待者与 EventPoll 之前发送 EOI，防止切入新任务后 IRQ3 永久屏蔽
+                        if use_apic {
+                            apic::eoi();
+                        } else {
+                            pic::send_eoi(3);
+                        }
+                        drivers::com2::after_irq_wake(rx_ev, tx_ev);
+                    }
                     12 => {
                         let got_kbd = drivers::ps2::on_irq12();
                         if use_apic {

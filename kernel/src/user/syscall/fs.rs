@@ -180,7 +180,9 @@ pub(super) fn sys_read(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64) 
                 }
             }
         }
-        FdTarget::IpcChannel(_) | FdTarget::EventPoll(_) => EINVAL,
+        FdTarget::IpcChannel(ch) => ch.stream_read(proc, token_id, buf_ptr, len),
+        FdTarget::BrokerChannel(_) => crate::drivers::com2::read_user(proc, token_id, buf_ptr, len),
+        FdTarget::EventPoll(_) => EINVAL,
     }
 }
 
@@ -258,7 +260,11 @@ pub(super) fn sys_write(proc: &UserProcess, fd: u64, buf_ptr: u64, len_u64: u64)
             }
         }
         FdTarget::PseudoDev(_) => len as i64,
-        FdTarget::IpcChannel(_) | FdTarget::EventPoll(_) => EINVAL,
+        FdTarget::IpcChannel(ch) => ch.stream_write(proc, token_id, buf_ptr, len),
+        FdTarget::BrokerChannel(_) => {
+            crate::drivers::com2::write_user(proc, token_id, buf_ptr, len)
+        }
+        FdTarget::EventPoll(_) => EINVAL,
     }
 }
 
@@ -640,6 +646,12 @@ pub(super) fn sys_stat(proc: &UserProcess, fd_raw: u64, stat_buf_ptr: u64) -> i6
             mode: 0o666,
             file_type: 3, // CharDev
         },
+        FdTarget::BrokerChannel(_) => UserStat {
+            ino: 0x2F8,
+            size: 0,
+            mode: 0o600,
+            file_type: 3, // CharDev
+        },
     };
 
     let raw = unsafe {
@@ -749,6 +761,72 @@ pub(super) fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -
         resolved.fs.unlink(&resolved.rel_path)
     };
     match res {
+        Ok(()) => {
+            checkout::note_host_path_change(&resolved.abs_path);
+            0
+        }
+        Err(e) => vfs_err_to_errno(e),
+    }
+}
+
+/// 创建 VFS 目录（仅限非 `cap_mode` 且非受限分支的宿主进程，供 `vexel-brokerd` 管理 `/mnt/ext4/.cr_inputs`）。
+pub(super) fn sys_mkdir(proc: &UserProcess, path_ptr: u64, mode: u16) -> i64 {
+    if proc.in_cap_mode() || proc.has_branch_ctx() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapModeDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "CAPMODE_MKDIR",
+        );
+        return ECAPMODE;
+    }
+    let raw_path =
+        match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+    match vfs::mkdir(&raw_path, mode) {
+        Ok(_) => {
+            checkout::note_host_path_change(&raw_path);
+            0
+        }
+        Err(e) => vfs_err_to_errno(e),
+    }
+}
+
+/// 删除空 VFS 目录（仅限非 `cap_mode` 且非受限分支的宿主进程）。
+pub(super) fn sys_rmdir(proc: &UserProcess, path_ptr: u64) -> i64 {
+    if proc.in_cap_mode() || proc.has_branch_ctx() {
+        cap::record_cap_event(
+            proc.pid(),
+            AuditEventKind::CapModeDenied,
+            -1,
+            0,
+            CapRights::EMPTY,
+            CapRights::WRITE,
+            "CAPMODE_RMDIR",
+        );
+        return ECAPMODE;
+    }
+    let raw_path =
+        match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+    let resolved = match vfs::resolve_from("/", &raw_path) {
+        Ok(r) => r,
+        Err(e) => return vfs_err_to_errno(e),
+    };
+    if resolved.fs.read_only() {
+        return EROFS;
+    }
+    if resolved.leaf_is_dot_or_dotdot || resolved.rel_path.is_empty() {
+        return EINVAL;
+    }
+    match resolved.fs.unlink(&resolved.rel_path) {
         Ok(()) => {
             checkout::note_host_path_change(&resolved.abs_path);
             0

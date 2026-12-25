@@ -15,14 +15,26 @@ use crate::user::{MAX_AGENT_PROMPT_LEN, UserProcess, uaccess};
 use super::{
     EACCES, EBUSY, ECAPMODE, EFAULT, EINVAL, ENOMEM, ENOTDIR, EPERM, MAX_IO_CHUNK, O_ACCMODE,
     O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SANDBOX_OP_ALLOW_NET_ENDPOINT,
-    SANDBOX_OP_BIND_WT, SANDBOX_OP_ENABLE_ZERO_ON_FREE, SANDBOX_OP_GET_MEM_STAT,
-    SANDBOX_OP_GET_MM_ACCT, SANDBOX_OP_GET_PROMPT, SANDBOX_OP_GET_ROLE, SANDBOX_OP_MAP_TEMPLATE_2M,
-    SANDBOX_OP_PERF_CTL, SANDBOX_OP_SET_MEM_QUOTA, SANDBOX_OP_SET_ROLE, SANDBOX_OP_TTY_FG,
-    UserMmAccountingStat, UserSandboxMemStat, UserWtStat, WT_COMMIT_TRIM_OLDEST, WT_OP_APPLY,
-    WT_OP_COMMIT, WT_OP_DIFF, WT_OP_DISCARD, WT_OP_FENCE_BUMP, WT_OP_FORK, WT_OP_GC_DRAIN,
-    WT_OP_LIST, WT_OP_LOG, WT_OP_OPEN, WT_OP_RENAME, WT_OP_REWIND, WT_OP_STAT, WT_OP_UNLINK,
-    cap_err_to_errno, checkout_err_to_errno, read_syscall_count, total_syscalls,
+    SANDBOX_OP_BIND_WT, SANDBOX_OP_ENABLE_ZERO_ON_FREE, SANDBOX_OP_GET_CLOCK_INFO,
+    SANDBOX_OP_GET_MEM_STAT, SANDBOX_OP_GET_MM_ACCT, SANDBOX_OP_GET_PROMPT, SANDBOX_OP_GET_ROLE,
+    SANDBOX_OP_MAP_TEMPLATE_2M, SANDBOX_OP_OPEN_BROKER_COM2, SANDBOX_OP_PERF_CTL,
+    SANDBOX_OP_SET_MEM_QUOTA, SANDBOX_OP_SET_ROLE, SANDBOX_OP_TTY_FG, UserMmAccountingStat,
+    UserSandboxMemStat, UserWtStat, WT_COMMIT_TRIM_OLDEST, WT_OP_APPLY, WT_OP_COMMIT, WT_OP_DIFF,
+    WT_OP_DISCARD, WT_OP_FENCE_BUMP, WT_OP_FORK, WT_OP_GC_DRAIN, WT_OP_LIST, WT_OP_LOG,
+    WT_OP_OPEN, WT_OP_RENAME, WT_OP_REWIND, WT_OP_STAT, WT_OP_UNLINK, cap_err_to_errno,
+    checkout_err_to_errno, read_syscall_count, total_syscalls,
 };
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UserClockInfo {
+    clock_khz: u64,
+    mono_ticks: u64,
+    pit_hz: u32,
+    calibrated: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<UserClockInfo>() == 24);
 
 /// 将 `CommitLogEntry` 按显式小端字节序序列化为精确 64 字节切片（零对齐 UB、零栈填充泄漏）。
 fn encode_wt_log_entry(e: &checkout::CommitLogEntry) -> [u8; 64] {
@@ -437,6 +449,86 @@ pub(super) fn sys_sandbox_ctl(proc: &UserProcess, op: u64, arg1: u64, arg2: u64)
                 core::slice::from_raw_parts(
                     (&st as *const UserMmAccountingStat) as *const u8,
                     core::mem::size_of::<UserMmAccountingStat>(),
+                )
+            };
+            match uaccess::copy_to_user(&proc.address_space, arg1, raw) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        SANDBOX_OP_OPEN_BROKER_COM2 => {
+            if proc.in_cap_mode() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapModeDenied,
+                    -1,
+                    0,
+                    CapRights::EMPTY,
+                    CapRights::READ | CapRights::WRITE,
+                    "BROKER_COM2_CAPMODE_DENIED",
+                );
+                return ECAPMODE;
+            }
+            if proc.domain_id() != 0 || proc.has_branch_ctx() {
+                cap::record_cap_event(
+                    proc.pid(),
+                    AuditEventKind::CapDenied,
+                    -1,
+                    proc.domain_id(),
+                    CapRights::EMPTY,
+                    CapRights::READ | CapRights::WRITE,
+                    "BROKER_COM2_CONFINED_DENIED",
+                );
+                return EACCES;
+            }
+            let fd = match proc.cap_table.lock().reserve_fd() {
+                Ok(fd) => fd,
+                Err(e) => return cap_err_to_errno(e),
+            };
+            let handle = match crate::drivers::com2::open_channel() {
+                Ok(h) => h,
+                Err(e) => {
+                    proc.cap_table.lock().cancel_reserved_fd(fd);
+                    return e;
+                }
+            };
+            let rights = CapRights::READ | CapRights::WRITE | CapRights::STAT;
+            let token_id = match cap::create_root_token(rights) {
+                Ok(id) => id,
+                Err(e) => {
+                    drop(handle);
+                    proc.cap_table.lock().cancel_reserved_fd(fd);
+                    return cap_err_to_errno(e);
+                }
+            };
+            proc.cap_table.lock().commit_reserved_fd_ex(
+                fd,
+                token_id,
+                FdTarget::BrokerChannel(handle),
+                true, // cloexec=true，绝不跨 execve/fork 泄露给子进程
+            );
+            fd as i64
+        }
+        SANDBOX_OP_GET_CLOCK_INFO => {
+            if arg1 == 0 {
+                return EINVAL;
+            }
+            if let Err(e) =
+                uaccess::validate_user_range(arg1, core::mem::size_of::<UserClockInfo>())
+            {
+                return e;
+            }
+            let (clock_khz, mono_ticks, pit_hz, calibrated) = crate::arch::clock_info();
+            let info = UserClockInfo {
+                clock_khz,
+                mono_ticks,
+                pit_hz,
+                calibrated: u32::from(calibrated),
+            };
+            let raw = unsafe {
+                core::slice::from_raw_parts(
+                    (&info as *const UserClockInfo) as *const u8,
+                    core::mem::size_of::<UserClockInfo>(),
                 )
             };
             match uaccess::copy_to_user(&proc.address_space, arg1, raw) {

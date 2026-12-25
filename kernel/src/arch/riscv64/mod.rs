@@ -233,6 +233,14 @@ pub fn restore_irq(was_enabled: bool) {
     }
 }
 
+/// 返回系统频标与单调时钟信息 `(clock_khz, mono_ticks, pit_hz, calibrated)`。
+#[inline]
+pub fn clock_info() -> (u64, u64, u32, bool) {
+    let cal = timer::is_calibrated();
+    let khz = if cal { timer::tsc_per_ms().max(1) } else { 0 };
+    (khz, timer::ticks(), 100, cal)
+}
+
 #[inline]
 pub fn mono_ticks() -> u64 {
     timer::ticks()

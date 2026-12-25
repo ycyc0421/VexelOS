@@ -46,6 +46,10 @@ pub fn irq_smp_init(info: &BootInfo<'_>) {
     if apic_ok {
         apic::calibrate_and_start_bsp_timer();
     }
+    if !pit::is_calibrated() {
+        let _ = pit::calibrate_tsc(6);
+    }
+    let _com2_ok = crate::drivers::com2::init(!apic_ok);
     smp::init();
     crate::arch::random::reseed_from_hw();
 
@@ -186,6 +190,13 @@ pub fn tsc_per_ms() -> u64 {
     } else {
         5_000_000
     }
+}
+
+/// 返回系统频标与单调时钟信息 `(clock_khz, mono_ticks, pit_hz, calibrated)`。
+#[inline]
+pub fn clock_info() -> (u64, u64, u32, bool) {
+    let (khz, cal) = pit::tsc_khz();
+    (khz, pit::ticks(), pit::PIT_FREQ_HZ as u32, cal)
 }
 
 /// 读取单调硬件周期计数（非序列化快速路径 `RDTSC`）。

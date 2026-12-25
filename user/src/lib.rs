@@ -53,6 +53,9 @@ pub const SYS_CAP_REVOKE: u64 = 201;
 pub const SYS_CAP_RIGHTS: u64 = 202;
 pub const SYS_CAP_ENTER: u64 = 203;
 pub const SYS_SANDBOX_CTL: u64 = 204;
+pub const SYS_MKDIR: u64 = 83;
+pub const SYS_RMDIR: u64 = 84;
+pub const WNOHANG: u64 = 1;
 pub const SYS_FEXECVE: u64 = 205;
 pub const SYS_MMAP_FILE: u64 = 206;
 pub const SYS_WT_CREATE: u64 = 210;
@@ -82,6 +85,8 @@ pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
 pub const SANDBOX_OP_TTY_FG: u64 = 10;
 pub const SANDBOX_OP_PERF_CTL: u64 = 11;
 pub const SANDBOX_OP_GET_MM_ACCT: u64 = 12;
+pub const SANDBOX_OP_OPEN_BROKER_COM2: u64 = 13;
+pub const SANDBOX_OP_GET_CLOCK_INFO: u64 = 14;
 
 // `SYS_AGENT_DOMAIN` 子操作码
 pub const DOMAIN_OP_CREATE: u64 = 1;
@@ -97,6 +102,12 @@ pub const DOMAIN_OP_APPLY_IF_GEN: u64 = 10;
 pub const DOMAIN_OP_STATS_V1: u64 = 11;
 pub const DOMAIN_OP_SET_CPU_WEIGHT: u64 = 12;
 pub const DOMAIN_OP_SCHED_CTL: u64 = 13;
+pub const DOMAIN_OP_QUOTA_SNAPSHOT: u64 = 14;
+
+pub const DOMAIN_QUOTA_SNAPSHOT_VERSION: u32 = 1;
+pub const DOMAIN_OOM_SCOPE_NONE: u32 = 0;
+pub const DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN: u32 = 1;
+pub const DOMAIN_OOM_SCOPE_SESSION: u32 = 2;
 
 pub const DOMAIN_CPU_STATS_VERSION: u32 = 1;
 pub const DOMAIN_CPU_WEIGHT_MIN: u32 = 10;
@@ -1153,6 +1164,127 @@ pub fn sys_domain_create(branch_id: u64, tool_quota_pages: u32, flags: u64) -> i
             branch_id,
             tool_quota_pages as u64,
             flags,
+            0,
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UserClockInfo {
+    pub clock_khz: u64,
+    pub mono_ticks: u64,
+    pub pit_hz: u32,
+    pub calibrated: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DomainQuotaSnapshot {
+    pub version: u32,
+    pub oom_scope: u32,
+    pub tool_limit_pages: u32,
+    pub tool_used_pages: u32,
+    pub tool_peak_pages: u32,
+    pub session_limit_pages: u32,
+    pub session_used_pages: u32,
+    pub session_peak_pages: u32,
+    pub tool_quota_hits: u64,
+    pub session_quota_hits_total: u64,
+    pub session_quota_hits_delta: u64,
+    pub reserved: u64,
+}
+
+#[inline]
+pub fn sys_mkdir(path_nul: &[u8], mode: u16) -> i64 {
+    if !is_nul_terminated(path_nul) {
+        return EINVAL;
+    }
+    unsafe { syscall2(SYS_MKDIR, path_nul.as_ptr() as u64, mode as u64) }
+}
+
+#[inline]
+pub fn sys_rmdir(path_nul: &[u8]) -> i64 {
+    if !is_nul_terminated(path_nul) {
+        return EINVAL;
+    }
+    unsafe { syscall1(SYS_RMDIR, path_nul.as_ptr() as u64) }
+}
+
+#[inline]
+pub fn sys_waitpid_nohang(pid: i64, status: &mut i32) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_WAITPID,
+            pid as u64,
+            (status as *mut i32) as u64,
+            WNOHANG,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_sandbox_open_broker_com2() -> i64 {
+    unsafe { syscall3(SYS_SANDBOX_CTL, SANDBOX_OP_OPEN_BROKER_COM2, 0, 0) }
+}
+
+#[inline]
+pub fn sys_sandbox_get_clock_info(info: &mut UserClockInfo) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_SANDBOX_CTL,
+            SANDBOX_OP_GET_CLOCK_INFO,
+            (info as *mut UserClockInfo) as u64,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_create_ex(
+    branch_id: u64,
+    tool_quota_pages: u32,
+    flags: u64,
+    session_quota_pages: u32,
+) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_CREATE,
+            branch_id,
+            tool_quota_pages as u64,
+            flags,
+            session_quota_pages as u64,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_enter_session(domain_id: u64, inputs_root_nul: &[u8]) -> i64 {
+    if !is_nul_terminated(inputs_root_nul) {
+        return EINVAL;
+    }
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_ENTER,
+            domain_id,
+            inputs_root_nul.as_ptr() as u64,
+            0,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn sys_domain_quota_snapshot(domain_id: u64, snap: &mut DomainQuotaSnapshot) -> i64 {
+    unsafe {
+        syscall5(
+            SYS_AGENT_DOMAIN,
+            DOMAIN_OP_QUOTA_SNAPSHOT,
+            domain_id,
+            (snap as *mut DomainQuotaSnapshot) as u64,
+            0,
             0,
         )
     }

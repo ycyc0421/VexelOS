@@ -18,9 +18,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::agent::checkout;
 use crate::agent::quota;
 use crate::agent::receipt::{
-    DOMAIN_CPU_WEIGHT_DEFAULT, DOMAIN_CPU_WEIGHT_MAX, DOMAIN_CPU_WEIGHT_MIN, DomainCpuStats,
-    ExecutionReceipt, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_COMMITTED, RECEIPT_FLAG_CONFLICT_LOST,
-    RECEIPT_FLAG_EXITED, RECEIPT_FLAG_OOM_HIT, RECEIPT_FLAG_ORPHANS_REAPED,
+    DOMAIN_CPU_WEIGHT_DEFAULT, DOMAIN_CPU_WEIGHT_MAX, DOMAIN_CPU_WEIGHT_MIN,
+    DOMAIN_OOM_SCOPE_NONE, DOMAIN_OOM_SCOPE_SESSION, DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN,
+    DOMAIN_QUOTA_SNAPSHOT_VERSION, DomainCpuStats, DomainQuotaSnapshot, ExecutionReceipt,
+    RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_COMMITTED, RECEIPT_FLAG_CONFLICT_LOST, RECEIPT_FLAG_EXITED,
+    RECEIPT_FLAG_OOM_HIT, RECEIPT_FLAG_ORPHANS_REAPED,
 };
 use crate::arch::cpu;
 use crate::mm::address_space::SandboxMemAccount;
@@ -91,6 +93,10 @@ struct AgentDomain {
     cpu_stats_slot: Option<(u16, u32)>,
     /// 域关闭瞬间冻结的 [`DomainCpuStats`] 最终快照（支持 `close` 后 `destroy` 前精确读取）。
     frozen_cpu_stats: Option<DomainCpuStats>,
+    /// 域创建瞬间记录的父 `Session` 账本配额命中基线（用于精确区分 `session` 与 `tool_subdomain` OOM）。
+    session_quota_hits_start: u64,
+    /// 域关闭瞬间冻结的两级配额与 `oom_scope` 快照。
+    frozen_quota_snapshot: Option<DomainQuotaSnapshot>,
 }
 
 impl AgentDomain {
@@ -120,6 +126,8 @@ impl AgentDomain {
             frozen_diff: None,
             cpu_stats_slot: None,
             frozen_cpu_stats: None,
+            session_quota_hits_start: 0,
+            frozen_quota_snapshot: None,
         }
     }
 
@@ -175,12 +183,16 @@ impl AgentDomain {
     fn snapshot_receipt_locked(&self, live_diff: Option<(u32, u32, u32, u64)>) -> ExecutionReceipt {
         let now_tsc = self.end_tsc.unwrap_or_else(cpu::rdtsc_ordered);
         let cycles = now_tsc.saturating_sub(self.start_tsc).max(1);
-        let (peak_pages, oom_from_acct) = match self.mem_account {
+        let (peak_pages, oom_from_tool) = match self.mem_account {
             Some(ref acct) => (acct.peak_pages() as u64, acct.quota_hits() > 0),
             None => (0, false),
         };
+        let oom_from_sess = self
+            .session_account
+            .as_ref()
+            .is_some_and(|s| s.quota_hits() > self.session_quota_hits_start);
         let mut flags = self.receipt_flags;
-        if oom_from_acct {
+        if oom_from_tool || oom_from_sess {
             flags |= RECEIPT_FLAG_OOM_HIT;
         }
         if self.orphans_reaped > 0 {
@@ -204,6 +216,48 @@ impl AgentDomain {
             sec_denies: self.sec_denies,
             orphans_reaped: self.orphans_reaped,
             branch_gen,
+        }
+    }
+
+    fn snapshot_quota_locked(&self) -> DomainQuotaSnapshot {
+        let tool_snap = self
+            .mem_account
+            .as_ref()
+            .map(|a| quota::snapshot(a))
+            .unwrap_or_default();
+        let sess_snap = self
+            .session_account
+            .as_ref()
+            .map(|a| quota::snapshot(a))
+            .unwrap_or_default();
+        if let Some(mut frozen) = self.frozen_quota_snapshot {
+            frozen.tool_used_pages = tool_snap.used_pages;
+            frozen.session_used_pages = sess_snap.used_pages;
+            return frozen;
+        }
+        let session_hits_delta = sess_snap
+            .quota_hits
+            .saturating_sub(self.session_quota_hits_start);
+        let oom_scope = if session_hits_delta > 0 {
+            DOMAIN_OOM_SCOPE_SESSION
+        } else if tool_snap.quota_hits > 0 || (self.receipt_flags & RECEIPT_FLAG_OOM_HIT) != 0 {
+            DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN
+        } else {
+            DOMAIN_OOM_SCOPE_NONE
+        };
+        DomainQuotaSnapshot {
+            version: DOMAIN_QUOTA_SNAPSHOT_VERSION,
+            oom_scope,
+            tool_limit_pages: tool_snap.limit_pages,
+            tool_used_pages: tool_snap.used_pages,
+            tool_peak_pages: tool_snap.peak_pages,
+            session_limit_pages: sess_snap.limit_pages,
+            session_used_pages: sess_snap.used_pages,
+            session_peak_pages: sess_snap.peak_pages,
+            tool_quota_hits: tool_snap.quota_hits,
+            session_quota_hits_total: sess_snap.quota_hits,
+            session_quota_hits_delta: session_hits_delta,
+            reserved: 0,
         }
     }
 }
@@ -263,6 +317,7 @@ impl DomainRegistry {
                 dom.branch_id = branch_id;
                 dom.flags_cfg = flags_cfg;
                 dom.state = DomainState::Creating;
+                dom.session_quota_hits_start = session_account.quota_hits();
                 dom.session_account = Some(session_account);
                 dom.start_tsc = cpu::rdtsc_ordered();
                 return Ok(next_gen);
@@ -434,12 +489,33 @@ impl Drop for DomainCreateTx {
 /// 2. 锁外为目标分支申请带代次的独占写租约（同分支第二个并发写域返回 `DomainError::Busy` -> `EBUSY`）；
 /// 3. 锁外派生子账本并按共同父级净额语义改绑工作空间存量；
 /// 4. 全部成功才发布为 `Active`，任意中间失败由 [`DomainCreateTx`] 严格按逆序撤销。
+#[allow(dead_code)]
 pub fn create_domain(
     creator_pid: Tid,
     session_account: &Arc<SandboxMemAccount>,
     branch_id: u64,
     tool_quota_pages: u32,
     flags_cfg: u64,
+) -> Result<u64, DomainError> {
+    create_domain_ex(
+        creator_pid,
+        session_account,
+        branch_id,
+        tool_quota_pages,
+        flags_cfg,
+        false,
+    )
+}
+
+/// 事务化创建一个新的 `AgentDomain`；当 `adopt_session_if_no_tool` 为 `true` 且 `tool_quota_pages == 0` 时，
+/// 入域子进程直接采纳传入的独立 `session_account` 作为其 VM/工作空间计费账本。
+pub fn create_domain_ex(
+    creator_pid: Tid,
+    session_account: &Arc<SandboxMemAccount>,
+    branch_id: u64,
+    tool_quota_pages: u32,
+    flags_cfg: u64,
+    adopt_session_if_no_tool: bool,
 ) -> Result<u64, DomainError> {
     if (flags_cfg & !DOMAIN_FLAG_AUTO_REAP) != 0 {
         return Err(DomainError::InvalidArg);
@@ -471,6 +547,8 @@ pub fn create_domain(
         let acct = quota::derive_tool_account(session_account, tool_quota_pages)
             .map_err(|_| DomainError::PermissionDenied)?;
         Some(acct)
+    } else if adopt_session_if_no_tool {
+        Some(Arc::clone(session_account))
     } else {
         None
     };
@@ -946,7 +1024,26 @@ fn reap_domain_internal(
     if let Some(fc) = frozen_cpu {
         dom.frozen_cpu_stats = Some(fc);
     }
+    if dom.frozen_quota_snapshot.is_none() {
+        dom.frozen_quota_snapshot = Some(dom.snapshot_quota_locked());
+    }
     Ok(dom.snapshot_receipt_locked(live_diff))
+}
+
+/// 读取指定执行域当前或关闭后冻结的两级配额与 `oom_scope` 快照（64 字节）。
+pub fn get_quota_snapshot(
+    domain_id: u64,
+    caller_pid: Tid,
+) -> Result<DomainQuotaSnapshot, DomainError> {
+    SandboxMemAccount::drain_deferred_vm_refunds();
+    let reg = DOMAIN_REGISTRY.lock();
+    let Some(dom) = reg.get(domain_id) else {
+        return Err(DomainError::NotFound);
+    };
+    if dom.creator_pid != caller_pid {
+        return Err(DomainError::PermissionDenied);
+    }
+    Ok(dom.snapshot_quota_locked())
 }
 
 /// 读取指定域当前或最终的 [`ExecutionReceipt`]。

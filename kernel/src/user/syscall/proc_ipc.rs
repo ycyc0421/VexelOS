@@ -104,12 +104,23 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
     child_tid as i64
 }
 
-pub(super) fn sys_waitpid(proc: &Arc<UserProcess>, target_pid: i64, status_ptr: u64) -> i64 {
-    let (waited_pid, exit_code) =
-        match user::waitpid_peek_for_parent(proc.pid(), target_pid, Some(proc)) {
-            Ok(pair) => pair,
-            Err(e) => return e,
-        };
+pub(super) fn sys_waitpid(
+    proc: &Arc<UserProcess>,
+    target_pid: i64,
+    status_ptr: u64,
+    options: u64,
+) -> i64 {
+    let nohang = (options & 1) != 0;
+    let (waited_pid, exit_code) = match user::waitpid_peek_for_parent_ex(
+        proc.pid(),
+        target_pid,
+        Some(proc),
+        nohang,
+    ) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return 0,
+        Err(e) => return e,
+    };
 
     if status_ptr != 0 {
         let bytes = exit_code.to_le_bytes();
@@ -869,8 +880,11 @@ pub(super) fn sys_ipc_send(
             };
             (entry.token_id, entry.target.clone())
         };
-        // 防循环 FD 传递环路：严禁在 IPC 通道中传递 IpcChannel 或 EventPoll 句柄（彻底杜绝 Arc 循环引用泄漏）
-        if matches!(parent_target, FdTarget::IpcChannel(_) | FdTarget::EventPoll(_)) {
+        // 防循环 FD 传递环路与特权通道泄露：严禁在 IPC 通道中传递 IpcChannel / EventPoll / BrokerChannel 句柄
+        if matches!(
+            parent_target,
+            FdTarget::IpcChannel(_) | FdTarget::EventPoll(_) | FdTarget::BrokerChannel(_)
+        ) {
             return EINVAL;
         }
 

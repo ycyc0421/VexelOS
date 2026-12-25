@@ -470,6 +470,67 @@ impl Drop for TransferredCap {
     }
 }
 
+/// 双向 IPC 通道每方向字节流环形缓冲容量（64 KiB，按需堆分配，供 `CR_BROKER_FD` 全双工 `read`/`write` 使用）。
+const IPC_STREAM_BUF_SIZE: usize = 65_536;
+
+struct IpcStreamRing {
+    buf: Box<[u8]>,
+    head: usize,
+    len: usize,
+}
+
+impl IpcStreamRing {
+    fn try_new() -> Option<Box<Self>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(IPC_STREAM_BUF_SIZE).ok()?;
+        v.resize(IPC_STREAM_BUF_SIZE, 0);
+        Some(Box::new(Self {
+            buf: v.into_boxed_slice(),
+            head: 0,
+            len: 0,
+        }))
+    }
+
+    #[inline]
+    fn free(&self) -> usize {
+        IPC_STREAM_BUF_SIZE.saturating_sub(self.len)
+    }
+
+    fn peek(&self, dst: &mut [u8]) -> usize {
+        let n = dst.len().min(self.len);
+        if n == 0 {
+            return 0;
+        }
+        let first = (IPC_STREAM_BUF_SIZE - self.head).min(n);
+        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        if n > first {
+            dst[first..n].copy_from_slice(&self.buf[..n - first]);
+        }
+        n
+    }
+
+    fn consume(&mut self, count: usize) {
+        let n = count.min(self.len);
+        self.head = (self.head + n) % IPC_STREAM_BUF_SIZE;
+        self.len -= n;
+    }
+
+    fn write(&mut self, src: &[u8]) -> usize {
+        let n = src.len().min(self.free());
+        if n == 0 {
+            return 0;
+        }
+        let tail = (self.head + self.len) % IPC_STREAM_BUF_SIZE;
+        let first = (IPC_STREAM_BUF_SIZE - tail).min(n);
+        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
+        if n > first {
+            self.buf[..n - first].copy_from_slice(&src[first..n]);
+        }
+        self.len += n;
+        n
+    }
+}
+
 struct IpcMessage {
     payload: Vec<u8>,
     cap: Option<TransferredCap>,
@@ -477,6 +538,7 @@ struct IpcMessage {
 
 struct IpcChannelState {
     queues: [VecDeque<IpcMessage>; 2],
+    streams: [Option<Box<IpcStreamRing>>; 2],
     open_ends: [usize; 2],
 }
 
@@ -484,6 +546,7 @@ impl IpcChannelState {
     fn new() -> Self {
         Self {
             queues: [VecDeque::new(), VecDeque::new()],
+            streams: [None, None],
             open_ends: [1, 1],
         }
     }
@@ -524,18 +587,24 @@ impl IpcChannelCore {
         self.state.lock().open_ends[side] > 0
     }
 
-    /// 供 `EventPoll` 计算通道实时就绪事件掩码。
+    /// 供 `EventPoll` 计算通道实时就绪事件掩码（同时覆盖消息队列与全双工字节流缓冲）。
     pub fn epoll_readiness(&self, side: usize) -> u32 {
         let g = self.state.lock();
         let peer = 1 - side;
         let mut mask = 0u32;
-        if !g.queues[side].is_empty() {
+        let stream_in = g.streams[side].as_ref().is_some_and(|s| s.len > 0);
+        if !g.queues[side].is_empty() || stream_in {
             mask |= epoll::EPOLLIN;
         }
         if g.open_ends[peer] == 0 {
             mask |= epoll::EPOLLHUP;
-        } else if g.queues[peer].len() < MAX_IPC_QUEUE {
-            mask |= epoll::EPOLLOUT;
+        } else {
+            let stream_out = g.streams[peer]
+                .as_ref()
+                .map_or(true, |s| s.free() > 0);
+            if g.queues[peer].len() < MAX_IPC_QUEUE && stream_out {
+                mask |= epoll::EPOLLOUT;
+            }
         }
         mask
     }
@@ -631,6 +700,147 @@ impl IpcChannelEnd {
         self.core.wake_side(peer);
         epoll::notify_event();
         Ok(msg_len)
+    }
+
+    /// 全双工字节流读取（供标准 POSIX `read()` 与 `vexel-brokerd` 复用 `SYS_IPC_PAIR` 信道）：
+    /// - 缓冲有数据时立即返回 `1..=min(len, 4096)` 字节；
+    /// - 缓冲为空且对端已关闭返回 `0` (EOF)，否则休眠等待唤醒。
+    #[inline(never)]
+    pub fn stream_read(
+        &self,
+        proc: &UserProcess,
+        token_id: CapTokenId,
+        buf_ptr: u64,
+        len: usize,
+    ) -> i64 {
+        let want = len.min(PIPE_BOUNCE_SIZE);
+        if want == 0 {
+            return 0;
+        }
+        if let Err(e) = uaccess::validate_user_range(buf_ptr, want) {
+            return e;
+        }
+        let peer = 1 - self.side;
+        let mut kbuf = [0u8; PIPE_BOUNCE_SIZE];
+
+        loop {
+            if proc.is_killed() {
+                return EINTR;
+            }
+            if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::READ) {
+                return EREVOKED;
+            }
+            let seq_before = self.core.event_seq.load(Ordering::SeqCst);
+            let (peeked, peer_open) = {
+                let g = self.core.state.lock();
+                let n = g.streams[self.side]
+                    .as_ref()
+                    .map_or(0, |s| s.peek(&mut kbuf[..want]));
+                (n, g.open_ends[peer])
+            };
+            if peeked > 0 {
+                if let Err(e) = uaccess::copy_to_user(&proc.address_space, buf_ptr, &kbuf[..peeked])
+                {
+                    return e;
+                }
+                {
+                    let mut g = self.core.state.lock();
+                    if let Some(s) = g.streams[self.side].as_mut() {
+                        s.consume(peeked);
+                    }
+                }
+                self.core.event_seq.fetch_add(1, Ordering::SeqCst);
+                self.core.wake_side(peer);
+                epoll::notify_event();
+                return peeked as i64;
+            }
+            if peer_open == 0 {
+                return 0;
+            }
+            wait_seq_or_yield(
+                &self.core.waiters[self.side],
+                &self.core.event_seq,
+                seq_before,
+                5,
+            );
+        }
+    }
+
+    /// 全双工字节流写入（有可用空间时立即写入并返回写入字节数，不阻塞多会话事件循环；满时休眠，对端已关返回 `EPIPE`）。
+    #[inline(never)]
+    pub fn stream_write(
+        &self,
+        proc: &UserProcess,
+        token_id: CapTokenId,
+        buf_ptr: u64,
+        len: usize,
+    ) -> i64 {
+        let want = len.min(PIPE_BOUNCE_SIZE);
+        if want == 0 {
+            return 0;
+        }
+        if let Err(e) = uaccess::validate_user_range(buf_ptr, want) {
+            return e;
+        }
+        let mut kbuf = [0u8; PIPE_BOUNCE_SIZE];
+        if let Err(e) = uaccess::copy_from_user(&proc.address_space, buf_ptr, &mut kbuf[..want]) {
+            return e;
+        }
+        let peer = 1 - self.side;
+
+        loop {
+            if proc.is_killed() {
+                return EINTR;
+            }
+            if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::WRITE) {
+                return EREVOKED;
+            }
+            let seq_before = self.core.event_seq.load(Ordering::SeqCst);
+            // 若对端字节流缓冲尚未分配，在锁外可失败分配后再安装，严禁在 IrqSpinLock 内分配大块内存
+            let need_alloc = {
+                let g = self.core.state.lock();
+                if g.open_ends[peer] == 0 {
+                    return EPIPE;
+                }
+                g.streams[peer].is_none()
+            };
+            if need_alloc {
+                let Some(fresh) = IpcStreamRing::try_new() else {
+                    return crate::user::syscall::ENOMEM;
+                };
+                let mut g = self.core.state.lock();
+                if g.streams[peer].is_none() {
+                    g.streams[peer] = Some(fresh);
+                }
+            }
+            let (written, peer_open) = {
+                let mut g = self.core.state.lock();
+                let open = g.open_ends[peer];
+                if open == 0 {
+                    (0, 0)
+                } else {
+                    let n = g.streams[peer]
+                        .as_mut()
+                        .map_or(0, |s| s.write(&kbuf[..want]));
+                    (n, open)
+                }
+            };
+            if peer_open == 0 {
+                return EPIPE;
+            }
+            if written > 0 {
+                self.core.event_seq.fetch_add(1, Ordering::SeqCst);
+                self.core.wake_side(peer);
+                epoll::notify_event();
+                return written as i64;
+            }
+            wait_seq_or_yield(
+                &self.core.waiters[self.side],
+                &self.core.event_seq,
+                seq_before,
+                5,
+            );
+        }
     }
 
     /// 从本端接收一条 IPC 消息（含可选转移能力），严格按 `timeout_ms` 阻塞或超时，

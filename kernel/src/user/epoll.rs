@@ -88,6 +88,7 @@ enum EpollTarget {
         handle: TcpHandle,
     },
     ConsoleStdin,
+    BrokerChannel,
 }
 
 struct EpollEntry {
@@ -115,6 +116,7 @@ impl EpollEntry {
             },
             EpollTarget::Tcp { handle } => !tcp::is_handle_alive(*handle),
             EpollTarget::ConsoleStdin => false,
+            EpollTarget::BrokerChannel => !crate::drivers::com2::is_available(),
         }
     }
 
@@ -139,6 +141,7 @@ impl EpollEntry {
             },
             EpollTarget::Tcp { handle } => tcp::epoll_readiness(*handle),
             EpollTarget::ConsoleStdin => crate::drivers::tty::epoll_readiness_for_pid(caller_pid),
+            EpollTarget::BrokerChannel => crate::drivers::com2::epoll_readiness(),
         };
         raw & (self.interest | EPOLLERR | EPOLLHUP)
     }
@@ -195,6 +198,7 @@ impl EventPoll {
                         handle: sock.handle,
                     },
                     FdTarget::ConsoleStdin => EpollTarget::ConsoleStdin,
+                    FdTarget::BrokerChannel(_) => EpollTarget::BrokerChannel,
                     // 严格拒绝嵌套监视 EventPoll（杜绝 Arc 环）及非流式目标
                     FdTarget::EventPoll(_)
                     | FdTarget::VfsFile(_)

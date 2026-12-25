@@ -1007,6 +1007,7 @@ fn linux_fstat(proc: &UserProcess, fd: u64, stat_ptr: u64) -> i64 {
             st_blksize: 4096,
             ..LinuxStat::default()
         },
+        FdTarget::BrokerChannel(_) => return EBADF,
         FdTarget::VfsFile(file_arc) => {
             let f = file_arc.lock();
             match f.fs.stat_bound(&f.rel_path, f.ino) {
@@ -1201,6 +1202,7 @@ fn linux_lseek(proc: &UserProcess, fd: u64, offset: i64, whence: u64) -> i64 {
     };
     match target {
         FdTarget::PseudoDev(_) => 0,
+        FdTarget::BrokerChannel(_) => EBADF,
         FdTarget::VfsFile(file_arc) => {
             let mut f = file_arc.lock();
             let base: i64 = match whence {

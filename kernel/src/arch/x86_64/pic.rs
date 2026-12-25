@@ -78,6 +78,21 @@ pub fn disable_all() {
     }
 }
 
+/// 解除单条 8259A PIC 外部中断线屏蔽（仅在未启用 xAPIC + IOAPIC 回退模式下由已探测外设调用，例如 COM2 IRQ 3）。
+pub fn unmask_irq(irq: u8) {
+    unsafe {
+        if irq < 8 {
+            let mask = inb(PIC1_DATA) & !(1u8 << irq);
+            outb(PIC1_DATA, mask);
+            io_wait();
+        } else if irq < 16 {
+            let mask = inb(PIC2_DATA) & !(1u8 << (irq - 8));
+            outb(PIC2_DATA, mask);
+            io_wait();
+        }
+    }
+}
+
 /// 读取主片当前 In-Service Register (ISR)。
 #[inline]
 fn read_master_isr() -> u8 {

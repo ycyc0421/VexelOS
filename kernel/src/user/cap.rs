@@ -546,6 +546,7 @@ pub enum FdTarget {
     IpcChannel(crate::user::ipc::IpcChannelEnd),
     EventPoll(Arc<crate::user::epoll::EventPoll>),
     PseudoDev(PseudoDevKind),
+    BrokerChannel(#[allow(dead_code)] Arc<crate::drivers::com2::BrokerChannelHandle>),
 }
 
 /// 单个带能力令牌的进程文件描述符槽位。
@@ -625,6 +626,10 @@ impl CapTable {
         let mut entries = alloc_empty_cap_slots()?;
         for (i, slot) in self.entries.iter().enumerate() {
             if let CapSlot::Occupied(entry) = slot {
+                // 特权宿主机 COM2 通道句柄绝不跨 fork 继承给任何子进程/沙箱
+                if matches!(entry.target, FdTarget::BrokerChannel(_)) {
+                    continue;
+                }
                 clone_token_ref(entry.token_id);
                 entries[i] = CapSlot::Occupied(CapFdEntry {
                     token_id: entry.token_id,
@@ -657,14 +662,14 @@ impl CapTable {
     pub fn strip_tcp_sockets(&mut self) -> Vec<CapFdEntry> {
         let mut removed = Vec::new();
         for slot in self.entries.iter_mut() {
-            let is_tcp = matches!(
+            let is_privileged = matches!(
                 slot,
                 CapSlot::Occupied(CapFdEntry {
-                    target: FdTarget::TcpSocket(_),
+                    target: FdTarget::TcpSocket(_) | FdTarget::BrokerChannel(_),
                     ..
                 })
             );
-            if is_tcp {
+            if is_privileged {
                 let old = core::mem::replace(slot, CapSlot::Empty);
                 if let CapSlot::Occupied(entry) = old {
                     release_token(entry.token_id);
