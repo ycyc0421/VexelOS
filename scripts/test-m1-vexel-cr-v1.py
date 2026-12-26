@@ -585,6 +585,7 @@ def do_handshake(client: VxCrClient) -> dict[str, Any]:
     assert ack["max_concurrent_sessions"] >= 4
     assert ack["min_session_quota_pages"] == 16
     assert ack["max_session_quota_pages"] == 32768
+    assert ack["workspace_exec_supported"] is True
     assert "reconcile_after_restart" in ack["capabilities"]
     assert "broker_fd_v1" in ack["capabilities"]
     assert "execution_receipt_v1" in ack["capabilities"]
@@ -596,6 +597,7 @@ def prepare_session(client: VxCrClient, cfg: dict[str, Any]) -> int:
     msg = client.recv_matching(lambda m: m.msg_type == MSG_SESSION_PREPARE, timeout_s=15.0)
     body = json.loads(msg.payload.decode("utf-8"))
     assert body.get("ok") is True, f"SESSION_PREPARE failed: {body}"
+    assert body["workspace_exec"] is cfg.get("workspace_exec", False), body
     dom_id = body["session_domain_id"]
     assert dom_id > 0 and msg.session_domain_id == dom_id
     return dom_id
@@ -662,6 +664,38 @@ def cancel_session(client: VxCrClient, dom_id: int) -> dict[str, Any]:
     return prep_rcpt["quota_snap"]
 
 
+def check_workspace_exec(client: VxCrClient, agent: bytes) -> None:
+    for payload in (
+        b'{"workspace_exec":"true"}', b'{"workspace_exec":1}', b'{"workspace_exec":null}',
+        b'{"workspace_exec":true,"workspace_exec":false}', b'{"workspace_exec":trueX}',
+        br'{"workspace_exec":true,"workspace\u005fexec":false}',
+    ):
+        client.send_message(MSG_SESSION_PREPARE, 0, payload)
+        msg = client.recv_matching(lambda m: m.msg_type == MSG_SESSION_PREPARE, timeout_s=15.0)
+        assert msg.session_domain_id == 0
+        assert json.loads(msg.payload) == {"ok": False, "error": "invalid_workspace_exec"}
+
+    # Reuse the enabled slot with a legacy request and an explicit denial.
+    for cfg in ({"workspace_exec": True}, {}, {"workspace_exec": False}, {"meta": {"workspace_exec": True}}):
+        enabled = cfg.get("workspace_exec", False)
+        dom = prepare_session(client, dict(cfg, argv=["/usr/bin/cr_mock_agent", "--mode", "workspace-exec"]))
+        assert query_session(client, dom)["workspace_exec"] is enabled
+        put_input_file(client, dom, "agent.elf", agent)
+        start_session(client, dom)
+        receipt = client.recv_matching(
+            lambda m: m.session_domain_id == dom and m.msg_type == MSG_RECEIPT_SNAPSHOT,
+            timeout_s=30.0 * TIMEOUT_SCALE,
+        )
+        result = parse_receipt_196(receipt.payload)["receipt"]
+        assert result["exit_code"] == (0 if enabled else 13), (cfg, result)
+        client.recv_matching(lambda m: m.session_domain_id == dom and m.msg_type == MSG_SESSION_EXITED)
+        stopped = query_session(client, dom)
+        assert stopped["state"] == "stopped" and stopped["workspace_exec"] is enabled
+        assert destroy_session(client, dom)["used_pages_after"] == 0
+        assert query_session(client, dom)["state"] == "not_found"
+    print("PASS [workspace_exec]: true -> exec, omitted/false/nested -> EACCES, 6 rejected, used_after=0")
+
+
 def check_quota_contract(client: VxCrClient) -> None:
     # Keep one live domain across rejections, then fill every remaining slot.
     first = prepare_session(client, {})
@@ -701,6 +735,7 @@ def reconnect_and_reconcile(client: VxCrClient, uds_path: str) -> VxCrClient:
     agent = "/usr/bin/cr_mock_agent"
     dom = prepare_session(client, {
         "run_id": "e2e-5-reconnect",
+        "workspace_exec": True,
         "argv": [agent, "--mode", "contest", "--problem-id", "RESTART", "--large-submit", "100000"],
     })
     put_input_file(client, dom, "problem.txt", b"RESTART")
@@ -729,7 +764,8 @@ def reconnect_and_reconcile(client: VxCrClient, uds_path: str) -> VxCrClient:
     client = connect_com2(uds_path)
     assert do_handshake(client)["boot_id_u64"] == boot_id
     assert client.tx_seq == client.rx_expected_seq == 2
-    assert query_session(client, dom)["state"] == "alive"
+    alive = query_session(client, dom)
+    assert alive["state"] == "alive" and alive["workspace_exec"] is True
     assert query_session(client, 0)["state"] == "not_found"
 
     # A second restart leaves a truncated physical header in the UART.
@@ -739,9 +775,11 @@ def reconnect_and_reconcile(client: VxCrClient, uds_path: str) -> VxCrClient:
     client = connect_com2(uds_path)
     assert do_handshake(client)["boot_id_u64"] == boot_id
     assert client.tx_seq == client.rx_expected_seq == 2
-    assert query_session(client, dom)["state"] == "alive"
+    alive = query_session(client, dom)
+    assert alive["state"] == "alive" and alive["workspace_exec"] is True
     cancel_session(client, dom)
     stopped = query_session(client, dom)
+    assert stopped["workspace_exec"] is True
     assert stopped["state"] == "stopped" and stopped["flags"] & RECEIPT_FLAG_ABORTED
     assert destroy_session(client, dom)["used_pages_after"] == 0
     assert query_session(client, dom)["state"] == "not_found"
@@ -815,6 +853,8 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         )
 
         check_quota_contract(client)
+        with open(os.path.join(work_dir, "cr_mock_agent"), "rb") as agent:
+            check_workspace_exec(client, agent.read())
 
         # =====================================================================
         # E2E-1: Single session full offline contest + >80 KiB chunked INPUT + ~100 KiB chunked judge.submit

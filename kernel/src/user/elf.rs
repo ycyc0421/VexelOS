@@ -964,11 +964,14 @@ pub fn load_exec_image(
     // 初始化进程 brk 堆基址与上界（紧接主映像之后，限制虚拟跨度 <= 32 MiB 且不超过 USER_MMAP_BASE / stack_guard_va）
     let brk_base = align_up(main.end, PAGE_SIZE_4K).max(USER_MIN_ADDR);
     let brk_cap = brk_base.saturating_add(32 * 1024 * 1024);
-    let brk_max = if brk_base < USER_MMAP_BASE {
+    let mut brk_max = if brk_base < USER_MMAP_BASE {
         brk_cap.min(USER_MMAP_BASE).min(stack_guard_va)
     } else {
         brk_cap.min(stack_guard_va)
     };
+    if main.needs_interp && brk_base < crate::mm::addr::USER_MMAP_LIMIT {
+        brk_max = brk_max.min(crate::mm::addr::USER_MMAP_LIMIT);
+    }
     addr_space.init_brk(brk_base, brk_max);
 
     // 映射带底端 4 KiB 未映射 Guard Page 的用户栈：
