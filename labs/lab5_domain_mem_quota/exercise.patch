@@ -48,10 +48,10 @@ index 431d3cf..a1ab66b 100644
  }
  
 diff --git a/kernel/src/mm/address_space.rs b/kernel/src/mm/address_space.rs
-index e16c136..560127a 100644
+index 66a84e2..3c18f74 100644
 --- a/kernel/src/mm/address_space.rs
 +++ b/kernel/src/mm/address_space.rs
-@@ -1031,29 +1031,12 @@ impl SandboxMemAccount {
+@@ -1080,29 +1080,12 @@ impl SandboxMemAccount {
  
      /// 仅在当前账本层执行原子配额检查与扣减（供 `try_charge_common_inner` 按严格 `child -> parent` 序调用）。
      fn try_charge_self_only(&self, pages: u32, record_hit: bool) -> Result<u32, ()> {
@@ -60,13 +60,13 @@ index e16c136..560127a 100644
 -            let cur = self.used_pages.load(Ordering::Acquire);
 -            let Some(next) = cur.checked_add(pages) else {
 -                if record_hit {
--                    self.record_quota_hit();
+-                    self.record_self_quota_hit();
 -                }
 -                return Err(());
 -            };
 -            if quota != MEM_QUOTA_UNLIMITED && next > quota {
 -                if record_hit {
--                    self.record_quota_hit();
+-                    self.record_self_quota_hit();
 -                }
 -                return Err(());
 -            }
@@ -87,7 +87,7 @@ index e16c136..560127a 100644
      }
  
      /// 原子记账检查：按严格 `child -> parent` 顺序尝试向两级账本预扣 `pages` 页；
-@@ -1062,19 +1045,14 @@ impl SandboxMemAccount {
+@@ -1111,20 +1094,14 @@ impl SandboxMemAccount {
          if pages == 0 {
              return Ok(());
          }
@@ -100,6 +100,7 @@ index e16c136..560127a 100644
 -            self.rollback_used_self_only(pages);
 -            if record_hit {
 -                self.quota_hits.fetch_add(1, Ordering::AcqRel);
+-                self.parent_quota_hits.fetch_add(1, Ordering::AcqRel);
 -            }
 -            return Err(());
 +        // TODO(Lab 5A): Perform non-blocking deferred-refund draining first, then charge
