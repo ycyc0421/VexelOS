@@ -576,6 +576,8 @@ def do_handshake(client: VxCrClient) -> dict[str, Any]:
     assert ack["abi_profile"] == "vexelos-x86_64-musl-abi-v1"
     assert ack["clock_khz"] > 0
     assert ack["max_concurrent_sessions"] >= 4
+    assert ack["min_session_quota_pages"] == 16
+    assert ack["max_session_quota_pages"] == 32768
     assert "broker_fd_v1" in ack["capabilities"]
     assert "execution_receipt_v1" in ack["capabilities"]
     return ack
@@ -632,6 +634,58 @@ def query_session(client: VxCrClient, dom_id: int) -> dict[str, Any]:
         timeout_s=10.0,
     )
     return json.loads(msg.payload.decode("utf-8"))
+
+
+def cancel_prepared(client: VxCrClient, dom_id: int) -> dict[str, Any]:
+    client.send_message(MSG_SESSION_CANCEL, dom_id, b"{}")
+    prep_rcpt_msg = client.recv_matching(
+        lambda m: m.msg_type == MSG_RECEIPT_SNAPSHOT and m.session_domain_id == dom_id,
+        timeout_s=15.0 * TIMEOUT_SCALE,
+    )
+    prep_rcpt = parse_receipt_196(prep_rcpt_msg.payload)
+    assert (prep_rcpt["receipt"]["flags"] & RECEIPT_FLAG_ABORTED) != 0
+    prep_cack = json.loads(
+        client.recv_matching(
+            lambda m: m.msg_type == MSG_SESSION_CANCEL_ACK and m.session_domain_id == dom_id,
+            timeout_s=10.0 * TIMEOUT_SCALE,
+        ).payload.decode("utf-8")
+    )
+    assert prep_cack.get("ok") is True and prep_cack.get("aborted") is True
+    return prep_rcpt["quota_snap"]
+
+
+def check_quota_contract(client: VxCrClient) -> None:
+    # Keep one live domain across rejections, then fill every remaining slot.
+    first = prepare_session(client, {})
+    invalid = [
+        {"session_quota_pages": pages}
+        for pages in (4, 15, 32769, 65536, -1, 1 << 64, 16.5)
+    ] + [
+        {"session_quota_pages": 512, "tool_quota_pages": 513},
+        {"session_quota_pages": 32768, "tool_quota_pages": 65536},
+        {"tool_quota_pages": 4097},
+        {"tool_quota_pages": -1},
+    ]
+    for cfg in invalid:
+        client.send_message(MSG_SESSION_PREPARE, 0, json.dumps(cfg).encode())
+        msg = client.recv_matching(lambda m: m.msg_type == MSG_SESSION_PREPARE, timeout_s=15.0)
+        body = json.loads(msg.payload)
+        assert msg.session_domain_id == 0 and body == {"ok": False, "error": "quota_out_of_range"}, (
+            f"unexpected quota rejection for {cfg}: domain={msg.session_domain_id}, reply={body}"
+        )
+
+    domains = [first]
+    for session, tool in [(16, 1), (32768, 32768), (0, 0)]:
+        domains.append(prepare_session(client, {"session_quota_pages": session, "tool_quota_pages": tool}))
+    # This isolated VM issues consecutive IDs on each domain creation attempt.
+    assert domains == list(range(first, first + 4)), f"rejected request consumed a domain ID: {domains}"
+    unlimited = (1 << 32) - 1
+    expected = [(4096, unlimited), (16, 1), (32768, 32768), (4096, unlimited)]
+    for dom_id, limits in zip(domains, expected):
+        snap = cancel_prepared(client, dom_id)
+        assert (snap["session_limit_pages"], snap["tool_limit_pages"]) == limits, snap
+        assert destroy_session(client, dom_id)["used_pages_after"] == 0
+    print(f"PASS [quota]: session=16..32768, {len(invalid)} rejected, 4/4 slots usable, receipts exact, used_after=0")
 
 
 def run_all_tests(iso_path: str, repo_root: str) -> None:
@@ -697,6 +751,8 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
             f"PASS [E2E-1a]: HELLO_REQ/ACK boot_id={hello['boot_id']} "
             f"clock_khz={hello['clock_khz']} max_sessions={hello['max_concurrent_sessions']}"
         )
+
+        check_quota_contract(client)
 
         # =====================================================================
         # E2E-1: Single session full offline contest + >80 KiB chunked INPUT + ~100 KiB chunked judge.submit
@@ -932,20 +988,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
                 "argv": ["/usr/bin/cr_mock_agent", "--mode", "contest"],
             },
         )
-        client.send_message(MSG_SESSION_CANCEL, dom_prep, b"{}")
-        prep_rcpt_msg = client.recv_matching(
-            lambda m: m.msg_type == MSG_RECEIPT_SNAPSHOT and m.session_domain_id == dom_prep,
-            timeout_s=15.0 * TIMEOUT_SCALE,
-        )
-        prep_rcpt = parse_receipt_196(prep_rcpt_msg.payload)
-        assert (prep_rcpt["receipt"]["flags"] & RECEIPT_FLAG_ABORTED) != 0
-        prep_cack = json.loads(
-            client.recv_matching(
-                lambda m: m.msg_type == MSG_SESSION_CANCEL_ACK and m.session_domain_id == dom_prep,
-                timeout_s=10.0 * TIMEOUT_SCALE,
-            ).payload.decode("utf-8")
-        )
-        assert prep_cack.get("ok") is True and prep_cack.get("aborted") is True
+        cancel_prepared(client, dom_prep)
         # Attempting SESSION_START after Prepared cancel MUST fail with invalid_state
         client.send_message(MSG_SESSION_START, dom_prep, b"{}")
         prep_start_resp = json.loads(

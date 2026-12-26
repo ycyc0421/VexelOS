@@ -73,6 +73,9 @@ const MSG_STDOUT_CHUNK: u16 = 0x0210;
 const MSG_STDERR_CHUNK: u16 = 0x0211;
 
 const MAX_SESSIONS: usize = 4;
+const MIN_SESSION_QUOTA_PAGES: u32 = 16;
+const MAX_SESSION_QUOTA_PAGES: u32 = 32_768;
+const DEFAULT_SESSION_QUOTA_PAGES: u32 = 4096;
 const MAX_INPUT_FILES: usize = 16;
 const MAX_INPUT_DIRS: usize = 32;
 const MAX_ARGS: usize = 12;
@@ -360,6 +363,34 @@ fn json_get_u64(json: &[u8], key: &[u8]) -> Option<u64> {
         digits += 1;
     }
     if digits > 0 { Some(val) } else { None }
+}
+
+// Missing and zero quotas request defaults. A malformed or overflowing value
+// must never fall back to a different budget or be parsed as a numeric prefix.
+fn quota_pages(json: &[u8], key: &[u8]) -> Option<u32> {
+    let Some(start) = find_json_key(json, key) else {
+        return Some(0);
+    };
+    let rest = &json[start..];
+    let end = rest.iter().position(|&b| matches!(b, b',' | b'}'))?;
+    let digits = rest[..end].trim_ascii_end();
+    if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0')
+        || !digits.iter().all(u8::is_ascii_digit)
+        || find_json_key(&rest[end..], key).is_some()
+    {
+        return None;
+    }
+    core::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+fn session_quotas(payload: &[u8]) -> Option<(u32, u32)> {
+    let session = match quota_pages(payload, b"session_quota_pages")? {
+        0 => DEFAULT_SESSION_QUOTA_PAGES,
+        pages @ MIN_SESSION_QUOTA_PAGES..=MAX_SESSION_QUOTA_PAGES => pages,
+        _ => return None,
+    };
+    let tool = quota_pages(payload, b"tool_quota_pages")?;
+    (tool <= session).then_some((session, tool))
 }
 
 fn json_parse_string_at(json: &[u8], start_quote: usize, out: &mut [u8]) -> Option<(usize, usize)> {
@@ -1708,6 +1739,10 @@ impl BrokerDaemon {
         w.push_bool(self.clock_calibrated);
         w.push_bytes(b",\"max_concurrent_sessions\":");
         w.push_u64(MAX_SESSIONS as u64);
+        w.push_bytes(b",\"min_session_quota_pages\":");
+        w.push_u64(MIN_SESSION_QUOTA_PAGES as u64);
+        w.push_bytes(b",\"max_session_quota_pages\":");
+        w.push_u64(MAX_SESSION_QUOTA_PAGES as u64);
         w.push_bytes(
             b",\"capabilities\":[\"multi_session_shared_host\",\"execution_receipt_v1\",\"domain_cpu_stats_v1\",\"reconcile_after_restart\",\"broker_fd_v1\"]}",
         );
@@ -1716,6 +1751,14 @@ impl BrokerDaemon {
 
     #[inline(never)]
     fn handle_session_prepare(&mut self, payload: &[u8]) {
+        let Some((session_quota_pages, tool_quota_pages)) = session_quotas(payload) else {
+            self.send_message(
+                MSG_SESSION_PREPARE,
+                0,
+                b"{\"ok\":false,\"error\":\"quota_out_of_range\"}",
+            );
+            return;
+        };
         let Some(slot_idx) = self.alloc_slot() else {
             self.send_message(
                 MSG_SESSION_PREPARE,
@@ -1725,12 +1768,6 @@ impl BrokerDaemon {
             return;
         };
 
-        let session_quota_pages = json_get_u64(payload, b"session_quota_pages")
-            .unwrap_or(4096)
-            .clamp(16, 32_768) as u32;
-        let tool_quota_pages = json_get_u64(payload, b"tool_quota_pages")
-            .unwrap_or(0)
-            .min(session_quota_pages as u64) as u32;
         let cpu_weight = json_get_u64(payload, b"cpu_weight")
             .unwrap_or(100)
             .clamp(10, 1000) as u32;
