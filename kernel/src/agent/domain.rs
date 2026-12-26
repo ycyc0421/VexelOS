@@ -40,6 +40,8 @@ const PID_MAP_CAP: usize = 256;
 
 /// `DOMAIN_OP_CREATE` 标志位：根进程退出时自动异步标记并唤醒收割残留子孙进程。
 pub const DOMAIN_FLAG_AUTO_REAP: u64 = 1 << 0;
+/// Opt in to Linux execve of executable files in this domain's leased /workspace.
+pub const DOMAIN_FLAG_WORKSPACE_EXEC: u64 = 1 << 1;
 /// `DOMAIN_OP_CLOSE` 标志位：显式中止域（置 `RECEIPT_FLAG_ABORTED` 并强杀含根进程在内的全部成员）。
 pub const DOMAIN_CLOSE_ABORT: u64 = 1 << 0;
 
@@ -527,7 +529,9 @@ pub fn create_domain_ex(
     flags_cfg: u64,
     adopt_session_if_no_tool: bool,
 ) -> Result<u64, DomainError> {
-    if (flags_cfg & !DOMAIN_FLAG_AUTO_REAP) != 0 {
+    if flags_cfg & !(DOMAIN_FLAG_AUTO_REAP | DOMAIN_FLAG_WORKSPACE_EXEC) != 0
+        || (flags_cfg & DOMAIN_FLAG_WORKSPACE_EXEC != 0 && branch_id == 0)
+    {
         return Err(DomainError::InvalidArg);
     }
 
@@ -645,6 +649,18 @@ pub fn abort_enter_domain(domain_id: u64, pid: Tid) {
             dom.root_pid = None;
         }
     }
+}
+
+/// Authorize a member against the live domain and pass its lease generation to the checkout.
+pub fn workspace_exec_lease(domain_id: u64, pid: Tid, branch_id: u64) -> Option<u64> {
+    let reg = DOMAIN_REGISTRY.lock();
+    let dom = reg.get(domain_id)?;
+    (dom.state == DomainState::Active
+        && dom.flags_cfg & DOMAIN_FLAG_WORKSPACE_EXEC != 0
+        && dom.branch_id == branch_id
+        && dom.write_lease_gen != 0
+        && dom.has_member(pid))
+        .then_some(dom.write_lease_gen)
 }
 
 /// 供 `sys_fork` 调用：在派生子进程前验证域处于活跃态且未触及 `MAX_DOMAIN_MEMBERS (64)` 硬上限。

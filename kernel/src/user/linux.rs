@@ -37,6 +37,8 @@ impl Thread {
 pub(crate) struct Process {
     pub cmdline: IrqSpinLock<String>,
     pub session_start: AtomicU64,
+    // Live workers may still execute userspace. Workers include pending stack/CR3 reaps.
+    pub live_workers: AtomicU32,
     pub workers: AtomicU32,
     pub session: AtomicU32,
     pub pgid: AtomicU32,
@@ -53,6 +55,7 @@ impl Process {
         Self {
             cmdline: IrqSpinLock::new(String::new()),
             session_start: AtomicU64::new(pit::ticks()),
+            live_workers: AtomicU32::new(0),
             workers: AtomicU32::new(0),
             session: AtomicU32::new(0),
             pgid: AtomicU32::new(0),
@@ -326,6 +329,15 @@ pub fn clone_thread(
     }
 }
 
+// Called by the exiting leader or by execve after the last worker committed to exit.
+// The old address space must survive until every worker has switched away from its CR3.
+pub fn wait_for_worker_reap(proc: &UserProcess) {
+    while proc.linux.workers.load(Ordering::Acquire) != 0 {
+        sched::reap_exited();
+        sched::yield_now();
+    }
+}
+
 pub fn exit_thread(proc: Arc<UserProcess>, status: i32, group: bool) -> ! {
     let tid = sched::current_tid_lockfree();
     let leader = proc.pid();
@@ -334,6 +346,10 @@ pub fn exit_thread(proc: Arc<UserProcess>, status: i32, group: bool) -> ! {
     }
     if proc.is_killed() {
         sched::interrupt_linux(leader);
+    }
+    if tid != leader {
+        // Publish before clear_child_tid makes pthread_join return on another CPU.
+        proc.linux.live_workers.fetch_sub(1, Ordering::AcqRel);
     }
     if let Some(thread) = sched::current_linux_thread() {
         let addr = thread.clear_tid.swap(0, Ordering::AcqRel);
@@ -352,12 +368,7 @@ pub fn exit_thread(proc: Arc<UserProcess>, status: i32, group: bool) -> ! {
         drop(proc);
         sched::exit_current();
     }
-    // Keep the process identity alive until every worker has left its CR3
-    // and the reaper has released all worker stack charges.
-    while proc.linux.workers.load(Ordering::Acquire) != 0 {
-        sched::reap_exited();
-        sched::yield_now();
-    }
+    wait_for_worker_reap(&proc);
     let code = if proc.is_killed() {
         proc.kill_exit_code()
     } else {

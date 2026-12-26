@@ -89,9 +89,9 @@ impl BranchContext {
 pub enum BranchRoute {
     /// 透明落入绑定 Checkout 内的规范相对路径（如 `"src/app.rs"`；`""` 表示分支根 `/workspace`）。
     BranchRel { branch_id: u64, rel_path: String },
-    /// 只读冻结输入资产路径（仅允许只读打开/stat/readdir，任何写/创建/删除/改名必须返回 `-EROFS`）。
+    /// 只读冻结输入与系统库路径（仅允许只读打开/stat/readdir，任何写/创建/删除/改名必须返回 `-EROFS`）。
     ReadOnlyInputs { abs_path: String },
-    /// 仅允许只读执行系统 `/bin/*` 或 `/usr/bin/*` 静态工具镜像（不可写、不可删）。
+    /// 只读系统工具（不可写、不可删）。
     ReadOnlySysBin,
     /// 安全无副作用伪字符设备（`/dev/null`, `/dev/zero`, `/dev/urandom`）。
     PseudoDev(crate::user::cap::PseudoDevKind),
@@ -146,6 +146,14 @@ pub fn route_posix_path(
         };
     }
 
+    // System trees must never normalize into writable session paths.
+    if ctx.session_view
+        && matches!(raw_path.split('/').find(|s| !s.is_empty() && *s != "."), Some("usr" | "lib" | "bin"))
+        && raw_path.split('/').any(|s| s == "..")
+    {
+        return BranchRoute::EscapeDenied("system path traversal");
+    }
+
     // 绝对路径：逐分量规范化（禁止以任何中间 `..` 绕出分支边界后再折回）
     let mut parts: Vec<&str> = Vec::new();
     for seg in raw_path.split('/') {
@@ -170,7 +178,7 @@ pub fn route_posix_path(
         s
     };
 
-    // 标准会话视图（`/workspace` RW + `/inputs` RO + `/tmp` RW + `/dev/{null,zero,urandom}` + `/proc/self/exe` + `/bin` & `/usr/bin` RO）
+    // 标准会话视图（`/workspace` RW + `/inputs` RO + `/tmp` RW + `/dev/{null,zero,urandom}` + `/proc/self/exe` + 系统工具与库 RO）
     if ctx.session_view {
         // Never let VFS walk host directories on the way to a proc entry.
         if (norm_abs == "/proc" || norm_abs.starts_with("/proc/"))
@@ -225,8 +233,19 @@ pub fn route_posix_path(
             }
             return BranchRoute::EscapeDenied("session inputs_root not configured");
         }
+        // Permit loader reads and stat without granting direct execve of library paths.
+        if (norm_abs == "/etc/ld-musl-x86_64.path"
+            || ["/lib", "/usr/lib", "/usr/include"].iter().any(|root| {
+                norm_abs == *root || norm_abs.strip_prefix(*root).is_some_and(|s| s.starts_with('/'))
+            }))
+            && !raw_path.contains("..")
+        {
+            return BranchRoute::ReadOnlyInputs { abs_path: norm_abs };
+        }
         if (norm_abs == "/bin"
             || norm_abs.starts_with("/bin/")
+            || norm_abs == "/usr/libexec"
+            || norm_abs.starts_with("/usr/libexec/")
             || norm_abs == "/usr/bin"
             || norm_abs.starts_with("/usr/bin/"))
             && !raw_path.contains("..")

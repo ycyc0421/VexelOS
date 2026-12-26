@@ -348,6 +348,19 @@ impl Checkout {
         Ok(written)
     }
 
+    pub(super) fn chmod_file(&mut self, rel: &str, mode: u16) -> Result<(), CheckoutError> {
+        self.ensure_mutable_branch()?;
+        let norm = normalize_rel_path(rel)?;
+        self.check_rel_policy(&norm, true)?;
+        self.ensure_dirty_file_for_write(&norm, true)?;
+        let Some(DirtyEntry::File { mode: current, .. }) = self.dirty.entries.get_mut(&norm) else {
+            return Err(CheckoutError::InvalidPath);
+        };
+        *current = mode & 0o777;
+        self.note_branch_mutation(&norm);
+        Ok(())
+    }
+
     pub(super) fn write_at(&mut self, rel: &str, offset: u64, data: &[u8], enforce_secret: bool) -> Result<usize, CheckoutError> {
         self.ensure_mutable_branch()?;
         let norm = normalize_rel_path(rel)?;

@@ -19,7 +19,8 @@
 use core::ptr;
 
 use vexel_user::{
-    CAP_EXEC, CAP_READ, CAP_STAT, CAP_WRITE, DOMAIN_CLOSE_ABORT, DOMAIN_OOM_SCOPE_SESSION,
+    CAP_EXEC, CAP_READ, CAP_STAT, CAP_WRITE, DOMAIN_CLOSE_ABORT, DOMAIN_FLAG_WORKSPACE_EXEC,
+    DOMAIN_OOM_SCOPE_SESSION,
     DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN, DomainCpuStats, DomainQuotaSnapshot, EPOLL_CTL_ADD,
     EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EpollEvent,
     ExecutionReceipt, IPC_PAIR_NONBLOCK_A, O_CREAT, O_EXEC, O_RDONLY, O_RDWR, O_TRUNC, PROT_READ,
@@ -393,6 +394,59 @@ fn session_quotas(payload: &[u8]) -> Option<(u32, u32)> {
     (tool <= session).then_some((session, tool))
 }
 
+// Only a unique top-level boolean may grant execution. Skip strings and
+// nested extension values without allocating or recursing on the user stack.
+fn workspace_exec_policy(payload: &[u8]) -> Option<bool> {
+    let object = payload.trim_ascii().strip_prefix(b"{")?.strip_suffix(b"}")?;
+    let mut rest = object.trim_ascii_start();
+    let mut policy = None;
+    let mut escaped_key = false;
+    while !rest.is_empty() {
+        let (_, end) = json_parse_string_at(rest, 0, &mut [])?;
+        let key = &rest[1..end - 1];
+        escaped_key |= key.contains(&b'\\');
+        rest = rest[end..].trim_ascii_start().strip_prefix(b":")?.trim_ascii_start();
+        let mut pos = 0;
+        let mut depth = 0usize;
+        while pos < rest.len() {
+            match rest[pos] {
+                b'"' => {
+                    (_, pos) = json_parse_string_at(rest, pos, &mut [])?;
+                    continue;
+                }
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.checked_sub(1)?,
+                b',' if depth == 0 => break,
+                _ => {}
+            }
+            pos += 1;
+        }
+        if depth != 0 || pos == 0 {
+            return None;
+        }
+        if key == b"workspace_exec" {
+            if policy.is_some() {
+                return None;
+            }
+            policy = Some(match rest[..pos].trim_ascii_end() {
+                b"true" => true,
+                b"false" => false,
+                _ => return None,
+            });
+        }
+        if pos == rest.len() {
+            break;
+        }
+        rest = rest[pos + 1..].trim_ascii_start();
+        if rest.is_empty() {
+            return None;
+        }
+    }
+    // The v1 parser does not decode Unicode escapes in keys. Avoid aliases.
+    let enabled = policy.unwrap_or(false);
+    (!enabled || !escaped_key).then_some(enabled)
+}
+
 fn json_parse_string_at(json: &[u8], start_quote: usize, out: &mut [u8]) -> Option<(usize, usize)> {
     if start_quote >= json.len() || json[start_quote] != b'"' {
         return None;
@@ -560,6 +614,7 @@ struct SessionSlot {
     fd_stderr: i64,
     broker_epoll_out: bool,
     inputs_frozen: bool,
+    workspace_exec: bool,
 
     inputs_dir: [u8; 64],
     inputs_dir_len: usize,
@@ -624,6 +679,7 @@ impl SessionSlot {
         self.fd_stderr = -1;
         self.broker_epoll_out = false;
         self.inputs_frozen = false;
+        self.workspace_exec = false;
         self.inputs_dir_len = 0;
         self.input_file_count = 0;
         self.input_dir_count = 0;
@@ -1825,6 +1881,7 @@ impl BrokerDaemon {
         w.push_u64(MIN_SESSION_QUOTA_PAGES as u64);
         w.push_bytes(b",\"max_session_quota_pages\":");
         w.push_u64(MAX_SESSION_QUOTA_PAGES as u64);
+        w.push_bytes(b",\"workspace_exec_supported\":true");
         w.push_bytes(
             b",\"capabilities\":[\"multi_session_shared_host\",\"execution_receipt_v1\",\"domain_cpu_stats_v1\",\"reconcile_after_restart\",\"broker_fd_v1\"]}",
         );
@@ -1838,6 +1895,14 @@ impl BrokerDaemon {
                 MSG_SESSION_PREPARE,
                 0,
                 b"{\"ok\":false,\"error\":\"quota_out_of_range\"}",
+            );
+            return;
+        };
+        let Some(workspace_exec) = workspace_exec_policy(payload) else {
+            self.send_message(
+                MSG_SESSION_PREPARE,
+                0,
+                b"{\"ok\":false,\"error\":\"invalid_workspace_exec\"}",
             );
             return;
         };
@@ -1876,7 +1941,8 @@ impl BrokerDaemon {
         }
         let wt_id = wt_raw as u64;
 
-        let dom_raw = sys_domain_create_ex(wt_id, tool_quota_pages, 0, session_quota_pages);
+        let flags = if workspace_exec { DOMAIN_FLAG_WORKSPACE_EXEC } else { 0 };
+        let dom_raw = sys_domain_create_ex(wt_id, tool_quota_pages, flags, session_quota_pages);
         if dom_raw <= 0 {
             let _ = sys_wt_discard(wt_id, WT_DISCARD_SYNC_FREE, 0);
             self.send_message(
@@ -1902,6 +1968,7 @@ impl BrokerDaemon {
         let s = &mut self.sessions[slot_idx];
         s.reset_runtime();
         s.state = SessionState::Prepared;
+        s.workspace_exec = workspace_exec;
         s.domain_id = domain_id;
         s.wt_id = wt_id;
         s.inputs_dir[..in_dir_len + 1].copy_from_slice(&in_dir[..in_dir_len + 1]);
@@ -1934,6 +2001,8 @@ impl BrokerDaemon {
         w.push_u64(domain_id);
         w.push_bytes(b",\"wt_id\":");
         w.push_u64(wt_id);
+        w.push_bytes(b",\"workspace_exec\":");
+        w.push_bool(s.workspace_exec);
         w.push_bytes(b"}");
         self.send_message(MSG_SESSION_PREPARE, domain_id, w.as_slice());
     }
@@ -2683,6 +2752,8 @@ impl BrokerDaemon {
                 w.push_hex64(self.boot_id);
                 w.push_bytes(b"\",\"session_domain_id\":");
                 w.push_u64(session_domain_id);
+                w.push_bytes(b",\"workspace_exec\":");
+                w.push_bool(s.workspace_exec);
                 if s.state == SessionState::Stopped && s.has_receipt {
                     w.push_bytes(b",\"exit_code\":");
                     w.push_i64(s.receipt.exit_code);

@@ -25,12 +25,12 @@ use crate::sync::IrqSpinLock;
 
 /// 单用户进程最大 VMA 数量配额（128 槽位，支持静态 PIE + musl `mallocng` 分段映射）。
 pub const MAX_USER_VMAS: usize = 128;
-/// 单用户进程最大常驻物理页数配额（4096 页 = 16 MiB，覆盖静态 BusyBox + 工作堆与栈）。
-pub const MAX_USER_RESIDENT_PAGES: usize = 4096;
+/// 单进程常驻页安全上限（128 MiB）；实际分配还需通过域和会话两级实时配额。
+pub const MAX_USER_RESIDENT_PAGES: usize = 32768;
 /// 单用户进程最大并发 2 MiB 共享模板 VMA 数（防止反复映射模板消耗页表帧）。
 const MAX_USER_TEMPLATE_VMAS: usize = 4;
-/// 单次文件 `SYS_MMAP_FILE` 允许映射的最大字节数（2 MiB）。
-pub const MAX_FILE_MMAP_BYTES: u64 = 2 * 1024 * 1024;
+/// 单次文件 `SYS_MMAP_FILE` 允许映射的最大字节数（32 MiB）。
+pub const MAX_FILE_MMAP_BYTES: u64 = 32 * 1024 * 1024;
 /// 全局单调递增的沙箱内存配额账本唯一 ID（避开 `0` 与 `buddy::PFN_NONE`）。
 static NEXT_SANDBOX_ACCOUNT_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -1459,6 +1459,55 @@ impl Drop for SharedElfChargeLease {
     }
 }
 
+/// Charge the complete snapshot before reading the file or replacing a MAP_FIXED range.
+/// Frames stay private until installed, so file I/O needs no address-space lock.
+pub struct PrivateFilePages {
+    account: Arc<SandboxMemAccount>,
+    frames: Vec<PhysAddr>,
+}
+
+impl PrivateFilePages {
+    pub fn new(account: Arc<SandboxMemAccount>, len: u64, sensitive: bool) -> Result<Self, VmmError> {
+        if len == 0 || len > MAX_FILE_MMAP_BYTES {
+            return Err(VmmError::InvalidFlags);
+        }
+        let pages = len.div_ceil(PAGE_SIZE_4K) as u32;
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(pages as usize).map_err(|_| VmmError::OutOfMemory)?;
+        account.try_charge_vm_blocking(pages).map_err(|_| VmmError::OutOfMemory)?;
+        let mut snapshot = Self { account, frames };
+        for i in 0..pages {
+            let Some(frame) = buddy::alloc_user_frame_for_account(
+                KERNEL_BUDDY_HEADROOM_FRAMES,
+                sensitive,
+                snapshot.account.id(),
+            ) else {
+                snapshot.account.release_vm(pages - i);
+                return Err(VmmError::OutOfMemory);
+            };
+            snapshot.frames.push(frame);
+        }
+        Ok(snapshot)
+    }
+
+    pub fn page_mut(&mut self, index: usize) -> &mut [u8] {
+        // SAFETY: each frame is uniquely owned and has no user mapping yet.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.frames[index].as_mut_ptr(), PAGE_SIZE_4K as usize)
+        }
+    }
+}
+
+impl Drop for PrivateFilePages {
+    fn drop(&mut self) {
+        let unused = self.frames.len() as u32;
+        for frame in self.frames.drain(..) {
+            buddy::free_frame(frame);
+        }
+        self.account.release_vm(unused);
+    }
+}
+
 /// 单进程隔离用户地址空间（独占用户半区 PML4 + PCID + 进程私有 VMA 表 + 统一沙箱内存配额账本）。
 pub struct AddressSpace {
     pml4_phys: PhysAddr,
@@ -1840,7 +1889,7 @@ impl AddressSpace {
         prot_flags: VmaFlags,
         name: &'static str,
     ) -> Result<u64, VmmError> {
-        const MAX_ANON_MMAP_BYTES: u64 = (MAX_USER_RESIDENT_PAGES as u64) * PAGE_SIZE_4K; // 8 MiB
+        const MAX_ANON_MMAP_BYTES: u64 = (MAX_USER_RESIDENT_PAGES as u64) * PAGE_SIZE_4K;
         if len == 0 || len > MAX_ANON_MMAP_BYTES {
             return Err(VmmError::InvalidFlags);
         }
@@ -3716,19 +3765,17 @@ impl AddressSpace {
         Ok(start)
     }
 
-    /// 供 Linux `mmap(MAP_PRIVATE)` 映射非 ext4 文件（如 `/wt` Checkout 或只读 `initrd`）的私有预加载快照：
-    /// 逐页分配并受 `SandboxMemAccount` 与 `W^X` 管控，支持 `MAP_FIXED` / `MAP_FIXED_NOREPLACE`。
-    pub fn alloc_private_bytes_vma_linux(
+    /// Install a precharged private snapshot. Only mapped pages transfer to the address space.
+    pub fn map_private_file_pages(
         &mut self,
         addr: u64,
-        len: u64,
         prot_flags: VmaFlags,
         fixed: bool,
         fixed_noreplace: bool,
-        data: &[u8],
+        mut snapshot: PrivateFilePages,
     ) -> Result<u64, VmmError> {
-        if len == 0 || len > MAX_FILE_MMAP_BYTES {
-            return Err(VmmError::InvalidFlags);
+        if !Arc::ptr_eq(&self.mem_account, &snapshot.account) {
+            return Err(VmmError::PermissionDenied);
         }
         if prot_flags.contains(VmaFlags::WRITE | VmaFlags::EXEC) {
             return Err(VmmError::PermissionDenied);
@@ -3736,11 +3783,8 @@ impl AddressSpace {
         if !fixed && self.vmas.len() >= MAX_USER_VMAS {
             return Err(VmmError::OutOfMemory);
         }
-        let aligned_len = align_up(len, PAGE_SIZE_4K);
-        if aligned_len < len {
-            return Err(VmmError::NoVirtualSpace);
-        }
-        let pages = (aligned_len / PAGE_SIZE_4K) as usize;
+        let pages = snapshot.frames.len();
+        let aligned_len = pages as u64 * PAGE_SIZE_4K;
         if self.resident_pages.saturating_add(pages) > MAX_USER_RESIDENT_PAGES {
             return Err(VmmError::OutOfMemory);
         }
@@ -3766,44 +3810,17 @@ impl AddressSpace {
         } else {
             vma_to_page_flags(vma_flags)
         };
-        let mut mapped = 0usize;
-        for i in 0..pages {
-            if self.mem_account.try_charge_vm_blocking(1).is_err() {
+        while let Some(&frame) = snapshot.frames.last() {
+            let index = snapshot.frames.len() - 1;
+            let page_va = VirtAddr::new(start + index as u64 * PAGE_SIZE_4K);
+            if vmm::map_4k_in(self.pml4_phys, page_va, frame, hw_flags).is_err() {
                 let _ = self.munmap_partial_range(start, aligned_len);
                 return Err(VmmError::OutOfMemory);
             }
-            let Some(frame_pa) = buddy::alloc_user_frame_for_account(
-                KERNEL_BUDDY_HEADROOM_FRAMES,
-                self.zero_on_free,
-                self.mem_account.id(),
-            ) else {
-                self.mem_account.release_vm(1);
-                let _ = self.munmap_partial_range(start, aligned_len);
-                return Err(VmmError::OutOfMemory);
-            };
-            let src_off = i * (PAGE_SIZE_4K as usize);
-            if src_off < data.len() {
-                let copy_len = (data.len() - src_off).min(PAGE_SIZE_4K as usize);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(src_off),
-                        frame_pa.as_mut_ptr::<u8>(),
-                        copy_len,
-                    );
-                }
-            }
-            let page_va = VirtAddr::new(start + (i as u64) * PAGE_SIZE_4K);
-            if vmm::map_4k_in(self.pml4_phys, page_va, frame_pa, hw_flags).is_err() {
-                buddy::free_frame(frame_pa);
-                self.mem_account.release_vm(1);
-                let _ = self.munmap_partial_range(start, aligned_len);
-                return Err(VmmError::OutOfMemory);
-            }
+            snapshot.frames.pop();
             self.resident_pages += 1;
-            self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
-            mapped += 1;
+            self.charged_vm_pages += 1;
         }
-        let _ = mapped;
         Ok(start)
     }
 

@@ -410,6 +410,21 @@ static int run_mode_contest(int broker_fd, const char *problem_id, size_t large_
     return 0;
 }
 
+static int run_workspace_exec(void) {
+    const char *path = "/workspace/run_test";
+    int src = open("/inputs/agent.elf", O_RDONLY);
+    int dst = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (src < 0 || dst < 0) return 70;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(src, buf, sizeof buf)) > 0) {
+        if (write_exact(dst, buf, (size_t)n)) return 71;
+    }
+    if (n < 0 || close(src) || close(dst) || chmod(path, 0755)) return 72;
+    execl(path, path, "--mode", "workspace-ran", (char *)NULL);
+    return errno == EACCES && unlink(path) == 0 ? EACCES : 73;
+}
+
 int main(int argc, char **argv) {
     const char *mode = "contest";
     const char *problem_id = "A";
@@ -433,6 +448,8 @@ int main(int argc, char **argv) {
     }
     int broker_fd = 3;
 
+    if (strcmp(mode, "workspace-exec") == 0) return run_workspace_exec();
+    if (strcmp(mode, "workspace-ran") == 0) return unlink("/workspace/run_test") ? 74 : 0;
     if (strcmp(mode, "oom") == 0) {
         return run_mode_oom(broker_fd);
     }

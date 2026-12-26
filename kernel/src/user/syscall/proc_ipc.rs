@@ -518,7 +518,7 @@ pub(super) fn read_elf_from_bound_fs(
     Ok(raw)
 }
 
-/// 用新加载的静态 `W^X` ELF64 映像原子替换当前进程地址空间与 `SyscallFrame`（保留 FD 表、能力模式、配额与绑定状态）。
+/// 用新加载的 `W^X` ELF64 映像原子替换当前进程地址空间与 `SyscallFrame`（保留 FD 表、能力模式、配额与绑定状态）。
 #[inline(never)]
 pub(super) fn finish_exec_image(
     proc: &UserProcess,
@@ -530,13 +530,15 @@ pub(super) fn finish_exec_image(
     new_exe_path: Option<String>,
 ) -> i64 {
     let zero_on_free = proc.address_space.lock().zero_on_free_enabled();
-    let loaded = match elf::load_elf64_into_with_identity(
+    let loaded = match elf::load_exec_image(
         raw_bytes,
         proc.mem_account(),
         zero_on_free,
         argv,
         envp,
         image_identity,
+        new_exe_path.as_deref().unwrap_or(""),
+        !proc.in_cap_mode(),
     ) {
         Ok(l) => l,
         Err(ElfError::QuotaExceeded) => {
@@ -555,6 +557,12 @@ pub(super) fn finish_exec_image(
         Err(_) => return EINVAL,
     };
 
+    // A writable workspace ELF may carry a forged native ABI note.
+    if new_exe_path.as_deref().is_some_and(|path| path.starts_with("/workspace/"))
+        && loaded.personality != crate::user::AbiPersonality::Linux
+    {
+        return EACCES;
+    }
     let new_pml4 = loaded.address_space.pml4_phys();
     let new_pcid = loaded.address_space.pcid();
     let new_personality = loaded.personality;

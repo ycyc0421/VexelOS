@@ -273,6 +273,10 @@ run_case() {
         "[BENCH_CONCURRENT] SMOKE PASS"
         "[PASS] Mem & Perf Audit (quota rollback + domain tx/lease + history cache=0 scan + ELF RO cache + bench_concurrent smoke): domains=0 cas=0 elf_cache=0 buddy_leaked=0 slub_leaked=0"
         "[PASS] M2 Linux ABI"
+        "[PASS] M3 dynamic musl ELF zero_leak=ok"
+        "[PASS] M3-B deny peak_pages="
+        "[PASS] M3-B allow peak_pages="
+        "[PASS] M3-B large peak_pages="
         "[PASS] M1 Linux ABI (musl-static + musl-static-pie + busybox-static + session_view + zero-leak): domains=0 cas=0"
         "[SMOKE] PASS: M4 assertions verified"
     )
@@ -600,7 +604,7 @@ run_ahci_smp4_net_case() {
     echo "PASS [${mode^^}]: exit code ${rc}, SMP4 + AHCI SATA DMA (2 ports) + e1000 IRQ + net_demo + 65-pt bench-crash + e2fsck -fn=0 verified!"
 }
 
-if [[ "${2:-}" == "--m2" ]]; then
+if [[ "${2:-}" == "--m2" || "${2:-}" == "--m3" ]]; then
     run_case "uefi-smp4" "UEFI" "iso-only" -smp 4 -drive "if=pflash,unit=0,format=raw,file=${OVMF_CODE},readonly=on"
     exit 0
 fi

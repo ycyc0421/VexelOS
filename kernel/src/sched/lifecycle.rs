@@ -379,6 +379,7 @@ fn spawn_user_inner(
                 return Err(VmmError::NoVirtualSpace);
             }
             user_proc.linux.workers.fetch_add(1, Ordering::AcqRel);
+            user_proc.linux.live_workers.fetch_add(1, Ordering::AcqRel);
             for ptr in words.into_iter().flatten() {
                 (*ptr).store(tid, Ordering::SeqCst);
             }
