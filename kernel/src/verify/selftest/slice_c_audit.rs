@@ -249,6 +249,7 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
             .expect("P1-2 alloc 2p demand VMA");
 
         acct.try_charge_vm(1).expect("P1-2 pre-charge 1 page");
+        let _deferred_drain_pause = buddy::DeferredRefDrainPauseGuard::new();
         let charged_pa = buddy::alloc_user_frame_for_account(
             KERNEL_BUDDY_HEADROOM_FRAMES,
             false,
@@ -282,6 +283,7 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
         );
 
         // 次轮 #PF：彻底排空栈底 charged_pa 并退还 1 页配额后，按需缺页成功映射（容忍 4 核瞬态 BUDDY 争用 Retry）
+        drop(_deferred_drain_pause);
         buddy::drain_deferred_refcount_releases();
         SandboxMemAccount::drain_deferred_vm_refunds();
         let mut second_retries = 0u32;
