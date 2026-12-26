@@ -26,7 +26,9 @@ mod pip;
 mod smp;
 mod wait;
 
-pub(crate) use lifecycle::spawn_forked_user_task;
+pub(crate) use lifecycle::{
+    current_linux_thread, exit_current, interrupt_linux, linux_targets, spawn_forked_user_task, spawn_linux_thread,
+};
 pub use lifecycle::{
     active_domain_sched_slot_count, alloc_domain_sched_slot, attach_current_to_domain_slot,
     bind_domain_slot_id, cpu_snapshots, current_agent_role, current_ticks_run, current_tid,

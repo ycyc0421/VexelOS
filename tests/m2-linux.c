@@ -3,6 +3,10 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <ucontext.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -48,8 +52,197 @@ static int reap(pid_t pid) {
     return status;
 }
 
+static volatile sig_atomic_t hits, children, fpe, child_pid, child_code;
+
+static void handler(int sig, siginfo_t *info, void *context) {
+    if (sig == SIGFPE && info->si_code == FPE_INTDIV) {
+        ((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] += 2;
+        fpe++;
+    } else if (sig == SIGCHLD) {
+        child_pid = info->si_pid;
+        child_code = info->si_status;
+        children++;
+    } else if (sig == SIGUSR1) {
+        hits++;
+    }
+    __asm__ volatile("pxor %%xmm13, %%xmm13" ::: "xmm13");
+    _mm_setcsr(0x5f80);
+}
+
+static void divide_zero(void) {
+    __asm__ volatile("xor %%edx,%%edx; xor %%ecx,%%ecx; divl %%ecx"
+                     ::: "eax", "ecx", "edx", "cc");
+}
+
+static void signals(void) {
+    pid_t parent = getpid();
+    CHECK(kill(getppid(), 0) == -1 && errno == ESRCH);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        divide_zero();
+        _exit(2);
+    }
+    int status = reap(child);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGFPE);
+    struct sigaction sa = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO};
+    CHECK(!sigaction(SIGFPE, &sa, NULL));
+    CHECK(!sigaction(SIGUSR1, &sa, NULL));
+    _mm_setcsr(0x3f80);
+    long xmm;
+    __asm__ volatile("movq %0, %%xmm13" :: "r"(35791L) : "xmm13");
+    divide_zero();
+    __asm__ volatile("movq %%xmm13, %0" : "=r"(xmm));
+    CHECK(xmm == 35791);
+    CHECK(fpe == 1 && _mm_getcsr() == 0x3f80);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    CHECK(!sigprocmask(SIG_BLOCK, &set, NULL));
+    CHECK(!kill(parent, SIGUSR1) && !hits);
+    CHECK(!sigprocmask(SIG_UNBLOCK, &set, NULL));
+    CHECK(hits == 1 && _mm_getcsr() == 0x3f80);
+
+    int p[2];
+    char byte;
+    CHECK(!pipe(p) && !sigaction(SIGCHLD, &sa, NULL));
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(getpgrp() == getpgid(parent));
+        CHECK(!setpgid(0, 0) && getpgrp() == getpid());
+        CHECK(write(p[1], "G", 1) == 1);
+        sleep(5);
+        _exit(1);
+    }
+    CHECK(read(p[0], &byte, 1) == 1 && getpgid(child) == child);
+    CHECK(!kill(-child, SIGTERM));
+    status = reap(child);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM && children == 1);
+    CHECK(child_pid == child && child_code == SIGTERM);
+    CHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR);
+    for (int mode = 0; mode < 4; mode++) {
+        if (mode == 3) {
+            sa.sa_flags |= SA_RESTART;
+            CHECK(!sigaction(SIGUSR1, &sa, NULL));
+        }
+        child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            usleep(50000);
+            CHECK(!kill(parent, SIGUSR1));
+            usleep(50000);
+            if (mode == 3) CHECK(write(p[1], "R", 1) == 1);
+            _exit(0);
+        }
+        if (mode == 0) CHECK(read(p[0], &byte, 1) == -1 && errno == EINTR);
+        if (mode == 1) CHECK(waitpid(child, &status, 0) == -1 && errno == EINTR);
+        if (mode == 2) {
+            struct timespec delay = {2, 0}, rem;
+            CHECK(nanosleep(&delay, &rem) == -1 && errno == EINTR && rem.tv_sec > 0);
+        }
+        if (mode == 3) CHECK(read(p[0], &byte, 1) == 1 && byte == 'R');
+        CHECK(reap(child) == 0 && hits == mode + 2);
+    }
+    close(p[0]);
+    close(p[1]);
+}
+
+static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+static _Thread_local int local;
+static int ready, count;
+static atomic_int gate;
+struct worker {
+    int step;
+    long tid;
+    unsigned cpus;
+    pid_t pid;
+};
+
+static void *run(void *arg) {
+    struct worker *w = arg;
+    CHECK(local == 0);
+    local = w->step;
+    w->tid = syscall(SYS_gettid);
+    w->pid = getpid();
+    CHECK(!pthread_mutex_lock(&mutex));
+    ready++;
+    CHECK(!pthread_cond_broadcast(&cond));
+    while (ready < 2) CHECK(!pthread_cond_wait(&cond, &mutex));
+    CHECK(!pthread_mutex_unlock(&mutex));
+    w->cpus = stress(local);
+    for (int i = 0; i < 1000; i++) {
+        CHECK(!pthread_mutex_lock(&mutex));
+        count++;
+        CHECK(!pthread_mutex_unlock(&mutex));
+    }
+    CHECK(local == w->step);
+    CHECK(syscall(SYS_futex, &gate, 9 | 128, 0, NULL, NULL, local) == 0);
+    return arg;
+}
+
+static atomic_int child_tid;
+static int observed_tid;
+static _Alignas(16) char child_stack[16384];
+
+static int child_entry(void *arg) {
+    (void)arg;
+    observed_tid = atomic_load(&child_tid);
+    syscall(SYS_exit, 0);
+    __builtin_unreachable();
+}
+
+static void threads(int smp) {
+    int flags = CLONE_VM | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    int parent_tid = -1;
+    void *top = child_stack + sizeof child_stack;
+    CHECK(clone(child_entry, top, flags, NULL, &parent_tid, NULL, (int *)4) == -1);
+    CHECK(errno == EFAULT && parent_tid == -1);
+    int tid = clone(child_entry, top, flags, NULL, &parent_tid, NULL, &child_tid);
+    CHECK(tid > 0 && tid == parent_tid);
+    while (atomic_load(&child_tid))
+        CHECK(!syscall(SYS_futex, &child_tid, 0, tid, NULL) || errno == EAGAIN);
+    CHECK(observed_tid == tid);
+
+    struct timespec short_wait = {0, 10000000};
+    CHECK(syscall(SYS_futex, &gate, 128, 1, NULL) == -1 && errno == EAGAIN);
+    CHECK(syscall(SYS_futex, &gate, 128, 0, &short_wait) == -1 && errno == ETIMEDOUT);
+    pthread_t ids[2];
+    struct worker w[2] = {{.step = 1}, {.step = 2}};
+    local = 42;
+    for (int i = 0; i < 2; i++)
+        CHECK(!pthread_create(&ids[i], NULL, run, &w[i]));
+    for (int i = 0; i < 2; i++) {
+        long woke;
+        do {
+            woke = syscall(SYS_futex, &gate, 10 | 128, 2, NULL, NULL, i + 1);
+            if (!woke) usleep(10000);
+        } while (!woke);
+        CHECK(woke == 1);
+        void *result;
+        CHECK(!pthread_join(ids[i], &result) && result == &w[i]);
+        CHECK(w[i].pid == getpid() && w[i].tid != getpid());
+    }
+    CHECK(local == 42 && count == 2000 && w[0].tid != w[1].tid);
+    CHECK(!smp || __builtin_popcount(w[0].cpus | w[1].cpus) >= 2);
+}
+
+static void *park(void *unused) {
+    (void)unused;
+    CHECK(write(1, "parked", 6) == 6);
+    for (;;) syscall(SYS_futex, &gate, 128, 0, NULL);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2 && _mm_getcsr() == 0x1f80);
+    if (!strcmp(argv[1], "cancel")) {
+        pthread_t id;
+        CHECK(!pthread_create(&id, NULL, park, NULL));
+        for (;;) sleep(60);
+    }
     if (!strcmp(argv[1], "reader")) {
         char byte;
         CHECK(read(21, &byte, 1) == 1 && byte == 'R');
@@ -138,6 +331,9 @@ int main(int argc, char **argv) {
     CHECK(syscall(SYS_wait4, pid, (void *)1, 0, NULL) == -1 && errno == EFAULT);
     status = reap(pid);
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    CHECK(fcntl(0, F_SETFL, 0) == 0);
+    signals();
+    threads(!strcmp(argv[1], "smp"));
     puts("m2-ok");
     return 0;
 }

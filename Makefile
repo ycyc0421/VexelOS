@@ -77,7 +77,7 @@ help:
 	@echo "  make run-bios      Boot default ISO in Legacy BIOS mode (host QEMU -> Docker fallback)"
 	@echo "  make run-uefi      Boot default ISO in UEFI/OVMF mode (host QEMU -> Docker fallback)"
 	@echo "  make test-smoke    Run automated BIOS + UEFI serial smoke tests + e2fsck checks"
-	@echo "  make test-m2-linux Run 4-core Linux ABI SSE, process and BusyBox ash tests"
+	@echo "  make test-m2-linux Run 4-core Linux ABI SSE, signals, pthread, futex and BusyBox ash tests"
 	@echo "  make test-m1-broker Run 4-core UEFI QEMU COM2 UDS E2E suite (vexel-brokerd VXCR v1 + CR_BROKER_FD=3 musl agent)"
 	@echo "  make bench         Run automated quantitative + 5-group ablation suite -> build/bench-report.md"
 	@echo "  make screenshot    Capture all 4 1280x800 4-core HUD screenshots -> docs/images/*.png"

@@ -11,6 +11,7 @@ pub mod cap;
 pub mod elf;
 pub mod epoll;
 pub mod ipc;
+pub(crate) mod linux;
 pub mod syscall;
 pub mod uaccess;
 
@@ -422,6 +423,7 @@ pub struct UserProcess {
     killed: AtomicBool,
     kill_exit_code: AtomicI32,
     vfork_pending: AtomicBool,
+    pub(crate) linux: linux::Process,
     /// M8a Capsicum 能力模式下唯一允许外连的 `(ipv4_be, port)` 白名单端点（`fork()` 强制继承，进入 `cap_mode` 后不可篡改）。
     allowed_net_endpoint: IrqSpinLock<Option<(u32, u16)>>,
     /// 每进程隔离的私有任务 Prompt（堆按需分配，不被 `fork()` 继承，退出或 `Drop` 时确定性清零）。
@@ -509,6 +511,7 @@ impl UserProcess {
             killed: AtomicBool::new(false),
             kill_exit_code: AtomicI32::new(-9),
             vfork_pending: AtomicBool::new(false),
+            linux: linux::Process::new(),
             allowed_net_endpoint: IrqSpinLock::new(allowed_net_endpoint),
             prompt: IrqSpinLock::new(None),
             lineage_pids,
@@ -587,6 +590,7 @@ impl UserProcess {
             core::ptr::addr_of_mut!((*ptr).exe_path).write(IrqSpinLock::new(String::new()));
             core::ptr::addr_of_mut!((*ptr).killed).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*ptr).kill_exit_code).write(AtomicI32::new(-9));
+            core::ptr::addr_of_mut!((*ptr).linux).write(linux::Process::new());
             core::ptr::addr_of_mut!((*ptr).vfork_pending).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*ptr).allowed_net_endpoint).write(IrqSpinLock::new(None));
             core::ptr::addr_of_mut!((*ptr).prompt).write(IrqSpinLock::new(None));
@@ -867,6 +871,20 @@ impl UserProcess {
 /// 子进程孤儿化、重读并校验活跃 `parent_pid`、清理名下孤儿僵尸、写入退出状态、唤醒父进程并永久切离，
 /// 彻底消除父子并发退出导致的僵尸槽永久泄漏竞态。
 pub fn terminate_current_user_task(exit_code: i32) -> ! {
+    if let Some(proc) = sched::current_user_proc()
+        && proc.personality() == AbiPersonality::Linux
+    {
+        // Fault/kill paths may enter with IF clear. Reaping and clear_child_tid
+        // can fault in user pages and must run outside the interrupt context.
+        if crate::sync::spinlock::irq_disable_depth() == 0 {
+            crate::arch::sti();
+        }
+        linux::exit_thread(proc, exit_code, true);
+    }
+    finish_process_exit(exit_code)
+}
+
+fn finish_process_exit(exit_code: i32) -> ! {
     sched::reap_exited();
     let pid = sched::current_tid_lockfree();
     if let Some(proc) = sched::current_user_proc() {
@@ -887,7 +905,7 @@ pub fn terminate_current_user_task(exit_code: i32) -> ! {
         }
         crate::agent::domain::cleanup_domains_created_by(pid);
     }
-    sched::finish_user_exit_under_sched_lock(pid, |live_parent| {
+    sched::finish_user_exit_under_sched_lock(pid, exit_code, |live_parent| {
         let mut tbl = EXIT_TABLE.lock();
         tbl.reap_children_of(pid);
         if let Some(ppid) = live_parent {
@@ -1002,6 +1020,9 @@ pub fn waitpid_peek_for_parent_ex(
     parent_proc: Option<&Arc<UserProcess>>,
     nonblocking: bool,
 ) -> Result<Option<(Tid, i32)>, i64> {
+    let thread = parent_proc.filter(|p| p.personality() == AbiPersonality::Linux)
+        .and_then(|_| sched::current_linux_thread());
+    let interrupted = || thread.as_ref().is_some_and(|t| t.interrupted(parent_proc.unwrap()));
     let exact_child: Option<Tid> = if target_pid == -1 {
         None
     } else if target_pid > 0 {
@@ -1039,7 +1060,11 @@ pub fn waitpid_peek_for_parent_ex(
             return Ok(None);
         }
 
+        if interrupted() {
+            return Err(EINTR);
+        }
         sched::block_current_if(WaitReason::ChildExit(parent_pid), |_| {
+            !interrupted() &&
             !parent_proc.is_some_and(|p| p.is_killed())
                 && EXIT_TABLE.lock().peek(parent_pid, exact_child).is_none()
         });
@@ -1066,12 +1091,23 @@ pub fn consume_zombie(
     child_pid: Tid,
     parent_proc: Option<&Arc<UserProcess>>,
 ) {
-    let _ = EXIT_TABLE.lock().consume(parent_pid, child_pid);
+    let _ = try_consume_zombie(parent_pid, child_pid, parent_proc);
+}
+
+fn try_consume_zombie(
+    parent_pid: Tid,
+    child_pid: Tid,
+    parent_proc: Option<&Arc<UserProcess>>,
+) -> bool {
+    if !EXIT_TABLE.lock().consume(parent_pid, child_pid) {
+        return false;
+    }
     if let Some(p) = parent_proc {
         p.remove_child(child_pid);
     }
     sched::join(child_pid);
     sched::reap_exited();
+    true
 }
 
 /// 前台运行指定 VFS 路径的 Ring 3 ELF64 程序并等待其退出与彻底资源回收，返回 `(pid, exit_code)`。

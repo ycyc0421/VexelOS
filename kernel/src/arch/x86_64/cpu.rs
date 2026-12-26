@@ -27,6 +27,8 @@ const PAT_TYPE_WC: u8 = 0x01;
 const EFER_NXE: u64 = 1 << 11;
 /// `CR0.MP` (bit 1): 监控协处理器（配合 `CR0.TS=1` 使 `WAIT`/`FWAIT` 也触发 `#NM`）。
 const CR0_MP: u64 = 1 << 1;
+/// CR0.NE routes x87 exceptions to #MF.
+const CR0_NE: u64 = 1 << 5;
 /// `CR0.EM` (bit 2): 协处理器仿真位（强制全部 x87 指令含 `FNINIT`/`FNSTSW` 确定性触发 `#NM`）。
 const CR0_EM: u64 = 1 << 2;
 /// `CR0.TS` (bit 3): 任务切换位（强制用户态浮点/SIMD 指令触发 `#NM`，杜绝跨进程 FP 状态泄露）。
@@ -361,7 +363,7 @@ pub fn init() -> (CpuFeatures, CpuActiveState) {
         // 2. 启用 CR0.WP（内核态写保护）并强制启用 Ring 3 浮点/SIMD 硬件陷阱策略
         //    (CR0.TS=1, CR0.EM=1, CR0.MP=1)，确保任何 x87 指令确定性触发 #NM (vec 7)
         let mut cr0 = read_cr0();
-        cr0 |= CR0_WP | CR0_MP | CR0_EM | CR0_TS;
+        cr0 |= CR0_WP | CR0_NE | CR0_MP | CR0_EM | CR0_TS;
         write_cr0(cr0);
         let cr0_final = read_cr0();
         state.wp_enabled = (cr0_final & CR0_WP) != 0;
@@ -469,7 +471,7 @@ pub unsafe fn init_ap(kernel_pml4_phys: u64) {
         }
 
         let mut cr0 = read_cr0();
-        cr0 |= CR0_WP | CR0_MP | CR0_EM | CR0_TS;
+        cr0 |= CR0_WP | CR0_NE | CR0_MP | CR0_EM | CR0_TS;
         write_cr0(cr0);
 
         let mut cr4 = read_cr4();
@@ -657,7 +659,7 @@ pub unsafe extern "C" fn vexel_fpu_fxrstor64(area: *const FxSaveArea) {
 #[inline]
 pub unsafe fn enable_linux_user_fpu() {
     unsafe {
-        let cr0 = (read_cr0() & !(CR0_EM | CR0_TS)) | CR0_MP;
+        let cr0 = (read_cr0() & !(CR0_EM | CR0_TS)) | CR0_NE | CR0_MP;
         write_cr0(cr0);
         let cr4 = (read_cr4() & !CR4_OSXSAVE) | CR4_OSFXSR | CR4_OSXMMEXCPT;
         write_cr4(cr4);

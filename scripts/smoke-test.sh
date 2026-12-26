@@ -306,6 +306,7 @@ run_case() {
 
     if [[ "${mode}" == "uefi-smp4" ]]; then
         local smp4_markers=(
+            "[PASS] M2 Linux ABI (SSE fork/exec, pipe, wait4, ash, signals, pthread, futex) cpus=4"
             "[VexelOS] SMP: online=4/4 cpus"
             "[PASS] M10a SMP + xAPIC/IOAPIC + IPI TLB Shootdown: cpus=4 apic=on ioapic=on"
             "ticket_sum=40000"

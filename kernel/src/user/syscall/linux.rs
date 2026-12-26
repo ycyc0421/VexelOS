@@ -24,6 +24,7 @@ use crate::sched;
 use crate::sync::TaskMutex;
 use crate::user::cap::{self, AuditEventKind, CapRights, FdTarget, OpenFileInner, PseudoDevKind};
 use crate::user::ipc;
+use crate::user::linux::{self, signal};
 use crate::user::{self, UserProcess, uaccess};
 
 use super::{
@@ -34,7 +35,6 @@ use super::{
 };
 
 // Linux 额外错误码
-const ESRCH: i64 = -3;
 const ENOTTY: i64 = -25;
 const ESPIPE: i64 = -29;
 const ERANGE: i64 = -34;
@@ -184,23 +184,12 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
     let a5 = frame.arg5();
     let a6 = frame.arg6();
 
-    // 显式在栈上释放 `proc: Arc<UserProcess>` 后再进入永不返回的 `terminate_current_user_task`，
-    // 否则 `Arc<UserProcess>` 强引用永远停留在被切换离核的内核栈帧上导致地址空间/FD/DomainProcDropGuard 泄漏！
     if nr == 60 || nr == 231 {
-        let status = a1 as u8 as i32;
-        drop(proc);
-        user::terminate_current_user_task(status);
+        linux::exit_thread(proc, a1 as u8 as i32, nr == 231);
     }
-    if nr == 62 {
-        let sig = a2 as i32;
-        if let Ok(tpid) = u32::try_from(a1 as i64)
-            && tpid == proc.pid()
-            && sig > 0
-            && sig <= 64
-        {
-            drop(proc);
-            user::terminate_current_user_task(-sig);
-        }
+    #[cfg(target_arch = "x86_64")]
+    if nr == 15 {
+        signal::sigreturn(proc, frame.sp());
     }
 
     let ret = match nr {
@@ -260,27 +249,38 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
         28 => linux_madvise(a1, a2, a3),
 
         // --- 信号、调度、时间、身份、进程、TLS、随机 ---
-        13 => linux_rt_sigaction(&proc, a1, a2, a3, a4),
-        14 => linux_rt_sigprocmask(&proc, a1, a2, a3, a4),
+        13 => signal::sigaction(&proc, a1, a2, a3, a4),
+        14 => signal::sigmask(&proc, a1, a2, a3, a4),
         24 => {
             sched::yield_now();
             0
         }
         35 => linux_nanosleep(&proc, a1, a2),
         39 => proc.pid() as i64,
+        56 if a1 & CLONE_THREAD != 0 => linux::clone_thread(&proc, frame, a1, a2, a3, a4, a5),
         56 => linux_clone(&proc, frame, a1, a2),
         57 => proc_ipc::sys_fork(&proc, frame),
         58 => proc_ipc::fork_process(&proc, frame, true),
+        59 if proc.linux.workers.load(Ordering::Acquire) != 0 => EBUSY,
         59 => linux_execve(&proc, frame, a1, a2, a3),
         61 => linux_wait4(&proc, a1 as i32 as i64, a2, a3 as u32 as u64, a4),
-        62 => linux_kill(&proc, a1 as i64, a2 as i32),
+        62 => signal::kill(&proc, a1 as i32, None, a2 as u32),
         63 => linux_uname(&proc, a1),
         102 | 104 | 107 | 108 => 0, // getuid/getgid/geteuid/getegid
         110 => proc.parent_pid() as i64,
-        111 | 121 => proc.pid() as i64, // getpgrp/getpgid
+        109 => signal::pgid(&proc, a1 as i32, Some(a2 as i32)),
+        111 => proc.linux.pgid.load(Ordering::Acquire) as i64,
+        121 => signal::pgid(&proc, a1 as i32, None),
         158 => linux_arch_prctl(&proc, a1, a2),
-        186 => proc.pid() as i64, // gettid
-        218 => proc.pid() as i64, // set_tid_address
+        186 => sched::current_tid_lockfree() as i64,
+        200 => signal::kill(&proc, -1, Some(a1 as u32), a2 as u32),
+        202 => linux::futex(&proc, a1, a2 as u32, a3 as u32, a4, a6 as u32),
+        218 => {
+            sched::current_linux_thread().unwrap().clear_tid.store(a1, Ordering::Release);
+            sched::current_tid_lockfree() as i64
+        }
+        230 if matches!(a1, 0 | 1) && a2 == 0 => linux_nanosleep(&proc, a3, a4),
+        234 if a1 as i32 > 0 => signal::kill(&proc, a1 as i32, Some(a2 as u32), a3 as u32),
         228 => linux_clock_gettime(&proc, a1 as i32, a2),
         273 => {
             // set_robust_list(head, len)
@@ -303,6 +303,11 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
         return;
     }
     frame.set_ret(ret);
+    #[cfg(target_arch = "x86_64")]
+    if let Err(code) = signal::syscall_return(&proc, frame, nr, ret) {
+        drop(proc);
+        user::terminate_current_user_task(code);
+    }
 }
 
 // ============================================================================
@@ -1488,6 +1493,7 @@ fn linux_fcntl(proc: &UserProcess, fd_raw: u64, cmd: u64, arg: u64) -> i64 {
             };
             if cmd == F_SETFL {
                 match target {
+                    FdTarget::ConsoleStdin | FdTarget::ConsoleStdout | FdTarget::ConsoleStderr => {}
                     FdTarget::Pipe(p) => p.set_nonblocking(arg as u32 & LINUX_O_NONBLOCK != 0),
                     FdTarget::VfsFile(fa) => {
                         let mut f = fa.lock();
@@ -2346,74 +2352,33 @@ fn linux_madvise(addr: u64, len: u64, _advice: u64) -> i64 {
 // 信号、时间、进程、TLS、身份、资源与随机源
 // ============================================================================
 
-fn linux_rt_sigaction(
-    proc: &UserProcess,
-    sig: u64,
-    _act_ptr: u64,
-    oldact_ptr: u64,
-    sigsetsize: u64,
-) -> i64 {
-    if sig == 0 || sig > 64 || sigsetsize != 8 {
-        return EINVAL;
-    }
-    if oldact_ptr != 0 {
-        let zeros = [0u8; 32];
-        if let Err(e) = uaccess::copy_to_user(&proc.address_space, oldact_ptr, &zeros) {
-            return e;
-        }
-    }
-    0
-}
-
-fn linux_rt_sigprocmask(
-    proc: &UserProcess,
-    _how: u64,
-    _set_ptr: u64,
-    oldset_ptr: u64,
-    sigsetsize: u64,
-) -> i64 {
-    if sigsetsize != 8 {
-        return EINVAL;
-    }
-    if oldset_ptr != 0 {
-        let zeros = [0u8; 8];
-        if let Err(e) = uaccess::copy_to_user(&proc.address_space, oldset_ptr, &zeros) {
-            return e;
-        }
-    }
-    0
-}
-
 fn linux_nanosleep(proc: &UserProcess, req_ptr: u64, rem_ptr: u64) -> i64 {
-    let mut raw = [0u8; 16];
-    if let Err(e) = uaccess::copy_from_user(&proc.address_space, req_ptr, &mut raw) {
-        return e;
-    }
-    let req = LinuxTimespec {
-        tv_sec: i64::from_le_bytes(raw[0..8].try_into().unwrap()),
-        tv_nsec: i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+    let ns = match linux::timespec_ns(proc, req_ptr) {
+        Ok(n) => n,
+        Err(e) => return e,
     };
-    if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 {
-        return EINVAL;
-    }
-    let total_ms = (req.tv_sec as u64)
-        .saturating_mul(1000)
-        .saturating_add((req.tv_nsec as u64).div_ceil(1_000_000));
-    let ticks = total_ms.div_ceil(10).min(1000);
-    if ticks > 0 {
-        if pit::is_calibrated() {
-            sched::sleep_ticks(ticks);
-        } else {
-            for _ in 0..ticks.min(16) {
-                sched::yield_now();
-            }
+    let deadline = pit::ticks().saturating_add(ns.div_ceil(10_000_000));
+    let thread = sched::current_linux_thread().unwrap();
+    let slot = core::sync::atomic::AtomicU32::new(sched::IO_WAITER_NONE);
+    loop {
+        let left = deadline.saturating_sub(pit::ticks());
+        if left == 0 {
+            return 0;
         }
+        if proc.is_killed() || thread.interrupted(proc) {
+            if rem_ptr != 0 {
+                let remaining = left.saturating_mul(10_000_000).min(ns);
+                let mut raw = [0; 16];
+                raw[..8].copy_from_slice(&(remaining / 1_000_000_000).to_le_bytes());
+                raw[8..].copy_from_slice(&(remaining % 1_000_000_000).to_le_bytes());
+                if let Err(e) = uaccess::copy_to_user(&proc.address_space, rem_ptr, &raw) {
+                    return e;
+                }
+            }
+            return super::EINTR;
+        }
+        sched::sleep_on_waiter_if(&slot, left.min(100), || thread.interrupted(proc));
     }
-    if rem_ptr != 0 {
-        let zeros = [0u8; 16];
-        let _ = uaccess::copy_to_user(&proc.address_space, rem_ptr, &zeros);
-    }
-    0
 }
 
 fn linux_clock_gettime(proc: &UserProcess, clk_id: i32, tp_ptr: u64) -> i64 {
@@ -2443,7 +2408,7 @@ fn linux_clock_gettime(proc: &UserProcess, clk_id: i32, tp_ptr: u64) -> i64 {
 }
 
 fn linux_clone(proc: &Arc<UserProcess>, frame: &SyscallFrame, flags: u64, child_stack: u64) -> i64 {
-    // M1 仅支持进程级 fork（无 CLONE_VM / CLONE_THREAD / CLONE_SIGHAND / CLONE_FS / CLONE_FILES）
+    // CLONE_THREAD is handled separately. A process clone cannot share these resources.
     if (flags & (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_FS | CLONE_FILES)) != 0 {
         return ENOSYS;
     }
@@ -2611,34 +2576,10 @@ fn linux_wait4(
             return e;
         }
     }
-    user::consume_zombie(proc.pid(), waited_pid, Some(proc));
-    waited_pid as i64
-}
-
-fn linux_kill(proc: &UserProcess, target_pid: i64, sig: i32) -> i64 {
-    if sig < 0 || sig > 64 {
-        return EINVAL;
-    }
-    let Ok(tpid) = u32::try_from(target_pid) else {
-        return EPERM;
-    };
-    if tpid == proc.pid() {
-        if sig == 0 {
-            return 0;
-        }
-        user::terminate_current_user_task(-sig);
-    }
-    // 仅允许向直系子进程发信号，严禁跨进程/跨域越权杀进程
-    if !proc.has_child(tpid) {
-        return EPERM;
-    }
-    if sig == 0 {
-        return if sched::is_live_user_task(tpid) { 0 } else { ESRCH };
-    }
-    if sched::kill_user_task(tpid, -sig) {
-        0
+    if user::try_consume_zombie(proc.pid(), waited_pid, Some(proc)) {
+        waited_pid as i64
     } else {
-        ESRCH
+        super::ECHILD
     }
 }
 

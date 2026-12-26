@@ -156,9 +156,15 @@ fn run_linux_in_session_domain(
 
     // 边运行边排空输出管道，避免 >4 KiB 输出阻塞子进程
     let mut captured = Vec::new();
+    let mut cancelled = None;
     let exit_code: i32;
     loop {
         let _ = r_end.drain_to_vec(&mut captured);
+        if cancelled.is_none() && args == ["m2_linux", "cancel"] && captured == b"parked" {
+            // Both the leader and the pthread must be interruptible during domain teardown.
+            cancelled = Some(domain::close_and_reap_domain(domain_id, parent_pid, true)
+                .expect("cancel Linux thread group"));
+        }
         if let Ok(Some((waited, code))) =
             user::waitpid_peek_for_parent_ex(parent_pid, child_pid as i64, None, true)
         {
@@ -174,8 +180,14 @@ fn run_linux_in_session_domain(
     }
     drop(r_end);
 
-    let receipt = domain::close_and_reap_domain(domain_id, parent_pid, false)
-        .expect("M1 Linux ABI: close_and_reap_domain failed");
+    let receipt = cancelled.unwrap_or_else(|| {
+        domain::close_and_reap_domain(domain_id, parent_pid, false)
+            .expect("M1 Linux ABI: close_and_reap_domain failed")
+    });
+    if bin_path == "/usr/bin/m2_linux" {
+        assert_eq!(tool_acct.vm_pages(), 0, "M2 thread or address-space charge leaked");
+        assert_eq!(domain::debug_domain_reaping_len(domain_id), Some(0));
+    }
     domain::destroy_domain(domain_id, parent_pid).expect("M1 Linux ABI: destroy_domain failed");
 
     let output = String::from_utf8_lossy(&captured).into_owned();
@@ -780,6 +792,13 @@ fn test_m2_linux(wt_id: u64, inputs: &str, account: &Arc<SandboxMemAccount>) {
     assert_eq!(out.trim(), "m2-ok");
     assert!(receipt.sec_denies > 0, "forked exec escape must be audited");
 
+    let (rc, out, receipt) = run_linux_in_session_domain(
+        "/usr/bin/m2_linux", &["m2_linux", "cancel"], wt_id, inputs, account, 4096,
+    );
+    assert_eq!(rc, -9, "M2 cancellation output={}", out);
+    assert_eq!(out, "parked");
+    assert_ne!(receipt.flags & crate::agent::receipt::RECEIPT_FLAG_ABORTED, 0);
+
     let script = "/usr/bin/busybox echo m2-data | /usr/bin/busybox cat > /workspace/m2.out; \
                   /usr/bin/busybox cat < /workspace/m2.out; \
                   /usr/bin/busybox ash -c 'exit 37'; echo status=$?";
@@ -788,5 +807,5 @@ fn test_m2_linux(wt_id: u64, inputs: &str, account: &Arc<SandboxMemAccount>) {
     );
     assert_eq!(rc, 0, "M2 ash rc={} output={}", rc, out);
     assert_eq!(out.trim(), "m2-data\nstatus=37");
-    crate::serial_println!("[PASS] M2 Linux ABI (SSE fork/exec, pipe, wait4, ash) cpus={}", cpus);
+    crate::serial_println!("[PASS] M2 Linux ABI (SSE fork/exec, pipe, wait4, ash, signals, pthread, futex) cpus={}", cpus);
 }

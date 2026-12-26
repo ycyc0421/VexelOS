@@ -2795,11 +2795,12 @@ impl AddressSpace {
             let Some(mut walk) = vmm::try_walk_va_in(self.pml4_phys, page_va) else {
                 return Ok(UserPfOutcome::Retry);
             };
-            if !walk.mapped
-                || !walk.flags.contains(PageFlags::USER)
-                || walk.flags.contains(PageFlags::WRITABLE)
-            {
+            if !walk.mapped || !walk.flags.contains(PageFlags::USER) {
                 return Ok(UserPfOutcome::Denied("unexpected protection fault on mapped page"));
+            }
+            // A sibling can complete CoW between the hardware fault and this lock.
+            if walk.flags.contains(PageFlags::WRITABLE) {
+                return Ok(UserPfOutcome::CowResolved);
             }
 
             let template_vma = is_template_vma(&area);
@@ -3026,6 +3027,14 @@ impl AddressSpace {
 
         // 2. 用户态按需调页（P=0 且 VMA 标记 DEMAND，严格遵守统一沙箱硬配额与 Buddy 内核余量）
         if !present && area.flags.contains(VmaFlags::DEMAND) {
+            // Recheck after acquiring the shared address space. A concurrent
+            // first touch must not allocate or charge the same VA twice.
+            let Some(walk) = vmm::try_walk_va_in(self.pml4_phys, page_va) else {
+                return Ok(UserPfOutcome::Retry);
+            };
+            if walk.mapped && walk.flags.contains(PageFlags::USER) {
+                return Ok(UserPfOutcome::DemandPaged);
+            }
             if matches!(area.kind, VmaKind::FileShared | VmaKind::FilePrivate) {
                 return Ok(UserPfOutcome::NeedFilePageIn {
                     page_va: page_va.as_u64(),

@@ -80,6 +80,7 @@ pub(super) fn fork_process(
     ));
     child_proc.vfork_pending.store(vfork, Ordering::Release);
     child_proc.set_personality(parent.personality());
+    child_proc.linux.inherit(&parent.linux);
     child_proc.set_cwd(parent.cwd());
     child_proc.set_exe_path(parent.exe_path());
     let mut child_frame = *parent_frame;
@@ -96,6 +97,7 @@ pub(super) fn fork_process(
             if let Some(res) = exit_res.take() {
                 res.bind_and_commit(tid, parent_pid);
             }
+            parent.commit_child_slot(tid);
             if parent_dom != 0 && !domain::register_forked_member(parent_dom, tid) {
                 child_for_hook.mark_killed(-9);
             }
@@ -108,7 +110,6 @@ pub(super) fn fork_process(
         }
     };
 
-    parent.commit_child_slot(child_tid);
     if vfork {
         // 与退出路径同序持有 SCHED -> EXIT_TABLE，避免先退出后阻塞丢失唤醒。
         let pending = || {
@@ -584,6 +585,8 @@ pub(super) fn finish_exec_image(
     drop(cloexec_entries);
     // 3c. 随新映像切换 ABI 人格并更新 /proc/self/exe
     proc.set_personality(new_personality);
+    proc.linux.execed.store(true, Ordering::Release);
+    proc.linux.actions.lock().retain(|(_, action)| action.handler == 1);
     if let Some(p) = new_exe_path {
         proc.set_exe_path(p);
     }
@@ -601,6 +604,7 @@ pub(super) fn finish_exec_image(
     );
     if proc.vfork_pending.swap(false, Ordering::AcqRel) {
         sched::wake_parent_for_child_exit(proc.parent_pid());
+        sched::interrupt_linux(proc.parent_pid());
     }
     0
 }

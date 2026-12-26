@@ -418,7 +418,7 @@ pub unsafe fn return_to_usermode_iretq(frame: &SyscallFrame) -> ! {
             clean_frame.rcx = rip;
             clean_frame.user_rsp = rsp;
             clean_frame.r11 = clean_rflags;
-            unsafe { return_to_usermode_iretq_raw(&clean_frame as *const SyscallFrame) }
+            unsafe { return_to_usermode_iretq_raw(&clean_frame, clean_frame.rcx, clean_frame.r11) }
         }
         Err(reason) => {
             let pid = crate::sched::current_tid_lockfree();
@@ -438,7 +438,9 @@ pub unsafe fn return_to_usermode_iretq(frame: &SyscallFrame) -> ! {
 /// 裸汇编 `iretq` 进入 Ring 3（仅由已完成 [`sanitize_user_frame`] 校验清洗的 [`return_to_usermode_iretq`] 调用）。
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn return_to_usermode_iretq_raw(frame: *const SyscallFrame) -> ! {
+pub(crate) unsafe extern "C" fn return_to_usermode_iretq_raw(
+    frame: *const SyscallFrame, saved_rcx: u64, saved_r11: u64,
+) -> ! {
     naked_asm!(
         "cli",
         // 在当前栈下方构造 5-qword iretq 帧（绝不覆盖 rdi 指向的高地址 frame）
@@ -464,12 +466,12 @@ unsafe extern "C" fn return_to_usermode_iretq_raw(frame: *const SyscallFrame) ->
         "mov r12, [rdi + 0x18]",
         "mov rbp, [rdi + 0x20]",
         "mov rbx, [rdi + 0x28]",
-        "mov r11, [rdi + 0x30]",
+        "mov r11, rdx",
         "mov r10, [rdi + 0x38]",
         "mov r9,  [rdi + 0x40]",
         "mov r8,  [rdi + 0x48]",
         "mov rax, [rdi + 0x50]",
-        "mov rcx, [rdi + 0x58]",
+        "mov rcx, rsi",
         "mov rdx, [rdi + 0x60]",
         "mov rsi, [rdi + 0x68]",
         "mov rdi, [rdi + 0x70]",

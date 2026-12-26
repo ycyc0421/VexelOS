@@ -319,7 +319,7 @@ pub fn pipe_read(
     let mut kbuf = [0u8; PIPE_BOUNCE_SIZE];
 
     loop {
-        if proc.is_killed() {
+        if proc.is_killed() || crate::user::linux::interrupted(proc) {
             return EINTR;
         }
         if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::READ) {
@@ -411,7 +411,7 @@ pub fn pipe_write(
 
         let mut chunk_off = 0usize;
         while chunk_off < chunk {
-            if proc.is_killed() {
+            if proc.is_killed() || crate::user::linux::interrupted(proc) {
                 return if total > 0 { total as i64 } else { EINTR };
             }
             if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::WRITE) {

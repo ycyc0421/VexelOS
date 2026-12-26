@@ -572,6 +572,7 @@ pub struct Task {
     pub user_fs_base: u64,
     #[cfg(target_arch = "x86_64")]
     pub fpu_state: Option<Box<crate::arch::x86_64::cpu::FxSaveArea>>,
+    pub linux_thread: Option<Arc<crate::user::linux::Thread>>,
     pub user_proc: Option<Arc<crate::user::UserProcess>>,
     /// 内联存储的 Ring 3 初始入口帧（在跳入 `iretq` 前 `.take()` 至当前受保护内核栈，彻底消除 128B 堆闭包泄露）。
     pub initial_user_frame: Option<crate::arch::syscall::UserEntryFrame>,
@@ -649,6 +650,7 @@ impl Task {
             user_fs_base: 0,
             #[cfg(target_arch = "x86_64")]
             fpu_state: None,
+            linux_thread: None,
             user_proc: None,
             initial_user_frame: None,
             ctx,
@@ -728,6 +730,7 @@ impl Task {
             user_fs_base: 0,
             #[cfg(target_arch = "x86_64")]
             fpu_state: None,
+            linux_thread: None,
             user_proc: Some(user_proc),
             initial_user_frame: Some(initial_user_frame),
             ctx,
@@ -790,6 +793,7 @@ impl Task {
             user_fs_base: 0,
             #[cfg(target_arch = "x86_64")]
             fpu_state: None,
+            linux_thread: None,
             user_proc: None,
             initial_user_frame: None,
             ctx: CpuContext::default(),
