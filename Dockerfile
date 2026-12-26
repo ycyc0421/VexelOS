@@ -6,6 +6,8 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG RUST_TOOLCHAIN=nightly-2026-12-08
 ARG LIMINE_TAG=v9.6.7-binary
 ARG LIMINE_COMMIT=ee5d29cd0a8034612dcd1df3f00052480db785c5
+ARG TCC_TAG=release_0_9_27
+ARG TCC_COMMIT=d348a9a51d32cece842b7885d27a411436d7887b
 
 # Install build tools, ISO creation tools, filesystem tools, QEMU (x86_64 + riscv64), EDK2 UEFI, OpenSBI, and Python/PIL
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -54,6 +56,11 @@ RUN git clone --branch "${LIMINE_TAG}" --depth 1 \
     && test "$(git -C /opt/limine rev-parse HEAD)" = "${LIMINE_COMMIT}" \
     && make -C /opt/limine \
     && chmod -R a+rX /opt/limine
+
+# Build a pinned TinyCC with musl for the read-only VexelOS M4 guest toolchain.
+COPY scripts/build-tcc-musl.sh /usr/local/bin/build-tcc-musl.sh
+RUN TCC_TAG="${TCC_TAG}" TCC_COMMIT="${TCC_COMMIT}" \
+        bash /usr/local/bin/build-tcc-musl.sh /opt/tcc-musl
 
 # Runtime defaults for non-root UID:GID invocation (avoids root-owned artifacts on host)
 ENV CARGO_HOME=/cargo-cache \

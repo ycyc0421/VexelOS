@@ -7,6 +7,7 @@ mkdir -p "${OUT_DIR}"
 
 WORK_DIR="$(mktemp -d /tmp/vexel-imgs.XXXXXX)"
 cleanup() {
+    chmod -R u+w "${WORK_DIR}" 2>/dev/null || true
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
@@ -262,6 +263,57 @@ CEOF
     musl-gcc -static -O2 -Wall -Wextra "${WORK_DIR}/musl_static.c" -o "${INITRD_ROOT}/usr/bin/musl_static"
     musl-gcc -static-pie -O2 -Wall -Wextra "${WORK_DIR}/musl_pie.c" -o "${INITRD_ROOT}/usr/bin/musl_pie"
     chmod 0755 "${INITRD_ROOT}/usr/bin/musl_static" "${INITRD_ROOT}/usr/bin/musl_pie"
+fi
+
+# M4 native Coding Agent toolchain: a static-musl TinyCC plus minimal musl
+# headers/crt/runtime and the loader required by binaries generated in-guest.
+# Everything under /usr and /lib is read-only because the InitRD is immutable.
+if [[ "${INCLUDE_M4_TOOLCHAIN:-0}" == "1" ]]; then
+    TCC_INSTALL="${TCC_INSTALL:-/opt/tcc-musl}"
+    if [[ ! -x "${TCC_INSTALL}/usr/bin/tcc" ]]; then
+        echo "ERROR: INCLUDE_M4_TOOLCHAIN=1 requires ${TCC_INSTALL}/usr/bin/tcc" >&2
+        exit 1
+    fi
+    if ! command -v musl-gcc >/dev/null 2>&1; then
+        echo "ERROR: INCLUDE_M4_TOOLCHAIN=1 requires musl-gcc (musl-tools)" >&2
+        exit 1
+    fi
+    for musl_probe in \
+        /usr/include/x86_64-linux-musl/stdio.h \
+        /usr/lib/x86_64-linux-musl/crt1.o \
+        /usr/lib/x86_64-linux-musl/libc.a \
+        /usr/lib/x86_64-linux-musl/libc.so \
+        /usr/lib/ld-musl-x86_64.so.1; do
+        if [[ ! -e "${musl_probe}" ]]; then
+            echo "ERROR: missing musl runtime component ${musl_probe}" >&2
+            exit 1
+        fi
+    done
+
+    install -d \
+        "${INITRD_ROOT}/usr/bin" \
+        "${INITRD_ROOT}/usr/include" \
+        "${INITRD_ROOT}/usr/lib/tcc/include" \
+        "${INITRD_ROOT}/lib"
+    install -m 0555 "${TCC_INSTALL}/usr/bin/tcc" "${INITRD_ROOT}/usr/bin/tcc"
+    install -m 0444 "${TCC_INSTALL}/usr/lib/tcc/libtcc1.a" "${INITRD_ROOT}/usr/lib/tcc/libtcc1.a"
+    install -m 0444 "${TCC_INSTALL}/usr/lib/tcc/include/"*.h \
+        "${INITRD_ROOT}/usr/lib/tcc/include/"
+    cp -a /usr/include/x86_64-linux-musl/. "${INITRD_ROOT}/usr/include/"
+    chmod -R a+rX "${INITRD_ROOT}/usr/include" "${INITRD_ROOT}/usr/lib/tcc"
+    chmod -R a-w "${INITRD_ROOT}/usr/include"
+
+    for and_runtime in crt1.o crti.o crtn.o libc.a libc.so; do
+        install -m 0444 "/usr/lib/x86_64-linux-musl/${and_runtime}" \
+            "${INITRD_ROOT}/usr/lib/${and_runtime}"
+    done
+    install -m 0555 /usr/lib/ld-musl-x86_64.so.1 \
+        "${INITRD_ROOT}/lib/ld-musl-x86_64.so.1"
+    echo '/lib:/usr/lib' >"${INITRD_ROOT}/etc/ld-musl-x86_64.path"
+
+    musl-gcc -static -O2 -Wall -Wextra -Werror \
+        tests/cr_agent_harness.c -o "${INITRD_ROOT}/usr/bin/cr_agent_harness"
+    chmod 0555 "${INITRD_ROOT}/usr/bin/cr_agent_harness"
 fi
 
 tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \

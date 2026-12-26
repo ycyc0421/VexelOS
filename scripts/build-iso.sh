@@ -83,7 +83,10 @@ INCLUDE_LINUX_TOOLS_FLAG=0
 if [[ "${MODE}" == "smoke" ]]; then
     INCLUDE_LINUX_TOOLS_FLAG=1
 fi
-USER_BIN_DIR="${USER_BIN_DIR}" INCLUDE_LINUX_TOOLS="${INCLUDE_LINUX_TOOLS_FLAG}" bash scripts/gen-disk-images.sh "${IMG_DIR}"
+USER_BIN_DIR="${USER_BIN_DIR}" \
+    INCLUDE_LINUX_TOOLS="${INCLUDE_LINUX_TOOLS_FLAG}" \
+    INCLUDE_M4_TOOLCHAIN=1 \
+    bash scripts/gen-disk-images.sh "${IMG_DIR}"
 
 cp "${KERNEL_ELF}" "${STAGE_DIR}/boot/vexel-os"
 cp "${LIMINE_CONF}" "${STAGE_DIR}/boot/limine/limine.conf"
@@ -97,6 +100,12 @@ cp "${LIMINE_DIR}/BOOTX64.EFI" \
 
 # Bundle repository license & third-party attribution notices into the ISO image
 cp LICENSE docs/LICENSE-DOCS.md docs/THIRD_PARTY.md "${STAGE_DIR}/notices/"
+if [[ -f /opt/tcc-musl/share/licenses/tcc/COPYING ]]; then
+    cp /opt/tcc-musl/share/licenses/tcc/COPYING "${STAGE_DIR}/notices/TCC-COPYING.txt"
+else
+    echo "ERROR: TinyCC upstream COPYING not found under /opt/tcc-musl" >&2
+    exit 1
+fi
 
 echo "==> [build-iso] Generating temporary hybrid ISO: ${TMP_ISO}"
 rm -f "${TMP_ISO}"

@@ -20,6 +20,7 @@ done
 
 WORK_DIR="$(mktemp -d /tmp/vexel-verify-iso.XXXXXX)"
 cleanup() {
+    chmod -R u+w "${WORK_DIR}" 2>/dev/null || true
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
@@ -112,6 +113,67 @@ scan_objdump_asm() {
         printf "%d %d %d %d %d %d\n", xmm, x87, crc32, out_f4, in_f4, mov_f4;
     }
     ' "${asm_file}"
+}
+
+# Verify no PT_LOAD is W+X and no executable segment shares a 4 KiB page with
+# a writable segment. The caller passes a cached `readelf -lW` listing.
+verify_elf_wx() {
+    local phdrs="$1"
+    local label="$2"
+
+    if ! printf '%s\n' "${phdrs}" | awk '
+        function parse_hex(s,    i, c, v, n) {
+            gsub(/^0[xX]/, "", s);
+            n = length(s);
+            v = 0;
+            for (i = 1; i <= n; i++) {
+                c = tolower(substr(s, i, 1));
+                v = v * 16 + index("0123456789abcdef", c) - 1;
+            }
+            return v;
+        }
+        $1 == "LOAD" {
+            vaddr = parse_hex($3);
+            memsz = parse_hex($6);
+            flg = "";
+            for (k = 7; k < NF; k++) {
+                flg = flg $k;
+            }
+            has_w = (index(flg, "W") > 0) ? 1 : 0;
+            has_e = (index(flg, "E") > 0) ? 1 : 0;
+            if (has_w && has_e) {
+                printf "W^X segment violation: flags=%s vaddr=%s\n", flg, $3 > "/dev/stderr";
+                bad = 1;
+            }
+            if (memsz > 0) {
+                idx++;
+                sp[idx] = int(vaddr / 4096);
+                ep[idx] = int((vaddr + memsz - 1) / 4096);
+                sw[idx] = has_w;
+                se[idx] = has_e;
+            }
+        }
+        END {
+            if (idx == 0) {
+                printf "No PT_LOAD segments found\n" > "/dev/stderr";
+                exit 1;
+            }
+            for (i = 1; i <= idx; i++) {
+                for (j = i + 1; j <= idx; j++) {
+                    if ((sw[i] && se[j]) || (se[i] && sw[j])) {
+                        if (sp[i] <= ep[j] && sp[j] <= ep[i]) {
+                            printf "W^X 4 KiB page overlap between PT_LOAD %d and %d\n", i, j > "/dev/stderr";
+                            bad = 1;
+                        }
+                    }
+                }
+            }
+            if (bad) exit 1;
+        }
+    '; then
+        echo "FAIL [verify-iso]: ${label} violates W^X (segment or shared 4 KiB page)" >&2
+        return 1
+    fi
 }
 
 # Built-in positive & negative unit test fixture proving the scanner actually catches disallowed opcodes.
@@ -217,7 +279,11 @@ xorriso -osirrox on -indev "${ISO_PATH}" \
     -extract /boot/initrd.tar "${WORK_DIR}/boot/initrd.tar" >/dev/null 2>&1
 
 # 1. Verify /notices/ files exist and match repository notices byte-for-byte
-for pair in "LICENSE:LICENSE" "LICENSE-DOCS.md:docs/LICENSE-DOCS.md" "THIRD_PARTY.md:docs/THIRD_PARTY.md"; do
+for pair in \
+    "LICENSE:LICENSE" \
+    "LICENSE-DOCS.md:docs/LICENSE-DOCS.md" \
+    "THIRD_PARTY.md:docs/THIRD_PARTY.md" \
+    "TCC-COPYING.txt:/opt/tcc-musl/share/licenses/tcc/COPYING"; do
     iso_name="${pair%%:*}"
     repo_path="${pair##*:}"
     if [[ ! -s "${WORK_DIR}/notices/${iso_name}" ]]; then
@@ -229,7 +295,7 @@ for pair in "LICENSE:LICENSE" "LICENSE-DOCS.md:docs/LICENSE-DOCS.md" "THIRD_PART
         exit 1
     }
 done
-echo "PASS [verify-iso]: /notices/ (LICENSE, LICENSE-DOCS.md, THIRD_PARTY.md) intact"
+echo "PASS [verify-iso]: /notices/ (LICENSE, LICENSE-DOCS.md, THIRD_PARTY.md, TCC-COPYING.txt) intact"
 
 # 2. Verify production kernel ELF opcode & smoke-marker hygiene
 KERNEL_ELF="${WORK_DIR}/boot/vexel-os"
@@ -270,6 +336,63 @@ if find "${WORK_DIR}/initrd" -iname '*busybox*' | grep -q .; then
     exit 1
 fi
 
+# M4 native Coding Agent toolchain: static-musl tcc/harness plus read-only musl
+# headers, crt objects, archives, shared runtime, and interpreter.
+for m4_tool in tcc cr_agent_harness; do
+    M4_ELF="${WORK_DIR}/initrd/usr/bin/${m4_tool}"
+    if [[ ! -s "${M4_ELF}" ]]; then
+        echo "FAIL [verify-iso]: Missing /usr/bin/${m4_tool} in M4 InitRD" >&2
+        exit 1
+    fi
+    if ! readelf -hW "${M4_ELF}" | grep -Eq 'Type:[[:space:]]+EXEC'; then
+        echo "FAIL [verify-iso]: /usr/bin/${m4_tool} is not static ET_EXEC" >&2
+        exit 1
+    fi
+    M4_PHDRS="$(readelf -lW "${M4_ELF}")"
+    if echo "${M4_PHDRS}" | grep -Eq '\b(INTERP|DYNAMIC)\b'; then
+        echo "FAIL [verify-iso]: /usr/bin/${m4_tool} unexpectedly has INTERP/DYNAMIC" >&2
+        exit 1
+    fi
+    if ! verify_elf_wx "${M4_PHDRS}" "/usr/bin/${m4_tool}"; then
+        exit 1
+    fi
+    echo "INFO [verify-iso]: /usr/bin/${m4_tool}: type=ET_EXEC static=ok W^X=ok"
+done
+for m4_runtime in \
+    usr/include/stdio.h \
+    usr/include/stdint.h \
+    usr/lib/crt1.o \
+    usr/lib/crti.o \
+    usr/lib/crtn.o \
+    usr/lib/libc.a \
+    usr/lib/libc.so \
+    usr/lib/tcc/libtcc1.a \
+    usr/lib/tcc/include/stdarg.h \
+    lib/ld-musl-x86_64.so.1 \
+    etc/ld-musl-x86_64.path; do
+    if [[ ! -s "${WORK_DIR}/initrd/${m4_runtime}" ]]; then
+        echo "FAIL [verify-iso]: Missing M4 read-only runtime /${m4_runtime}" >&2
+        exit 1
+    fi
+done
+WRITABLE_M4_INCLUDE="$(find "${WORK_DIR}/initrd/usr/include" -perm /0222 -print -quit)"
+if [[ -n "${WRITABLE_M4_INCLUDE}" ]]; then
+    echo "FAIL [verify-iso]: writable M4 musl header artifact: ${WRITABLE_M4_INCLUDE}" >&2
+    exit 1
+fi
+M4_TCC_VV="$("${WORK_DIR}/initrd/usr/bin/tcc" -vv 2>&1)"
+for tcc_path in \
+    "  /usr/include" \
+    "  /usr/lib" \
+    "  /usr/lib/tcc/libtcc1.a" \
+    "  /lib/ld-musl-x86_64.so.1"; do
+    if [[ "${M4_TCC_VV}" != *"${tcc_path}"* ]]; then
+        echo "FAIL [verify-iso]: /usr/bin/tcc is missing configured search path ${tcc_path}" >&2
+        exit 1
+    fi
+done
+echo "PASS [verify-iso]: M4 static-musl tcc/harness W^X + read-only musl headers/crt/libc verified"
+
 EXPECTED_ELFS=(hello.elf bench_syscall.elf bench_concurrent.elf agent_demo.elf net_demo.elf swarm_demo.elf mmap_demo.elf contract_demo.elf sh.elf vexel_brokerd.elf)
 ACTUAL_ELF_COUNT="$(find "${WORK_DIR}/initrd/bin" -maxdepth 1 -type f -name '*.elf' | wc -l | tr -d '[:space:]')"
 if [[ "${ACTUAL_ELF_COUNT}" -ne "${#EXPECTED_ELFS[@]}" ]]; then
@@ -299,57 +422,7 @@ for elf_name in "${EXPECTED_ELFS[@]}"; do
         echo "FAIL [verify-iso]: /bin/${elf_name} is missing native VexelOS PT_NOTE" >&2
         exit 1
     fi
-    if ! echo "${PHDRS}" | awk '
-        function parse_hex(s,    i, c, v, n) {
-            gsub(/^0[xX]/, "", s);
-            n = length(s);
-            v = 0;
-            for (i = 1; i <= n; i++) {
-                c = tolower(substr(s, i, 1));
-                v = v * 16 + index("0123456789abcdef", c) - 1;
-            }
-            return v;
-        }
-        $1 == "LOAD" {
-            vaddr = parse_hex($3);
-            memsz = parse_hex($6);
-            flg = "";
-            for (k = 7; k < NF; k++) {
-                flg = flg $k;
-            }
-            has_w = (index(flg, "W") > 0) ? 1 : 0;
-            has_e = (index(flg, "E") > 0) ? 1 : 0;
-            if (has_w && has_e) {
-                printf "W^X segment violation: flags=%s vaddr=%s\n", flg, $3 > "/dev/stderr";
-                bad = 1;
-            }
-            if (memsz > 0) {
-                idx++;
-                sp[idx] = int(vaddr / 4096);
-                ep[idx] = int((vaddr + memsz - 1) / 4096);
-                sw[idx] = has_w;
-                se[idx] = has_e;
-            }
-        }
-        END {
-            if (idx == 0) {
-                printf "No PT_LOAD segments found\n" > "/dev/stderr";
-                exit 1;
-            }
-            for (i = 1; i <= idx; i++) {
-                for (j = i + 1; j <= idx; j++) {
-                    if ((sw[i] && se[j]) || (se[i] && sw[j])) {
-                        if (sp[i] <= ep[j] && sp[j] <= ep[i]) {
-                            printf "W^X 4 KiB page overlap between PT_LOAD %d and %d\n", i, j > "/dev/stderr";
-                            bad = 1;
-                        }
-                    }
-                }
-            }
-            if (bad) exit 1;
-        }
-    '; then
-        echo "FAIL [verify-iso]: /bin/${elf_name} violates W^X (segment or shared 4 KiB page)" >&2
+    if ! verify_elf_wx "${PHDRS}" "/bin/${elf_name}"; then
         exit 1
     fi
     UDISASM="${WORK_DIR}/${elf_name}.asm"
