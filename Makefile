@@ -54,8 +54,9 @@ DEFAULT_ISO_DEPS := \
 	boot/limine.conf \
 	boot/limine-smoke.conf \
 	scripts/build-iso.sh \
+	scripts/build-tcc-musl.sh \
 	scripts/gen-disk-images.sh \
-	tests/m2-linux.c tests/m3-dyn.c tests/m3-workspace.c tests/libvexeltest.c \
+	tests/m2-linux.c tests/m3-dyn.c tests/m3-workspace.c tests/cr_agent_harness.c tests/libvexeltest.c \
 	scripts/verify-iso.sh \
 	LICENSE \
 	docs/LICENSE-DOCS.md \
@@ -63,7 +64,7 @@ DEFAULT_ISO_DEPS := \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker-*.ld kernel/src/*.rs kernel/src/*/*.rs kernel/src/*/*/*.rs kernel/src/*/*/*/*.rs) \
 	$(wildcard user/Cargo.toml user/build.rs user/linker-*.ld user/src/*.rs user/src/*/*.rs user/src/bin/*.rs user/src/bin/*/*.rs user/src/exp_e/*.rs)
 
-.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke test-m1-broker test-m2-linux test-m3-dyn bench screenshot grade check-labs check-solutions iso-rv64 iso-smoke-rv64 verify-iso-rv64 test-smoke-rv64 clean
+.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke test-m1-broker test-m4-harness test-m2-linux test-m3-dyn bench screenshot grade check-labs check-solutions iso-rv64 iso-smoke-rv64 verify-iso-rv64 test-smoke-rv64 clean
 
 help:
 	@echo "VexelOS v0.7.0 Makefile targets:"
@@ -80,6 +81,7 @@ help:
 	@echo "  make test-m2-linux Run 4-core Linux ABI procfs, mmap, SSE, signals, pthread, futex and BusyBox ash tests"
 	@echo "  make test-m3-dyn   Run 4-core musl dynamic ELF and shared library tests"
 	@echo "  make test-m1-broker Run 4-core UEFI QEMU COM2 UDS E2E suite (vexel-brokerd VXCR v1 + CR_BROKER_FD=3 musl agent)"
+	@echo "  make test-m4-harness Run 4-core QEMU E2E-6 native Coding Agent loop (tcc compile, local run, fix, submit)"
 	@echo "  make bench         Run automated quantitative + 5-group ablation suite -> build/bench-report.md"
 	@echo "  make screenshot    Capture all 4 1280x800 4-core HUD screenshots -> docs/images/*.png"
 	@echo "  make grade         Run headless 4-core QEMU fine-grained auto-grader for Labs 1-5 (500 points)"
@@ -146,6 +148,9 @@ test-m2-linux: $(SMOKE_ISO)
 
 test-m1-broker: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) python3 scripts/test-m1-vexel-cr-v1.py --iso $(DEFAULT_ISO)
+
+test-m4-harness: $(DEFAULT_ISO)
+	$(DOCKER_RUN_KVM) python3 scripts/test-m1-vexel-cr-v1.py --iso $(DEFAULT_ISO) --m4-only
 
 bench: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) bash scripts/run-bench.sh $(DEFAULT_ISO) $(BENCH_OUT)

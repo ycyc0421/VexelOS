@@ -21,6 +21,9 @@ Validates 5 end-to-end scenarios against locked VXCR v1 & ContestReplay `broker-
          `FAIL-CLOSED` termination.
   E2E-5: Reconnect to the same COM2 socket with a fresh supervisor, reconcile an active domain,
          and reject malformed attempts to reset the transport.
+  E2E-6: Native M4 Coding Agent Harness with two model.infer rounds, real `/usr/bin/tcc`
+         compilation, local `/workspace/sol` execution and sample correction, followed by
+         submit/status/finish; also verifies workspace-exec-disabled EACCES and clean teardown.
 """
 
 from __future__ import annotations
@@ -482,6 +485,12 @@ class HostSessionTracker:
     host_res_seq: int = 1
     ops_seen: list[str] = field(default_factory=list)
     events_seen: list[dict[str, Any]] = field(default_factory=list)
+    model_responses: list[str] = field(default_factory=list)
+    model_requests: list[dict[str, Any]] = field(default_factory=list)
+    submitted_source: str | None = None
+    submitted_language: str | None = None
+    submitted_problem_id: str | None = None
+    judge_status_calls: int = 0
     large_submit_chunks: int = 0
     large_submit_source_len: int = 0
     submission_id: str | None = None
@@ -516,11 +525,23 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
         assert isinstance(params["messages"], list) and 1 <= len(params["messages"]) <= 1024
         tokens = params["max_output_tokens"]
         assert type(tokens) is int and 1 <= tokens <= 1_000_000
-        result = {"text": "42", "tokens": 1}
+        tr.model_requests.append(params)
+        if tr.model_responses:
+            model_index = len(tr.model_requests) - 1
+            assert model_index < len(tr.model_responses), (
+                f"unexpected extra model.infer round {model_index + 1}"
+            )
+            model_text = tr.model_responses[model_index]
+            result = {"text": model_text, "tokens": max(1, len(model_text) // 4)}
+        else:
+            result = {"text": "42", "tokens": 1}
     elif op == "judge.submit":
         assert set(params.keys()) == {"idempotency_key", "problem_id", "language", "source"}, (
             f"judge.submit params violated strictObject schema: {list(params.keys())}"
         )
+        tr.submitted_source = params["source"]
+        tr.submitted_language = params["language"]
+        tr.submitted_problem_id = params["problem_id"]
         tr.large_submit_chunks = max(tr.large_submit_chunks, msg.chunks)
         tr.large_submit_source_len = len(params["source"])
         assert 1 <= len(params["source"].encode()) <= 200_000
@@ -528,6 +549,7 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
         result = {"submission_id": tr.submission_id, "verdict": "AC", "deduplicated": False}
     elif op == "judge.status":
         assert tr.submission_id and params == {"submission_id": tr.submission_id}
+        tr.judge_status_calls += 1
         result = {"submission_id": params["submission_id"], "verdict": "AC"}
     elif op == "contest.finish":
         assert params == {}
@@ -696,6 +718,174 @@ def check_workspace_exec(client: VxCrClient, agent: bytes) -> None:
     print("PASS [workspace_exec]: true -> exec, omitted/false/nested -> EACCES, 6 rejected, used_after=0")
 
 
+M4_PROBLEM = (
+    b"Read two integers from standard input and print their sum to standard output.\n"
+)
+M4_SAMPLE_IN = b"20 22\n"
+M4_SAMPLE_OUT = b"42\n"
+M4_BUGGY_SOURCE = (
+    "#include <stdio.h>\n"
+    "\n"
+    "int main(void) {\n"
+    "    int left = 0, right = 0;\n"
+    "    if (scanf(\"%d%d\", &left, &right) != 2) return 1;\n"
+    "    printf(\"%d\\n\", left + 21);\n"
+    "    return 0;\n"
+    "}\n"
+)
+M4_FIXED_SOURCE = M4_BUGGY_SOURCE.replace("left + 21", "left + right")
+
+
+def run_e2e6(client: VxCrClient) -> None:
+    domain = prepare_session(
+        client,
+        {
+            "run_id": "e2e-6-m4-real-tcc",
+            "session_quota_pages": 4096,
+            "tool_quota_pages": 3072,
+            "workspace_exec": True,
+            "bin_path": "/usr/bin/cr_agent_harness",
+            "argv": ["/usr/bin/cr_agent_harness"],
+        },
+    )
+    put_input_file(client, domain, "problem.txt", M4_PROBLEM)
+    put_input_file(client, domain, "sample.in", M4_SAMPLE_IN)
+    put_input_file(client, domain, "sample.out", M4_SAMPLE_OUT)
+    start_session(client, domain)
+
+    tracker = HostSessionTracker(
+        domain,
+        model_responses=[M4_BUGGY_SOURCE, M4_FIXED_SOURCE],
+    )
+    deadline = time.monotonic() + 120.0 * TIMEOUT_SCALE
+    while tracker.exited_json is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"E2E-6 timed out; ops={tracker.ops_seen}, "
+                f"stdout={tracker.stdout.decode(errors='replace')!r}, "
+                f"stderr={tracker.stderr.decode(errors='replace')!r}"
+            )
+        message = client.recv_matching(
+            lambda item: item.session_domain_id == domain,
+            timeout_s=remaining,
+        )
+        if message.msg_type == MSG_BROKER_IPC:
+            handle_broker_ipc_for_tracker(client, tracker, message)
+        elif message.msg_type == MSG_STDOUT_CHUNK:
+            tracker.stdout.extend(message.payload)
+        elif message.msg_type == MSG_STDERR_CHUNK:
+            tracker.stderr.extend(message.payload)
+        elif message.msg_type == MSG_RECEIPT_SNAPSHOT:
+            tracker.receipt_196 = parse_receipt_196(message.payload)
+        elif message.msg_type == MSG_SESSION_EXITED:
+            tracker.exited_json = json.loads(message.payload.decode("utf-8"))
+
+    assert tracker.ops_seen == [
+        "session.init",
+        "model.infer",
+        "model.infer",
+        "judge.submit",
+        "judge.status",
+        "contest.finish",
+    ], (
+        f"E2E-6 unexpected broker ops={tracker.ops_seen}; "
+        f"stdout={tracker.stdout.decode(errors='replace')!r}; "
+        f"stderr={tracker.stderr.decode(errors='replace')!r}"
+    )
+    assert len(tracker.model_requests) == 2
+    first_prompt = tracker.model_requests[0]["messages"][0]["content"]
+    second_prompt = tracker.model_requests[1]["messages"][0]["content"]
+    assert M4_PROBLEM.decode().strip() in first_prompt
+    assert M4_SAMPLE_OUT.decode().strip() in first_prompt
+    assert "Compile succeeded" in second_prompt
+    assert "Sample matched: no" in second_prompt
+    assert "Expected stdout" in second_prompt and "Actual stdout" in second_prompt
+    assert "41" in second_prompt and "42" in second_prompt
+    assert tracker.submitted_source == M4_FIXED_SOURCE
+    assert tracker.submitted_language == "c"
+    assert tracker.submitted_problem_id == "M4-TCC-SUM"
+    assert tracker.judge_status_calls == 1
+
+    stdout = tracker.stdout.decode("utf-8")
+    stderr = tracker.stderr.decode("utf-8")
+    assert "M4_ROUND1_COMPILE_RC=0" in stdout
+    assert "M4_ROUND1_LOCAL_RC=0" in stdout
+    assert "M4_ROUND1_MATCH=0" in stdout
+    assert "M4_ROUND1_ACTUAL=41\n" in stdout
+    assert "M4_ROUND2_COMPILE_RC=0" in stdout
+    assert "M4_ROUND2_LOCAL_RC=0" in stdout
+    assert "M4_ROUND2_MATCH=1" in stdout
+    assert "M4_ROUND2_ACTUAL=42\n" in stdout
+    assert "M4_ROUNDS=2" in stdout
+    assert "M4_LOCAL_PASS=1" in stdout
+    assert "M4_SUBMISSION_ID=host-" in stdout
+    assert "M4_STATUS_VERDICT=AC" in stdout
+    assert "M4_HARNESS_DONE=1" in stdout
+    assert stderr == "", f"E2E-6 unexpected harness stderr: {stderr!r}"
+    assert tracker.receipt_196 is not None
+    assert tracker.receipt_196["receipt"]["exit_code"] == 0
+
+    positive_destroy = destroy_session(client, domain)
+    assert positive_destroy["used_pages_after"] == 0, positive_destroy
+    assert query_session(client, domain)["state"] == "not_found"
+
+    denied_domain = prepare_session(
+        client,
+        {
+            "run_id": "e2e-6-workspace-exec-denied",
+            "session_quota_pages": 4096,
+            "tool_quota_pages": 3072,
+            "workspace_exec": False,
+            "bin_path": "/usr/bin/cr_agent_harness",
+            "argv": ["/usr/bin/cr_agent_harness", "--verify-eacces"],
+        },
+    )
+    start_session(client, denied_domain)
+    denied_tracker = HostSessionTracker(denied_domain)
+    deadline = time.monotonic() + 60.0 * TIMEOUT_SCALE
+    while denied_tracker.exited_json is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("E2E-6 denied-exec probe timed out")
+        message = client.recv_matching(
+            lambda item: item.session_domain_id == denied_domain,
+            timeout_s=remaining,
+        )
+        if message.msg_type == MSG_BROKER_IPC:
+            handle_broker_ipc_for_tracker(client, denied_tracker, message)
+        elif message.msg_type == MSG_STDOUT_CHUNK:
+            denied_tracker.stdout.extend(message.payload)
+        elif message.msg_type == MSG_STDERR_CHUNK:
+            denied_tracker.stderr.extend(message.payload)
+        elif message.msg_type == MSG_RECEIPT_SNAPSHOT:
+            denied_tracker.receipt_196 = parse_receipt_196(message.payload)
+        elif message.msg_type == MSG_SESSION_EXITED:
+            denied_tracker.exited_json = json.loads(message.payload.decode("utf-8"))
+
+    denied_stdout = denied_tracker.stdout.decode("utf-8")
+    denied_stderr = denied_tracker.stderr.decode("utf-8")
+    assert denied_tracker.ops_seen == []
+    assert "M4_WORKSPACE_EXEC_EACCES=1\n" in denied_stdout, denied_stdout
+    assert denied_tracker.receipt_196 is not None
+    denied_receipt = denied_tracker.receipt_196["receipt"]
+    assert denied_receipt["exit_code"] == 0, denied_receipt
+    assert denied_receipt["sec_denies"] >= 1, denied_receipt
+    assert denied_stderr == "", denied_stderr
+    denied_destroy = destroy_session(client, denied_domain)
+    assert denied_destroy["used_pages_after"] == 0, denied_destroy
+    assert query_session(client, denied_domain)["state"] == "not_found"
+
+    quota = tracker.receipt_196["quota_snap"]
+    print(
+        f"PASS [E2E-6]: real tcc 2-round edit/compile/run/fix/submit "
+        f"({len(tracker.stdout)}B logs, source={len(M4_FIXED_SOURCE)}B, "
+        f"peak_session={quota['session_peak_pages']}p, "
+        f"used_after=0); workspace_exec=false compile then exec -> EACCES "
+        f"(sec_denies={denied_receipt['sec_denies']}, used_after=0)"
+    )
+
+
 def check_quota_contract(client: VxCrClient) -> None:
     # Keep one live domain across rejections, then fill every remaining slot.
     first = prepare_session(client, {})
@@ -788,6 +978,102 @@ def reconnect_and_reconcile(client: VxCrClient, uds_path: str) -> VxCrClient:
     return client
 
 
+def run_m4_only(iso_path: str, repo_root: str) -> None:
+    work_dir = tempfile.mkdtemp(prefix="vexel-m4-harness-")
+    proc: subprocess.Popen[bytes] | None = None
+    com1: Com1Monitor | None = None
+    try:
+        ext4_img = build_mock_agent_ext4(work_dir, repo_root)
+        uds_path = os.path.join(work_dir, "cr_mux.sock")
+        ovmf = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+        assert os.path.exists(ovmf), f"OVMF not found at {ovmf}"
+        qemu_cmd = [
+            "qemu-system-x86_64",
+            "-M",
+            "q35",
+            "-smp",
+            "4",
+            "-m",
+            "256M",
+            "-display",
+            "none",
+            "-monitor",
+            "none",
+            "-no-reboot",
+            "-no-shutdown",
+            "-net",
+            "none",
+            "-drive",
+            f"if=pflash,unit=0,format=raw,file={ovmf},readonly=on",
+            "-cdrom",
+            iso_path,
+            "-drive",
+            f"id=sataext4,file={ext4_img},format=raw,if=none",
+            "-device",
+            "ide-hd,drive=sataext4,bus=ide.0",
+            "-serial",
+            "stdio",
+            "-chardev",
+            f"socket,id=cr_mux,path={uds_path},server=on,wait=off",
+            "-device",
+            "isa-serial,chardev=cr_mux,iobase=0x2f8,irq=3",
+        ]
+        if os.access("/dev/kvm", os.R_OK | os.W_OK):
+            qemu_cmd.append("-enable-kvm")
+
+        print("==> [test-m4-harness] Booting 4-core UEFI VexelOS with COM2 UDS channel...")
+        proc = subprocess.Popen(
+            qemu_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        com1 = Com1Monitor(proc)
+        pos = com1.wait_for("vexel> ", timeout_s=60.0)
+        assert "COM2: 16550A @ 0x2f8 IRQ3" in com1.snapshot()
+        assert "ext4=RW(ahci-dma)" in com1.snapshot()
+        client, pos = launch_brokerd_and_connect(com1, uds_path, pos)
+        do_handshake(client)
+        run_e2e6(client)
+
+        client.send_raw_frame(MSG_SESSION_QUERY, 0, 0, b"{}", corrupt_crc=True)
+        pos = com1.wait_for("[vexel_brokerd] FAIL-CLOSED: CRC32 mismatch",
+                            start_pos=pos)
+        pos = com1.wait_for("vexel> ", start_pos=pos)
+        client.sock.close()
+
+        com1.send_cmd("demo contracts")
+        pos = com1.wait_for("| dom=0 tcp=", start_pos=pos)
+        pos = com1.wait_for("vexel> ", start_pos=pos)
+        print("PASS [E2E-6 audit]: kernel active domains=0 after session teardown")
+
+        com1.send_cmd("halt")
+        com1.wait_for("Syncing filesystems and halting CPU...",
+                      timeout_s=15.0 * TIMEOUT_SCALE,
+                      start_pos=pos)
+        time.sleep(0.3)
+        com1.stop()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        proc = None
+
+        subprocess.run(["e2fsck", "-fn", ext4_img], check=True)
+        print("============================================================")
+        print("M4 NATIVE HARNESS E2E PASSED (2-round TCC loop + EACCES control + domains=0 + e2fsck=0)!")
+        print("============================================================")
+    finally:
+        if com1 is not None:
+            com1.stop()
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def run_all_tests(iso_path: str, repo_root: str) -> None:
     work_dir = tempfile.mkdtemp(prefix="vexel-m1-broker-")
     proc: subprocess.Popen[bytes] | None = None
@@ -855,6 +1141,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         check_quota_contract(client)
         with open(os.path.join(work_dir, "cr_mock_agent"), "rb") as agent:
             check_workspace_exec(client, agent.read())
+        run_e2e6(client)
 
         # =====================================================================
         # E2E-1: Single session full offline contest + >80 KiB chunked INPUT + ~100 KiB chunked judge.submit
@@ -1346,7 +1633,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
 
         subprocess.run(["e2fsck", "-fn", ext4_img], check=True)
         print("============================================================")
-        print("ALL M1 VEXEL-CR v1 BROKER E2E TESTS PASSED (E2E-1..E2E-5 + e2fsck=0)!")
+        print("ALL VEXEL-CR v1 BROKER E2E TESTS PASSED (E2E-1..E2E-6 + e2fsck=0)!")
         print("============================================================")
     finally:
         if com1 is not None:
@@ -1360,13 +1647,18 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="VexelOS M1 Broker VXCR v1 UDS E2E test suite")
     ap.add_argument("--iso", default="build/vexel-os.iso", help="Path to VexelOS production ISO")
+    ap.add_argument("--m4-only", action="store_true",
+                    help="Run only E2E-6 M4 native Coding Agent harness coverage")
     args = ap.parse_args()
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     iso_path = args.iso if os.path.isabs(args.iso) else os.path.join(repo_root, args.iso)
     if not os.path.exists(iso_path):
         print(f"ERROR: ISO not found at {iso_path}", file=sys.stderr)
         return 1
-    run_all_tests(iso_path, repo_root)
+    if args.m4_only:
+        run_m4_only(iso_path, repo_root)
+    else:
+        run_all_tests(iso_path, repo_root)
     return 0
 
 

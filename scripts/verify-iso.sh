@@ -217,7 +217,11 @@ xorriso -osirrox on -indev "${ISO_PATH}" \
     -extract /boot/initrd.tar "${WORK_DIR}/boot/initrd.tar" >/dev/null 2>&1
 
 # 1. Verify /notices/ files exist and match repository notices byte-for-byte
-for pair in "LICENSE:LICENSE" "LICENSE-DOCS.md:docs/LICENSE-DOCS.md" "THIRD_PARTY.md:docs/THIRD_PARTY.md"; do
+for pair in \
+    "LICENSE:LICENSE" \
+    "LICENSE-DOCS.md:docs/LICENSE-DOCS.md" \
+    "THIRD_PARTY.md:docs/THIRD_PARTY.md" \
+    "TCC-COPYING.txt:/opt/tcc-musl/share/licenses/tcc/COPYING"; do
     iso_name="${pair%%:*}"
     repo_path="${pair##*:}"
     if [[ ! -s "${WORK_DIR}/notices/${iso_name}" ]]; then
@@ -229,7 +233,7 @@ for pair in "LICENSE:LICENSE" "LICENSE-DOCS.md:docs/LICENSE-DOCS.md" "THIRD_PART
         exit 1
     }
 done
-echo "PASS [verify-iso]: /notices/ (LICENSE, LICENSE-DOCS.md, THIRD_PARTY.md) intact"
+echo "PASS [verify-iso]: /notices/ (LICENSE, LICENSE-DOCS.md, THIRD_PARTY.md, TCC-COPYING.txt) intact"
 
 # 2. Verify production kernel ELF opcode & smoke-marker hygiene
 KERNEL_ELF="${WORK_DIR}/boot/vexel-os"
@@ -269,6 +273,53 @@ if find "${WORK_DIR}/initrd" -iname '*busybox*' | grep -q .; then
     echo "FAIL [verify-iso]: Production MIT ISO must NOT contain GPLv2 busybox!" >&2
     exit 1
 fi
+
+# M4 native Coding Agent toolchain: static-musl tcc/harness plus read-only musl
+# headers, crt objects, archives, shared runtime, and interpreter.
+for m4_tool in tcc cr_agent_harness; do
+    M4_ELF="${WORK_DIR}/initrd/usr/bin/${m4_tool}"
+    if [[ ! -s "${M4_ELF}" ]]; then
+        echo "FAIL [verify-iso]: Missing /usr/bin/${m4_tool} in M4 InitRD" >&2
+        exit 1
+    fi
+    if ! readelf -hW "${M4_ELF}" | grep -Eq 'Type:[[:space:]]+EXEC'; then
+        echo "FAIL [verify-iso]: /usr/bin/${m4_tool} is not static ET_EXEC" >&2
+        exit 1
+    fi
+    if readelf -lW "${M4_ELF}" | grep -Eq '\b(INTERP|DYNAMIC)\b'; then
+        echo "FAIL [verify-iso]: /usr/bin/${m4_tool} unexpectedly has INTERP/DYNAMIC" >&2
+        exit 1
+    fi
+done
+for m4_runtime in \
+    usr/include/stdio.h \
+    usr/include/stdint.h \
+    usr/lib/crt1.o \
+    usr/lib/crti.o \
+    usr/lib/crtn.o \
+    usr/lib/libc.a \
+    usr/lib/libc.so \
+    usr/lib/tcc/libtcc1.a \
+    usr/lib/tcc/include/stdarg.h \
+    lib/ld-musl-x86_64.so.1 \
+    etc/ld-musl-x86_64.path; do
+    if [[ ! -s "${WORK_DIR}/initrd/${m4_runtime}" ]]; then
+        echo "FAIL [verify-iso]: Missing M4 read-only runtime /${m4_runtime}" >&2
+        exit 1
+    fi
+done
+M4_TCC_VV="$("${WORK_DIR}/initrd/usr/bin/tcc" -vv 2>&1)"
+for tcc_path in \
+    "  /usr/include" \
+    "  /usr/lib" \
+    "  /usr/lib/tcc/libtcc1.a" \
+    "  /lib/ld-musl-x86_64.so.1"; do
+    if [[ "${M4_TCC_VV}" != *"${tcc_path}"* ]]; then
+        echo "FAIL [verify-iso]: /usr/bin/tcc is missing configured search path ${tcc_path}" >&2
+        exit 1
+    fi
+done
+echo "PASS [verify-iso]: M4 static-musl tcc/harness + read-only musl headers/crt/libc verified"
 
 EXPECTED_ELFS=(hello.elf bench_syscall.elf bench_concurrent.elf agent_demo.elf net_demo.elf swarm_demo.elf mmap_demo.elf contract_demo.elf sh.elf vexel_brokerd.elf)
 ACTUAL_ELF_COUNT="$(find "${WORK_DIR}/initrd/bin" -maxdepth 1 -type f -name '*.elf' | wc -l | tr -d '[:space:]')"

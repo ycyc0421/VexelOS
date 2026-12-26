@@ -12,6 +12,8 @@
 | **`bitflags` (Rust Crate)** | `2.13.2` | <https://crates.io/crates/bitflags> | MIT OR Apache-2.0 | `limine 0.5.0` 的传递依赖，用于类型安全的位标志宏（纯 `no_std`） |
 | **UW SyFi TraceLab** *(仅聚合分布统计)* | `v0.0.2` (`syfi_coding_trace.jsonl.gz`, SHA-256 `11ce51ec0a25e3d1d95b025bca2f7d1647e47571eb7cc968acd5fc64d4b4fb65`) | <https://github.com/uw-syfi/TraceLab/releases/tag/v0.0.2> | CC BY 4.0（数据集）/ Apache-2.0（脚本） | 从纯读批次中统计每批有几次读取（`n=1..15`），仅保留脱敏汇总后的直方图，供 Exp E2 的 TraceLab 负载使用。原始数据文件不入仓，直方图由 `scripts/extract_tracelab_dist.py` 校验。 |
 | **`suckless sbase`** *(独立于内核的验证目录)* | `0.1` (`cmp.c` SHA-256 `c4bc7b70cd4e61e9fdb48807458cba74e29cda7730bfba42819d8c2669d15f24`、`arg.h` SHA-256 `5f4ecca1bb057a6d6301aff8f2b403e723af5dc86a5e00e8c7e5c2f56cdb9c79`) | <https://dl.suckless.org/sbase/sbase-0.1.tar.gz> | MIT License | 原样（0 行改动）放在独立于内核的验证目录 `examples/external-c-cmp/`，不进入内核与 InitRD，用于检验 VexelOS 的 38 个系统调用和执行域能否在两种架构上运行未修改的标准 C 程序 |
+| **TinyCC (`tcc`)** | `release_0_9_27` (`d348a9a51d32cece842b7885d27a411436d7887b`) | <https://repo.or.cz/tinycc.git> | LGPL-2.1-or-later | 由 `scripts/build-tcc-musl.sh` 在构建镜像中以静态 musl 构建，随 x86_64 InitRD 打包到只读 `/usr/bin/tcc`，供 Execution Domain 内的真实 C 编译闭环使用；完整上游许可证随 ISO 置于 `/notices/TCC-COPYING.txt` |
+| **musl C 运行库与头文件** | Ubuntu 24.04 `musl` / `musl-dev` `1.2.4-2` | <https://musl.libc.org/releases/musl-1.2.4.tar.gz> | MIT License | 随 InitRD 打包最小头文件、`crt1.o`/`crti.o`/`crtn.o`、`libc.a`、`libc.so` 与 `/lib/ld-musl-x86_64.so.1`；支撑静态 Harness/工具及 guest 内生成的动态 musl 程序 |
 
 ---
 
@@ -33,6 +35,7 @@
 - **链接脚本与 Limine 请求段布局**：参考了 Limine 上游模板 [limine-rust-template](https://github.com/limine-bootloader/limine-rust-template)（0BSD / Public Domain 模板示例），并针对 VexelOS 定制了 `x86_64` 与 `riscv64` 双架构 Higher-Half 入口 `_start` 与 `.limine_requests` 独立段保留规则。
 - **内置用户态程序**：`/boot/initrd.tar` 中的 9 个静态 ELF（`hello.elf`、`bench_syscall.elf`、`bench_concurrent.elf`、`agent_demo.elf`、`net_demo.elf`、`swarm_demo.elf`、`mmap_demo.elf`、`contract_demo.elf`、`sh.elf`）都由仓库 `user/` 目录编译，`no_std`、页级 `W^X`，运行在用户态，不依赖第三方运行时库。
 - **工作空间的设计思路**：内存工作空间（`kernel/src/fs/workspace/`）的路径分类（`Source`、`Cache`、`Local` 和 `Hidden`，其中敏感路径 `Secret` 用 `Local { is_secret: true }` 表示）、变更围栏和工作树隔离语义，受 [`stencil-hq/ovnfs`](https://github.com/stencil-hq/ovnfs)（MIT）与 [`Ephemeral-AI-Lab/layerfs`](https://github.com/Ephemeral-AI-Lab/layerfs) 启发，实现由本项目独立编写。
+- **M4 运行时分发的编译器与 C 环境**：TinyCC 上游源代码以 `musl-gcc -static` 编译为只读 `/usr/bin/tcc`，其搜索路径固定为 `/usr/include`、`/usr/lib`、`/usr/lib/tcc/libtcc1.a` 与 `/lib/ld-musl-x86_64.so.1`；没有修改 TCC 功能逻辑。`musl-dev` 提供的头文件与 `crt`/`libc` 原样复制进只读 `/usr/include` 与 `/usr/lib`。TinyCC 与 musl 都不是内核代码的一部分，只在执行域按路径白名单读取。
 - **构建、测试与离线排版工具**（只用于容器化构建、验证与 PDF 编译，不链接或打包进内核镜像）：
   - Rust Nightly 工具链（`nightly-2026-12-08`，含 `x86_64-unknown-none` 与 `riscv64imac-unknown-none-elf` 目标，MIT / Apache-2.0）
   - GNU Make / NASM / `binutils-riscv64-linux-gnu` / `xorriso` / `mtools` / `dosfstools` / `e2fsprogs`（`mkfs.ext4`、`e2fsck`、`debugfs`）
@@ -260,3 +263,35 @@ THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR 
 
 Except as contained in this notice, the names of Gnome, the Gnome Foundation, and Bitstream Inc., shall not be used in advertising or otherwise to promote the sale, use or other dealings in this Font Software without prior written authorization from the Gnome Foundation or Bitstream Inc., respectively. For further information, contact: fonts at gnome dot org.
 ```
+
+### 8. musl 1.2.4
+
+版本 `1.2.4-2`（Ubuntu 24.04 `musl` / `musl-dev` 包），MIT License。
+
+```text
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+TinyCC 的 LGPL-2.1-or-later 完整许可证原文由固定提交
+`d348a9a51d32cece842b7885d27a411436d7887b` 的 `COPYING` 提供，并随 x86_64
+ISO 原样打入 `/notices/TCC-COPYING.txt`；源码可通过
+<https://repo.or.cz/tinycc.git> 在该提交处取得。
