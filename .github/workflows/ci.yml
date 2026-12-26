@@ -142,6 +142,24 @@ jobs:
             make test-smoke CARGO_CACHE_VOL="${RUNNER_TEMP}/cargo-cache" DOCKER_KVM=""
           fi
 
+      - name: Run M1 Broker VXCR v1 UDS E2E suite (COM2 + CR_BROKER_FD=3)
+        run: |
+          if [ "${{ steps.kvm.outputs.mode }}" = "kvm" ]; then
+            make test-m1-broker CARGO_CACHE_VOL="${RUNNER_TEMP}/cargo-cache"
+          else
+            make test-m1-broker CARGO_CACHE_VOL="${RUNNER_TEMP}/cargo-cache" DOCKER_KVM=""
+          fi
+
+      - name: Run external C ABI regression (x86_64 sbase cmp)
+        run: |
+          KVM_ARGS=""
+          if [ "${{ steps.kvm.outputs.mode }}" = "kvm" ] && [ -e /dev/kvm ]; then
+            KVM_ARGS="--device /dev/kvm"
+          fi
+          docker run --rm -u "$(id -u):$(id -g)" ${KVM_ARGS} \
+            -v "${PWD}:/workspace" -w /workspace vexelos-builder:latest \
+            bash examples/external-c-cmp/test_dual_arch.sh --x86-only
+
   rv64-build-smoke:
     name: RISC-V 64 Build, Verify & Smoke
     needs: docker-image
@@ -209,6 +227,12 @@ jobs:
       - name: Run RISC-V 64 QEMU smoke suite
         run: |
           make test-smoke-rv64 CARGO_CACHE_VOL="${RUNNER_TEMP}/cargo-cache"
+
+      - name: Run external C ABI regression (RISC-V 64 sbase cmp)
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" \
+            -v "${PWD}:/workspace" -w /workspace vexelos-builder:latest \
+            bash examples/external-c-cmp/test_dual_arch.sh --rv64-only
 
   labs-grade:
     name: Labs 1-5 Grade & Check-Solutions

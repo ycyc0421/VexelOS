@@ -12,6 +12,8 @@ DOCKER_IMAGE="${DOCKER_IMAGE:-vexelos-builder:latest}"
 ISO_X86="${ISO_X86:-${REPO_ROOT}/build/vexel-os.iso}"
 ISO_RV64="${ISO_RV64:-${REPO_ROOT}/build/vexel-os-riscv64.iso}"
 STATIC_ONLY=0
+RUN_X86=1
+RUN_RV64=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -19,8 +21,18 @@ while [[ $# -gt 0 ]]; do
             STATIC_ONLY=1
             shift
             ;;
+        --x86-only)
+            RUN_X86=1
+            RUN_RV64=0
+            shift
+            ;;
+        --rv64-only)
+            RUN_X86=0
+            RUN_RV64=1
+            shift
+            ;;
         *)
-            echo "Usage: $0 [--static-only]" >&2
+            echo "Usage: $0 [--static-only|--x86-only|--rv64-only]" >&2
             exit 2
             ;;
     esac
@@ -337,7 +349,7 @@ run_guest_suite() {
     echo "============================================================"
 
     python3 - "${arch}" "${iso_path}" "${ext4_img}" "${WORK_DIR}/host_ref.json" "${DOCKER_IMAGE}" "${REPO_ROOT}" "${WORK_DIR}" "${log_file}" <<'PY'
-import json, os, re, select, subprocess, sys, time
+import json, os, re, select, shutil, subprocess, sys, time
 
 arch, iso_path, ext4_img, ref_path, docker_img, repo_root, work_dir, log_file = sys.argv[1:]
 ref = json.load(open(ref_path))
@@ -346,6 +358,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 def strip_ansi(s):
     return ANSI_RE.sub("", s)
 
+in_docker = os.path.exists("/.dockerenv")
 uid_gid = f"{os.getuid()}:{os.getgid()}"
 docker_cmd = [
     "docker", "run", "--rm", "-i",
@@ -358,7 +371,7 @@ if arch == "x86_64" and os.access("/dev/kvm", os.R_OK | os.W_OK):
     st = os.stat("/dev/kvm")
     docker_cmd += ["--device", "/dev/kvm", "--group-add", str(st.st_gid)]
 
-iso_in_container = "/workspace/" + os.path.relpath(iso_path, repo_root)
+iso_in_container = iso_path if in_docker else ("/workspace/" + os.path.relpath(iso_path, repo_root))
 
 if arch == "x86_64":
     qemu_cmd = [
@@ -375,11 +388,14 @@ if arch == "x86_64":
         qemu_cmd.append("-enable-kvm")
 else:
     vars_fd = os.path.join(work_dir, "rv64-vars.fd")
-    subprocess.run(
-        ["docker", "run", "--rm", "-u", uid_gid, "-v", f"{work_dir}:{work_dir}",
-         docker_img, "cp", "/usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd", vars_fd],
-        check=True
-    )
+    if in_docker:
+        shutil.copy2("/usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd", vars_fd)
+    else:
+        subprocess.run(
+            ["docker", "run", "--rm", "-u", uid_gid, "-v", f"{work_dir}:{work_dir}",
+             docker_img, "cp", "/usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd", vars_fd],
+            check=True
+        )
     qemu_cmd = [
         "qemu-system-riscv64",
         "-machine", "virt", "-cpu", "rv64", "-smp", "2", "-m", "512M",
@@ -394,7 +410,7 @@ else:
         "-no-reboot", "-net", "none",
     ]
 
-full_cmd = docker_cmd + [docker_img] + qemu_cmd
+full_cmd = qemu_cmd if in_docker else (docker_cmd + [docker_img] + qemu_cmd)
 proc = subprocess.Popen(
     full_cmd,
     stdin=subprocess.PIPE,
@@ -595,8 +611,12 @@ PY
     echo "PASS [guest-${arch}]: 5/5 direct + 5/5 AgentDomain + steady-state 0-leak + Contract1 guard + e2fsck=0!"
 }
 
-run_guest_suite "x86_64" "${ISO_X86}" "${EXT4_X86}"
-run_guest_suite "riscv64" "${ISO_RV64}" "${EXT4_RV64}"
+if [[ "${RUN_X86}" -eq 1 ]]; then
+    run_guest_suite "x86_64" "${ISO_X86}" "${EXT4_X86}"
+fi
+if [[ "${RUN_RV64}" -eq 1 ]]; then
+    run_guest_suite "riscv64" "${ISO_RV64}" "${EXT4_RV64}"
+fi
 
 echo "============================================================"
 echo "ALL DUAL-ARCH EXTERNAL C (suckless sbase 0.1 cmp.c) TESTS PASSED!"

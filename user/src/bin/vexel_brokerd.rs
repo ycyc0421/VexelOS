@@ -1810,16 +1810,20 @@ impl BrokerDaemon {
                 exec_fd_raw = sys_open(aw.as_slice(), O_RDONLY | O_EXEC, 0);
             }
             if exec_fd_raw < 0 {
+                let _ = sys_write(2, b"[brokerd-child] open exec failed\n");
                 sys_exit(125);
             }
             let exec_fd = sys_cap_derive(exec_fd_raw as u64, CAP_EXEC | CAP_STAT);
             let _ = sys_close(exec_fd_raw as u64);
             if exec_fd < 0 {
+                let _ = sys_write(2, b"[brokerd-child] cap_derive exec failed\n");
                 sys_exit(125);
             }
 
             // 5. 不可逆入域并绑定 session_view（/inputs RO + /workspace RW /wt overlay）
-            if sys_domain_enter_session(dom_id, &inputs_dir[..in_len + 1]) != 0 {
+            let enter_rc = sys_domain_enter_session(dom_id, &inputs_dir[..in_len + 1]);
+            if enter_rc != 0 {
+                let _ = sys_write(2, b"[brokerd-child] domain_enter_session failed\n");
                 sys_exit(126);
             }
 
@@ -1847,6 +1851,7 @@ impl BrokerDaemon {
             env_ptrs[e_idx] = ptr::null();
 
             let _ = sys_fexecve(exec_fd as u64, argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+            let _ = sys_write(2, b"[brokerd-child] fexecve failed\n");
             sys_exit(127);
         }
 
@@ -2139,7 +2144,7 @@ pub extern "C" fn _start() -> ! {
     }
     let daemon = unsafe { &mut *daemon_ptr };
 
-    print("[vexel_brokerd] READY boot_id=0x");
+    print("[vexel_brokerd] READY boot_id=");
     vexel_user::print_hex64(daemon.boot_id);
     print(" clock_khz=");
     print_u64(daemon.clock_khz);
