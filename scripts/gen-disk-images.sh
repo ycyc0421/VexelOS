@@ -7,6 +7,7 @@ mkdir -p "${OUT_DIR}"
 
 WORK_DIR="$(mktemp -d /tmp/vexel-imgs.XXXXXX)"
 cleanup() {
+    chmod -R u+w "${WORK_DIR}" 2>/dev/null || true
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
@@ -300,6 +301,7 @@ if [[ "${INCLUDE_M4_TOOLCHAIN:-0}" == "1" ]]; then
         "${INITRD_ROOT}/usr/lib/tcc/include/"
     cp -a /usr/include/x86_64-linux-musl/. "${INITRD_ROOT}/usr/include/"
     chmod -R a+rX "${INITRD_ROOT}/usr/include" "${INITRD_ROOT}/usr/lib/tcc"
+    chmod -R a-w "${INITRD_ROOT}/usr/include"
 
     for and_runtime in crt1.o crti.o crtn.o libc.a libc.so; do
         install -m 0444 "/usr/lib/x86_64-linux-musl/${and_runtime}" \

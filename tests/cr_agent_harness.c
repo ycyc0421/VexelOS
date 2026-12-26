@@ -224,6 +224,15 @@ static int write_all(int descriptor, const void *source, size_t length) {
     return 0;
 }
 
+static int make_descriptor_nonblocking(int descriptor) {
+    int flags = fcntl(descriptor, F_GETFL);
+
+    if (flags < 0 || fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 static int read_file(const char *path, size_t maximum, Buffer *output) {
     int descriptor = open(path, O_RDONLY);
     char chunk[4096];
@@ -538,6 +547,14 @@ static int run_process(char *const arguments[],
         close(stdout_pipe[1]);
         return -1;
     }
+    if (make_descriptor_nonblocking(stdout_pipe[0]) != 0 ||
+        make_descriptor_nonblocking(stderr_pipe[0]) != 0) {
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        close(stderr_pipe[0]);
+        close(stderr_pipe[1]);
+        return -1;
+    }
     child = fork();
     if (child < 0) {
         close(stdout_pipe[0]);
@@ -595,11 +612,21 @@ static int run_process(char *const arguments[],
             Buffer *capture;
             int *is_open;
             int descriptor;
+            int revents;
 
             capture = index == 0 ? &result->stdout_data : &result->stderr_data;
             is_open = index == 0 ? &stdout_open : &stderr_open;
             descriptor = index == 0 ? stdout_pipe[0] : stderr_pipe[0];
-            if (!*is_open || (descriptors[index].revents & (POLLIN | POLLHUP)) == 0) {
+            revents = descriptors[index].revents;
+            if (!*is_open || revents == 0) {
+                continue;
+            }
+            if (revents & (POLLERR | POLLNVAL)) {
+                *is_open = 0;
+                close(descriptor);
+                continue;
+            }
+            if ((revents & (POLLIN | POLLHUP)) == 0) {
                 continue;
             }
             for (;;) {
@@ -613,10 +640,18 @@ static int run_process(char *const arguments[],
                     }
                     continue;
                 }
+                if (received == 0) {
+                    *is_open = 0;
+                    close(descriptor);
+                    break;
+                }
                 if (received < 0 && errno == EINTR) {
                     continue;
                 }
-                if (received == 0 || (received < 0 && errno != EAGAIN)) {
+                if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                }
+                if (received < 0) {
                     *is_open = 0;
                     close(descriptor);
                 }
@@ -1027,6 +1062,7 @@ static int verify_workspace_exec_denied(void) {
     ProcessResult compile;
     int saved_error;
 
+    process_result_init(&compile);
     if (write_file("/workspace/sol.c", source_text, sizeof(source_text) - 1u) != 0 ||
         compile_source(&compile) != 0) {
         process_result_free(&compile);

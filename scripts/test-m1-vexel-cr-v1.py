@@ -728,12 +728,25 @@ M4_BUGGY_SOURCE = (
     "\n"
     "int main(void) {\n"
     "    int left = 0, right = 0;\n"
+    "    int round;\n"
     "    if (scanf(\"%d%d\", &left, &right) != 2) return 1;\n"
-    "    printf(\"%d\\n\", left + 21);\n"
+    "    putchar('4');\n"
+    "    for (round = 0; round < 1024; ++round) {\n"
+    "        fputs(\"DIAGNOSTIC-FEEDBACK-0123456789\\n\", stderr);\n"
+    "    }\n"
     "    return 0;\n"
     "}\n"
 )
-M4_FIXED_SOURCE = M4_BUGGY_SOURCE.replace("left + 21", "left + right")
+M4_FIXED_SOURCE = (
+    "#include <stdio.h>\n"
+    "\n"
+    "int main(void) {\n"
+    "    int left = 0, right = 0;\n"
+    "    if (scanf(\"%d%d\", &left, &right) != 2) return 1;\n"
+    "    printf(\"%d\\n\", left + right);\n"
+    "    return 0;\n"
+    "}\n"
+)
 
 
 def run_e2e6(client: VxCrClient) -> None:
@@ -801,7 +814,16 @@ def run_e2e6(client: VxCrClient) -> None:
     assert "Compile succeeded" in second_prompt
     assert "Sample matched: no" in second_prompt
     assert "Expected stdout" in second_prompt and "Actual stdout" in second_prompt
-    assert "41" in second_prompt and "42" in second_prompt
+    assert "Expected stdout:\n42\n" in second_prompt
+    assert "Actual stdout:\n4\n" in second_prompt
+    program_stderr = second_prompt.split("Program stderr:\n", 1)[1].split(
+        "\nPrevious source:\n", 1
+    )[0]
+    diagnostic_count = program_stderr.count("DIAGNOSTIC-FEEDBACK-0123456789")
+    assert diagnostic_count == 1024, (
+        f"expected 1024 captured diagnostic lines, got {diagnostic_count} "
+        f"(prompt_bytes={len(second_prompt.encode())})"
+    )
     assert tracker.submitted_source == M4_FIXED_SOURCE
     assert tracker.submitted_language == "c"
     assert tracker.submitted_problem_id == "M4-TCC-SUM"
@@ -812,7 +834,7 @@ def run_e2e6(client: VxCrClient) -> None:
     assert "M4_ROUND1_COMPILE_RC=0" in stdout
     assert "M4_ROUND1_LOCAL_RC=0" in stdout
     assert "M4_ROUND1_MATCH=0" in stdout
-    assert "M4_ROUND1_ACTUAL=41\n" in stdout
+    assert "M4_ROUND1_ACTUAL=4\n" in stdout
     assert "M4_ROUND2_COMPILE_RC=0" in stdout
     assert "M4_ROUND2_LOCAL_RC=0" in stdout
     assert "M4_ROUND2_MATCH=1" in stdout
