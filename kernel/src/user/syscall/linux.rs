@@ -17,6 +17,7 @@ use crate::arch::pit;
 use crate::arch::syscall::SyscallFrame;
 use crate::fs::vfs::{self, DirEntry, FileType, Metadata, VfsError};
 use crate::mm::addr::PAGE_SIZE_4K;
+use crate::mm::address_space::PrivateFilePages;
 use crate::mm::vma::VmaFlags;
 use crate::mm::vmm::VmmError;
 use crate::net::tcp;
@@ -703,7 +704,7 @@ fn linux_openat(
             Ok(s) => s,
             Err(e) => return e,
         };
-    let full_path = match resolve_dirfd_path(proc, dirfd_raw, &raw_path) {
+    let mut full_path = match resolve_dirfd_path(proc, dirfd_raw, &raw_path) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -751,6 +752,15 @@ fn linux_openat(
     // 分支/会话隔离视图路由
     let mut target_host_path: Option<(String, bool, Option<String>)> = None; // (vfs_abs_path, force_ro, virtual_path)
     if let Some(bctx) = proc.branch_ctx() {
+        if full_path == "/proc/self/exe" {
+            let exe = proc.exe_path();
+            if exe.starts_with("/workspace/") {
+                if want_write || want_creat || want_trunc {
+                    return EROFS;
+                }
+                full_path = exe;
+            }
+        }
         let allow_ro_bin = !want_write && !want_creat && !want_trunc;
         match branch::route_posix_path(&bctx, &full_path, allow_ro_bin) {
             BranchRoute::BranchRel {
@@ -1132,6 +1142,11 @@ fn stat_logical_path(proc: &UserProcess, full_path: &str) -> Result<LinuxStat, i
                 let exe = proc.exe_path();
                 if exe.is_empty() {
                     return Err(ENOENT);
+                }
+                if let Some(rel) = exe.strip_prefix("/workspace/") {
+                    let meta = checkout::stat_in_checkout(bctx.branch_id, rel, true)
+                        .map_err(checkout_err_linux)?;
+                    return Ok(stat_from_meta(&meta));
                 }
                 let meta = vfs::stat(&exe).map_err(vfs_err_linux)?;
                 return Ok(stat_from_meta(&meta));
@@ -2007,7 +2022,7 @@ fn linux_chmod(proc: &UserProcess, path_ptr: u64, mode: u16) -> i64 {
             BranchRoute::BranchRel {
                 branch_id,
                 rel_path,
-            } => match checkout::stat_in_checkout(branch_id, &rel_path, true) {
+            } => match checkout::chmod_file(branch_id, &rel_path, mode) {
                 Ok(_) => 0,
                 Err(e) => checkout_err_linux(e),
             },
@@ -2330,46 +2345,30 @@ fn linux_mmap(
     // Expose the entire last mapped page up to EOF, including bytes past len.
     let read_len = crate::mm::addr::align_up(len, PAGE_SIZE_4K)
         .min(file_size.saturating_sub(offset)) as usize;
-    let mut data = Vec::new();
-    if data.try_reserve_exact(read_len).is_err() {
-        return ENOMEM;
-    }
-    data.resize(read_len, 0);
+    let sensitive = proc.address_space.lock().zero_on_free_enabled();
+    let mut snapshot = match PrivateFilePages::new(proc.mem_account(), len, sensitive) {
+        Ok(pages) => pages,
+        Err(_) => return ENOMEM,
+    };
     {
         let mut f = file_arc.lock();
+        let OpenFileInner { ref fs, ref rel_path, ino, ref mut proc_snapshot, .. } = *f;
         let mut got = 0usize;
         while got < read_len {
-            let OpenFileInner {
-                ref fs,
-                ref rel_path,
-                ino,
-                ref mut proc_snapshot,
-                ..
-            } = *f;
+            let page = snapshot.page_mut(got / PAGE_SIZE_4K as usize);
+            let pos = got % PAGE_SIZE_4K as usize;
+            let end = page.len().min(pos + read_len - got);
             match fs.read_bound_with_snapshot(
-                rel_path,
-                ino,
-                offset + got as u64,
-                &mut data[got..read_len],
-                proc_snapshot,
+                rel_path, ino, offset + got as u64, &mut page[pos..end], proc_snapshot,
             ) {
-                Ok(0) => break,
+                Ok(0) => return ESTALE,
                 Ok(n) => got += n,
                 Err(e) => return vfs_err_linux(e),
             }
         }
-        data.truncate(got);
     }
-
     let mut as_guard = proc.address_space.lock();
-    match as_guard.alloc_private_bytes_vma_linux(
-        addr,
-        len,
-        prot_flags,
-        fixed,
-        fixed_noreplace,
-        &data,
-    ) {
+    match as_guard.map_private_file_pages(addr, prot_flags, fixed, fixed_noreplace, snapshot) {
         Ok(va) => va as i64,
         Err(VmmError::AlreadyMapped) => EEXIST,
         Err(VmmError::InvalidFlags) => EINVAL,
@@ -2495,6 +2494,51 @@ fn linux_clone(proc: &Arc<UserProcess>, frame: &SyscallFrame, flags: u64, child_
 }
 
 #[inline(never)]
+fn exec_workspace(
+    proc: &UserProcess,
+    frame: &mut SyscallFrame,
+    branch_id: u64,
+    lease: u64,
+    rel: &str,
+    argv: &[String],
+    envp: &[String],
+) -> i64 {
+    let meta = match checkout::stat_in_checkout(branch_id, rel, true) {
+        Ok(m) => m,
+        Err(e) => return checkout_err_linux(e),
+    };
+    if meta.file_type != FileType::File || meta.mode & 0o111 == 0 {
+        return EACCES;
+    }
+    if meta.size == 0 || meta.size > super::MAX_EXEC_ELF_BYTES as u64 {
+        return super::E2BIG;
+    }
+    // Account for the temporary copy while both old and new images can coexist.
+    let account = proc.mem_account();
+    let pages = meta.size.div_ceil(PAGE_SIZE_4K) as u32;
+    if account.try_charge_vm_blocking(pages).is_err() {
+        return ENOMEM;
+    }
+    let mut bytes = Vec::new();
+    let rc = if bytes.try_reserve_exact(meta.size as usize).is_err() {
+        ENOMEM
+    } else {
+        bytes.resize(meta.size as usize, 0);
+        match checkout::read_exec_snapshot(
+            branch_id, proc.domain_id(), lease, rel, meta.ino, &mut bytes,
+        ) {
+            Ok(()) => proc_ipc::finish_exec_image(
+                proc, frame, &bytes, argv, envp, None, Some(alloc::format!("/workspace/{}", rel)),
+            ),
+            Err(e) => checkout_err_linux(e),
+        }
+    };
+    drop(bytes);
+    account.release_vm(pages);
+    rc
+}
+
+#[inline(never)]
 fn linux_execve(
     proc: &UserProcess,
     frame: &mut SyscallFrame,
@@ -2531,6 +2575,20 @@ fn linux_execve(
     if let Some(bctx) = proc.branch_ctx() {
         match branch::route_posix_path(&bctx, &full_path, true) {
             BranchRoute::ReadOnlySysBin => {}
+            BranchRoute::BranchRel { branch_id, rel_path }
+                if bctx.session_view && full_path.starts_with("/workspace/")
+                    && !full_path.split('/').any(|part| part == "..")
+                    && !rel_path.is_empty() && !full_path.ends_with('/')
+                    && !full_path.ends_with("/.") =>
+            {
+                let Some(lease) = crate::agent::domain::workspace_exec_lease(
+                    proc.domain_id(), proc.pid(), branch_id,
+                ) else {
+                    record_escape_deny(proc, branch_id, CapRights::EXEC, "WORKSPACE_EXEC_DENIED");
+                    return EACCES;
+                };
+                return exec_workspace(proc, frame, branch_id, lease, &rel_path, &argv, &envp);
+            }
             BranchRoute::BranchRel { .. }
             | BranchRoute::ReadOnlyInputs { .. }
             | BranchRoute::PseudoDev(_)

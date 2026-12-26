@@ -126,6 +126,8 @@ pub const DOMAIN_SCHED_CTL_SET_ACCOUNTING: u64 = 1;
 pub const DOMAIN_SCHED_CTL_SET_MODE: u64 = 2;
 
 pub const DOMAIN_FLAG_AUTO_REAP: u64 = 1 << 0;
+/// Opt in to Linux execve of executable files in this domain's leased /workspace.
+pub const DOMAIN_FLAG_WORKSPACE_EXEC: u64 = 1 << 1;
 pub const DOMAIN_CLOSE_ABORT: u64 = 1 << 0;
 
 // `ExecutionReceipt.flags` 标志位

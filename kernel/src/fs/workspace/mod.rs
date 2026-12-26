@@ -345,6 +345,44 @@ pub fn acquire_write_lease(wt_id: u64, domain_id: u64) -> Result<u64, CheckoutEr
     Ok(lease_gen)
 }
 
+pub fn chmod_file(wt_id: u64, rel: &str, mode: u16) -> Result<(), CheckoutError> {
+    REGISTRY.lock().get_by_id_mut(wt_id)?.chmod_file(rel, mode)
+}
+
+/// Validate the lease, inode and execute bits under the same lock as the snapshot read.
+pub fn read_exec_snapshot(
+    wt_id: u64,
+    domain_id: u64,
+    lease_gen: u64,
+    rel: &str,
+    ino: u64,
+    buf: &mut [u8],
+) -> Result<(), CheckoutError> {
+    let mut reg = REGISTRY.lock();
+    let wt = reg.get_by_id_mut(wt_id)?;
+    if domain_id == 0 || wt.write_lease_domain != domain_id || wt.write_lease_gen != lease_gen
+        || matches!(wt.status, BranchStatus::ConflictLost | BranchStatus::Aborted)
+    {
+        return Err(CheckoutError::AccessDenied);
+    }
+    let meta = wt.lookup(rel, true)?;
+    if meta.file_type != FileType::File || meta.mode & 0o111 == 0 {
+        return Err(CheckoutError::AccessDenied);
+    }
+    if meta.ino != ino || meta.size != buf.len() as u64 {
+        return Err(CheckoutError::Stale);
+    }
+    let mut off = 0;
+    while off < buf.len() {
+        let n = wt.read_at(rel, off as u64, &mut buf[off..], true)?;
+        if n == 0 {
+            return Err(CheckoutError::Stale);
+        }
+        off += n;
+    }
+    Ok(())
+}
+
 /// 释放目标分支由 `(domain_id, lease_gen)` 持有的独占写租约（分支已丢弃或代次不符时安全幂等忽略）。
 pub fn release_write_lease(wt_id: u64, domain_id: u64, lease_gen: u64) {
     if wt_id == 0 || domain_id == 0 || lease_gen == 0 {

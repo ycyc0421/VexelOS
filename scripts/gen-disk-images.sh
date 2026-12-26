@@ -81,6 +81,11 @@ if [[ "${INCLUDE_LINUX_TOOLS:-0}" == "1" ]]; then
     dyn_flags=(-O2 -Wall -Wextra -Werror -Wl,-z,relro,-z,now)
     musl-gcc "${dyn_flags[@]}" -shared -fPIC -Wl,-soname,libvexeltest.so \
         tests/libvexeltest.c -o "${INITRD_ROOT}/lib/libvexeltest.so"
+    mkdir -p "${INITRD_ROOT}/usr/"{lib,include,libexec}
+    echo 'm3' >"${INITRD_ROOT}/usr/include/m3.h"
+    truncate -s 3145727 "${INITRD_ROOT}/usr/lib/m3.dat"
+    printf Z >>"${INITRD_ROOT}/usr/lib/m3.dat"
+    musl-gcc "${dyn_flags[@]}" -fPIE -pie tests/m3-workspace.c -o "${INITRD_ROOT}/usr/bin/m3_workspace"
     for kind in pie exec; do
         flags=(-fPIE -pie)
         if [[ "$kind" == exec ]]; then flags=(-fno-pie -no-pie); fi

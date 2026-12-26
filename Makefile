@@ -55,7 +55,7 @@ DEFAULT_ISO_DEPS := \
 	boot/limine-smoke.conf \
 	scripts/build-iso.sh \
 	scripts/gen-disk-images.sh \
-	tests/m2-linux.c tests/m3-dyn.c tests/libvexeltest.c \
+	tests/m2-linux.c tests/m3-dyn.c tests/m3-workspace.c tests/libvexeltest.c \
 	scripts/verify-iso.sh \
 	LICENSE \
 	docs/LICENSE-DOCS.md \

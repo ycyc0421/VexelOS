@@ -557,6 +557,12 @@ pub(super) fn finish_exec_image(
         Err(_) => return EINVAL,
     };
 
+    // A writable workspace ELF may carry a forged native ABI note.
+    if new_exe_path.as_deref().is_some_and(|path| path.starts_with("/workspace/"))
+        && loaded.personality != crate::user::AbiPersonality::Linux
+    {
+        return EACCES;
+    }
     let new_pml4 = loaded.address_space.pml4_phys();
     let new_pcid = loaded.address_space.pcid();
     let new_personality = loaded.personality;

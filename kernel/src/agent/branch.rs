@@ -146,6 +146,14 @@ pub fn route_posix_path(
         };
     }
 
+    // System trees must never normalize into writable session paths.
+    if ctx.session_view
+        && matches!(raw_path.split('/').find(|s| !s.is_empty() && *s != "."), Some("usr" | "lib" | "bin"))
+        && raw_path.split('/').any(|s| s == "..")
+    {
+        return BranchRoute::EscapeDenied("system path traversal");
+    }
+
     // 绝对路径：逐分量规范化（禁止以任何中间 `..` 绕出分支边界后再折回）
     let mut parts: Vec<&str> = Vec::new();
     for seg in raw_path.split('/') {
@@ -227,14 +235,17 @@ pub fn route_posix_path(
         }
         // Permit loader reads and stat without granting direct execve of library paths.
         if (norm_abs == "/etc/ld-musl-x86_64.path"
-            || norm_abs.starts_with("/lib/")
-            || norm_abs.starts_with("/usr/lib/"))
+            || ["/lib", "/usr/lib", "/usr/include"].iter().any(|root| {
+                norm_abs == *root || norm_abs.strip_prefix(*root).is_some_and(|s| s.starts_with('/'))
+            }))
             && !raw_path.contains("..")
         {
             return BranchRoute::ReadOnlyInputs { abs_path: norm_abs };
         }
         if (norm_abs == "/bin"
             || norm_abs.starts_with("/bin/")
+            || norm_abs == "/usr/libexec"
+            || norm_abs.starts_with("/usr/libexec/")
             || norm_abs == "/usr/bin"
             || norm_abs.starts_with("/usr/bin/"))
             && !raw_path.contains("..")

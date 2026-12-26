@@ -52,8 +52,22 @@ fn run_linux_in_session_domain(
     session_acct: &Arc<SandboxMemAccount>,
     quota_pages: u32,
 ) -> (i32, String, ExecutionReceipt) {
+    run_linux_with_flags(bin_path, args, wt_id, inputs_root, session_acct, quota_pages, 0)
+}
+
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+#[inline(never)]
+fn run_linux_with_flags(
+    bin_path: &str,
+    args: &[&str],
+    wt_id: u64,
+    inputs_root: &str,
+    session_acct: &Arc<SandboxMemAccount>,
+    quota_pages: u32,
+    flags: u64,
+) -> (i32, String, ExecutionReceipt) {
     let parent_pid = sched::current_tid();
-    let domain_id = domain::create_domain(parent_pid, session_acct, wt_id, quota_pages, 0)
+    let domain_id = domain::create_domain(parent_pid, session_acct, wt_id, quota_pages, flags)
         .expect("M1 Linux ABI: create_domain failed");
     let tool_acct = domain::debug_domain_mem_account(domain_id)
         .expect("M1 Linux ABI: domain mem_account missing");
@@ -185,7 +199,7 @@ fn run_linux_in_session_domain(
         domain::close_and_reap_domain(domain_id, parent_pid, false)
             .expect("M1 Linux ABI: close_and_reap_domain failed")
     });
-    if matches!(bin_path, "/usr/bin/m2_linux" | "/usr/bin/m3_pie") {
+    if matches!(bin_path, "/usr/bin/m2_linux" | "/usr/bin/m3_pie" | "/usr/bin/m3_workspace") {
         assert_eq!(tool_acct.vm_pages(), 0, "thread or address-space charge leaked");
         assert_eq!(domain::debug_domain_reaping_len(domain_id), Some(0));
     }
@@ -366,6 +380,32 @@ pub fn test_m1_linux_abi_and_busybox() {
     let peak = run_dynamic();
     assert_eq!(usage(), before, "M3 Buddy/SLUB/session leak");
     crate::serial_println!("[PASS] M3 dynamic musl ELF zero_leak=ok peak_pages={}", peak);
+
+    for (mode, flags, quota) in [
+        ("deny", 0, 1280),
+        ("allow", domain::DOMAIN_FLAG_WORKSPACE_EXEC, 1280),
+        ("large", 0, 6144),
+    ] {
+        let (rc, out, receipt) = run_linux_with_flags(
+            "/usr/bin/m3_workspace",
+            &["/usr/bin/m3_workspace", mode],
+            wt_id,
+            INPUTS_DIR,
+            &session_acct,
+            quota,
+            flags,
+        );
+        assert_eq!(rc, 0, "M3-B {} rc={} output={}", mode, rc, out);
+        assert_eq!(out.trim(), mode);
+        assert!(receipt.peak_pages <= quota as u64);
+        if mode == "large" {
+            assert!(receipt.peak_pages >= 5120);
+        }
+        crate::serial_println!(
+            "[PASS] M3-B {} peak_pages={} quota={}", mode, receipt.peak_pages, quota
+        );
+    }
+    assert_eq!(session_acct.vm_pages(), 0);
 
     // 3. 容器原版未修改 /usr/bin/busybox（busybox-static）全套命令与安全边界验证
     // 3a. busybox echo
@@ -708,22 +748,23 @@ fn test_phase1_audit_regressions(
     {
         let mut parent_as = crate::mm::address_space::AddressSpace::new_user()
             .expect("parent AddressSpace for P0-2");
+        let page = |data: &[u8], account| {
+            let mut pages = crate::mm::address_space::PrivateFilePages::new(account, 4096, false)
+                .expect("private snapshot");
+            pages.page_mut(0)[..data.len()].copy_from_slice(data);
+            pages
+        };
+        let snapshot = page(b"PARENT_SECRET_DATA", parent_as.mem_account());
         let va = parent_as
-            .alloc_private_bytes_vma_linux(
-                0,
-                4096,
-                VmaFlags::READ | VmaFlags::WRITE,
-                false,
-                false,
-                b"PARENT_SECRET_DATA",
-            )
+            .map_private_file_pages(0, VmaFlags::READ | VmaFlags::WRITE, false, false, snapshot)
             .expect("alloc parent private page");
         parent_as
             .mprotect_range(va, 4096, VmaFlags::READ)
             .expect("parent mprotect(RO)");
 
+        let hidden = page(b"HIDDEN_DATA", parent_as.mem_account());
         let none_va = parent_as
-            .alloc_private_bytes_vma_linux(0, 4096, VmaFlags::EMPTY, false, false, b"HIDDEN_DATA")
+            .map_private_file_pages(0, VmaFlags::EMPTY, false, false, hidden)
             .expect("alloc parent PROT_NONE page");
 
         let mut child_as = parent_as.clone_cow().expect("clone_cow for P0-2/P1-3a");

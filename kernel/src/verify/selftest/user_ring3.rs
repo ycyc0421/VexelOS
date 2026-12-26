@@ -105,10 +105,11 @@ pub fn test_m3b_elf_loader_hardening() {
         "ELF64 loader must reject e_entry in page padding outside [p_vaddr, p_vaddr+p_memsz)"
     );
 
-    // 7. 超出单进程常驻页预算（MAX_USER_RESIDENT_PAGES = 16 MiB）的超大 .bss 段必须拒绝
+    // 7. 超出单进程常驻页预算的超大 .bss 段必须拒绝
     //    （有限 SandboxMemAccount 配额的 QuotaExceeded 检查位于 Lab 5 之后执行，避免 Lab 5 挖空补丁阻断打分点）
     bad[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes());
-    bad[104..112].copy_from_slice(&(32u64 * 1024 * 1024).to_le_bytes()); // 32 MiB > 16 MiB resident cap
+    let over_budget = (crate::mm::address_space::MAX_USER_RESIDENT_PAGES as u64 + 1) * 4096;
+    bad[104..112].copy_from_slice(&over_budget.to_le_bytes());
     assert_eq!(
         elf::load_elf64(&bad).err(),
         Some(ElfError::OutOfMemory),
