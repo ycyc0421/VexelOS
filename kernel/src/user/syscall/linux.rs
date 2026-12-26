@@ -1,4 +1,4 @@
-//! Linux x86_64 静态 ABI 系统调用分发器（仅对 `AbiPersonality::Linux` 进程生效）。
+//! Linux x86_64 ABI 系统调用分发器（仅对 `AbiPersonality::Linux` 进程生效）。
 //!
 //! 安全边界：
 //! - 严格隔离：绝不向 Linux 进程暴露 VexelOS 原生特权号（`200..=235` 等）；
@@ -56,6 +56,7 @@ const LINUX_O_CLOEXEC: u32 = 0o2000000;
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_REMOVEDIR: u32 = 0x200;
+const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_EMPTY_PATH: u32 = 0x1000;
 
 // Linux mmap 标志位
@@ -263,7 +264,7 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
         56 => linux_clone(&proc, frame, a1, a2),
         57 => proc_ipc::sys_fork(&proc, frame),
         58 => proc_ipc::fork_process(&proc, frame, true),
-        59 if proc.linux.workers.load(Ordering::Acquire) != 0 => EBUSY,
+        59 if proc.linux.live_workers.load(Ordering::Acquire) != 0 => EBUSY,
         59 => linux_execve(&proc, frame, a1, a2, a3),
         61 => linux_wait4(&proc, a1 as i32 as i64, a2, a3 as u32 as u64, a4),
         62 => signal::kill(&proc, a1 as i32, None, a2 as u32),
@@ -929,6 +930,14 @@ fn linux_openat(
     let mut rights = CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE;
     if want_read {
         rights |= CapRights::READ;
+        // Only executable libraries in the immutable system image can grant RX mappings.
+        if resolved.fs.fs_type() == "initrd"
+            && (resolved.abs_path.starts_with("/lib/") || resolved.abs_path.starts_with("/usr/lib/"))
+            && resolved.fs.lookup(&resolved.rel_path)
+                .is_ok_and(|m| m.file_type == FileType::File && m.mode & 0o111 != 0)
+        {
+            rights |= CapRights::EXEC;
+        }
     }
     if want_write && !force_ro {
         rights |= CapRights::WRITE;
@@ -1167,6 +1176,9 @@ fn linux_stat_path(
     stat_ptr: u64,
     flags: u32,
 ) -> i64 {
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
+        return EINVAL;
+    }
     let raw_path =
         match uaccess::copy_user_str(&proc.address_space, path_ptr, uaccess::MAX_USER_STR_LEN) {
             Ok(s) => s,
@@ -2263,6 +2275,12 @@ fn linux_mmap(
         return mm::sys_mmap_file(proc, fd as u64, offset, len, prot, LINUX_MAP_SHARED);
     }
 
+    if len > crate::mm::address_space::MAX_FILE_MMAP_BYTES
+        || offset.checked_add(len).is_none_or(|end| end > i64::MAX as u64)
+    {
+        return EINVAL;
+    }
+
     // MAP_PRIVATE 文件映射：支持 /mnt/ext4、/wt 与只读 initrd
     let mut req = CapRights::READ;
     if prot_flags.contains(VmaFlags::EXEC) {
@@ -2279,7 +2297,11 @@ fn linux_mmap(
     // 优先走统一 PageCache 零拷贝路径（ext4 非 FIXED 且未超文件页尾）
     let (mountpoint, file_size) = {
         let f = file_arc.lock();
-        let sz = f.fs.stat_bound(&f.rel_path, f.ino).map(|m| m.size).unwrap_or(0);
+        let sz = match f.fs.stat_bound(&f.rel_path, f.ino) {
+            Ok(m) if m.file_type == FileType::File => m.size,
+            Ok(_) => return ENODEV,
+            Err(e) => return vfs_err_linux(e),
+        };
         (f.mountpoint.clone(), sz)
     };
     if mountpoint == "/proc" || (mountpoint == "/wt" && prot_flags.contains(VmaFlags::EXEC)) {
@@ -2305,7 +2327,9 @@ fn linux_mmap(
     }
 
     // 通用私有快照映射（兼容 /wt Checkout、initrd 与 MAP_FIXED）
-    let read_len = (len as usize).min(crate::mm::address_space::MAX_FILE_MMAP_BYTES as usize);
+    // Expose the entire last mapped page up to EOF, including bytes past len.
+    let read_len = crate::mm::addr::align_up(len, PAGE_SIZE_4K)
+        .min(file_size.saturating_sub(offset)) as usize;
     let mut data = Vec::new();
     if data.try_reserve_exact(read_len).is_err() {
         return ENOMEM;
@@ -2325,7 +2349,7 @@ fn linux_mmap(
             match fs.read_bound_with_snapshot(
                 rel_path,
                 ino,
-                offset.saturating_add(got as u64),
+                offset + got as u64,
                 &mut data[got..read_len],
                 proc_snapshot,
             ) {
@@ -2478,6 +2502,7 @@ fn linux_execve(
     argv_ptr: u64,
     envp_ptr: u64,
 ) -> i64 {
+    linux::wait_for_worker_reap(proc);
     if proc.in_cap_mode() {
         cap::record_cap_event(
             proc.pid(),
@@ -2696,10 +2721,16 @@ fn linux_prlimit64(
     proc: &UserProcess,
     pid: i32,
     resource: u32,
-    _new_limit_ptr: u64,
+    new_limit_ptr: u64,
     old_limit_ptr: u64,
 ) -> i64 {
     if pid != 0 && (pid as u32) != proc.pid() {
+        return EPERM;
+    }
+    if resource >= 16 {
+        return EINVAL;
+    }
+    if new_limit_ptr != 0 {
         return EPERM;
     }
     if old_limit_ptr != 0 {

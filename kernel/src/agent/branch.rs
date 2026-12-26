@@ -89,9 +89,9 @@ impl BranchContext {
 pub enum BranchRoute {
     /// 透明落入绑定 Checkout 内的规范相对路径（如 `"src/app.rs"`；`""` 表示分支根 `/workspace`）。
     BranchRel { branch_id: u64, rel_path: String },
-    /// 只读冻结输入资产路径（仅允许只读打开/stat/readdir，任何写/创建/删除/改名必须返回 `-EROFS`）。
+    /// 只读冻结输入与系统库路径（仅允许只读打开/stat/readdir，任何写/创建/删除/改名必须返回 `-EROFS`）。
     ReadOnlyInputs { abs_path: String },
-    /// 仅允许只读执行系统 `/bin/*` 或 `/usr/bin/*` 静态工具镜像（不可写、不可删）。
+    /// 只读系统工具（不可写、不可删）。
     ReadOnlySysBin,
     /// 安全无副作用伪字符设备（`/dev/null`, `/dev/zero`, `/dev/urandom`）。
     PseudoDev(crate::user::cap::PseudoDevKind),
@@ -170,7 +170,7 @@ pub fn route_posix_path(
         s
     };
 
-    // 标准会话视图（`/workspace` RW + `/inputs` RO + `/tmp` RW + `/dev/{null,zero,urandom}` + `/proc/self/exe` + `/bin` & `/usr/bin` RO）
+    // 标准会话视图（`/workspace` RW + `/inputs` RO + `/tmp` RW + `/dev/{null,zero,urandom}` + `/proc/self/exe` + 系统工具与库 RO）
     if ctx.session_view {
         // Never let VFS walk host directories on the way to a proc entry.
         if (norm_abs == "/proc" || norm_abs.starts_with("/proc/"))
@@ -224,6 +224,14 @@ pub fn route_posix_path(
                 return BranchRoute::ReadOnlyInputs { abs_path };
             }
             return BranchRoute::EscapeDenied("session inputs_root not configured");
+        }
+        // Permit loader reads and stat without granting direct execve of library paths.
+        if (norm_abs == "/etc/ld-musl-x86_64.path"
+            || norm_abs.starts_with("/lib/")
+            || norm_abs.starts_with("/usr/lib/"))
+            && !raw_path.contains("..")
+        {
+            return BranchRoute::ReadOnlyInputs { abs_path: norm_abs };
         }
         if (norm_abs == "/bin"
             || norm_abs.starts_with("/bin/")

@@ -77,12 +77,12 @@ pub fn test_m3b_elf_loader_hardening() {
         "ELF64 loader must validate p_filesz <= p_memsz before skipping p_memsz == 0"
     );
 
-    // 5. PT_INTERP 与 PT_DYNAMIC 必须拒绝
+    // 5. 畸形 PT_INTERP 与缺少解释器的 ET_EXEC PT_DYNAMIC 必须拒绝
     bad[64..68].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
     assert_eq!(
         elf::load_elf64(&bad).err(),
         Some(ElfError::DynamicNotSupported),
-        "ELF64 loader must reject PT_INTERP"
+        "ELF64 loader must reject malformed PT_INTERP"
     );
     bad[64..68].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
     assert_eq!(

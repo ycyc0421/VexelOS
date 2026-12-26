@@ -185,8 +185,8 @@ fn run_linux_in_session_domain(
         domain::close_and_reap_domain(domain_id, parent_pid, false)
             .expect("M1 Linux ABI: close_and_reap_domain failed")
     });
-    if bin_path == "/usr/bin/m2_linux" {
-        assert_eq!(tool_acct.vm_pages(), 0, "M2 thread or address-space charge leaked");
+    if matches!(bin_path, "/usr/bin/m2_linux" | "/usr/bin/m3_pie") {
+        assert_eq!(tool_acct.vm_pages(), 0, "thread or address-space charge leaked");
         assert_eq!(domain::debug_domain_reaping_len(domain_id), Some(0));
     }
     domain::destroy_domain(domain_id, parent_pid).expect("M1 Linux ABI: destroy_domain failed");
@@ -326,6 +326,46 @@ pub fn test_m1_linux_abi_and_busybox() {
     }
 
     test_m2_linux(wt_id, INPUTS_DIR, &session_acct);
+
+    // The main PIE fits in 16 pages, the interpreter must hit the child limit.
+    {
+        let limited = SandboxMemAccount::derive_child(&session_acct, 16).unwrap();
+        let raw = vfs::read_static_slice("/usr/bin/m3_pie").unwrap();
+        assert_eq!(
+            elf::load_elf64_into(raw, Arc::clone(&limited), true, &[], &[]).err(),
+            Some(elf::ElfError::QuotaExceeded)
+        );
+        assert_eq!(limited.vm_pages(), 0);
+    }
+    let run_dynamic = || {
+        let (rc, out, receipt) = run_linux_in_session_domain(
+            "/usr/bin/m3_pie",
+            &["/usr/bin/m3_pie"],
+            wt_id,
+            INPUTS_DIR,
+            &session_acct,
+            4096,
+        );
+        assert_eq!(rc, 0, "M3 dynamic musl rc={} output={}", rc, out);
+        assert_eq!(out.trim(), "m3-ok");
+        assert!(receipt.peak_pages > 0);
+        receipt.peak_pages
+    };
+    let usage = || {
+        sched::reap_exited();
+        buddy::drain_deferred_refcount_releases();
+        SandboxMemAccount::drain_deferred_vm_refunds();
+        (
+            buddy::stats().free_frames,
+            slub::snapshot().total_active_objects,
+            session_acct.vm_pages(),
+        )
+    };
+    run_dynamic(); // Warm the immutable ELF cache before measuring steady-state use.
+    let before = usage();
+    let peak = run_dynamic();
+    assert_eq!(usage(), before, "M3 Buddy/SLUB/session leak");
+    crate::serial_println!("[PASS] M3 dynamic musl ELF zero_leak=ok peak_pages={}", peak);
 
     // 3. 容器原版未修改 /usr/bin/busybox（busybox-static）全套命令与安全边界验证
     // 3a. busybox echo
