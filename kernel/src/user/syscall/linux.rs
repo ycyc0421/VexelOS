@@ -28,7 +28,7 @@ use crate::user::{self, UserProcess, uaccess};
 
 use super::{
     EACCES, EBADF, EBUSY, ECAPMODE, EEXIST, EFAULT, EINVAL, EISDIR, EMFILE, ENODEV, ENOENT, ENOMEM,
-    ENOSYS, ENOTDIR, EPERM, EROFS, IO_BOUNCE_SIZE, MAX_IO_CHUNK, PROT_ALLOWED, PROT_EXEC,
+    ENOSYS, ENOTDIR, EPERM, EROFS, ESTALE, IO_BOUNCE_SIZE, MAX_IO_CHUNK, PROT_ALLOWED, PROT_EXEC,
     PROT_READ, PROT_WRITE, READ_SYSCALL_COUNT, cap_err_to_errno, checkout_err_to_errno, fs,
     lookup_and_check_fd, mm, proc_ipc, vfs_err_to_errno,
 };
@@ -2230,6 +2230,9 @@ fn linux_mmap(
         let sz = f.fs.stat_bound(&f.rel_path, f.ino).map(|m| m.size).unwrap_or(0);
         (f.mountpoint.clone(), sz)
     };
+    if mountpoint == "/wt" && prot_flags.contains(VmaFlags::EXEC) {
+        return EACCES;
+    }
     if mountpoint == "/mnt/ext4"
         && !fixed
         && !fixed_noreplace
@@ -2238,7 +2241,13 @@ fn linux_mmap(
         && offset.saturating_add(len) <= crate::mm::addr::align_up(file_size, PAGE_SIZE_4K)
     {
         let rc = mm::sys_mmap_file(proc, fd as u64, offset, len, prot, LINUX_MAP_PRIVATE);
-        if rc >= 0 || rc == ENOMEM || rc == EACCES || rc == EINVAL {
+        if rc >= 0
+            || rc == ENOMEM
+            || rc == EACCES
+            || rc == EINVAL
+            || rc == EBUSY
+            || rc == ESTALE
+        {
             return rc;
         }
     }

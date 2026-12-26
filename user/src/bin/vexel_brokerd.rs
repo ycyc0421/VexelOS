@@ -77,8 +77,10 @@ const MAX_INPUT_FILES: usize = 16;
 const MAX_INPUT_DIRS: usize = 32;
 const MAX_ARGS: usize = 12;
 const MAX_ENVS: usize = 10;
+const DESTROYED_HISTORY_CAP: usize = 16;
 
 const RECEIPT_FLAG_ABORTED: u32 = 1 << 1;
+const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
 
 // Arena 分区尺寸（经 sys_mmap_anon 按需分配，零静态 .bss 膨胀、零 16 KiB 栈溢）
@@ -535,8 +537,12 @@ struct SessionSlot {
     reasm_ptr: *mut u8,
     reasm_len: usize,
 
-    // 冻结回执快照
+    // 冻结回执快照与延迟收尾状态
     has_receipt: bool,
+    finalize_pending: bool,
+    has_reaped_exit: bool,
+    reaped_exit_status: i32,
+    domain_destroyed: bool,
     receipt: ExecutionReceipt,
     cpu_stats: DomainCpuStats,
     quota_snap: DomainQuotaSnapshot,
@@ -567,7 +573,21 @@ impl SessionSlot {
         self.reasm_chunks = 0;
         self.reasm_len = 0;
         self.has_receipt = false;
+        self.finalize_pending = false;
+        self.has_reaped_exit = false;
+        self.reaped_exit_status = 0;
+        self.domain_destroyed = false;
+        self.receipt = ExecutionReceipt::default();
+        self.cpu_stats = DomainCpuStats::default();
+        self.quota_snap = DomainQuotaSnapshot::default();
     }
+}
+
+#[derive(Clone, Copy)]
+struct DestroyedRecord {
+    domain_id: u64,
+    used_pages_after: u32,
+    sandbox_destroyed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -581,6 +601,7 @@ struct DeferredMsg {
 struct BrokerDaemon {
     com2_fd: u64,
     epfd: u64,
+    com2_epfd: u64,
     self_va: u64,
     self_len: u64,
     arena_va: u64,
@@ -612,6 +633,10 @@ struct BrokerDaemon {
     deferred_msgs: [DeferredMsg; DEFERRED_MSG_SLOTS],
     deferred_count: usize,
 
+    // 已销毁会话环形历史表（供重复 SESSION_DESTROY 精确幂等重放真实测量结果）
+    destroyed_history: [DestroyedRecord; DESTROYED_HISTORY_CAP],
+    destroyed_next: usize,
+
     sessions: [SessionSlot; MAX_SESSIONS],
 }
 
@@ -628,7 +653,14 @@ fn write_all_raw(fd: u64, mut data: &[u8]) -> bool {
 
 impl BrokerDaemon {
     /// 直接在已 `mmap` 的内存上原地初始化 `BrokerDaemon`（绝不在 16 KiB 用户栈上构造 20+ KiB 结构体）。
-    fn init_in_place(dst: *mut Self, self_va: u64, self_len: u64, com2_fd: u64, epfd: u64) -> bool {
+    fn init_in_place(
+        dst: *mut Self,
+        self_va: u64,
+        self_len: u64,
+        com2_fd: u64,
+        epfd: u64,
+        com2_epfd: u64,
+    ) -> bool {
         let per_slot_bytes = REASM_BUF_CAP + IPC_BUF_CAP * 2;
         let total_bytes = COM2_RX_ACC_CAP
             + COM2_TX_FRAME_CAP
@@ -648,6 +680,7 @@ impl BrokerDaemon {
             let mut off = 0usize;
             d.com2_fd = com2_fd;
             d.epfd = epfd;
+            d.com2_epfd = com2_epfd;
             d.self_va = self_va;
             d.self_len = self_len;
             d.arena_va = va as u64;
@@ -692,6 +725,30 @@ impl BrokerDaemon {
             d.rx_expected_seq = 1;
         }
         true
+    }
+
+    fn record_destroyed(&mut self, domain_id: u64, used_pages_after: u32, sandbox_destroyed: bool) {
+        let slot = self.destroyed_next % DESTROYED_HISTORY_CAP;
+        self.destroyed_history[slot] = DestroyedRecord {
+            domain_id,
+            used_pages_after,
+            sandbox_destroyed,
+        };
+        self.destroyed_next = (slot + 1) % DESTROYED_HISTORY_CAP;
+    }
+
+    fn find_destroyed(&self, domain_id: u64) -> Option<DestroyedRecord> {
+        if domain_id == 0 {
+            return None;
+        }
+        let mut i = 0;
+        while i < DESTROYED_HISTORY_CAP {
+            if self.destroyed_history[i].domain_id == domain_id {
+                return Some(self.destroyed_history[i]);
+            }
+            i += 1;
+        }
+        None
     }
 
     fn find_slot_by_domain(&self, domain_id: u64) -> Option<usize> {
@@ -803,15 +860,15 @@ impl BrokerDaemon {
                 return;
             };
             // 等待对端 0x010F FRAME_ACK(ack_seq >= chunk_seq)：
-            // 期间只实时处理 FRAME_ACK，其余完整逻辑消息暂存至 deferred 队列待外层循环分发，杜绝重入破坏调用栈上的槽位状态；
-            // 且无论 epoll 是否被其他 FD 唤醒，只要 last_rx_ack_seq 未推进即推进超时计数并检测 COM2 EPOLLERR，杜绝活锁。
+            // 使用仅注册 com2_fd 的专用 com2_epfd，彻底杜绝并发会话水平触发 FD 0ms 惊群唤醒打满 spin 或饿死 COM2；
+            // 等待期间仅实时处理 FRAME_ACK，其余完整逻辑消息暂存至 deferred 队列待外层循环分发。
             let mut spin = 0u32;
             let prev_wait = self.in_send_ack_wait;
             self.in_send_ack_wait = true;
             while !self.protocol_failed && self.last_rx_ack_seq < chunk_seq {
                 let ack_before = self.last_rx_ack_seq;
-                let mut evs = [EpollEvent::default(); 8];
-                let n = sys_epoll_wait(self.epfd, &mut evs, 20);
+                let mut evs = [EpollEvent::default(); 2];
+                let n = sys_epoll_wait(self.com2_epfd, &mut evs, 20);
                 if n > 0 {
                     let mut k = 0usize;
                     while k < n as usize && !self.protocol_failed {
@@ -958,7 +1015,7 @@ impl BrokerDaemon {
         }
     }
 
-    fn on_broker_ipc_readable(&mut self, idx: usize) -> bool {
+    fn on_broker_ipc_readable(&mut self, idx: usize, isolate_on_err: bool) -> bool {
         let fd = self.sessions[idx].fd_broker;
         if fd < 0 {
             return false;
@@ -986,11 +1043,18 @@ impl BrokerDaemon {
         let cur_len = self.sessions[idx].ipc_rx_len;
         let add = n as usize;
         if cur_len + add > IPC_BUF_CAP {
-            // 单会话沙箱违规仅隔离终止该槽位，严禁触发全局 enter_fail_closed 造成跨租户 DoS
-            print("[vexel_brokerd] isolating session due to broker_fd rx overflow dom=");
-            print_u64(dom_id);
-            print("\n");
-            let _ = self.finalize_session(idx, true, None);
+            if isolate_on_err {
+                // 单会话沙箱违规仅隔离终止该槽位，严禁触发全局 enter_fail_closed 造成跨租户 DoS
+                print("[vexel_brokerd] isolating session due to broker_fd rx overflow dom=");
+                print_u64(dom_id);
+                print("\n");
+                let _ = self.finalize_session(idx, true, None);
+            } else {
+                let _ = sys_epoll_ctl(self.epfd, EPOLL_CTL_DEL, fd as u64, 0, 0);
+                let _ = sys_close(fd as u64);
+                self.sessions[idx].fd_broker = -1;
+                self.sessions[idx].broker_epoll_out = false;
+            }
             return false;
         }
         unsafe {
@@ -1013,11 +1077,19 @@ impl BrokerDaemon {
             let hdr = unsafe { core::slice::from_raw_parts(self.sessions[idx].ipc_rx_ptr, 4) };
             let json_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
             if json_len == 0 || json_len > BROKER_MAX_JSON_LEN {
-                // 单会话沙箱发送非法帧长仅隔离终止该槽位，绝不拖垮同 VM 兄弟会话
-                print("[vexel_brokerd] isolating session due to invalid broker_fd frame len dom=");
-                print_u64(dom_id);
-                print("\n");
-                let _ = self.finalize_session(idx, true, None);
+                if isolate_on_err {
+                    // 单会话沙箱发送非法帧长仅隔离终止该槽位，绝不拖垮同 VM 兄弟会话
+                    print("[vexel_brokerd] isolating session due to invalid broker_fd frame len dom=");
+                    print_u64(dom_id);
+                    print("\n");
+                    let _ = self.finalize_session(idx, true, None);
+                } else {
+                    // 尾排空期间遇畸形帧仅关闭 fd_broker，严禁重入 finalize_session
+                    let _ = sys_epoll_ctl(self.epfd, EPOLL_CTL_DEL, fd as u64, 0, 0);
+                    let _ = sys_close(fd as u64);
+                    self.sessions[idx].fd_broker = -1;
+                    self.sessions[idx].broker_epoll_out = false;
+                }
                 return false;
             }
             let frame_len = 4 + json_len;
@@ -1070,11 +1142,16 @@ impl BrokerDaemon {
 
     #[inline(never)]
     fn finalize_session(&mut self, idx: usize, abort: bool, mut reaped_exit: Option<i32>) -> bool {
-        if self.sessions[idx].state != SessionState::Running {
+        if self.sessions[idx].state != SessionState::Running
+            && !(self.sessions[idx].state == SessionState::Stopped && self.sessions[idx].finalize_pending)
+        {
             return false;
         }
         let dom_id = self.sessions[idx].domain_id;
         let cpid = self.sessions[idx].child_pid;
+        if reaped_exit.is_none() && self.sessions[idx].has_reaped_exit {
+            reaped_exit = Some(self.sessions[idx].reaped_exit_status);
+        }
 
         // 1. 先关域强杀所有残留孤儿进程（确保管道与 IPC 写端 writers == 0），彻底消除孤儿持管导致的排空死锁
         let flags = if abort { DOMAIN_CLOSE_ABORT } else { 0 };
@@ -1084,10 +1161,14 @@ impl BrokerDaemon {
         if cpid > 0 {
             let mut st = 0i32;
             let w = sys_waitpid_nohang(cpid, &mut st);
-            if w == cpid && reaped_exit.is_none() {
-                reaped_exit = Some(st);
+            if w == cpid {
+                if reaped_exit.is_none() {
+                    reaped_exit = Some(st);
+                }
+                self.sessions[idx].has_reaped_exit = true;
+                self.sessions[idx].reaped_exit_status = st;
+                self.sessions[idx].child_pid = -1;
             }
-            self.sessions[idx].child_pid = -1;
         }
 
         // 若子进程在 sys_domain_enter_session 前失败退出（内核域未记录到 root_pid 退出码），回填 waitpid 退出码
@@ -1099,7 +1180,7 @@ impl BrokerDaemon {
             }
         }
 
-        // 2. 域已关闭且所有写端已退出：完整排空 stdout、stderr、fd_broker 至 EOF（不截断在 16 KiB）
+        // 2. 域已关闭且所有写端已退出：完整排空 stdout、stderr、fd_broker 至 EOF（不截断在 16 KiB，尾排空禁重入）
         if !abort && close_rc == 0 {
             while !self.protocol_failed && self.sessions[idx].fd_stdout >= 0 {
                 if !self.drain_pipe_to_host(idx, false) {
@@ -1112,7 +1193,7 @@ impl BrokerDaemon {
                 }
             }
             while !self.protocol_failed && self.sessions[idx].fd_broker >= 0 {
-                if !self.on_broker_ipc_readable(idx) {
+                if !self.on_broker_ipc_readable(idx, false) {
                     break;
                 }
             }
@@ -1138,6 +1219,7 @@ impl BrokerDaemon {
                 self.sessions[idx].state = SessionState::Stopped;
             }
             self.sessions[idx].has_receipt = false;
+            self.sessions[idx].finalize_pending = true;
             return false;
         }
 
@@ -1145,6 +1227,7 @@ impl BrokerDaemon {
         self.sessions[idx].cpu_stats = cpu_stats;
         self.sessions[idx].quota_snap = quota_snap;
         self.sessions[idx].has_receipt = true;
+        self.sessions[idx].finalize_pending = false;
         self.sessions[idx].state = SessionState::Stopped;
 
         let mut bin_rcpt = [0u8; 196];
@@ -1182,8 +1265,22 @@ impl BrokerDaemon {
                 let w = sys_waitpid_nohang(self.sessions[i].child_pid, &mut st);
                 if w == self.sessions[i].child_pid {
                     self.sessions[i].child_pid = -1;
-                    let _ = self.finalize_session(i, false, Some(st));
+                    self.sessions[i].has_reaped_exit = true;
+                    self.sessions[i].reaped_exit_status = st;
+                    if !self.finalize_session(i, false, Some(st)) {
+                        self.sessions[i].finalize_pending = true;
+                    }
                 }
+            } else if self.sessions[i].finalize_pending
+                && (self.sessions[i].state == SessionState::Running
+                    || self.sessions[i].state == SessionState::Stopped)
+            {
+                let st = if self.sessions[i].has_reaped_exit {
+                    Some(self.sessions[i].reaped_exit_status)
+                } else {
+                    None
+                };
+                let _ = self.finalize_session(i, false, st);
             }
             i += 1;
         }
@@ -1787,6 +1884,38 @@ impl BrokerDaemon {
         w.push_byte(0);
         let full_len = w.len - 1;
 
+        // 预检新建子目录数是否会超过 MAX_INPUT_DIRS，超限在 mkdir 前即拒绝（不留半建目录）
+        let mut new_dirs_needed = 0usize;
+        let mut scan_chk = prefix_len;
+        while scan_chk < full_len {
+            if full_path[scan_chk] == b'/' {
+                let s = &self.sessions[idx];
+                let mut seen = false;
+                let mut d_i = 0;
+                while d_i < s.input_dir_count {
+                    if s.input_dir_lens[d_i] == scan_chk
+                        && &s.input_dirs[d_i][..scan_chk] == &full_path[..scan_chk]
+                    {
+                        seen = true;
+                        break;
+                    }
+                    d_i += 1;
+                }
+                if !seen {
+                    new_dirs_needed += 1;
+                }
+            }
+            scan_chk += 1;
+        }
+        if self.sessions[idx].input_dir_count + new_dirs_needed > MAX_INPUT_DIRS {
+            self.send_message(
+                MSG_INPUT_FILE_PUT_ACK,
+                session_domain_id,
+                b"{\"ok\":false,\"error\":\"too_many_input_dirs\"}",
+            );
+            return;
+        }
+
         // 若 rel_path 含子目录，创建中间目录并登记
         let mut scan = prefix_len;
         while scan < full_len {
@@ -1936,6 +2065,7 @@ impl BrokerDaemon {
         let arena_va = self.arena_va;
         let arena_len = self.arena_len;
         let epfd = self.epfd;
+        let com2_epfd = self.com2_epfd;
         let dom_id = self.sessions[idx].domain_id;
         let mut inputs_dir = [0u8; 64];
         let in_len = self.sessions[idx].inputs_dir_len;
@@ -1989,8 +2119,9 @@ impl BrokerDaemon {
             // 1. 立即卸载父守护进程的 Arena 与状态页，确保低配额 OOM 测试入域时子进程仅占极小常驻页
             let _ = sys_munmap(arena_va, arena_len);
             let _ = sys_munmap(self_va, self_len);
-            // 2. 关闭 epfd、父端通道与其他会话 FD（COM2 已被内核 clone_for_fork 跳过）
+            // 2. 关闭 epfd、com2_epfd、父端通道与其他会话 FD（COM2 已被内核 clone_for_fork 跳过）
             let _ = sys_close(epfd);
+            let _ = sys_close(com2_epfd);
             let _ = sys_close(fd_broker);
             let _ = sys_close(out_pipe[0]);
             let _ = sys_close(err_pipe[0]);
@@ -2131,7 +2262,7 @@ impl BrokerDaemon {
         let mut aborted = true;
         match self.sessions[idx].state {
             SessionState::Prepared => {
-                // Prepared 取消后立即关闭域并进入不可再 SESSION_START 的终态 Stopped
+                // Prepared 取消后立即关闭域、采集回执并进入不可再 SESSION_START 的终态 Stopped
                 let mut receipt = ExecutionReceipt::default();
                 let close_rc =
                     sys_domain_close(session_domain_id, DOMAIN_CLOSE_ABORT, Some(&mut receipt));
@@ -2139,7 +2270,12 @@ impl BrokerDaemon {
                 let stats_rc = sys_domain_stats_v1(session_domain_id, &mut cpu_stats);
                 let mut quota_snap = DomainQuotaSnapshot::default();
                 let quota_rc = sys_domain_quota_snapshot(session_domain_id, &mut quota_snap);
-                if close_rc != 0 {
+                if close_rc == 0 {
+                    self.sessions[idx].inputs_frozen = true;
+                    self.sessions[idx].state = SessionState::Stopped;
+                }
+                if close_rc != 0 || stats_rc != 0 || quota_rc != 0 {
+                    self.sessions[idx].has_receipt = false;
                     self.send_message(
                         MSG_SESSION_CANCEL_ACK,
                         session_domain_id,
@@ -2147,17 +2283,13 @@ impl BrokerDaemon {
                     );
                     return;
                 }
-                self.sessions[idx].inputs_frozen = true;
-                self.sessions[idx].state = SessionState::Stopped;
-                if stats_rc == 0 && quota_rc == 0 {
-                    self.sessions[idx].receipt = receipt;
-                    self.sessions[idx].cpu_stats = cpu_stats;
-                    self.sessions[idx].quota_snap = quota_snap;
-                    self.sessions[idx].has_receipt = true;
-                    let mut bin_rcpt = [0u8; 196];
-                    self.build_receipt_196(idx, &mut bin_rcpt);
-                    self.send_message(MSG_RECEIPT_SNAPSHOT, session_domain_id, &bin_rcpt);
-                }
+                self.sessions[idx].receipt = receipt;
+                self.sessions[idx].cpu_stats = cpu_stats;
+                self.sessions[idx].quota_snap = quota_snap;
+                self.sessions[idx].has_receipt = true;
+                let mut bin_rcpt = [0u8; 196];
+                self.build_receipt_196(idx, &mut bin_rcpt);
+                self.send_message(MSG_RECEIPT_SNAPSHOT, session_domain_id, &bin_rcpt);
             }
             SessionState::Running => {
                 if !self.finalize_session(idx, true, None) {
@@ -2170,7 +2302,15 @@ impl BrokerDaemon {
                 }
             }
             SessionState::Stopped => {
-                // Stopped 幂等返回，aborted 与原始回执一致
+                // Stopped 幂等返回：先核验 has_receipt，避免读取未就绪回执
+                if !self.sessions[idx].has_receipt {
+                    self.send_message(
+                        MSG_SESSION_CANCEL_ACK,
+                        session_domain_id,
+                        b"{\"ok\":false,\"error\":\"receipt_unavailable\"}",
+                    );
+                    return;
+                }
                 aborted = (self.sessions[idx].receipt.flags & RECEIPT_FLAG_ABORTED) != 0;
             }
             SessionState::Empty => {
@@ -2198,16 +2338,35 @@ impl BrokerDaemon {
     #[inline(never)]
     fn handle_session_destroy(&mut self, session_domain_id: u64) {
         let Some(idx) = self.find_slot_by_domain(session_domain_id) else {
-            // 幂等确认
-            self.send_message(
-                MSG_DESTROY_CONFIRMED,
-                session_domain_id,
-                b"{\"confirmed\":true,\"domain_destroyed\":true,\"sandbox_destroyed\":false,\"used_pages_after\":0}",
-            );
+            // 仅对已销毁历史表中的 domain_id 幂等重放真实测量结果；未知 domain_id 显式报错
+            if let Some(rec) = self.find_destroyed(session_domain_id) {
+                let mut resp = [0u8; 192];
+                let mut w = BufWriter::new(&mut resp);
+                w.push_bytes(b"{\"confirmed\":true,\"domain_destroyed\":true,\"sandbox_destroyed\":");
+                w.push_bool(rec.sandbox_destroyed);
+                w.push_bytes(b",\"used_pages_after\":");
+                w.push_u64(rec.used_pages_after as u64);
+                w.push_bytes(b"}");
+                self.send_message(MSG_DESTROY_CONFIRMED, session_domain_id, w.as_slice());
+            } else {
+                self.send_message(
+                    MSG_DESTROY_CONFIRMED,
+                    session_domain_id,
+                    b"{\"confirmed\":false,\"domain_destroyed\":false,\"sandbox_destroyed\":false,\"error\":\"unknown_domain\"}",
+                );
+            }
             return;
         };
-        if self.sessions[idx].state == SessionState::Running {
-            let _ = self.finalize_session(idx, true, None);
+        if self.sessions[idx].state == SessionState::Running || self.sessions[idx].finalize_pending
+        {
+            if !self.finalize_session(idx, true, None) {
+                self.send_message(
+                    MSG_DESTROY_CONFIRMED,
+                    session_domain_id,
+                    b"{\"confirmed\":false,\"domain_destroyed\":false,\"sandbox_destroyed\":false,\"error\":\"finalize_failed\"}",
+                );
+                return;
+            }
         } else if self.sessions[idx].state == SessionState::Prepared {
             let close_rc = sys_domain_close(session_domain_id, DOMAIN_CLOSE_ABORT, None);
             if close_rc != 0 {
@@ -2235,48 +2394,77 @@ impl BrokerDaemon {
         }
 
         // 在 destroy_domain 前读取实时 session_used_pages（wt_discard 后应精确归零）
-        let mut post_snap = DomainQuotaSnapshot::default();
-        let snap_rc = sys_domain_quota_snapshot(session_domain_id, &mut post_snap);
-        if snap_rc != 0 {
-            self.send_message(
-                MSG_DESTROY_CONFIRMED,
-                session_domain_id,
-                b"{\"confirmed\":false,\"domain_destroyed\":false,\"sandbox_destroyed\":false,\"error\":\"quota_snapshot_failed\"}",
-            );
-            return;
-        }
-        let used_after = post_snap.session_used_pages;
+        let used_after = if !self.sessions[idx].domain_destroyed {
+            let mut post_snap = DomainQuotaSnapshot::default();
+            let snap_rc = sys_domain_quota_snapshot(session_domain_id, &mut post_snap);
+            if snap_rc != 0 {
+                self.send_message(
+                    MSG_DESTROY_CONFIRMED,
+                    session_domain_id,
+                    b"{\"confirmed\":false,\"domain_destroyed\":false,\"sandbox_destroyed\":false,\"error\":\"quota_snapshot_failed\"}",
+                );
+                return;
+            }
+            let dest_rc = sys_domain_destroy(session_domain_id);
+            if dest_rc != 0 {
+                self.send_message(
+                    MSG_DESTROY_CONFIRMED,
+                    session_domain_id,
+                    b"{\"confirmed\":false,\"domain_destroyed\":false,\"sandbox_destroyed\":false,\"error\":\"domain_destroy_failed\"}",
+                );
+                return;
+            }
+            self.sessions[idx].domain_destroyed = true;
+            self.sessions[idx].quota_snap.session_used_pages = post_snap.session_used_pages;
+            post_snap.session_used_pages
+        } else {
+            self.sessions[idx].quota_snap.session_used_pages
+        };
 
-        let dest_rc = sys_domain_destroy(session_domain_id);
-        if dest_rc != 0 {
-            self.send_message(
-                MSG_DESTROY_CONFIRMED,
-                session_domain_id,
-                b"{\"confirmed\":false,\"domain_destroyed\":false,\"sandbox_destroyed\":false,\"error\":\"domain_destroy_failed\"}",
-            );
-            return;
-        }
-
-        // 清理该会话所有暂存 /inputs 文件、子目录与根目录
-        let fcnt = self.sessions[idx].input_file_count;
-        let mut k = fcnt;
-        while k > 0 {
-            k -= 1;
+        // 清理该会话所有暂存 /inputs 文件、子目录与根目录（非 ENOENT 失败保留槽位供重试）
+        while self.sessions[idx].input_file_count > 0 {
+            let k = self.sessions[idx].input_file_count - 1;
             let flen = self.sessions[idx].input_file_lens[k];
-            let _ = sys_unlink(&self.sessions[idx].input_files[k][..flen + 1], 0);
+            let rc = sys_unlink(&self.sessions[idx].input_files[k][..flen + 1], 0);
+            if rc != 0 && rc != ENOENT {
+                self.send_message(
+                    MSG_DESTROY_CONFIRMED,
+                    session_domain_id,
+                    b"{\"confirmed\":false,\"domain_destroyed\":true,\"sandbox_destroyed\":false,\"error\":\"inputs_unlink_failed\"}",
+                );
+                return;
+            }
+            self.sessions[idx].input_file_count -= 1;
         }
-        let dcnt = self.sessions[idx].input_dir_count;
-        let mut d = dcnt;
-        while d > 0 {
-            d -= 1;
+        while self.sessions[idx].input_dir_count > 0 {
+            let d = self.sessions[idx].input_dir_count - 1;
             let sdlen = self.sessions[idx].input_dir_lens[d];
-            let _ = sys_rmdir(&self.sessions[idx].input_dirs[d][..sdlen + 1]);
+            let rc = sys_rmdir(&self.sessions[idx].input_dirs[d][..sdlen + 1]);
+            if rc != 0 && rc != ENOENT {
+                self.send_message(
+                    MSG_DESTROY_CONFIRMED,
+                    session_domain_id,
+                    b"{\"confirmed\":false,\"domain_destroyed\":true,\"sandbox_destroyed\":false,\"error\":\"inputs_subdir_rmdir_failed\"}",
+                );
+                return;
+            }
+            self.sessions[idx].input_dir_count -= 1;
         }
         let dlen = self.sessions[idx].inputs_dir_len;
         if dlen > 0 {
-            let _ = sys_rmdir(&self.sessions[idx].inputs_dir[..dlen + 1]);
+            let rc = sys_rmdir(&self.sessions[idx].inputs_dir[..dlen + 1]);
+            if rc != 0 && rc != ENOENT {
+                self.send_message(
+                    MSG_DESTROY_CONFIRMED,
+                    session_domain_id,
+                    b"{\"confirmed\":false,\"domain_destroyed\":true,\"sandbox_destroyed\":false,\"error\":\"inputs_dir_rmdir_failed\"}",
+                );
+                return;
+            }
+            self.sessions[idx].inputs_dir_len = 0;
         }
 
+        self.record_destroyed(session_domain_id, used_after, false);
         self.sessions[idx].reset_runtime();
 
         let mut resp = [0u8; 192];
@@ -2398,7 +2586,7 @@ impl BrokerDaemon {
                                 self.flush_session_ipc_tx(slot);
                             }
                             if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
-                                let _ = self.on_broker_ipc_readable(slot);
+                                let _ = self.on_broker_ipc_readable(slot, true);
                             }
                         }
                         EV_KIND_STDOUT if slot < MAX_SESSIONS => {
@@ -2448,10 +2636,22 @@ pub extern "C" fn _start() -> ! {
         print("\n");
         sys_exit(3);
     }
+    let com2_epfd_raw = sys_epoll_create(0);
+    if com2_epfd_raw < 0 {
+        print("[vexel_brokerd] epoll_create com2_epfd failed rc=");
+        print_i64(com2_epfd_raw);
+        print("\n");
+        sys_exit(3);
+    }
     let com2_fd = com2_raw as u64;
     let epfd = epfd_raw as u64;
+    let com2_epfd = com2_epfd_raw as u64;
     if sys_epoll_ctl(epfd, EPOLL_CTL_ADD, com2_fd, EPOLLIN, encode_ev(EV_KIND_COM2, 0)) != 0 {
         print("[vexel_brokerd] epoll_ctl COM2 failed\n");
+        sys_exit(4);
+    }
+    if sys_epoll_ctl(com2_epfd, EPOLL_CTL_ADD, com2_fd, EPOLLIN, encode_ev(EV_KIND_COM2, 0)) != 0 {
+        print("[vexel_brokerd] epoll_ctl com2_epfd failed\n");
         sys_exit(4);
     }
 
@@ -2463,7 +2663,7 @@ pub extern "C" fn _start() -> ! {
         sys_exit(5);
     }
     let daemon_ptr = st_va as *mut BrokerDaemon;
-    if !BrokerDaemon::init_in_place(daemon_ptr, st_va as u64, st_size, com2_fd, epfd) {
+    if !BrokerDaemon::init_in_place(daemon_ptr, st_va as u64, st_size, com2_fd, epfd, com2_epfd) {
         print("[vexel_brokerd] mmap daemon arena failed\n");
         sys_exit(6);
     }

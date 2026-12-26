@@ -836,7 +836,14 @@ impl SandboxMemAccount {
         ACCOUNT_REGISTRY.lock().logical_summary()
     }
 
-    /// 同步递增本账本与全局沙箱硬配额拦截计数（用于预检拦截路径保持账本/全局遥测一致）。
+    /// 仅记录当前账本自身上限拒绝（绝不触碰父 `Session` 账本，杜绝多页申请被子配额拦截时误报 `SESSION` OOM）。
+    #[inline]
+    pub fn record_self_quota_hit(&self) {
+        self.quota_hits.fetch_add(1, Ordering::AcqRel);
+        SANDBOX_QUOTA_ENFORCED_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 同步递增本账本与全局沙箱硬配额拦截计数（用于 `is_at_or_over_quota_blocking()` 预检拦截路径，按实际超限层归因）。
     #[inline]
     pub fn record_quota_hit(&self) {
         self.quota_hits.fetch_add(1, Ordering::AcqRel);
@@ -845,6 +852,8 @@ impl SandboxMemAccount {
             self_q != MEM_QUOTA_UNLIMITED && self.used_pages.load(Ordering::Acquire) >= self_q;
         if !self_over
             && let Some(ref p) = self.parent
+            && let Some(pq) = p.quota_pages()
+            && p.used_pages.load(Ordering::Acquire) >= pq
         {
             p.quota_hits.fetch_add(1, Ordering::AcqRel);
             self.parent_quota_hits.fetch_add(1, Ordering::AcqRel);
@@ -939,13 +948,13 @@ impl SandboxMemAccount {
                 let cur_used = self.used_pages.load(Ordering::Acquire);
                 let Some(next_used) = cur_used.checked_add(extra_wt_pages) else {
                     if record_hit {
-                        self.record_quota_hit();
+                        self.record_self_quota_hit();
                     }
                     return Err(TightenChargeError::QuotaExceeded);
                 };
                 if next_used > new_limit {
                     if record_hit {
-                        self.record_quota_hit();
+                        self.record_self_quota_hit();
                     }
                     return Err(TightenChargeError::QuotaExceeded);
                 };
@@ -976,7 +985,7 @@ impl SandboxMemAccount {
             }
             if self.used_pages.load(Ordering::Acquire) > new_limit {
                 if record_hit {
-                    self.record_quota_hit();
+                    self.record_self_quota_hit();
                 }
                 return Err(TightenChargeError::QuotaExceeded);
             }
@@ -1076,13 +1085,13 @@ impl SandboxMemAccount {
             let cur = self.used_pages.load(Ordering::Acquire);
             let Some(next) = cur.checked_add(pages) else {
                 if record_hit {
-                    self.record_quota_hit();
+                    self.record_self_quota_hit();
                 }
                 return Err(());
             };
             if quota != MEM_QUOTA_UNLIMITED && next > quota {
                 if record_hit {
-                    self.record_quota_hit();
+                    self.record_self_quota_hit();
                 }
                 return Err(());
             }

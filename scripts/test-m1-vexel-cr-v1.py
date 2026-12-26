@@ -726,7 +726,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
             if rem <= 0:
                 raise TimeoutError(f"E2E-1 timed out; ops_seen={tr1.ops_seen}")
             msg = client.recv_matching(
-                lambda m: m.session_domain_id == dom1, timeout_s=max(0.5, min(5.0, rem))
+                lambda m: m.session_domain_id == dom1, timeout_s=rem
             )
             if msg.msg_type == MSG_BROKER_IPC:
                 handle_broker_ipc_for_tracker(client, tr1, msg)
@@ -787,6 +787,19 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
 
         dest1 = destroy_session(client, dom1)
         assert dest1["used_pages_after"] == 0, f"E2E-1 destroy leaked pages: {dest1}"
+        # Duplicate SESSION_DESTROY on destroyed domain replays exact cached result; unknown domain fails
+        dest1_dup = destroy_session(client, dom1)
+        assert dest1_dup["used_pages_after"] == 0
+        client.send_message(MSG_SESSION_DESTROY, 999999, b"{}")
+        unk_dest = json.loads(
+            client.recv_matching(
+                lambda m: m.msg_type == MSG_DESTROY_CONFIRMED and m.session_domain_id == 999999,
+                timeout_s=10.0 * TIMEOUT_SCALE,
+            ).payload.decode("utf-8")
+        )
+        assert unk_dest.get("confirmed") is False and unk_dest.get("error") == "unknown_domain", (
+            f"E2E-1 unknown SESSION_DESTROY must fail explicitly: {unk_dest}"
+        )
         q_gone = query_session(client, dom1)
         assert q_gone["state"] == "not_found"
         print(
@@ -844,7 +857,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
                 )
             msg = client.recv_matching(
                 lambda m: m.session_domain_id in (dom_a, dom_b),
-                timeout_s=max(0.5, min(5.0, rem)),
+                timeout_s=rem,
             )
             tr = tr_a if msg.session_domain_id == dom_a else tr_b
             if msg.msg_type == MSG_BROKER_IPC:
@@ -953,7 +966,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
             if rem <= 0:
                 raise TimeoutError("E2E-2b orphan-stdout deadlocked waiting for exit!")
             msg = client.recv_matching(
-                lambda m: m.session_domain_id == dom_orph, timeout_s=max(0.5, min(5.0, rem))
+                lambda m: m.session_domain_id == dom_orph, timeout_s=rem
             )
             if msg.msg_type == MSG_STDOUT_CHUNK:
                 tr_orph.stdout.extend(msg.payload)
@@ -1000,7 +1013,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
                 )
             msg = client.recv_matching(
                 lambda m: m.session_domain_id in (dom_bad, dom_good),
-                timeout_s=max(0.5, min(5.0, rem)),
+                timeout_s=rem,
             )
             tr = tr_bad if msg.session_domain_id == dom_bad else tr_good
             if msg.msg_type == MSG_BROKER_IPC:
@@ -1046,7 +1059,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
                     raise TimeoutError(f"E2E-3 ({label}) timed out waiting for OOM exit")
                 msg = client.recv_matching(
                     lambda m: m.session_domain_id == dom_oom,
-                    timeout_s=max(0.5, min(5.0, rem)),
+                    timeout_s=rem,
                 )
                 if msg.msg_type == MSG_BROKER_IPC:
                     handle_broker_ipc_for_tracker(client, tr_o, msg)
@@ -1085,7 +1098,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
             if rem <= 0:
                 raise TimeoutError(f"E2E-3 post-OOM healthy session timed out; ops={tr_ok.ops_seen}")
             msg = client.recv_matching(
-                lambda m: m.session_domain_id == dom_ok, timeout_s=max(0.5, min(5.0, rem))
+                lambda m: m.session_domain_id == dom_ok, timeout_s=rem
             )
             if msg.msg_type == MSG_BROKER_IPC:
                 handle_broker_ipc_for_tracker(client, tr_ok, msg)

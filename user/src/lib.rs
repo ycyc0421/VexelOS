@@ -71,6 +71,7 @@ pub const SYS_IPC_RECV: u64 = 232;
 pub const SYS_EPOLL_CREATE: u64 = 233;
 pub const SYS_EPOLL_CTL: u64 = 234;
 pub const SYS_EPOLL_WAIT: u64 = 235;
+pub const SYS_IPC_PAIR_EX: u64 = 236;
 
 // `SYS_SANDBOX_CTL` 子操作码
 pub const SANDBOX_OP_SET_ROLE: u64 = 1;
@@ -1041,12 +1042,12 @@ pub const IPC_PAIR_NONBLOCK_B: u64 = 1 << 1;
 
 #[inline]
 pub fn sys_ipc_pair(fds_out: &mut [u64; 2]) -> i64 {
-    unsafe { syscall2(SYS_IPC_PAIR, fds_out.as_mut_ptr() as u64, 0) }
+    unsafe { syscall1(SYS_IPC_PAIR, fds_out.as_mut_ptr() as u64) }
 }
 
 #[inline]
 pub fn sys_ipc_pair_ex(fds_out: &mut [u64; 2], flags: u64) -> i64 {
-    unsafe { syscall2(SYS_IPC_PAIR, fds_out.as_mut_ptr() as u64, flags) }
+    unsafe { syscall2(SYS_IPC_PAIR_EX, fds_out.as_mut_ptr() as u64, flags) }
 }
 
 #[inline]
