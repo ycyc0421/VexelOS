@@ -506,9 +506,10 @@ pub fn protect_4k_in(
 
         let pa = *pte & PHYS_ADDR_MASK_4K;
         let existing_memtype = *pte & MEMTYPE_MASK_4K;
+        let existing_ad = *pte & (PageFlags::ACCESSED.bits() | PageFlags::DIRTY.bits());
         let updated_perms =
             (new_flags | PageFlags::PRESENT).sanitize_for_hw() & PROTECT_MUTABLE_MASK_4K;
-        *pte = pa | existing_memtype | updated_perms;
+        *pte = pa | existing_memtype | existing_ad | updated_perms;
     }
 
     if pml4_phys == active_pml4_phys() {

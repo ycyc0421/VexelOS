@@ -49,6 +49,10 @@ VXCR_MAX_CHUNK = 65536
 FLAG_ACK_REQ = 1 << 0
 FLAG_STREAM_CHUNK = 1 << 1
 FLAG_STREAM_EOF = 1 << 2
+FLAGS_KNOWN = FLAG_ACK_REQ | FLAG_STREAM_CHUNK | FLAG_STREAM_EOF
+
+HAS_KVM = os.access("/dev/kvm", os.R_OK | os.W_OK)
+TIMEOUT_SCALE = 1.0 if HAS_KVM else 3.0
 
 MSG_HELLO_REQ = 0x0100
 MSG_HELLO_ACK = 0x0101
@@ -208,8 +212,12 @@ class Com1Monitor:
 
     def send_cmd(self, cmd: str) -> None:
         assert self.proc.stdin is not None
-        self.proc.stdin.write((cmd + "\n").encode("utf-8"))
-        self.proc.stdin.flush()
+        raw = (cmd + "\n").encode("utf-8")
+        # 8B 分片 + 0.01s 节流防止 TCG 16B UART FIFO 丢字
+        for i in range(0, len(raw), 8):
+            self.proc.stdin.write(raw[i : i + 8])
+            self.proc.stdin.flush()
+            time.sleep(0.01)
 
     def stop(self) -> None:
         self._stop = True
@@ -308,8 +316,9 @@ class VxCrClient:
         if r:
             try:
                 data = self.sock.recv(65536)
-                if data:
-                    self.rx_buf.extend(data)
+                if not data:
+                    raise ConnectionError("UDS closed by peer (EOF)")
+                self.rx_buf.extend(data)
             except BlockingIOError:
                 pass
         self._decode_frames()
@@ -347,6 +356,7 @@ class VxCrClient:
                     f"guest boot_id changed: {self.locked_boot_id:#x} -> {boot_id:#x}"
                 )
 
+            assert (flags & ~FLAGS_KNOWN) == 0, f"guest unknown flags {flags:#x}"
             is_chunk = bool(flags & FLAG_STREAM_CHUNK)
             is_eof = bool(flags & FLAG_STREAM_EOF)
             ack_req = bool(flags & FLAG_ACK_REQ)
@@ -355,12 +365,22 @@ class VxCrClient:
                 assert dom_id != 0, f"guest data-plane frame {mtype:#x} with session_domain_id=0"
 
             if mtype == MSG_FRAME_ACK:
-                assert dom_id == 0 and plen == 8 and not is_chunk, "invalid guest FRAME_ACK"
+                assert dom_id == 0 and flags == 0 and plen == 8, (
+                    f"invalid guest FRAME_ACK: dom={dom_id} flags={flags:#x} plen={plen}"
+                )
                 (ack_seq,) = struct.unpack("<Q", payload)
+                assert ack_seq > 0 and ack_seq < self.tx_seq, (
+                    f"invalid guest FRAME_ACK ack_seq={ack_seq} tx_seq={self.tx_seq}"
+                )
                 self.ack_frames_received += 1
                 if ack_seq > self.last_guest_ack_seq:
                     self.last_guest_ack_seq = ack_seq
                 continue
+
+            if not is_chunk:
+                assert dom_id not in self.active_streams, (
+                    f"guest non-chunk frame {mtype:#x} interleaved with active chunk stream on dom={dom_id}"
+                )
 
             if ack_req or is_chunk:
                 self.send_frame_ack(seq)
@@ -537,6 +557,12 @@ def do_handshake(client: VxCrClient) -> dict[str, Any]:
     assert ack_msg.session_domain_id == 0
     ack = json.loads(ack_msg.payload.decode("utf-8"))
     assert ack["v"] == 1
+    assert client.locked_boot_id is not None
+    expected_boot_hex = f"{client.locked_boot_id:016x}"
+    assert ack.get("boot_id") == expected_boot_hex, (
+        f"HELLO_ACK boot_id mismatch: {ack.get('boot_id')!r} != {expected_boot_hex!r}"
+    )
+    assert ack.get("boot_id_u64") == client.locked_boot_id
     assert ack["abi_profile"] == "vexelos-x86_64-musl-abi-v1"
     assert ack["clock_khz"] > 0
     assert ack["max_concurrent_sessions"] >= 4
@@ -694,11 +720,14 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         start_session(client, dom1)
 
         tr1 = HostSessionTracker(dom1)
-        deadline = time.monotonic() + 60.0
+        deadline = time.monotonic() + 60.0 * TIMEOUT_SCALE
         while tr1.exited_json is None:
-            if time.monotonic() > deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 raise TimeoutError(f"E2E-1 timed out; ops_seen={tr1.ops_seen}")
-            msg = client.recv_matching(lambda m: m.session_domain_id == dom1, timeout_s=5.0)
+            msg = client.recv_matching(
+                lambda m: m.session_domain_id == dom1, timeout_s=max(0.5, min(5.0, rem))
+            )
             if msg.msg_type == MSG_BROKER_IPC:
                 handle_broker_ipc_for_tracker(client, tr1, msg)
             elif msg.msg_type == MSG_STDOUT_CHUNK:
@@ -709,6 +738,13 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
                 tr1.receipt_196 = parse_receipt_196(msg.payload)
             elif msg.msg_type == MSG_SESSION_EXITED:
                 tr1.exited_json = json.loads(msg.payload.decode("utf-8"))
+
+        assert any(
+            e.get("params", {}).get("message") == "inputs_verified"
+            and e.get("params", {}).get("fields", {}).get("large_input_bytes") == len(large_in_bytes)
+            and e.get("params", {}).get("fields", {}).get("large_input_verified") is True
+            for e in tr1.events_seen
+        ), f"E2E-1 missing large_input byte-by-byte verification event: {tr1.events_seen}"
 
         assert tr1.ops_seen == [
             "session.init",
@@ -799,14 +835,16 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         canceled_a = False
         cancel_ack_a: dict[str, Any] | None = None
 
-        deadline = time.monotonic() + 60.0
+        deadline = time.monotonic() + 60.0 * TIMEOUT_SCALE
         while not (canceled_a and cancel_ack_a is not None and tr_b.exited_json is not None):
-            if time.monotonic() > deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 raise TimeoutError(
                     f"E2E-2 timed out; canceled_a={canceled_a} b_ops={tr_b.ops_seen} b_exited={tr_b.exited_json}"
                 )
             msg = client.recv_matching(
-                lambda m: m.session_domain_id in (dom_a, dom_b), timeout_s=5.0
+                lambda m: m.session_domain_id in (dom_a, dom_b),
+                timeout_s=max(0.5, min(5.0, rem)),
             )
             tr = tr_a if msg.session_domain_id == dom_a else tr_b
             if msg.msg_type == MSG_BROKER_IPC:
@@ -854,6 +892,135 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         )
 
         # =====================================================================
+        # E2E-2b: Audit hardening regressions:
+        #   (1) SESSION_CANCEL on Prepared enters Stopped (rejects subsequent SESSION_START)
+        #   (2) Orphan holding stdout open while parent exits 0 -> no deadlock, orphans_reaped >= 1
+        #   (3) Malformed inner IPC frame from Session Bad isolates ONLY Session Bad (0 impact on Session Good)
+        # =====================================================================
+        dom_prep = prepare_session(
+            client,
+            {
+                "run_id": "e2e-2b-prep-cancel",
+                "session_quota_pages": 1024,
+                "tool_quota_pages": 512,
+                "bin_path": "/usr/bin/cr_mock_agent",
+                "argv": ["/usr/bin/cr_mock_agent", "--mode", "contest"],
+            },
+        )
+        client.send_message(MSG_SESSION_CANCEL, dom_prep, b"{}")
+        prep_rcpt_msg = client.recv_matching(
+            lambda m: m.msg_type == MSG_RECEIPT_SNAPSHOT and m.session_domain_id == dom_prep,
+            timeout_s=15.0 * TIMEOUT_SCALE,
+        )
+        prep_rcpt = parse_receipt_196(prep_rcpt_msg.payload)
+        assert (prep_rcpt["receipt"]["flags"] & RECEIPT_FLAG_ABORTED) != 0
+        prep_cack = json.loads(
+            client.recv_matching(
+                lambda m: m.msg_type == MSG_SESSION_CANCEL_ACK and m.session_domain_id == dom_prep,
+                timeout_s=10.0 * TIMEOUT_SCALE,
+            ).payload.decode("utf-8")
+        )
+        assert prep_cack.get("ok") is True and prep_cack.get("aborted") is True
+        # Attempting SESSION_START after Prepared cancel MUST fail with invalid_state
+        client.send_message(MSG_SESSION_START, dom_prep, b"{}")
+        prep_start_resp = json.loads(
+            client.recv_matching(
+                lambda m: m.msg_type == MSG_SESSION_STARTED and m.session_domain_id == dom_prep,
+                timeout_s=10.0 * TIMEOUT_SCALE,
+            ).payload.decode("utf-8")
+        )
+        assert prep_start_resp.get("ok") is False and prep_start_resp.get("error") == "invalid_state", (
+            f"E2E-2b: Prepared-canceled session must reject SESSION_START: {prep_start_resp}"
+        )
+        assert destroy_session(client, dom_prep)["used_pages_after"] == 0
+
+        # (2) Orphan holding stdout while parent exits 0 -> must not deadlock finalize_session
+        dom_orph = prepare_session(
+            client,
+            {
+                "run_id": "e2e-2b-orphan-stdout",
+                "session_quota_pages": 1024,
+                "tool_quota_pages": 512,
+                "bin_path": "/usr/bin/cr_mock_agent",
+                "argv": ["/usr/bin/cr_mock_agent", "--mode", "orphan-stdout"],
+            },
+        )
+        start_session(client, dom_orph)
+        tr_orph = HostSessionTracker(dom_orph)
+        deadline = time.monotonic() + 30.0 * TIMEOUT_SCALE
+        while tr_orph.exited_json is None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("E2E-2b orphan-stdout deadlocked waiting for exit!")
+            msg = client.recv_matching(
+                lambda m: m.session_domain_id == dom_orph, timeout_s=max(0.5, min(5.0, rem))
+            )
+            if msg.msg_type == MSG_STDOUT_CHUNK:
+                tr_orph.stdout.extend(msg.payload)
+            elif msg.msg_type == MSG_RECEIPT_SNAPSHOT:
+                tr_orph.receipt_196 = parse_receipt_196(msg.payload)
+            elif msg.msg_type == MSG_SESSION_EXITED:
+                tr_orph.exited_json = json.loads(msg.payload.decode("utf-8"))
+        assert "ORPHAN_STDOUT_PARENT_EXIT=1" in tr_orph.stdout.decode("utf-8")
+        assert tr_orph.receipt_196 is not None and tr_orph.receipt_196["receipt"]["orphans_reaped"] >= 1
+        assert destroy_session(client, dom_orph)["used_pages_after"] == 0
+
+        # (3) Malformed inner IPC frame in Session Bad must isolate ONLY Session Bad (0 impact on Session Good)
+        dom_bad = prepare_session(
+            client,
+            {
+                "run_id": "e2e-2b-bad-ipc",
+                "session_quota_pages": 1024,
+                "tool_quota_pages": 512,
+                "bin_path": "/usr/bin/cr_mock_agent",
+                "argv": ["/usr/bin/cr_mock_agent", "--mode", "bad-ipc"],
+            },
+        )
+        dom_good = prepare_session(
+            client,
+            {
+                "run_id": "e2e-2b-good-sibling",
+                "session_quota_pages": 2048,
+                "tool_quota_pages": 1536,
+                "bin_path": "/usr/bin/cr_mock_agent",
+                "argv": ["/usr/bin/cr_mock_agent", "--mode", "contest", "--problem-id", "GOOD_SIB"],
+            },
+        )
+        put_input_file(client, dom_good, "problem.txt", b"GOOD_SIBLING_ALIVE")
+        start_session(client, dom_bad)
+        start_session(client, dom_good)
+        tr_bad = HostSessionTracker(dom_bad)
+        tr_good = HostSessionTracker(dom_good)
+        deadline = time.monotonic() + 45.0 * TIMEOUT_SCALE
+        while not (tr_bad.receipt_196 is not None and tr_good.exited_json is not None):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(
+                    f"E2E-2b bad-ipc isolation timed out: bad_rcpt={tr_bad.receipt_196 is not None} good_ops={tr_good.ops_seen}"
+                )
+            msg = client.recv_matching(
+                lambda m: m.session_domain_id in (dom_bad, dom_good),
+                timeout_s=max(0.5, min(5.0, rem)),
+            )
+            tr = tr_bad if msg.session_domain_id == dom_bad else tr_good
+            if msg.msg_type == MSG_BROKER_IPC:
+                handle_broker_ipc_for_tracker(client, tr, msg)
+            elif msg.msg_type == MSG_STDOUT_CHUNK:
+                tr.stdout.extend(msg.payload)
+            elif msg.msg_type == MSG_STDERR_CHUNK:
+                tr.stderr.extend(msg.payload)
+            elif msg.msg_type == MSG_RECEIPT_SNAPSHOT:
+                tr.receipt_196 = parse_receipt_196(msg.payload)
+            elif msg.msg_type == MSG_SESSION_EXITED:
+                tr.exited_json = json.loads(msg.payload.decode("utf-8"))
+        assert (tr_bad.receipt_196["receipt"]["flags"] & RECEIPT_FLAG_ABORTED) != 0
+        assert tr_good.receipt_196 is not None and tr_good.receipt_196["receipt"]["exit_code"] == 0
+        assert tr_good.ops_seen == ["session.init", "model.infer", "judge.submit", "judge.status", "contest.finish"]
+        assert destroy_session(client, dom_bad)["used_pages_after"] == 0
+        assert destroy_session(client, dom_good)["used_pages_after"] == 0
+        print("PASS [E2E-2b]: Prepared-cancel terminal + orphan-stdout no-deadlock + bad-ipc per-session isolation")
+
+        # =====================================================================
         # E2E-3: Quota OOM attribution (tool_subdomain & session) + healthy follow-up session
         # =====================================================================
         for label, sess_q, tool_q, expected_scope in [
@@ -872,11 +1039,15 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
             )
             start_session(client, dom_oom)
             tr_o = HostSessionTracker(dom_oom)
-            deadline = time.monotonic() + 30.0
+            deadline = time.monotonic() + 30.0 * TIMEOUT_SCALE
             while tr_o.exited_json is None:
-                if time.monotonic() > deadline:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
                     raise TimeoutError(f"E2E-3 ({label}) timed out waiting for OOM exit")
-                msg = client.recv_matching(lambda m: m.session_domain_id == dom_oom, timeout_s=5.0)
+                msg = client.recv_matching(
+                    lambda m: m.session_domain_id == dom_oom,
+                    timeout_s=max(0.5, min(5.0, rem)),
+                )
                 if msg.msg_type == MSG_BROKER_IPC:
                     handle_broker_ipc_for_tracker(client, tr_o, msg)
                 elif msg.msg_type == MSG_RECEIPT_SNAPSHOT:
@@ -886,6 +1057,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
             assert tr_o.receipt_196 is not None
             ro = tr_o.receipt_196["receipt"]
             qo = tr_o.receipt_196["quota_snap"]
+            assert ro["exit_code"] != 0, f"E2E-3 ({label}) expected non-zero exit_code on OOM: {ro}"
             assert (ro["flags"] & RECEIPT_FLAG_OOM_HIT) != 0, f"E2E-3 ({label}) missing OOM_HIT: {ro}"
             assert qo["oom_scope"] == expected_scope, (
                 f"E2E-3 ({label}) expected oom_scope={expected_scope}, got {qo}"
@@ -907,14 +1079,27 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         put_input_file(client, dom_ok, "problem.txt", b"HEALTHY_AFTER_OOM")
         start_session(client, dom_ok)
         tr_ok = HostSessionTracker(dom_ok)
+        deadline = time.monotonic() + 45.0 * TIMEOUT_SCALE
         while tr_ok.exited_json is None:
-            msg = client.recv_matching(lambda m: m.session_domain_id == dom_ok, timeout_s=10.0)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"E2E-3 post-OOM healthy session timed out; ops={tr_ok.ops_seen}")
+            msg = client.recv_matching(
+                lambda m: m.session_domain_id == dom_ok, timeout_s=max(0.5, min(5.0, rem))
+            )
             if msg.msg_type == MSG_BROKER_IPC:
                 handle_broker_ipc_for_tracker(client, tr_ok, msg)
             elif msg.msg_type == MSG_RECEIPT_SNAPSHOT:
                 tr_ok.receipt_196 = parse_receipt_196(msg.payload)
             elif msg.msg_type == MSG_SESSION_EXITED:
                 tr_ok.exited_json = json.loads(msg.payload.decode("utf-8"))
+        assert tr_ok.ops_seen == [
+            "session.init",
+            "model.infer",
+            "judge.submit",
+            "judge.status",
+            "contest.finish",
+        ], f"E2E-3 post-OOM healthy session unexpected ops: {tr_ok.ops_seen}"
         assert tr_ok.receipt_196 is not None and tr_ok.receipt_196["receipt"]["exit_code"] == 0
         assert destroy_session(client, dom_ok)["used_pages_after"] == 0
         print("PASS [E2E-3]: tool_subdomain OOM (scope=1) + session OOM (scope=2) + healthy follow-up session (0 leak)")
@@ -939,7 +1124,11 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         client2.sock.close()
         print("PASS [E2E-4]: corrupted CRC32 & non-consecutive seq both triggered immediate FAIL-CLOSED")
 
-        # Shut down QEMU cleanly and verify ext4 integrity
+        # Sync filesystems via COM1 `halt` before terminating QEMU so e2fsck -fn is deterministic
+        com1.send_cmd("halt")
+        com1.wait_for("Syncing filesystems and halting CPU...", timeout_s=15.0 * TIMEOUT_SCALE, start_pos=pos)
+        time.sleep(0.3)
+
         com1.stop()
         proc.terminate()
         try:

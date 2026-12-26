@@ -645,7 +645,10 @@ impl CapTable {
     pub fn take_cloexec_fds(&mut self) -> Vec<CapFdEntry> {
         let mut removed = Vec::new();
         for slot in self.entries.iter_mut() {
-            let is_cloexec = matches!(slot, CapSlot::Occupied(e) if e.cloexec);
+            let is_cloexec = matches!(
+                slot,
+                CapSlot::Occupied(e) if e.cloexec || matches!(e.target, FdTarget::BrokerChannel(_))
+            );
             if is_cloexec {
                 let old = core::mem::replace(slot, CapSlot::Empty);
                 if let CapSlot::Occupied(entry) = old {
@@ -714,10 +717,11 @@ impl CapTable {
     ) {
         if let Some(slot) = self.entries.get_mut(fd) {
             debug_assert!(matches!(slot, CapSlot::Reserved));
+            let effective_cloexec = cloexec || matches!(target, FdTarget::BrokerChannel(_));
             *slot = CapSlot::Occupied(CapFdEntry {
                 token_id,
                 target,
-                cloexec,
+                cloexec: effective_cloexec,
             });
         }
     }
@@ -751,7 +755,7 @@ impl CapTable {
     pub fn set_cloexec(&mut self, fd: usize, cloexec: bool) -> Result<(), CapError> {
         match self.entries.get_mut(fd) {
             Some(CapSlot::Occupied(e)) => {
-                e.cloexec = cloexec;
+                e.cloexec = cloexec || matches!(e.target, FdTarget::BrokerChannel(_));
                 Ok(())
             }
             _ => Err(CapError::BadFd),
@@ -773,9 +777,10 @@ impl CapTable {
             CapSlot::Occupied(e) => (e.token_id, e.target.clone()),
             _ => return Err(CapError::BadFd),
         };
+        let effective_cloexec = cloexec || matches!(target, FdTarget::BrokerChannel(_));
         let new_fd = self.reserve_fd_from(min_fd)?;
         clone_token_ref(token_id);
-        self.commit_reserved_fd_ex(new_fd, token_id, target, cloexec);
+        self.commit_reserved_fd_ex(new_fd, token_id, target, effective_cloexec);
         Ok(new_fd)
     }
 
@@ -810,13 +815,14 @@ impl CapTable {
         if matches!(self.entries[new_fd], CapSlot::Reserved) {
             return Err(CapError::BadFd);
         }
+        let effective_cloexec = cloexec || matches!(target, FdTarget::BrokerChannel(_));
         clone_token_ref(token_id);
         let prev = core::mem::replace(
             &mut self.entries[new_fd],
             CapSlot::Occupied(CapFdEntry {
                 token_id,
                 target,
-                cloexec,
+                cloexec: effective_cloexec,
             }),
         );
         match prev {

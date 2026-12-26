@@ -705,40 +705,7 @@ pub(super) fn sys_agent_domain(
                     let prev = sched::set_hierarchical_sched_enabled(val != 0);
                     i64::from(prev)
                 }
-                DOMAIN_OP_QUOTA_SNAPSHOT => {
-            if proc.in_cap_mode() {
-                cap::record_cap_event(
-                    proc.pid(),
-                    AuditEventKind::CapModeDenied,
-                    -1,
-                    a1,
-                    CapRights::EMPTY,
-                    CapRights::READ,
-                    "DOMAIN_QUOTA_SNAP_CAPMODE_DENIED",
-                );
-                return ECAPMODE;
-            }
-            let domain_id = a1;
-            let snap_out_ptr = a2;
-            if domain_id == 0 || snap_out_ptr == 0 {
-                return EINVAL;
-            }
-            if let Err(e) = uaccess::validate_user_range(
-                snap_out_ptr,
-                core::mem::size_of::<DomainQuotaSnapshot>(),
-            ) {
-                return e;
-            }
-            let snap = match domain::get_quota_snapshot(domain_id, proc.pid()) {
-                Ok(s) => s,
-                Err(e) => return domain_err_to_errno(e),
-            };
-            if let Err(e) = copy_quota_snapshot_to_user(proc, snap_out_ptr, &snap) {
-                return e;
-            }
-            0
-        }
-        _ => EINVAL,
+                _ => EINVAL,
             }
         }
         DOMAIN_OP_QUOTA_SNAPSHOT => {

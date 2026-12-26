@@ -4,7 +4,7 @@ use crate::mm::addr::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use crate::mm::buddy;
 
 use super::{
-    PTE_D, PTE_G, PageFlags, PageSize, PageTable, PageWalkResult, VMM_LOCK, VmmError,
+    PTE_A, PTE_D, PTE_G, PageFlags, PageSize, PageTable, PageWalkResult, VMM_LOCK, VmmError,
     active_pml4_phys, decode_leaf_flags, encode_leaf_flags, encode_non_leaf_pte, encode_ppn,
     flush_tlb_current, flush_tlb_global, invalidate_all_pcids, invlpg, pte_is_leaf, pte_is_valid,
     pte_phys_addr, table_at, table_ref,
@@ -328,7 +328,8 @@ pub fn protect_4k_in(
             return Err(VmmError::NotMapped);
         }
         let pa = pte_phys_addr(*pte);
-        *pte = encode_ppn(pa) | encode_leaf_flags(new_flags | PageFlags::PRESENT);
+        let existing_ad = *pte & (PTE_A | PTE_D);
+        *pte = encode_ppn(pa) | encode_leaf_flags(new_flags | PageFlags::PRESENT) | existing_ad;
     }
 
     if root_phys == active_pml4_phys() {

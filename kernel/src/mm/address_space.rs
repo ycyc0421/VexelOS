@@ -310,6 +310,8 @@ pub struct SandboxMemAccount {
     vm_pages: AtomicU32,
     wt_mem_pages: AtomicU32,
     quota_hits: AtomicU64,
+    /// 本子账本在向父 `Session` 账本扣费时触发的父级配额拒绝次数（精确每域归因，防误伤兄弟域）。
+    parent_quota_hits: AtomicU64,
 }
 
 impl SandboxMemAccount {
@@ -323,7 +325,28 @@ impl SandboxMemAccount {
             vm_pages: AtomicU32::new(0),
             wt_mem_pages: AtomicU32::new(0),
             quota_hits: AtomicU64::new(0),
+            parent_quota_hits: AtomicU64::new(0),
         }
+    }
+
+    /// 派生受父 `Session` 账本约束、自身不设额外子上限的轻量域级账本（精确隔离每域 `parent_quota_hits` 归因）。
+    pub fn derive_unlimited_child(parent: &Arc<Self>) -> Result<Arc<Self>, ()> {
+        if parent.parent.is_some() {
+            return Err(());
+        }
+        let child = Arc::new(Self {
+            account_id: alloc_sandbox_account_id(),
+            parent: Some(Arc::clone(parent)),
+            quota_pages: AtomicU32::new(MEM_QUOTA_UNLIMITED),
+            used_pages: AtomicU32::new(0),
+            peak_pages: AtomicU32::new(0),
+            vm_pages: AtomicU32::new(0),
+            wt_mem_pages: AtomicU32::new(0),
+            quota_hits: AtomicU64::new(0),
+            parent_quota_hits: AtomicU64::new(0),
+        });
+        Self::register(&child);
+        Ok(child)
     }
 
     /// 派生受父 `Session` 账本约束的短命 `ToolCall` 子账本（严格校验 `child_limit <= parent.limit` 且最多两级）。
@@ -350,6 +373,7 @@ impl SandboxMemAccount {
             vm_pages: AtomicU32::new(0),
             wt_mem_pages: AtomicU32::new(0),
             quota_hits: AtomicU64::new(0),
+            parent_quota_hits: AtomicU64::new(0),
         });
         Self::register(&child);
         Ok(child)
@@ -370,6 +394,7 @@ impl SandboxMemAccount {
             vm_pages: AtomicU32::new(0),
             wt_mem_pages: AtomicU32::new(0),
             quota_hits: AtomicU64::new(0),
+            parent_quota_hits: AtomicU64::new(0),
         }
     }
 
@@ -815,7 +840,21 @@ impl SandboxMemAccount {
     #[inline]
     pub fn record_quota_hit(&self) {
         self.quota_hits.fetch_add(1, Ordering::AcqRel);
+        let self_q = self.quota_pages.load(Ordering::Acquire);
+        let self_over =
+            self_q != MEM_QUOTA_UNLIMITED && self.used_pages.load(Ordering::Acquire) >= self_q;
+        if !self_over
+            && let Some(ref p) = self.parent
+        {
+            p.quota_hits.fetch_add(1, Ordering::AcqRel);
+            self.parent_quota_hits.fetch_add(1, Ordering::AcqRel);
+        }
         SANDBOX_QUOTA_ENFORCED_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn parent_quota_hits(&self) -> u64 {
+        self.parent_quota_hits.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -924,6 +963,7 @@ impl SandboxMemAccount {
                 self.rollback_used_self_only(extra_wt_pages);
                 if record_hit {
                     self.quota_hits.fetch_add(1, Ordering::AcqRel);
+                    self.parent_quota_hits.fetch_add(1, Ordering::AcqRel);
                 }
                 return Err(TightenChargeError::QuotaExceeded);
             }
@@ -1071,6 +1111,7 @@ impl SandboxMemAccount {
             self.rollback_used_self_only(pages);
             if record_hit {
                 self.quota_hits.fetch_add(1, Ordering::AcqRel);
+                self.parent_quota_hits.fetch_add(1, Ordering::AcqRel);
             }
             return Err(());
         }
@@ -1474,10 +1515,11 @@ impl AddressSpace {
 
     /// 初始化用户态 `brk` 堆边界（由 ELF 加载器在映射完全部 `PT_LOAD` 与可选 `AT_PHDR` 段后调用）。
     pub fn init_brk(&mut self, base: u64, max: u64) {
+        const MAX_USER_BRK_BYTES: u64 = 32 * 1024 * 1024;
         let aligned = align_up(base, PAGE_SIZE_4K);
         self.brk_base = aligned;
         self.brk_current = aligned;
-        self.brk_max = max.max(aligned);
+        self.brk_max = max.min(aligned.saturating_add(MAX_USER_BRK_BYTES)).max(aligned);
     }
 
     #[inline]
@@ -3972,7 +4014,8 @@ impl AddressSpace {
                 if matches!(
                     area.kind,
                     VmaKind::UserHeap | VmaKind::UserStack | VmaKind::FileShared
-                ) {
+                ) || matches!(area.name, "user.mmap.wt.priv" | "user.mmap.filepriv")
+                {
                     return Err(VmmError::PermissionDenied);
                 }
                 if area.kind == VmaKind::FilePrivate
@@ -4091,11 +4134,61 @@ impl AddressSpace {
                 pf
             };
 
+            let fs_downgrade_write = area.kind == VmaKind::FileShared
+                && area.flags.contains(VmaFlags::WRITE)
+                && (prot_flags == VmaFlags::EMPTY || !new_flags.contains(VmaFlags::WRITE));
+            let fs_upgrade_write = area.kind == VmaKind::FileShared
+                && !area.flags.contains(VmaFlags::WRITE)
+                && prot_flags != VmaFlags::EMPTY
+                && new_flags.contains(VmaFlags::WRITE);
+
+            // P1: FileShared 降权去写前将硬件 PTE.DIRTY 刷入 PageCache 并触发 Change-Time Fence
+            if fs_downgrade_write
+                && let Some(meta) = self.file_mappings.get(&area.start)
+            {
+                let mut saw_hw_dirty = false;
+                for (&page_va, &phys_blk) in meta.pinned_blocks.range(area.start..area.end) {
+                    if vmm::test_and_clear_dirty_4k_in(self.pml4_phys, VirtAddr::new(page_va)) {
+                        let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
+                        saw_hw_dirty = true;
+                    }
+                }
+                if saw_hw_dirty {
+                    crate::agent::checkout::note_host_path_change(&meta.abs_path);
+                }
+            }
+
             let mut va = area.start;
             while va < area.end {
                 let vaddr = VirtAddr::new(va);
                 let walk = vmm::walk_va_in(self.pml4_phys, vaddr);
                 if walk.mapped && walk.page_size == Some(PageSize::Size4K) {
+                    // P1: FileShared 升权加写时，解映射不在 pinned_blocks 中的稀疏零页，强制走写缺页分配 ext4 块
+                    let is_sparse_zero = fs_upgrade_write
+                        && self
+                            .file_mappings
+                            .get(&area.start)
+                            .is_some_and(|meta| !meta.pinned_blocks.contains_key(&va));
+                    if is_sparse_zero {
+                        if let Ok(old_pa) = vmm::unmap_4k_in(self.pml4_phys, vaddr) {
+                            self.resident_pages = self.resident_pages.saturating_sub(1);
+                            let (rem_rc, freed_acct) =
+                                buddy::dec_page_refcount_and_free_tagged(old_pa);
+                            if rem_rc == 0
+                                && let Some(acct_id) = freed_acct
+                            {
+                                if acct_id == self.mem_account.id() {
+                                    self.mem_account.release_vm(1);
+                                    self.charged_vm_pages =
+                                        self.charged_vm_pages.saturating_sub(1);
+                                } else {
+                                    SandboxMemAccount::release_vm_by_id(acct_id, 1);
+                                }
+                            }
+                        }
+                        va += PAGE_SIZE_4K;
+                        continue;
+                    }
                     vmm::protect_4k_in(self.pml4_phys, vaddr, hw_flags)?;
                 }
                 va += PAGE_SIZE_4K;

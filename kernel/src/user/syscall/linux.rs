@@ -2238,7 +2238,7 @@ fn linux_mmap(
         && offset.saturating_add(len) <= crate::mm::addr::align_up(file_size, PAGE_SIZE_4K)
     {
         let rc = mm::sys_mmap_file(proc, fd as u64, offset, len, prot, LINUX_MAP_PRIVATE);
-        if rc >= 0 {
+        if rc >= 0 || rc == ENOMEM || rc == EACCES || rc == EINVAL {
             return rc;
         }
     }

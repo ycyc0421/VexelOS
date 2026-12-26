@@ -557,10 +557,14 @@ pub struct IpcChannelCore {
     state: IrqSpinLock<IpcChannelState>,
     event_seq: AtomicU64,
     waiters: [[AtomicU32; IPC_WAITER_SLOTS]; 2],
+    /// 串行化各端字节流并发 `peek -> copy_to_user -> consume`，绝不持自旋锁拷贝用户态。
+    stream_read_busy: [AtomicBool; 2],
+    /// 各端字节流非阻塞模式标记（置位后满写/空读立即返回 `-EAGAIN`，供 `vexel_brokerd` 消除停读租户阻塞）。
+    stream_nonblock: [AtomicBool; 2],
 }
 
 impl IpcChannelCore {
-    fn new() -> Self {
+    fn new(nonblock_a: bool, nonblock_b: bool) -> Self {
         Self {
             state: IrqSpinLock::new(IpcChannelState::new()),
             event_seq: AtomicU64::new(0),
@@ -568,6 +572,24 @@ impl IpcChannelCore {
                 [const { AtomicU32::new(sched::IO_WAITER_NONE) }; IPC_WAITER_SLOTS],
                 [const { AtomicU32::new(sched::IO_WAITER_NONE) }; IPC_WAITER_SLOTS],
             ],
+            stream_read_busy: [AtomicBool::new(false), AtomicBool::new(false)],
+            stream_nonblock: [AtomicBool::new(nonblock_a), AtomicBool::new(nonblock_b)],
+        }
+    }
+
+    fn lock_stream_read(&self, side: usize) -> PipeReadGuard<'_> {
+        while self.stream_read_busy[side]
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if crate::arch::are_interrupts_enabled() && spinlock::irq_disable_depth() == 0 {
+                sched::yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        PipeReadGuard {
+            flag: &self.stream_read_busy[side],
         }
     }
 
@@ -618,8 +640,14 @@ pub struct IpcChannelEnd {
 
 impl IpcChannelEnd {
     /// 创建一对互相连接的 IPC 通道端点 `(end_a, end_b)`。
+    #[allow(dead_code)]
     pub fn new_pair() -> (Self, Self) {
-        let core = Arc::new(IpcChannelCore::new());
+        Self::new_pair_ex(false, false)
+    }
+
+    /// 创建一对互相连接的 IPC 通道端点，可分别指定两端字节流是否启用非阻塞模式。
+    pub fn new_pair_ex(nonblock_a: bool, nonblock_b: bool) -> (Self, Self) {
+        let core = Arc::new(IpcChannelCore::new(nonblock_a, nonblock_b));
         let end_a = Self {
             core: Arc::clone(&core),
             side: 0,
@@ -731,6 +759,7 @@ impl IpcChannelEnd {
                 return EREVOKED;
             }
             let seq_before = self.core.event_seq.load(Ordering::SeqCst);
+            let read_guard = self.core.lock_stream_read(self.side);
             let (peeked, peer_open) = {
                 let g = self.core.state.lock();
                 let n = g.streams[self.side]
@@ -749,13 +778,18 @@ impl IpcChannelEnd {
                         s.consume(peeked);
                     }
                 }
+                drop(read_guard);
                 self.core.event_seq.fetch_add(1, Ordering::SeqCst);
                 self.core.wake_side(peer);
                 epoll::notify_event();
                 return peeked as i64;
             }
+            drop(read_guard);
             if peer_open == 0 {
                 return 0;
+            }
+            if self.core.stream_nonblock[self.side].load(Ordering::Acquire) {
+                return EAGAIN;
             }
             wait_seq_or_yield(
                 &self.core.waiters[self.side],
@@ -808,10 +842,15 @@ impl IpcChannelEnd {
                 let Some(fresh) = IpcStreamRing::try_new() else {
                     return crate::user::syscall::ENOMEM;
                 };
-                let mut g = self.core.state.lock();
-                if g.streams[peer].is_none() {
-                    g.streams[peer] = Some(fresh);
+                let mut unused = Some(fresh);
+                {
+                    let mut g = self.core.state.lock();
+                    if g.streams[peer].is_none() {
+                        g.streams[peer] = unused.take();
+                    }
                 }
+                // 竞态多余分配的 64 KiB Box 严格在 IrqSpinLock 外释放，绝不持关中断自旋锁 drop 堆内存
+                drop(unused);
             }
             let (written, peer_open) = {
                 let mut g = self.core.state.lock();
@@ -833,6 +872,9 @@ impl IpcChannelEnd {
                 self.core.wake_side(peer);
                 epoll::notify_event();
                 return written as i64;
+            }
+            if self.core.stream_nonblock[self.side].load(Ordering::Acquire) {
+                return EAGAIN;
             }
             wait_seq_or_yield(
                 &self.core.waiters[self.side],

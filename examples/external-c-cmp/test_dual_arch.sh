@@ -39,9 +39,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ---------------------------------------------------------------------------
-# 1. Build both architectures into BUILD_DIR (/tmp/vexel-ext-c-build by default)
+# 1. Build requested architecture(s) into BUILD_DIR (/tmp/vexel-ext-c-build by default)
 # ---------------------------------------------------------------------------
-make -C "${SCRIPT_DIR}" BUILD_DIR="${BUILD_DIR}" all
+MAKE_TARGETS=()
+if [[ "${RUN_X86}" -eq 1 ]]; then
+    MAKE_TARGETS+=("x86_64")
+fi
+if [[ "${RUN_RV64}" -eq 1 ]]; then
+    MAKE_TARGETS+=("riscv64")
+fi
+make -C "${SCRIPT_DIR}" BUILD_DIR="${BUILD_DIR}" "${MAKE_TARGETS[@]}"
 
 # ---------------------------------------------------------------------------
 # 2. Static ELF64 gate: ET_EXEC, no INTERP/DYNAMIC, strict W^X, 0 FP/SIMD/V
@@ -185,51 +192,64 @@ scan_rv64_objdump() {
     ' "${asm_file}"
 }
 
-echo "==> [static] Checking x86_64 ELFs (ET_EXEC, W^X, 0 XMM/x87/CRC32)..."
-for name in cmp-x86_64.elf domain_runner-x86_64.elf; do
-    elf="${BUILD_DIR}/${name}"
-    check_elf_wx_and_static "${elf}" "Advanced Micro Devices X86-64"
-    objdump -d -M intel "${elf}" >"${WORK_DIR}/${name}.asm"
-    read -r xmm x87 crc < <(scan_x86_objdump "${WORK_DIR}/${name}.asm")
-    sz="$(stat -c '%s' "${elf}")"
-    echo "PASS [static] ${name}: size=${sz}B ET_EXEC EM_X86_64 W^X=ok xmm=${xmm} x87=${x87} crc32=${crc}"
-    if [[ "${xmm}" -ne 0 || "${x87}" -ne 0 || "${crc}" -ne 0 ]]; then
-        echo "FAIL [static]: ${name} contains disallowed FP/SIMD/CRC32 instructions!" >&2
-        exit 1
-    fi
-done
-
-OBJDUMP_RV64="riscv64-elf-objdump"
-if ! command -v "${OBJDUMP_RV64}" >/dev/null 2>&1; then
-    OBJDUMP_RV64="riscv64-linux-gnu-objdump"
+if [[ "${RUN_X86}" -eq 1 ]]; then
+    echo "==> [static] Checking x86_64 ELFs (ET_EXEC, W^X, 0 XMM/x87/CRC32)..."
+    for name in cmp-x86_64.elf domain_runner-x86_64.elf; do
+        elf="${BUILD_DIR}/${name}"
+        check_elf_wx_and_static "${elf}" "Advanced Micro Devices X86-64"
+        objdump -d -M intel "${elf}" >"${WORK_DIR}/${name}.asm"
+        read -r xmm x87 crc < <(scan_x86_objdump "${WORK_DIR}/${name}.asm")
+        sz="$(stat -c '%s' "${elf}")"
+        echo "PASS [static] ${name}: size=${sz}B ET_EXEC EM_X86_64 W^X=ok xmm=${xmm} x87=${x87} crc32=${crc}"
+        if [[ "${xmm}" -ne 0 || "${x87}" -ne 0 || "${crc}" -ne 0 ]]; then
+            echo "FAIL [static]: ${name} contains disallowed FP/SIMD/CRC32 instructions!" >&2
+            exit 1
+        fi
+    done
 fi
 
-echo "==> [static] Checking riscv64imac ELFs (ET_EXEC, W^X, 0 FP/V)..."
-for name in cmp-riscv64.elf domain_runner-riscv64.elf; do
-    elf="${BUILD_DIR}/${name}"
-    check_elf_wx_and_static "${elf}" "RISC-V"
-    "${OBJDUMP_RV64}" -d "${elf}" >"${WORK_DIR}/${name}.asm"
-    read -r fp vec < <(scan_rv64_objdump "${WORK_DIR}/${name}.asm")
-    sz="$(stat -c '%s' "${elf}")"
-    echo "PASS [static] ${name}: size=${sz}B ET_EXEC EM_RISCV W^X=ok fp=${fp} vec=${vec}"
-    if [[ "${fp}" -ne 0 || "${vec}" -ne 0 ]]; then
-        echo "FAIL [static]: ${name} contains disallowed FP/Vector instructions!" >&2
+if [[ "${RUN_RV64}" -eq 1 ]]; then
+    OBJDUMP_RV64=""
+    for cand in riscv64-elf-objdump riscv64-unknown-elf-objdump riscv64-linux-gnu-objdump; do
+        if command -v "${cand}" >/dev/null 2>&1; then
+            OBJDUMP_RV64="${cand}"
+            break
+        fi
+    done
+    if [[ -z "${OBJDUMP_RV64}" ]]; then
+        echo "FAIL [static]: no riscv64 objdump found (tried riscv64-elf / riscv64-unknown-elf / riscv64-linux-gnu)" >&2
         exit 1
     fi
-done
+
+    echo "==> [static] Checking riscv64imac ELFs (ET_EXEC, W^X, 0 FP/V)..."
+    for name in cmp-riscv64.elf domain_runner-riscv64.elf; do
+        elf="${BUILD_DIR}/${name}"
+        check_elf_wx_and_static "${elf}" "RISC-V"
+        "${OBJDUMP_RV64}" -d "${elf}" >"${WORK_DIR}/${name}.asm"
+        read -r fp vec < <(scan_rv64_objdump "${WORK_DIR}/${name}.asm")
+        sz="$(stat -c '%s' "${elf}")"
+        echo "PASS [static] ${name}: size=${sz}B ET_EXEC EM_RISCV W^X=ok fp=${fp} vec=${vec}"
+        if [[ "${fp}" -ne 0 || "${vec}" -ne 0 ]]; then
+            echo "FAIL [static]: ${name} contains disallowed FP/Vector instructions!" >&2
+            exit 1
+        fi
+    done
+fi
 
 if [[ "${STATIC_ONLY}" -eq 1 ]]; then
-    echo "PASS: Static ELF hygiene checks passed for all dual-arch C binaries."
+    echo "PASS: Static ELF hygiene checks passed for requested C binaries."
     exit 0
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Verify unmodified VexelOS ISOs exist & create 5-case fixtures + ext4 disks
+# 3. Verify requested unmodified VexelOS ISO(s) exist & create 5-case fixtures + ext4 disks
 # ---------------------------------------------------------------------------
-if [[ ! -f "${ISO_X86}" || ! -f "${ISO_RV64}" ]]; then
-    echo "ERROR: Missing VexelOS ISO(s). Build first via 'make iso && make iso-rv64'." >&2
-    echo "  Expected: ${ISO_X86}" >&2
-    echo "  Expected: ${ISO_RV64}" >&2
+if [[ "${RUN_X86}" -eq 1 && ! -f "${ISO_X86}" ]]; then
+    echo "ERROR: Missing x86_64 VexelOS ISO: ${ISO_X86} (build first via 'make iso')." >&2
+    exit 1
+fi
+if [[ "${RUN_RV64}" -eq 1 && ! -f "${ISO_RV64}" ]]; then
+    echo "ERROR: Missing riscv64 VexelOS ISO: ${ISO_RV64} (build first via 'make iso-rv64')." >&2
     exit 1
 fi
 
@@ -331,9 +351,16 @@ make_ext4_image() {
 
 EXT4_X86="${WORK_DIR}/ext4-x86_64.img"
 EXT4_RV64="${WORK_DIR}/ext4-riscv64.img"
-make_ext4_image "x86_64" "${EXT4_X86}"
-make_ext4_image "riscv64" "${EXT4_RV64}"
-echo "PASS [ext4]: Generated & e2fsck-verified dual-arch test disks (${EXT4_X86}, ${EXT4_RV64})"
+EXT4_BUILT=()
+if [[ "${RUN_X86}" -eq 1 ]]; then
+    make_ext4_image "x86_64" "${EXT4_X86}"
+    EXT4_BUILT+=("${EXT4_X86}")
+fi
+if [[ "${RUN_RV64}" -eq 1 ]]; then
+    make_ext4_image "riscv64" "${EXT4_RV64}"
+    EXT4_BUILT+=("${EXT4_RV64}")
+fi
+echo "PASS [ext4]: Generated & e2fsck-verified test disk(s): ${EXT4_BUILT[*]}"
 
 # ---------------------------------------------------------------------------
 # 4. Boot unmodified x86_64 and riscv64 VexelOS ISOs in QEMU & verify 5/5 + domain
@@ -619,7 +646,15 @@ if [[ "${RUN_RV64}" -eq 1 ]]; then
 fi
 
 echo "============================================================"
-echo "ALL DUAL-ARCH EXTERNAL C (suckless sbase 0.1 cmp.c) TESTS PASSED!"
-echo "  - x86_64  (gcc + ld, 0 XMM/x87/CRC32, strict W^X): 5/5 direct + 5/5 AgentDomain + 0-leak PASS"
-echo "  - riscv64 (riscv64-elf-gcc + ld, rv64imac 0 FP/V, strict W^X): 5/5 direct + 5/5 AgentDomain + 0-leak PASS"
+echo "EXTERNAL C (suckless sbase 0.1 cmp.c) VERIFICATION SUMMARY:"
+if [[ "${RUN_X86}" -eq 1 ]]; then
+    echo "  - x86_64  (gcc + ld, 0 XMM/x87/CRC32, strict W^X): 5/5 direct + 5/5 AgentDomain + 0-leak PASS"
+else
+    echo "  - x86_64  : SKIPPED (--rv64-only)"
+fi
+if [[ "${RUN_RV64}" -eq 1 ]]; then
+    echo "  - riscv64 (rv64imac 0 FP/V, strict W^X)          : 5/5 direct + 5/5 AgentDomain + 0-leak PASS"
+else
+    echo "  - riscv64 : SKIPPED (--x86-only)"
+fi
 echo "============================================================"

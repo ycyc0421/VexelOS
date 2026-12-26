@@ -1036,9 +1036,17 @@ pub fn sys_fexecve(
     unsafe { syscall3(SYS_FEXECVE, elf_fd, argv as u64, envp as u64) }
 }
 
+pub const IPC_PAIR_NONBLOCK_A: u64 = 1 << 0;
+pub const IPC_PAIR_NONBLOCK_B: u64 = 1 << 1;
+
 #[inline]
 pub fn sys_ipc_pair(fds_out: &mut [u64; 2]) -> i64 {
-    unsafe { syscall1(SYS_IPC_PAIR, fds_out.as_mut_ptr() as u64) }
+    unsafe { syscall2(SYS_IPC_PAIR, fds_out.as_mut_ptr() as u64, 0) }
+}
+
+#[inline]
+pub fn sys_ipc_pair_ex(fds_out: &mut [u64; 2], flags: u64) -> i64 {
+    unsafe { syscall2(SYS_IPC_PAIR, fds_out.as_mut_ptr() as u64, flags) }
 }
 
 #[inline]

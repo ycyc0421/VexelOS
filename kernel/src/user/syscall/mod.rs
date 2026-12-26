@@ -566,7 +566,7 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_NET_RESOLVE => net::sys_net_resolve(&proc, a1, a2, a3),
         SYS_NET_INFO => net::sys_net_info(&proc, a1),
         SYS_GETRANDOM => net::sys_getrandom(&proc, a1, a2, a3),
-        SYS_IPC_PAIR => proc_ipc::sys_ipc_pair(&proc, a1),
+        SYS_IPC_PAIR => proc_ipc::sys_ipc_pair(&proc, a1, a2),
         SYS_IPC_SEND => proc_ipc::sys_ipc_send(&proc, a1, a2, a3, a4 as i64, a5),
         SYS_IPC_RECV => proc_ipc::sys_ipc_recv(&proc, a1, a2, a3, a4, a5),
         SYS_EPOLL_CREATE => proc_ipc::sys_epoll_create(&proc, a1),

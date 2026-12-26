@@ -93,8 +93,8 @@ struct AgentDomain {
     cpu_stats_slot: Option<(u16, u32)>,
     /// 域关闭瞬间冻结的 [`DomainCpuStats`] 最终快照（支持 `close` 后 `destroy` 前精确读取）。
     frozen_cpu_stats: Option<DomainCpuStats>,
-    /// 域创建瞬间记录的父 `Session` 账本配额命中基线（用于精确区分 `session` 与 `tool_subdomain` OOM）。
-    session_quota_hits_start: u64,
+    /// 本域进程自身命中父 `Session` 账本配额 OOM 的每域标志（避免误伤共享同一父账本的兄弟域）。
+    session_oom_hit: bool,
     /// 域关闭瞬间冻结的两级配额与 `oom_scope` 快照。
     frozen_quota_snapshot: Option<DomainQuotaSnapshot>,
 }
@@ -126,7 +126,7 @@ impl AgentDomain {
             frozen_diff: None,
             cpu_stats_slot: None,
             frozen_cpu_stats: None,
-            session_quota_hits_start: 0,
+            session_oom_hit: false,
             frozen_quota_snapshot: None,
         }
     }
@@ -183,14 +183,15 @@ impl AgentDomain {
     fn snapshot_receipt_locked(&self, live_diff: Option<(u32, u32, u32, u64)>) -> ExecutionReceipt {
         let now_tsc = self.end_tsc.unwrap_or_else(cpu::rdtsc_ordered);
         let cycles = now_tsc.saturating_sub(self.start_tsc).max(1);
-        let (peak_pages, oom_from_tool) = match self.mem_account {
-            Some(ref acct) => (acct.peak_pages() as u64, acct.quota_hits() > 0),
-            None => (0, false),
+        let (peak_pages, oom_from_tool, oom_from_parent) = match self.mem_account {
+            Some(ref acct) => {
+                let p_hits = acct.parent_quota_hits();
+                let t_hits = acct.quota_hits().saturating_sub(p_hits);
+                (acct.peak_pages() as u64, t_hits > 0, p_hits > 0)
+            }
+            None => (0, false, false),
         };
-        let oom_from_sess = self
-            .session_account
-            .as_ref()
-            .is_some_and(|s| s.quota_hits() > self.session_quota_hits_start);
+        let oom_from_sess = self.session_oom_hit || oom_from_parent;
         let mut flags = self.receipt_flags;
         if oom_from_tool || oom_from_sess {
             flags |= RECEIPT_FLAG_OOM_HIT;
@@ -235,12 +236,22 @@ impl AgentDomain {
             frozen.session_used_pages = sess_snap.used_pages;
             return frozen;
         }
-        let session_hits_delta = sess_snap
-            .quota_hits
-            .saturating_sub(self.session_quota_hits_start);
-        let oom_scope = if session_hits_delta > 0 {
+        let per_dom_parent_hits = self
+            .mem_account
+            .as_ref()
+            .map(|a| a.parent_quota_hits())
+            .unwrap_or(0);
+        let per_dom_tool_hits = tool_snap.quota_hits.saturating_sub(per_dom_parent_hits);
+        let session_hits_delta = if per_dom_parent_hits > 0 {
+            per_dom_parent_hits
+        } else if self.session_oom_hit {
+            1
+        } else {
+            0
+        };
+        let oom_scope = if self.session_oom_hit || per_dom_parent_hits > 0 {
             DOMAIN_OOM_SCOPE_SESSION
-        } else if tool_snap.quota_hits > 0 || (self.receipt_flags & RECEIPT_FLAG_OOM_HIT) != 0 {
+        } else if per_dom_tool_hits > 0 || (self.receipt_flags & RECEIPT_FLAG_OOM_HIT) != 0 {
             DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN
         } else {
             DOMAIN_OOM_SCOPE_NONE
@@ -317,7 +328,6 @@ impl DomainRegistry {
                 dom.branch_id = branch_id;
                 dom.flags_cfg = flags_cfg;
                 dom.state = DomainState::Creating;
-                dom.session_quota_hits_start = session_account.quota_hits();
                 dom.session_account = Some(session_account);
                 dom.start_tsc = cpu::rdtsc_ordered();
                 return Ok(next_gen);
@@ -548,7 +558,9 @@ pub fn create_domain_ex(
             .map_err(|_| DomainError::PermissionDenied)?;
         Some(acct)
     } else if adopt_session_if_no_tool {
-        Some(Arc::clone(session_account))
+        let acct = SandboxMemAccount::derive_unlimited_child(session_account)
+            .map_err(|_| DomainError::PermissionDenied)?;
+        Some(acct)
     } else {
         None
     };
@@ -732,6 +744,12 @@ pub fn on_process_exit(pid: Tid, exit_code: i32) {
             }
             if exit_code == -12 {
                 dom.receipt_flags |= RECEIPT_FLAG_OOM_HIT;
+                let hit_sess = dom.mem_account.as_ref().map_or(true, |a| {
+                    a.parent_quota_hits() > 0 || a.quota_pages().is_none()
+                });
+                if hit_sess {
+                    dom.session_oom_hit = true;
+                }
             }
             if dom.root_pid == Some(pid) {
                 dom.exit_code = exit_code as i64;

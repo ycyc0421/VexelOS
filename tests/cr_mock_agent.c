@@ -162,12 +162,38 @@ static int run_mode_hang_with_child(int broker_fd) {
         "\"params\":{\"level\":\"info\",\"tag\":\"mock-agent\","
         "\"message\":\"hanging_with_child\",\"fields\":{\"child_pid\":%d}}}",
         (int)cpid);
+    if (elen < 0 || (size_t)elen >= sizeof(evt)) return 24;
     if (send_frame(broker_fd, evt, (size_t)elen) != 0) return 23;
 
     /* Block indefinitely waiting for host SESSION_CANCEL */
     for (;;) {
         sched_yield();
     }
+}
+
+static int run_mode_bad_ipc(int broker_fd) {
+    /* Intentionally send an invalid inner frame length (> 524288) to verify per-session isolation */
+    uint8_t bad_hdr[4] = {0xFF, 0xFF, 0xFF, 0x7F};
+    if (write_exact(broker_fd, bad_hdr, 4) != 0) return 50;
+    for (;;) {
+        sched_yield();
+    }
+    return 0;
+}
+
+static int run_mode_orphan_stdout(int broker_fd) {
+    (void)broker_fd;
+    pid_t cpid = fork();
+    if (cpid < 0) return 60;
+    if (cpid == 0) {
+        /* Orphan holds stdout (FD 1) open indefinitely until domain close reaps it */
+        for (;;) {
+            sched_yield();
+        }
+    }
+    printf("ORPHAN_STDOUT_PARENT_EXIT=1\n");
+    fflush(stdout);
+    return 0;
 }
 
 static int run_mode_contest(int broker_fd, const char *problem_id, size_t large_submit_bytes) {
@@ -187,11 +213,44 @@ static int run_mode_contest(int broker_fd, const char *problem_id, size_t large_
     }
     pbuf[pn] = '\0';
 
-    /* Optional verification of large chunked input file if present */
+    /* Optional full byte-by-byte verification of large chunked input file if present */
     size_t large_in_size = 0;
+    int large_in_verified = 0;
     struct stat st;
     if (stat("/inputs/large_input.bin", &st) == 0) {
         large_in_size = (size_t)st.st_size;
+        int lfd = open("/inputs/large_input.bin", O_RDONLY);
+        if (lfd < 0) {
+            fprintf(stderr, "[mock-agent] open /inputs/large_input.bin failed errno=%d\n", errno);
+            return 16;
+        }
+        uint8_t lbuf[4096];
+        size_t offset = 0;
+        int match = 1;
+        while (offset < large_in_size) {
+            size_t want = large_in_size - offset;
+            if (want > sizeof(lbuf)) want = sizeof(lbuf);
+            ssize_t r = read(lfd, lbuf, want);
+            if (r <= 0) {
+                match = 0;
+                break;
+            }
+            for (ssize_t bi = 0; bi < r; bi++) {
+                uint8_t expected = (uint8_t)(((offset + (size_t)bi) * 31u + 7u) & 0xFFu);
+                if (lbuf[bi] != expected) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (!match) break;
+            offset += (size_t)r;
+        }
+        close(lfd);
+        if (!match || offset != large_in_size) {
+            fprintf(stderr, "[mock-agent] /inputs/large_input.bin byte mismatch at off=%zu\n", offset);
+            return 17;
+        }
+        large_in_verified = 1;
     }
 
     /* 2. Verify /inputs is strictly read-only (-EROFS) */
@@ -245,8 +304,9 @@ static int run_mode_contest(int broker_fd, const char *problem_id, size_t large_
         evt2, sizeof(evt2),
         "{\"v\":1,\"kind\":\"evt\",\"seq\":2,\"op\":\"diag.event\","
         "\"params\":{\"level\":\"info\",\"tag\":\"mock-agent\","
-        "\"message\":\"inputs_verified\",\"fields\":{\"problem_bytes\":%ld,\"large_input_bytes\":%zu}}}",
-        (long)pn, large_in_size);
+        "\"message\":\"inputs_verified\",\"fields\":{\"problem_bytes\":%ld,\"large_input_bytes\":%zu,\"large_input_verified\":%s}}}",
+        (long)pn, large_in_size, large_in_verified ? "true" : "false");
+    if (elen < 0 || (size_t)elen >= sizeof(evt2)) return 33;
     if (send_frame(broker_fd, evt2, (size_t)elen) != 0) return 33;
 
     const char *req3 =
@@ -265,6 +325,10 @@ static int run_mode_contest(int broker_fd, const char *problem_id, size_t large_
         "{\"v\":1,\"kind\":\"req\",\"req_id\":\"req-3\",\"seq\":4,\"op\":\"judge.submit\","
         "\"params\":{\"idempotency_key\":\"sub-1\",\"problem_id\":\"%s\",\"language\":\"cpp\",\"source\":\"",
         problem_id);
+    if (prefix_n < 0 || prefix_n >= 256) {
+        free(sub_buf);
+        return 36;
+    }
     const char *code_hdr = "int main(){return 0;} // ";
     size_t hdr_len = strlen(code_hdr);
     memcpy(sub_buf + prefix_n, code_hdr, hdr_len);
@@ -313,17 +377,25 @@ int main(int argc, char **argv) {
         }
     }
 
-    int broker_fd = 3;
     const char *env_fd = getenv("CR_BROKER_FD");
-    if (env_fd && env_fd[0] != '\0') {
-        broker_fd = atoi(env_fd);
+    if (!env_fd || strcmp(env_fd, "3") != 0) {
+        fprintf(stderr, "[mock-agent] CR_BROKER_FD must be set to \"3\", got %s\n",
+                env_fd ? env_fd : "(null)");
+        return 9;
     }
+    int broker_fd = 3;
 
     if (strcmp(mode, "oom") == 0) {
         return run_mode_oom(broker_fd);
     }
     if (strcmp(mode, "hang-with-child") == 0) {
         return run_mode_hang_with_child(broker_fd);
+    }
+    if (strcmp(mode, "bad-ipc") == 0) {
+        return run_mode_bad_ipc(broker_fd);
+    }
+    if (strcmp(mode, "orphan-stdout") == 0) {
+        return run_mode_orphan_stdout(broker_fd);
     }
     return run_mode_contest(broker_fd, problem_id, large_submit_bytes);
 }

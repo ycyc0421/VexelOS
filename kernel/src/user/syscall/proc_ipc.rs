@@ -767,9 +767,15 @@ pub(super) fn sys_fexecve(
     finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity, exe_path)
 }
 
-/// M12 `SYS_IPC_PAIR(fds_out_ptr) -> 0 | -errno`（创建双向能力传递 IPC 通道对，允许在 `cap_mode` 下调用）。
+const IPC_PAIR_NONBLOCK_A: u64 = 1 << 0;
+const IPC_PAIR_NONBLOCK_B: u64 = 1 << 1;
+
+/// M12 `SYS_IPC_PAIR(fds_out_ptr, flags) -> 0 | -errno`（创建双向能力传递 IPC 通道对，允许在 `cap_mode` 下调用）。
 #[inline(never)]
-pub(super) fn sys_ipc_pair(proc: &UserProcess, fds_out_ptr: u64) -> i64 {
+pub(super) fn sys_ipc_pair(proc: &UserProcess, fds_out_ptr: u64, flags: u64) -> i64 {
+    if (flags & !(IPC_PAIR_NONBLOCK_A | IPC_PAIR_NONBLOCK_B)) != 0 {
+        return EINVAL;
+    }
     if let Err(e) = uaccess::validate_user_range(fds_out_ptr, 16) {
         return e;
     }
@@ -815,7 +821,10 @@ pub(super) fn sys_ipc_pair(proc: &UserProcess, fds_out_ptr: u64) -> i64 {
         }
     };
 
-    let (end_a, end_b) = IpcChannelEnd::new_pair();
+    let (end_a, end_b) = IpcChannelEnd::new_pair_ex(
+        (flags & IPC_PAIR_NONBLOCK_A) != 0,
+        (flags & IPC_PAIR_NONBLOCK_B) != 0,
+    );
     {
         let mut tbl = proc.cap_table.lock();
         tbl.commit_reserved_fd(fd_a, tok_a, FdTarget::IpcChannel(end_a));

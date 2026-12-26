@@ -835,12 +835,13 @@ pub fn load_elf64_into_with_identity(
         0
     };
 
-    // 初始化进程 brk 堆基址与上界（紧接全部加载段之后，上限 USER_MMAP_BASE 或 stack_guard_va）
+    // 初始化进程 brk 堆基址与上界（紧接全部加载段之后，限制虚拟跨度 <= 32 MiB 且不超过 USER_MMAP_BASE / stack_guard_va）
     let brk_base = align_up(max_load_page_end, PAGE_SIZE_4K).max(USER_MIN_ADDR);
+    let brk_cap = brk_base.saturating_add(32 * 1024 * 1024);
     let brk_max = if brk_base < USER_MMAP_BASE {
-        USER_MMAP_BASE
+        brk_cap.min(USER_MMAP_BASE).min(stack_guard_va)
     } else {
-        stack_guard_va
+        brk_cap.min(stack_guard_va)
     };
     addr_space.init_brk(brk_base, brk_max);
 
