@@ -625,6 +625,15 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         }
         // #PF Page Fault: 先尝试按需调页，否则输出完整诊断信息并停机
         14 => handle_page_fault(frame),
+        0 | 16 | 19 if frame.cs & 3 == 3 => {
+            let vector = frame.vector;
+            let result = crate::sched::current_user_proc()
+                .filter(|p| p.personality() == crate::user::AbiPersonality::Linux)
+                .map_or(Err(-8), |p| crate::user::linux::signal::trap_return(&p, frame, Some(vector)));
+            if let Err(code) = result {
+                crate::user::terminate_current_user_task(code);
+            }
+        }
         // #UD (6) / #NM (7) Ring 3 浮点/SIMD 硬件陷阱与非法指令：仅终止违规用户任务 (-4 SIGILL)
         6 | 7 => {
             if (frame.cs & 3) == 3 {
@@ -876,6 +885,12 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
             let proc_ref = unsafe { &*(proc_ptr as *const crate::user::UserProcess) };
             if proc_ref.is_killed() {
                 let code = proc_ref.kill_exit_code();
+                crate::user::terminate_current_user_task(code);
+            }
+            if proc_ref.personality() == crate::user::AbiPersonality::Linux
+                && crate::user::linux::interrupted(proc_ref)
+                && let Err(code) = crate::user::linux::signal::trap_return(proc_ref, frame, None)
+            {
                 crate::user::terminate_current_user_task(code);
             }
         }

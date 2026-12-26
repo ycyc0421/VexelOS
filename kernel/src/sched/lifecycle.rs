@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use crate::agent::receipt::DomainCpuStats;
+use crate::user::{AbiPersonality, UserProcess, linux::{self, Thread, ThreadStart}};
 use crate::arch::percpu::MAX_CPUS;
 use crate::arch::{self, percpu, smp};
 use crate::mm::addr::PhysAddr;
@@ -247,7 +248,62 @@ pub fn spawn_user_task_with_role_and_hook<F>(
 where
     F: FnOnce(Tid),
 {
+    spawn_user_inner(name, pml4_phys, pcid, user_proc, initial_frame, role, false, None, on_tid_assigned)
+}
+
+pub(crate) fn spawn_forked_user_task(
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Arc<crate::user::UserProcess>,
+    initial_frame: arch::syscall::UserEntryFrame,
+    on_tid_assigned: impl FnOnce(Tid),
+) -> Result<Tid, VmmError> {
+    spawn_user_inner(
+        "user-fork",
+        pml4_phys,
+        pcid,
+        user_proc,
+        initial_frame,
+        current_agent_role(),
+        true,
+        None,
+        on_tid_assigned,
+    )
+}
+
+pub(crate) fn spawn_linux_thread(
+    proc: Arc<UserProcess>,
+    frame: arch::syscall::UserEntryFrame,
+    start: ThreadStart,
+) -> Result<Tid, VmmError> {
+    let (root, pcid) = {
+        let space = proc.address_space.lock();
+        (space.pml4_phys(), space.pcid())
+    };
+    spawn_user_inner("linux-thread", root, pcid, proc, frame, current_agent_role(),
+                     true, Some(start), |_| {})
+}
+
+fn spawn_user_inner(
+    name: &str,
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Arc<crate::user::UserProcess>,
+    initial_frame: arch::syscall::UserEntryFrame,
+    role: task::AgentRole,
+    inherit_registers: bool,
+    thread: Option<ThreadStart>,
+    on_tid_assigned: impl FnOnce(Tid),
+) -> Result<Tid, VmmError> {
     reap_exited();
+    let linux_thread = (user_proc.personality() == AbiPersonality::Linux).then(|| {
+        let mask = if inherit_registers {
+            current_linux_thread().map_or(0, |t| t.mask.load(Ordering::Acquire))
+        } else {
+            0
+        };
+        Thread::new(mask, thread.as_ref().map_or(0, |t| t.clear_tid))
+    });
     let cfg = SpawnConfig::for_role(role);
     #[cfg(target_arch = "x86_64")]
     let mut prealloc_fpu = if user_proc.personality() == crate::user::AbiPersonality::Linux {
@@ -263,6 +319,23 @@ where
     let tramp = task_entry_trampoline as *const () as usize as u64;
     let weight = weight_for_nice(cfg.nice);
     let vslice = calc_vslice(cfg.slice_ticks, weight);
+    // Pin both TID destinations before publishing anything. Holding the
+    // address-space guard defers local preemption until after SCHED unlock.
+    let owner = thread.as_ref().map(|_| Arc::clone(&user_proc));
+    let mut pinned = owner.as_ref().map(|p| p.address_space.lock());
+    let mut words = [None; 2];
+    if let (Some(start), Some(space)) = (&thread, pinned.as_mut()) {
+        for (slot, addr) in words.iter_mut().zip(start.set_tid) {
+            if addr != 0 {
+                let Ok(ptr) = linux::word(space, addr, true) else {
+                    drop(pinned);
+                    unsafe { stack.free() };
+                    return Err(VmmError::NotMapped);
+                };
+                *slot = Some(ptr);
+            }
+        }
+    }
     let entry_depth = spinlock::irq_disable_depth();
 
     unsafe {
@@ -271,6 +344,7 @@ where
 
         let Some(tid) = sched.alloc_tid_locked() else {
             SCHED.unlock_raw();
+            drop(pinned);
             stack.free();
             drop(task_slot);
             return Err(VmmError::NoVirtualSpace);
@@ -278,6 +352,7 @@ where
 
         if let Err(err) = sched.try_reserve_spawn_slot() {
             SCHED.unlock_raw();
+            drop(pinned);
             stack.free();
             drop(task_slot);
             return Err(err);
@@ -296,7 +371,24 @@ where
             SchedPolicy::Eevdf => cfg.slice_ticks.clamp(1, task::MAX_SLICE_TICKS),
         };
 
-        user_proc.bind_pid(tid);
+        if thread.is_some() {
+            if user_proc.is_killed() || !crate::agent::domain::admit_thread(user_proc.domain_id(), tid) {
+                SCHED.unlock_raw();
+                drop(pinned);
+                stack.free();
+                return Err(VmmError::NoVirtualSpace);
+            }
+            user_proc.linux.workers.fetch_add(1, Ordering::AcqRel);
+            for ptr in words.into_iter().flatten() {
+                (*ptr).store(tid, Ordering::SeqCst);
+            }
+        } else {
+            user_proc.bind_pid(tid);
+            if user_proc.linux.session.load(Ordering::Acquire) == 0 {
+                user_proc.linux.session.store(tid, Ordering::Release);
+                user_proc.linux.pgid.store(tid, Ordering::Release);
+            }
+        }
         // 在子任务入队可运行队列之前，严格在 `SCHED -> EXIT_TABLE` 锁序下提交真实 TID 绑定
         on_tid_assigned(tid);
         let inherited_domain_ref = if user_proc.domain_id() != 0 && !user_proc.is_killed() {
@@ -330,14 +422,16 @@ where
             user_proc,
             initial_frame,
         );
+        raw_task.linux_thread = linux_thread;
         #[cfg(target_arch = "x86_64")]
         if let Some(mut child_fx) = prealloc_fpu.take() {
-            let parent_tid = sched.current_tid_on(cpu_id);
-            if let Some(pt) = sched.tasks.get(&parent_tid)
-                && pt.fpu_state.is_some()
-            {
+            // A fresh image always starts clean, even if launched by a Linux task.
+            if inherit_registers {
+                let parent_tid = sched.current_tid_on(cpu_id);
+                let pt = sched.tasks.get(&parent_tid).expect("fork requires a current task");
+                debug_assert!(pt.fpu_state.is_some());
                 // Linux 进程 fork()：继承父任务 IA32_FS_BASE 并直接快照当前核活跃硬件 FPU/SSE2 状态
-                raw_task.user_fs_base = pt.user_fs_base;
+                raw_task.user_fs_base = thread.as_ref().and_then(|s| s.tls).unwrap_or(pt.user_fs_base);
                 crate::arch::x86_64::cpu::enable_linux_user_fpu();
                 crate::arch::x86_64::cpu::vexel_fpu_fxsave64(child_fx.as_mut() as *mut _);
             }
@@ -372,7 +466,7 @@ where
 /// 供 `user::terminate_current_user_task` 专用：在单次 `SCHED` 锁（严格遵守 `SCHED -> EXIT_TABLE` 锁序）内
 /// 原子完成：孤儿化尚存直系子进程 -> 重读并核验活跃父进程 -> 执行 `record_exit` 写入 `EXIT_TABLE` ->
 /// 唤醒等待父进程 -> 释放持有的 `RtMutex` -> 唤醒 `join` 等待者并经两阶段切换永久切离。
-pub(crate) fn finish_user_exit_under_sched_lock<F>(dying_pid: Tid, record_exit: F) -> !
+pub(crate) fn finish_user_exit_under_sched_lock<F>(dying_pid: Tid, status: i32, record_exit: F) -> !
 where
     F: FnOnce(Option<Tid>),
 {
@@ -417,9 +511,13 @@ where
 
         // 3. 在同一把 SCHED 锁内调用 EXIT_TABLE 回调（严格遵守 SCHED -> EXIT_TABLE 锁序）
         record_exit(live_parent);
-
-        // 4. 若父任务存活且正等待 ChildExit，立即唤醒
-        if let Some(ppid) = live_parent {
+        if let Some(ppid) = live_parent
+            && let Some(parent) = sched.tasks.get(&ppid).and_then(|t| t.user_proc.as_ref())
+            && parent.personality() == AbiPersonality::Linux
+        {
+            parent.linux.child_exit(cur_tid, status);
+            interrupt_linux_locked(sched, ppid, &mut kick_mask);
+        } else if let Some(ppid) = live_parent {
             let _ = sched.wake_task_for_reason_locked(
                 cpu_id,
                 ppid,
@@ -523,6 +621,21 @@ pub fn join(target_tid: Tid) {
     reap_exited();
 }
 
+// Both idle and synchronous reapers must retire the same worker charge.
+fn reap_user_task(stack: GuardedStack, task: Box<Task>) {
+    // SAFETY: finish_task_switch_locked has switched away from this stack.
+    unsafe { stack.free() };
+    if let Some(proc) = &task.user_proc
+        && task.linux_thread.is_some() && task.tid != proc.pid()
+    {
+        proc.mem_account().release_vm(linux::THREAD_PAGES);
+        crate::agent::domain::on_user_proc_dropped(proc.domain_id(), task.tid);
+        proc.linux.workers.fetch_sub(1, Ordering::AcqRel);
+    }
+    drop(task);
+    REAP_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+}
+
 /// 空闲循环专用的非阻塞回收路径：清空待回收栈与用户地址空间，但绝不自旋等待他核 `REAP_IN_FLIGHT`
 /// （避免空闲核在 `REAP_IN_FLIGHT > 0` 期间忙等而延迟响应新就绪任务）。
 pub(super) fn reap_idle_nonblocking() {
@@ -543,11 +656,7 @@ pub(super) fn reap_idle_nonblocking() {
             popped
         };
         if let Some((stack, boxed_task)) = item {
-            unsafe {
-                stack.free();
-            }
-            drop(boxed_task);
-            REAP_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            reap_user_task(stack, boxed_task);
         }
     }
     crate::mm::buddy::drain_deferred_refcount_releases();
@@ -574,12 +683,7 @@ pub fn reap_exited() {
             };
             match item {
                 Some((stack, boxed_task)) => {
-                    // SAFETY: 目标用户任务已通过 `finish_task_switch_locked` 完全切离，CR3 已切走，当前处于任务上下文。
-                    unsafe {
-                        stack.free();
-                    }
-                    drop(boxed_task);
-                    REAP_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+                    reap_user_task(stack, boxed_task);
                 }
                 None => break,
             }
@@ -848,8 +952,10 @@ pub fn update_current_exec_state(
     } else {
         None
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = new_personality;
+    let replacement = (new_personality == AbiPersonality::Linux).then(|| {
+        let mask = current_linux_thread().map_or(0, |t| t.mask.load(Ordering::Acquire));
+        Thread::new(mask, 0)
+    });
 
     #[cfg(target_arch = "x86_64")]
     let old_fpu;
@@ -858,6 +964,7 @@ pub fn update_current_exec_state(
         let cpu_id = percpu::current_cpu_id();
         let cur_tid = sched.current_tid_on(cpu_id);
         if let Some(task) = sched.tasks.get_mut(&cur_tid) {
+            task.linux_thread = replacement;
             task.pml4_phys = new_pml4;
             task.pcid = new_pcid;
             #[cfg(target_arch = "x86_64")]
@@ -1833,5 +1940,61 @@ pub fn domain_sched_hud_summary() -> DomainSchedHudSummary {
         pip_restores: trace_st.pip_restores,
         entries,
         len,
+    }
+}
+
+pub(crate) fn current_linux_thread() -> Option<Arc<Thread>> {
+    let sched = SCHED.lock();
+    sched.tasks.get(&percpu::current_tid())?.linux_thread.clone()
+}
+
+/// Snapshot only Linux tasks in the caller's session AND execution domain.
+/// Return strong references so TID reuse cannot redirect a signal.
+pub(crate) fn linux_targets(caller: &UserProcess, threads: bool)
+    -> Vec<(Tid, Arc<UserProcess>, Arc<Thread>)>
+{
+    let session = caller.linux.session.load(Ordering::Acquire);
+    let domain = caller.domain_id();
+    let mut result = Vec::new();
+    let sched = SCHED.lock();
+    for task in sched.tasks.values() {
+        let (Some(proc), Some(thread)) = (&task.user_proc, &task.linux_thread) else {
+            continue;
+        };
+        if task.state != TaskState::Exited && (threads || task.tid == proc.pid())
+            && proc.domain_id() == domain && proc.personality() == AbiPersonality::Linux
+            && proc.linux.session.load(Ordering::Acquire) == session
+        {
+            result.push((task.tid, Arc::clone(proc), Arc::clone(thread)));
+        }
+    }
+    result
+}
+
+pub(crate) fn interrupt_linux(pid: Tid) {
+    let mut kick = 0;
+    {
+        let mut sched = SCHED.lock();
+        interrupt_linux_locked(&mut sched, pid, &mut kick);
+        sched.sync_atomic_counters();
+    }
+    send_resched_ipis(kick);
+}
+
+fn interrupt_linux_locked(sched: &mut super::Scheduler, pid: Tid, kick: &mut u16) {
+    let cpu = percpu::current_cpu_id();
+    let mut tids = [0; super::MAX_TASKS];
+    let mut count = 0;
+    for t in sched.tasks.values() {
+        if t.user_proc.as_ref().is_some_and(|p| p.pid() == pid)
+            && matches!(t.state, TaskState::Sleeping { .. } | TaskState::Blocked(WaitReason::ChildExit(_)))
+        {
+            tids[count] = t.tid;
+            count += 1;
+        }
+    }
+    for &tid in &tids[..count] {
+        sched.sleepers.retain(|&(id, _)| id != tid);
+        sched.transition_to_ready_locked(cpu, tid, kick);
     }
 }

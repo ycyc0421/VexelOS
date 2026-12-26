@@ -3,6 +3,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use crate::agent::branch::{self, BranchRoute};
 use crate::agent::domain;
@@ -24,6 +25,15 @@ use super::{
 
 #[inline(never)]
 pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -> i64 {
+    fork_process(parent, parent_frame, false)
+}
+
+// vfork 使用独立 CoW 地址空间，父任务等到子进程提交 exec 或发布退出记录。
+pub(super) fn fork_process(
+    parent: &Arc<UserProcess>,
+    parent_frame: &SyscallFrame,
+    vfork: bool,
+) -> i64 {
     let parent_pid = parent.pid();
     let parent_dom = parent.domain_id();
     if parent_dom != 0 {
@@ -68,26 +78,26 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
         parent.allowed_net_endpoint(),
         parent.child_lineage_pids(),
     ));
+    child_proc.vfork_pending.store(vfork, Ordering::Release);
     child_proc.set_personality(parent.personality());
+    child_proc.linux.inherit(&parent.linux);
     child_proc.set_cwd(parent.cwd());
     child_proc.set_exe_path(parent.exe_path());
     let mut child_frame = *parent_frame;
     child_frame.set_ret(0); // fork() 在子进程中返回 0
 
-    let parent_role = sched::current_agent_role();
     let mut exit_res = Some(exit_reservation);
     let child_for_hook = Arc::clone(&child_proc);
-    let child_tid = match sched::spawn_user_task_with_role_and_hook(
-        "user-fork",
+    let child_tid = match sched::spawn_forked_user_task(
         child_pml4,
         child_pcid,
         Arc::clone(&child_proc),
         child_frame,
-        parent_role,
         |tid| {
             if let Some(res) = exit_res.take() {
                 res.bind_and_commit(tid, parent_pid);
             }
+            parent.commit_child_slot(tid);
             if parent_dom != 0 && !domain::register_forked_member(parent_dom, tid) {
                 child_for_hook.mark_killed(-9);
             }
@@ -100,7 +110,17 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
         }
     };
 
-    parent.commit_child_slot(child_tid);
+    if vfork {
+        // 与退出路径同序持有 SCHED -> EXIT_TABLE，避免先退出后阻塞丢失唤醒。
+        let pending = || {
+            !parent.is_killed()
+                && child_proc.vfork_pending.load(Ordering::Acquire)
+                && user::EXIT_TABLE.lock().peek(parent_pid, Some(child_tid)).is_none()
+        };
+        while pending() {
+            sched::block_current_if(sched::task::WaitReason::ChildExit(parent_pid), |_| pending());
+        }
+    }
     child_tid as i64
 }
 
@@ -565,6 +585,8 @@ pub(super) fn finish_exec_image(
     drop(cloexec_entries);
     // 3c. 随新映像切换 ABI 人格并更新 /proc/self/exe
     proc.set_personality(new_personality);
+    proc.linux.execed.store(true, Ordering::Release);
+    proc.linux.actions.lock().retain(|(_, action)| action.handler == 1);
     if let Some(p) = new_exe_path {
         proc.set_exe_path(p);
     }
@@ -580,6 +602,10 @@ pub(super) fn finish_exec_image(
         argv_ptr,
         envp_ptr,
     );
+    if proc.vfork_pending.swap(false, Ordering::AcqRel) {
+        sched::wake_parent_for_child_exit(proc.parent_pid());
+        sched::interrupt_linux(proc.parent_pid());
+    }
     0
 }
 

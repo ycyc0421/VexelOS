@@ -662,6 +662,22 @@ pub fn check_fork_allowed(domain_id: u64) -> Result<(), DomainError> {
     Ok(())
 }
 
+/// A thread is published only after admission. Failure leaves no task to reap.
+pub(crate) fn admit_thread(domain_id: u64, tid: Tid) -> bool {
+    if domain_id == 0 {
+        return true;
+    }
+    let mut reg = DOMAIN_REGISTRY.lock();
+    let Some(dom) = reg.get_mut(domain_id) else {
+        return false;
+    };
+    if dom.state != DomainState::Active || !dom.add_member(tid) {
+        return false;
+    }
+    reg.map_pid(tid, domain_id);
+    true
+}
+
 /// 供 `sys_fork` 原子钩子调用（零堆分配，可在 `SCHED` 锁内安全执行）：将新出生的子/孙进程登记到父进程所属 `AgentDomain`；
 /// 若在并发窗口内域已开始关闭或已满 `MAX_DOMAIN_MEMBERS (64)`，绝不静默放行，将其记入 `reaping_pids`
 /// （`Closing` 状态下同步计入 `orphans_reaped`）并返回 `false`，确保调用方标记 `killed(-9)` 后关域同步等待其彻底析构。

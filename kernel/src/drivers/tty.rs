@@ -409,7 +409,7 @@ pub fn read_stdin(
     let mut kbuf = [0u8; TTY_BOUNCE_SIZE];
 
     loop {
-        if proc.is_killed() {
+        if proc.is_killed() || crate::user::linux::interrupted(proc) {
             return EINTR;
         }
         if let Err((CapError::Revoked, _)) = cap::check_rights(token_id, CapRights::READ) {

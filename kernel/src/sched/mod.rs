@@ -26,6 +26,9 @@ mod pip;
 mod smp;
 mod wait;
 
+pub(crate) use lifecycle::{
+    current_linux_thread, exit_current, interrupt_linux, linux_targets, spawn_forked_user_task, spawn_linux_thread,
+};
 pub use lifecycle::{
     active_domain_sched_slot_count, alloc_domain_sched_slot, attach_current_to_domain_slot,
     bind_domain_slot_id, cpu_snapshots, current_agent_role, current_ticks_run, current_tid,
@@ -37,7 +40,7 @@ pub use lifecycle::{
     set_domain_slot_weight, set_hierarchical_sched_enabled, snapshot_domain_sched_slot, spawn,
     spawn_in_domain_slot_on_cpu, spawn_on_cpu, spawn_user_task_with_role_and_hook,
     spawn_with_config, spawn_with_config_on_cpu, status, task_snapshots,
-    try_handle_current_user_pf, update_current_exec_state,
+    try_handle_current_user_pf, update_current_exec_state, wake_parent_for_child_exit,
 };
 #[cfg(target_arch = "x86_64")]
 #[allow(unused_imports)]

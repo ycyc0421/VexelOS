@@ -74,6 +74,7 @@ if [[ "${INCLUDE_LINUX_TOOLS:-0}" == "1" ]]; then
         exit 1
     fi
 
+    musl-gcc -static -O2 -Wall -Wextra -Werror -pthread tests/m2-linux.c -o "${INITRD_ROOT}/usr/bin/m2_linux"
     cat >"${WORK_DIR}/musl_static.c" <<'CEOF'
 #define _GNU_SOURCE
 #include <errno.h>
