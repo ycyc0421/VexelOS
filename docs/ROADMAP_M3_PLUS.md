@@ -1,7 +1,7 @@
 # VexelOS M3 及后续阶段架构演进路线图
 
-> **主干基线** `main@50c16a4`（M1） · **开发分支** `ycyc/m2-linux-abi-pilot@a9779ca`（M2 收口中）
-> **跨仓参照** ContestReplay `ycyc0421/phase2-vexelos-executor@b75c337` 的 `docs/vexelos-executor.md` · **文档许可** [CC BY-SA 4.0](./LICENSE-DOCS.md)
+> **主干基线** `main@50c16a4`（M1） · **开发分支** `ycyc/m2-linux-abi-pilot@a1fdd20`（M2，PR #4）
+> **跨仓参照** ContestReplay `ycyc0421/phase2-vexelos-executor@5d5c58c` 的 `docs/vexelos-executor.md`（配额与输入限制），COM2 连接约束见后续 `fd88c0c` · **文档许可** [CC BY-SA 4.0](./LICENSE-DOCS.md)
 
 M3 的验收从一份源码开始。执行域要能自己运行编译器、汇编器和链接器，再执行刚生成的程序。M4 把发起这些操作的 Harness 也放入域内。M5 在同一批题目上测量共用内核节约的资源，以及一次传输故障牵连的会话数。下文第一节记录已有实现，后续各节为设计与验收条件。阶段编号与源码中早期子系统的里程碑编号各自独立。
 
@@ -17,10 +17,12 @@ ContestReplay Phase 1 真 QEMU 离线联调的项目报告结果为 **8/8**。�
 
 | M2 变更 | 已落地接口与范围 | 复核入口（相对 M2 工作树） |
 | :--- | :--- | :--- |
-| M2-A · `9e34940` | Linux 任务切换时按任务保存、恢复 x87/SSE 状态（`FXSAVE64` / `FXRSTOR64`），区分 fork 继承和新映像初始化 | `kernel/src/sched/smp.rs`、`kernel/src/sched/lifecycle.rs` |
+| M2-A · `426e07f` | Linux 任务切换时按任务保存、恢复 x87/SSE 状态（`FXSAVE64` / `FXRSTOR64`），区分 fork 继承和新映像初始化 | `kernel/src/sched/smp.rs`、`kernel/src/sched/lifecycle.rs` |
 | M2-A · 管道与进程 | `pipe2`、`dup` / `dup2` / `dup3`、`fork`、`vfork`、`execve`、`wait4`。vfork 用 CoW，父进程等子进程成功换映像或退出 | `kernel/src/user/syscall/linux.rs`、`kernel/src/user/syscall/proc_ipc.rs` |
-| M2-B · `a9779ca` | `rt_sigaction`、`rt_sigprocmask`、`rt_sigreturn`、进程组与域内信号投递。覆盖整数除零 `SIGFPE`、`SIGCHLD`、管道读和等待的 `EINTR` 与可重启路径 `SA_RESTART` | `kernel/src/user/linux/signal.rs`、`tests/m2-linux.c` |
+| M2-B · `d3d8402` | `rt_sigaction`、`rt_sigprocmask`、`rt_sigreturn`、进程组与域内信号投递。覆盖整数除零 `SIGFPE`、`SIGCHLD`、管道读和等待的 `EINTR` 与可重启路径 `SA_RESTART` | `kernel/src/user/linux/signal.rs`、`tests/m2-linux.c` |
 | M2-B · 线程 | `clone` 线程共享地址空间，独立 TLS、内核栈和浮点状态。进程内 `futex` 等待与唤醒，退出清理 `clear_child_tid` | `kernel/src/user/linux.rs`、`kernel/src/user/mod.rs` |
+
+`a1fdd20` 修正了线程派生失败时的回滚锁序，先释放地址空间锁再回收内核栈。`rt_sigreturn` 恢复上下文后立即投递新解封的待处理信号。`tkill` 和 `tgkill` 对非正 TID 返回 `EINVAL`，`tgkill` 对非正 TGID 同样返回 `EINVAL`。
 
 M2 的四核实测入口为 `make test-m2-linux`。`kernel/src/verify/selftest/linux_abi.rs` 用原版静态 BusyBox `ash` 将管道输出重定向到 `/workspace/m2.out`，读回后再取子 shell 退出码，逐行断言 `m2-data`、`status=37`。复跑时应保留含 CPU 数的 M2 PASS 行。主干的协议回归入口为 `make test-m1-broker`。
 
@@ -33,12 +35,14 @@ M2 的四核实测入口为 `make test-m2-linux`。`kernel/src/verify/selftest/l
 | `mm/address_space.rs` | `MAX_USER_VMAS = 128`、`MAX_USER_RESIDENT_PAGES = 4096`（16 MiB）、`MAX_FILE_MMAP_BYTES = 2 MiB` | 每地址空间的映射数、常驻页与单次文件映射长度。提高会话额度仍会碰到进程限额 |
 | `user/cap.rs` | `MAX_FDS = 64` | 每进程能力表，含管道两端和待提交槽位 |
 | `fs/page_cache.rs` | `DEFAULT_CACHE_CAPACITY = 512`（2 MiB）、`MAX_MMAP_PINNED_ENTRIES = 256` | 默认页缓存与 mmap 固定的不同条目数 |
-| `fs/workspace/policy.rs`、`fs/workspace/cas.rs` | `MEM_TIER_MAX_PAGES = 2048`（8 MiB）、`MAX_APPLY_SNAPSHOT_BYTES = 4 MiB` | 全局内存层与 apply 快照各有预算 |
+| `fs/workspace/policy.rs` | `MEM_TIER_MAX_PAGES = 2048`（8 MiB）、`MAX_APPLY_SNAPSHOT_BYTES = 4 MiB` | `fs/workspace/cas.rs` 与 `fs/workspace/fence.rs` 校验全局内存层页数，`fs/workspace/merge.rs` 校验 apply 快照预算 |
 | `fs/workspace/mod.rs` | `MAX_BASE_CAPTURE_ENTRIES = 512` | 基线 Source 条目数，超限须显式失败 |
 | `user/epoll.rs` | `MAX_EPOLL_TARGETS = 32`、`EPOLL_WAITER_SLOTS = 8` | 每实例目标数，另有全局 `EPOLL_WAITERS`，按 TID 取模共用等待槽 |
 | `drivers/com2.rs` | `COM2_RING_CAP = 128 KiB` | 16550A PIO 中断收发，RX、TX 各一环，接收溢出锁存后读返回 `-EIO` |
 
-M1 单文件上传受 `user/src/bin/vexel_brokerd.rs` 的 `VXCR_MAX_REASM_BYTES = 524_292` 约束。**文件正文最多为 524,292 B 减去 38 B 头，再减相对路径的 UTF-8 字节数**。多帧 ACK 已经存在，收齐后仍须在一条消息中容纳整份文件。另有 `MAX_SESSIONS = 4`，单 VM 八域实验须先扩容 broker。
+ContestReplay 的 `session_memory` 默认 `128m`，范围为 64 KiB 至 128 MiB，按 4096 字节整页对齐。若请求超过 `HELLO_ACK` 声明的 `max_session_quota_pages`，宿主在分配域前拒绝任务。
+
+`problems.pdf` 与 `attachments/` 下的文件合计最多 16 个。相对路径含目录前缀，最多 90 个 UTF-8 字节。M1 单文件上传受 `user/src/bin/vexel_brokerd.rs` 的 `VXCR_MAX_REASM_BYTES = 524_292` 约束。**文件正文最多为 524,292 B 减去 38 B 头，再减相对路径的 UTF-8 字节数**。多帧 ACK 已经存在，收齐后仍须在一条消息中容纳整份文件。另有 `MAX_SESSIONS = 4`，单 VM 八域实验须先扩容 broker。
 
 还有几处会在容量用尽前中断执行。
 
@@ -112,7 +116,7 @@ Phase 2 要求 Guest 程序先在 Broker FD v1 发 `session.init`，宿主模型
 
 ### 3.3 M4-C · 把分配和回收变成可对账的操作
 
-Phase 2 由外部提供 VM，宿主通过本地 UDS 核对 ABI、boot ID 与能力。队列持有工作区 flock，分配前原子写入 `<run_id>/execution-lease.json`，收到域 ID 后更新租约再上传。共享模式在同一队列内按端点共用连接，FD 3、输出、回执按域分派。下表为 v2 提案，字段布局和消息号留待两仓共同锁定。
+Phase 2 由外部提供 VM，宿主通过本地 UDS 核对 ABI、boot ID 与能力。队列持有工作区 flock，分配前原子写入 `<run_id>/execution-lease.json`，收到域 ID 后更新租约再上传。共享模式在同一队列内按端点共用连接，FD 3、输出、回执按域分派。COM2 收发序号贯穿 broker 生命周期。同一进程对相同端点和锁定配置复用连接，断开后须重启 broker 才能从序号 1 重新握手。下表为 v2 提案，字段布局和消息号留待两仓共同锁定。
 
 | Phase 2 边界 | v2 改动 | 故障注入与判据 |
 | :--- | :--- | :--- |
