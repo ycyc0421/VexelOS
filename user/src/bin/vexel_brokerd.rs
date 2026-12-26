@@ -1291,18 +1291,7 @@ impl BrokerDaemon {
     fn poll_exited_children(&mut self) {
         let mut i = 0;
         while i < MAX_SESSIONS {
-            if self.sessions[i].state == SessionState::Running && self.sessions[i].child_pid > 0 {
-                let mut st = 0i32;
-                let w = sys_waitpid_nohang(self.sessions[i].child_pid, &mut st);
-                if w == self.sessions[i].child_pid {
-                    self.sessions[i].child_pid = -1;
-                    self.sessions[i].has_reaped_exit = true;
-                    self.sessions[i].reaped_exit_status = st;
-                    if !self.finalize_session(i, false, Some(st)) {
-                        self.sessions[i].finalize_pending = true;
-                    }
-                }
-            } else if self.sessions[i].finalize_pending
+            if self.sessions[i].finalize_pending
                 && (self.sessions[i].state == SessionState::Running
                     || self.sessions[i].state == SessionState::Stopped)
             {
@@ -1313,6 +1302,19 @@ impl BrokerDaemon {
                 };
                 let orig_abort = self.sessions[i].finalize_abort;
                 let _ = self.finalize_session(i, orig_abort, st);
+            } else if self.sessions[i].state == SessionState::Running
+                && self.sessions[i].child_pid > 0
+            {
+                let mut st = 0i32;
+                let w = sys_waitpid_nohang(self.sessions[i].child_pid, &mut st);
+                if w == self.sessions[i].child_pid {
+                    self.sessions[i].child_pid = -1;
+                    self.sessions[i].has_reaped_exit = true;
+                    self.sessions[i].reaped_exit_status = st;
+                    if !self.finalize_session(i, false, Some(st)) {
+                        self.sessions[i].finalize_pending = true;
+                    }
+                }
             }
             i += 1;
         }
@@ -2361,6 +2363,7 @@ impl BrokerDaemon {
                     );
                     return;
                 }
+                aborted = (self.sessions[idx].receipt.flags & RECEIPT_FLAG_ABORTED) != 0;
             }
             SessionState::Stopped => {
                 // Stopped 幂等返回：先核验 has_receipt，避免读取未就绪回执
