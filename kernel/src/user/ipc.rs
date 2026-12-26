@@ -102,6 +102,8 @@ pub struct PipeCore {
     write_waiters: [AtomicU32; PIPE_WAITER_SLOTS],
     /// 串行化共享读端跨 `fork()`/`dup2()` 并发 `peek -> copy_to_user -> consume`，绝不持自旋锁拷贝用户态。
     read_busy: AtomicBool,
+    // Each end represents one open file description shared by fork and dup.
+    nonblocking: [AtomicBool; 2],
 }
 
 struct PipeReadGuard<'a> {
@@ -122,6 +124,7 @@ impl PipeCore {
             read_waiters: [const { AtomicU32::new(sched::IO_WAITER_NONE) }; PIPE_WAITER_SLOTS],
             write_waiters: [const { AtomicU32::new(sched::IO_WAITER_NONE) }; PIPE_WAITER_SLOTS],
             read_busy: AtomicBool::new(false),
+            nonblocking: [const { AtomicBool::new(false) }; 2],
         }
     }
 
@@ -207,6 +210,14 @@ impl PipeEnd {
     }
 
     #[inline]
+    pub fn nonblocking(&self) -> bool {
+        self.core.nonblocking[self.is_write as usize].load(Ordering::Acquire)
+    }
+
+    pub fn set_nonblocking(&self, enabled: bool) {
+        self.core.nonblocking[self.is_write as usize].store(enabled, Ordering::Release);
+    }
+
     pub fn is_write(&self) -> bool {
         self.is_write
     }
@@ -350,6 +361,9 @@ pub fn pipe_read(
             return 0; // EOF
         }
 
+        if pipe.nonblocking() {
+            return EAGAIN;
+        }
         wait_seq_or_yield(&pipe.core.read_waiters, &pipe.core.event_seq, seq_before, 5);
     }
 }
@@ -370,11 +384,24 @@ pub fn pipe_write(
         return e;
     }
 
-    let mut kbuf = [0u8; PIPE_BOUNCE_SIZE];
+    // Linux PIPE_BUF writes must commit in one ring operation. Keep larger
+    // bounce buffers off the 16 KiB kernel stack and outside the ring lock.
+    let atomic = len <= 4096 && proc.personality() == crate::user::AbiPersonality::Linux;
+    let mut small = [0u8; PIPE_BOUNCE_SIZE];
+    let mut large = Vec::new();
+    let kbuf = if atomic && len > small.len() {
+        if large.try_reserve_exact(len).is_err() {
+            return crate::user::syscall::ENOMEM;
+        }
+        large.resize(len, 0);
+        large.as_mut_slice()
+    } else {
+        &mut small[..]
+    };
     let mut total = 0usize;
 
     while total < len {
-        let chunk = (len - total).min(PIPE_BOUNCE_SIZE);
+        let chunk = (len - total).min(kbuf.len());
         let Some(src_va) = buf_ptr.checked_add(total as u64) else {
             return if total > 0 { total as i64 } else { EFAULT };
         };
@@ -395,6 +422,8 @@ pub fn pipe_write(
                 let mut g = pipe.core.ring.lock();
                 if g.readers == 0 {
                     (0usize, 0usize)
+                } else if atomic && PIPE_BUF_SIZE - g.len < len {
+                    (0, g.readers)
                 } else {
                     let w = g.write(&kbuf[chunk_off..chunk]);
                     (w, g.readers)
@@ -410,6 +439,8 @@ pub fn pipe_write(
                 pipe.core.event_seq.fetch_add(1, Ordering::SeqCst);
                 pipe.core.wake_readers();
                 epoll::notify_event();
+            } else if pipe.nonblocking() {
+                return if total > 0 { total as i64 } else { EAGAIN };
             } else {
                 wait_seq_or_yield(
                     &pipe.core.write_waiters,

@@ -247,6 +247,40 @@ pub fn spawn_user_task_with_role_and_hook<F>(
 where
     F: FnOnce(Tid),
 {
+    spawn_user_inner(name, pml4_phys, pcid, user_proc, initial_frame, role, false, on_tid_assigned)
+}
+
+pub(crate) fn spawn_forked_user_task(
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Arc<crate::user::UserProcess>,
+    initial_frame: arch::syscall::UserEntryFrame,
+    on_tid_assigned: impl FnOnce(Tid),
+) -> Result<Tid, VmmError> {
+    spawn_user_inner(
+        "user-fork",
+        pml4_phys,
+        pcid,
+        user_proc,
+        initial_frame,
+        current_agent_role(),
+        true,
+        on_tid_assigned,
+    )
+}
+
+fn spawn_user_inner(
+    name: &str,
+    pml4_phys: PhysAddr,
+    pcid: u16,
+    user_proc: Arc<crate::user::UserProcess>,
+    initial_frame: arch::syscall::UserEntryFrame,
+    role: task::AgentRole,
+    inherit_registers: bool,
+    on_tid_assigned: impl FnOnce(Tid),
+) -> Result<Tid, VmmError> {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = inherit_registers;
     reap_exited();
     let cfg = SpawnConfig::for_role(role);
     #[cfg(target_arch = "x86_64")]
@@ -332,10 +366,11 @@ where
         );
         #[cfg(target_arch = "x86_64")]
         if let Some(mut child_fx) = prealloc_fpu.take() {
-            let parent_tid = sched.current_tid_on(cpu_id);
-            if let Some(pt) = sched.tasks.get(&parent_tid)
-                && pt.fpu_state.is_some()
-            {
+            // A fresh image always starts clean, even if launched by a Linux task.
+            if inherit_registers {
+                let parent_tid = sched.current_tid_on(cpu_id);
+                let pt = sched.tasks.get(&parent_tid).expect("fork requires a current task");
+                debug_assert!(pt.fpu_state.is_some());
                 // Linux 进程 fork()：继承父任务 IA32_FS_BASE 并直接快照当前核活跃硬件 FPU/SSE2 状态
                 raw_task.user_fs_base = pt.user_fs_base;
                 crate::arch::x86_64::cpu::enable_linux_user_fpu();

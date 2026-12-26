@@ -312,6 +312,8 @@ pub fn test_m1_linux_abi_and_busybox() {
         assert!(rcpt.peak_pages > 0, "musl_pie peak_pages must be > 0");
     }
 
+    test_m2_linux(wt_id, INPUTS_DIR, &session_acct);
+
     // 3. 容器原版未修改 /usr/bin/busybox（busybox-static）全套命令与安全边界验证
     // 3a. busybox echo
     {
@@ -764,4 +766,27 @@ fn test_phase1_audit_regressions(
             "P1-1: readlink in cap_mode must return ECAPMODE"
         );
     }
+}
+
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+#[inline(never)]
+fn test_m2_linux(wt_id: u64, inputs: &str, account: &Arc<SandboxMemAccount>) {
+    let cpus = crate::arch::x86_64::smp::online_cpu_count();
+    let mode = if cpus > 1 { "smp" } else { "up" };
+    let (rc, out, receipt) = run_linux_in_session_domain(
+        "/usr/bin/m2_linux", &["m2_linux", mode], wt_id, inputs, account, 4096,
+    );
+    assert_eq!(rc, 0, "M2 musl rc={} output={}", rc, out);
+    assert_eq!(out.trim(), "m2-ok");
+    assert!(receipt.sec_denies > 0, "forked exec escape must be audited");
+
+    let script = "/usr/bin/busybox echo m2-data | /usr/bin/busybox cat > /workspace/m2.out; \
+                  /usr/bin/busybox cat < /workspace/m2.out; \
+                  /usr/bin/busybox ash -c 'exit 37'; echo status=$?";
+    let (rc, out, _) = run_linux_in_session_domain(
+        "/usr/bin/busybox", &["busybox", "ash", "-c", script], wt_id, inputs, account, 4096,
+    );
+    assert_eq!(rc, 0, "M2 ash rc={} output={}", rc, out);
+    assert_eq!(out.trim(), "m2-data\nstatus=37");
+    crate::serial_println!("[PASS] M2 Linux ABI (SSE fork/exec, pipe, wait4, ash) cpus={}", cpus);
 }

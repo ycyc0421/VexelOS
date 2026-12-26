@@ -421,6 +421,7 @@ pub struct UserProcess {
     /// 不可忽略强制终止标记（由 `AgentDomain` 原子收割或 `First-Commit-Wins` 落败置位，在陷阱/系统调用出口安全离核）。
     killed: AtomicBool,
     kill_exit_code: AtomicI32,
+    vfork_pending: AtomicBool,
     /// M8a Capsicum 能力模式下唯一允许外连的 `(ipv4_be, port)` 白名单端点（`fork()` 强制继承，进入 `cap_mode` 后不可篡改）。
     allowed_net_endpoint: IrqSpinLock<Option<(u32, u16)>>,
     /// 每进程隔离的私有任务 Prompt（堆按需分配，不被 `fork()` 继承，退出或 `Drop` 时确定性清零）。
@@ -507,6 +508,7 @@ impl UserProcess {
             exe_path: IrqSpinLock::new(String::new()),
             killed: AtomicBool::new(false),
             kill_exit_code: AtomicI32::new(-9),
+            vfork_pending: AtomicBool::new(false),
             allowed_net_endpoint: IrqSpinLock::new(allowed_net_endpoint),
             prompt: IrqSpinLock::new(None),
             lineage_pids,
@@ -585,6 +587,7 @@ impl UserProcess {
             core::ptr::addr_of_mut!((*ptr).exe_path).write(IrqSpinLock::new(String::new()));
             core::ptr::addr_of_mut!((*ptr).killed).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*ptr).kill_exit_code).write(AtomicI32::new(-9));
+            core::ptr::addr_of_mut!((*ptr).vfork_pending).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*ptr).allowed_net_endpoint).write(IrqSpinLock::new(None));
             core::ptr::addr_of_mut!((*ptr).prompt).write(IrqSpinLock::new(None));
             core::ptr::addr_of_mut!((*ptr).lineage_pids).write(lineage_pids);

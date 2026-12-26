@@ -602,6 +602,11 @@ pub struct FxSaveArea {
     pub data: [u8; 512],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<FxSaveArea>() == 512);
+    assert!(core::mem::align_of::<FxSaveArea>() == 16);
+};
+
 impl FxSaveArea {
     /// 可失败堆分配 16 字节对齐的初始 `FxSaveArea`（`FCW = 0x037F`, `MXCSR = 0x1F80`，零内核栈中转）。
     pub fn try_new_clean() -> Option<alloc::boxed::Box<Self>> {

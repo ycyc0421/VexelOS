@@ -187,7 +187,7 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
     // 显式在栈上释放 `proc: Arc<UserProcess>` 后再进入永不返回的 `terminate_current_user_task`，
     // 否则 `Arc<UserProcess>` 强引用永远停留在被切换离核的内核栈帧上导致地址空间/FD/DomainProcDropGuard 泄漏！
     if nr == 60 || nr == 231 {
-        let status = a1 as i32;
+        let status = a1 as u8 as i32;
         drop(proc);
         user::terminate_current_user_task(status);
     }
@@ -269,9 +269,10 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
         35 => linux_nanosleep(&proc, a1, a2),
         39 => proc.pid() as i64,
         56 => linux_clone(&proc, frame, a1, a2),
-        57 | 58 => proc_ipc::sys_fork(&proc, frame),
+        57 => proc_ipc::sys_fork(&proc, frame),
+        58 => proc_ipc::fork_process(&proc, frame, true),
         59 => linux_execve(&proc, frame, a1, a2, a3),
-        61 => linux_wait4(&proc, a1 as i64, a2, a3, a4),
+        61 => linux_wait4(&proc, a1 as i32 as i64, a2, a3 as u32 as u64, a4),
         62 => linux_kill(&proc, a1 as i64, a2 as i32),
         63 => linux_uname(&proc, a1),
         102 | 104 | 107 | 108 => 0, // getuid/getgid/geteuid/getegid
@@ -1429,6 +1430,10 @@ fn linux_pipe2(proc: &UserProcess, fds_out_ptr: u64, flags: u32) -> i64 {
         }
     };
     let (r_end, w_end) = ipc::PipeEnd::new_pair();
+    if flags & LINUX_O_NONBLOCK != 0 {
+        r_end.set_nonblocking(true);
+        w_end.set_nonblocking(true);
+    }
     let out = [r_fd as i32, w_fd as i32];
     let mut raw = [0u8; 8];
     raw[0..4].copy_from_slice(&out[0].to_le_bytes());
@@ -1458,6 +1463,9 @@ fn linux_fcntl(proc: &UserProcess, fd_raw: u64, cmd: u64, arg: u64) -> i64 {
             let Ok(min_fd) = usize::try_from(arg) else {
                 return EINVAL;
             };
+            if min_fd >= cap::MAX_FDS {
+                return EINVAL;
+            }
             let cloexec = cmd == F_DUPFD_CLOEXEC;
             match proc.cap_table.lock().dup_from(fd, min_fd, cloexec) {
                 Ok(nfd) => nfd as i64,
@@ -1473,42 +1481,37 @@ fn linux_fcntl(proc: &UserProcess, fd_raw: u64, cmd: u64, arg: u64) -> i64 {
             Ok(()) => 0,
             Err(e) => cap_err_to_errno(e),
         },
-        F_GETFL => {
-            let target = {
-                let tbl = proc.cap_table.lock();
-                let Some(e) = tbl.get(fd) else {
-                    return EBADF;
-                };
-                e.target.clone()
+        F_GETFL | F_SETFL => {
+            let (_, target) = match lookup_and_check_fd(proc, fd_raw, CapRights::EMPTY, "linux_fcntl") {
+                Ok(pair) => pair,
+                Err(e) => return e,
             };
+            if cmd == F_SETFL {
+                match target {
+                    FdTarget::Pipe(p) => p.set_nonblocking(arg as u32 & LINUX_O_NONBLOCK != 0),
+                    FdTarget::VfsFile(fa) => {
+                        let mut f = fa.lock();
+                        let mutable = LINUX_O_APPEND | LINUX_O_NONBLOCK;
+                        f.open_flags = (f.open_flags & !mutable) | ((arg as u32) & mutable);
+                    }
+                    _ => return EINVAL,
+                }
+                return 0;
+            }
             match target {
-                FdTarget::VfsFile(fa) => (fa.lock().open_flags & !LINUX_O_CLOEXEC) as i64,
+                FdTarget::VfsFile(fa) => {
+                    let creation = LINUX_O_CLOEXEC | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_TRUNC;
+                    (fa.lock().open_flags & !creation) as i64
+                }
                 FdTarget::ConsoleStdin => LINUX_O_RDONLY as i64,
                 FdTarget::ConsoleStdout | FdTarget::ConsoleStderr => LINUX_O_WRONLY as i64,
                 FdTarget::Pipe(p) => {
-                    if p.is_write() {
-                        LINUX_O_WRONLY as i64
-                    } else {
-                        LINUX_O_RDONLY as i64
-                    }
+                    let access = if p.is_write() { LINUX_O_WRONLY } else { LINUX_O_RDONLY };
+                    let flags = if p.nonblocking() { LINUX_O_NONBLOCK } else { 0 };
+                    (access | flags) as i64
                 }
                 _ => LINUX_O_RDWR as i64,
             }
-        }
-        F_SETFL => {
-            let target = {
-                let tbl = proc.cap_table.lock();
-                let Some(e) = tbl.get(fd) else {
-                    return EBADF;
-                };
-                e.target.clone()
-            };
-            if let FdTarget::VfsFile(fa) = target {
-                let mut f = fa.lock();
-                let mutable = LINUX_O_APPEND | LINUX_O_NONBLOCK;
-                f.open_flags = (f.open_flags & !mutable) | ((arg as u32) & mutable);
-            }
-            0
         }
         _ => EINVAL,
     }
@@ -2573,8 +2576,15 @@ fn linux_wait4(
     pid: i64,
     wstatus_ptr: u64,
     options: u64,
-    _rusage_ptr: u64,
+    rusage_ptr: u64,
 ) -> i64 {
+    // WUNTRACED and WCONTINUED also select ordinary exit events.
+    if options & !(WNOHANG | 2 | 8) != 0 {
+        return EINVAL;
+    }
+    if rusage_ptr != 0 {
+        return ENOSYS;
+    }
     let target_pid = if pid == 0 { -1 } else { pid };
     let nonblocking = (options & WNOHANG) != 0;
     let res = match user::waitpid_peek_for_parent_ex(
@@ -2593,7 +2603,7 @@ fn linux_wait4(
         let wstatus: i32 = if exit_code >= 0 {
             (exit_code & 0xFF) << 8
         } else {
-            (-exit_code) & 0x7F
+            exit_code.wrapping_neg() & 0x7F
         };
         if let Err(e) =
             uaccess::copy_to_user(&proc.address_space, wstatus_ptr, &wstatus.to_le_bytes())

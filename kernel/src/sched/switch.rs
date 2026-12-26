@@ -4,10 +4,8 @@
 //! - 调用前由调度器持有 `SCHED` 锁且本地中断关闭（`IF == 0`、`IRQ_DISABLE_DEPTH == 1`）；
 //! - 切入任务（无论是从历史 `switch_context` 返回，还是新任务进入 `task_entry_trampoline`）
 //!   负责按 Linux `finish_task_switch` 协议恢复本任务的中断状态并释放 `SCHED` 锁；
-//! - `x86_64-unknown-none` 内核与全部 Ring 3 用户程序均禁用 MMX/SSE/AVX/x87 指令，
-//!   且 `arch::cpu::init()` 永久强制启用硬件 FP/SIMD 陷阱策略（`CR0.TS=1, CR0.EM=1, CR0.MP=1, CR4.OSFXSR=0, CR4.OSXMMEXCPT=0`），
-//!   内核全程不执行 `clts`，故任何尝试执行 x87/SSE/SIMD 的 Ring 3 任务均确定性触发异常并被安全终止（`-4 SIGILL`），
-//!   无需在上下文切换中保存/恢复 FPU/XMM 寄存器，亦杜绝跨进程浮点状态泄露。
+//! - x86_64 的 Linux 任务由调度器在持锁切换时同步保存/恢复 FXSAVE64 区和 FS_BASE。
+//!   内核编译禁用浮点指令，切回内核线程或原生任务时恢复硬件浮点陷阱。
 
 use core::arch::naked_asm;
 
