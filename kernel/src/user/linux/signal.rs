@@ -151,7 +151,7 @@ pub fn pgid(proc: &UserProcess, pid: i32, new: Option<i32>) -> i64 {
 }
 
 pub fn kill(proc: &UserProcess, pid: i32, tid: Option<u32>, sig: u32) -> i64 {
-    if sig > 64 || pid == i32::MIN {
+    if sig > 64 || pid == i32::MIN || tid.is_some_and(|id| id as i32 <= 0) {
         return EINVAL;
     }
     if pid == -1 && tid.is_none() {
@@ -449,10 +449,17 @@ mod x86 {
             drop(proc);
             crate::user::terminate_current_user_task(status);
         }
-        drop(proc);
-        let Ok((frame, rcx, r11)) = result else {
+        let Ok((mut frame, rcx, r11)) = result else {
+            drop(proc);
             crate::user::terminate_current_user_task(-11);
         };
+        // Restoring uc_sigmask can unblock a signal queued by the handler.
+        // Build its frame from the restored registers and FX state before iret.
+        if let Err(status) = deliver(&proc, &mut frame, rcx, r11, None, None) {
+            drop(proc);
+            crate::user::terminate_current_user_task(status);
+        }
+        drop(proc);
         // RIP/RSP/RFLAGS were sanitized above. An interrupted IDT frame has
         // independent RCX/R11 values, so SYSRET cannot resume it faithfully.
         unsafe { syscall::return_to_usermode_iretq_raw(&frame, rcx, r11) }

@@ -280,7 +280,8 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
             sched::current_tid_lockfree() as i64
         }
         230 if matches!(a1, 0 | 1) && a2 == 0 => linux_nanosleep(&proc, a3, a4),
-        234 if a1 as i32 > 0 => signal::kill(&proc, a1 as i32, Some(a2 as u32), a3 as u32),
+        234 if a1 as i32 <= 0 => EINVAL,
+        234 => signal::kill(&proc, a1 as i32, Some(a2 as u32), a3 as u32),
         228 => linux_clock_gettime(&proc, a1 as i32, a2),
         273 => {
             // set_robust_list(head, len)

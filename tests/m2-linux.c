@@ -69,6 +69,14 @@ static void handler(int sig, siginfo_t *info, void *context) {
     _mm_setcsr(0x5f80);
 }
 
+static volatile sig_atomic_t nested;
+
+static void queue_masked(int sig) {
+    if (sig == SIGUSR2 && kill(getpid(), SIGUSR1) == 0 && hits == 1)
+        nested = 1;
+    _mm_setcsr(0x7f80);
+}
+
 static void divide_zero(void) {
     __asm__ volatile("xor %%edx,%%edx; xor %%ecx,%%ecx; divl %%ecx"
                      ::: "eax", "ecx", "edx", "cc");
@@ -76,6 +84,12 @@ static void divide_zero(void) {
 
 static void signals(void) {
     pid_t parent = getpid();
+    for (int invalid = -1; invalid <= 0; invalid++) {
+        CHECK(syscall(SYS_tkill, invalid, 0) == -1 && errno == EINVAL);
+        CHECK(syscall(SYS_tgkill, parent, invalid, 0) == -1 && errno == EINVAL);
+        CHECK(syscall(SYS_tgkill, invalid, parent, 0) == -1 && errno == EINVAL);
+    }
+    CHECK(syscall(SYS_tkill, parent, 0) == 0);
     CHECK(kill(getppid(), 0) == -1 && errno == ESRCH);
     pid_t child = fork();
     CHECK(child >= 0);
@@ -102,6 +116,13 @@ static void signals(void) {
     CHECK(!kill(parent, SIGUSR1) && !hits);
     CHECK(!sigprocmask(SIG_UNBLOCK, &set, NULL));
     CHECK(hits == 1 && _mm_getcsr() == 0x3f80);
+
+    // SIGUSR1 stays pending until SIGUSR2 returns. Check before any syscall
+    // can trigger a second user-return path.
+    struct sigaction outer = {.sa_handler = queue_masked, .sa_mask = set};
+    CHECK(!sigaction(SIGUSR2, &outer, NULL));
+    CHECK(syscall(SYS_tgkill, parent, parent, SIGUSR2) == 0);
+    CHECK(nested == 1 && hits == 2 && _mm_getcsr() == 0x3f80);
 
     int p[2];
     char byte;
@@ -142,7 +163,7 @@ static void signals(void) {
             CHECK(nanosleep(&delay, &rem) == -1 && errno == EINTR && rem.tv_sec > 0);
         }
         if (mode == 3) CHECK(read(p[0], &byte, 1) == 1 && byte == 'R');
-        CHECK(reap(child) == 0 && hits == mode + 2);
+        CHECK(reap(child) == 0 && hits == mode + 3);
     }
     close(p[0]);
     close(p[1]);

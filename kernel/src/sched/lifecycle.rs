@@ -344,6 +344,7 @@ fn spawn_user_inner(
 
         let Some(tid) = sched.alloc_tid_locked() else {
             SCHED.unlock_raw();
+            drop(pinned);
             stack.free();
             drop(task_slot);
             return Err(VmmError::NoVirtualSpace);
@@ -351,6 +352,7 @@ fn spawn_user_inner(
 
         if let Err(err) = sched.try_reserve_spawn_slot() {
             SCHED.unlock_raw();
+            drop(pinned);
             stack.free();
             drop(task_slot);
             return Err(err);
