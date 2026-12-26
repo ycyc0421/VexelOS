@@ -7,7 +7,7 @@ Boots unmodified production MIT ISO `build/vexel-os.iso` in 4-core UEFI QEMU wit
   - COM2 (0x2F8, IRQ 3) -> Unix Domain Socket (`-chardev socket,id=cr_mux,... -device isa-serial,chardev=cr_mux,iobase=0x2f8,irq=3`)
   - Disposable AHCI SATA ext4 test disk carrying on-the-fly `musl-gcc -static` `/usr/bin/cr_mock_agent`
 
-Validates 4 end-to-end scenarios against locked VXCR v1 & ContestReplay `broker-fd.ts` schemas:
+Validates 5 end-to-end scenarios against locked VXCR v1 & ContestReplay `broker-fd.ts` schemas:
   E2E-1: Handshake, >80 KiB chunked INPUT_FILE_PUT + SHA-256, 6-msg offline contest with ~100 KiB
          chunked judge.submit + Option A 0x010F FRAME_ACK, 0x0210/0x0211 stdout/stderr separation,
          196B RECEIPT_SNAPSHOT (72B ExecutionReceipt + 56B DomainCpuStats + 64B DomainQuotaSnapshot
@@ -19,6 +19,8 @@ Validates 4 end-to-end scenarios against locked VXCR v1 & ContestReplay `broker-
          RECEIPT_FLAG_OOM_HIT set, followed by healthy follow-up session on the same VM/broker.
   E2E-4: Protocol violation Fail-Closed: corrupted CRC32 and non-consecutive seq both trigger immediate
          `FAIL-CLOSED` termination.
+  E2E-5: Reconnect to the same COM2 socket with a fresh supervisor, reconcile an active domain,
+         and reject malformed attempts to reset the transport.
 """
 
 from __future__ import annotations
@@ -234,6 +236,7 @@ class VxCrClient:
         self.rx_expected_seq = 1
         self.locked_boot_id: int | None = None
         self.last_guest_ack_seq = 0
+        self.auto_ack = True
         self.ack_frames_sent = 0
         self.ack_frames_received = 0
         self.active_streams: dict[int, tuple[int, bytearray, int]] = {}
@@ -382,7 +385,7 @@ class VxCrClient:
                     f"guest non-chunk frame {mtype:#x} interleaved with active chunk stream on dom={dom_id}"
                 )
 
-            if ack_req or is_chunk:
+            if self.auto_ack and (ack_req or is_chunk):
                 self.send_frame_ack(seq)
 
             if not is_chunk:
@@ -548,6 +551,10 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
 def launch_brokerd_and_connect(com1: Com1Monitor, uds_path: str, start_pos: int) -> tuple[VxCrClient, int]:
     com1.send_cmd("exec /bin/vexel_brokerd.elf")
     next_pos = com1.wait_for("[vexel_brokerd] READY", timeout_s=20.0, start_pos=start_pos)
+    return connect_com2(uds_path), next_pos
+
+
+def connect_com2(uds_path: str) -> VxCrClient:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     deadline = time.monotonic() + 10.0
     while True:
@@ -558,7 +565,7 @@ def launch_brokerd_and_connect(com1: Com1Monitor, uds_path: str, start_pos: int)
             if time.monotonic() > deadline:
                 raise
             time.sleep(0.05)
-    return VxCrClient(sock), next_pos
+    return VxCrClient(sock)
 
 
 def do_handshake(client: VxCrClient) -> dict[str, Any]:
@@ -578,6 +585,7 @@ def do_handshake(client: VxCrClient) -> dict[str, Any]:
     assert ack["max_concurrent_sessions"] >= 4
     assert ack["min_session_quota_pages"] == 16
     assert ack["max_session_quota_pages"] == 32768
+    assert "reconcile_after_restart" in ack["capabilities"]
     assert "broker_fd_v1" in ack["capabilities"]
     assert "execution_receipt_v1" in ack["capabilities"]
     return ack
@@ -636,7 +644,7 @@ def query_session(client: VxCrClient, dom_id: int) -> dict[str, Any]:
     return json.loads(msg.payload.decode("utf-8"))
 
 
-def cancel_prepared(client: VxCrClient, dom_id: int) -> dict[str, Any]:
+def cancel_session(client: VxCrClient, dom_id: int) -> dict[str, Any]:
     client.send_message(MSG_SESSION_CANCEL, dom_id, b"{}")
     prep_rcpt_msg = client.recv_matching(
         lambda m: m.msg_type == MSG_RECEIPT_SNAPSHOT and m.session_domain_id == dom_id,
@@ -682,10 +690,64 @@ def check_quota_contract(client: VxCrClient) -> None:
     unlimited = (1 << 32) - 1
     expected = [(4096, unlimited), (16, 1), (32768, 32768), (4096, unlimited)]
     for dom_id, limits in zip(domains, expected):
-        snap = cancel_prepared(client, dom_id)
+        snap = cancel_session(client, dom_id)
         assert (snap["session_limit_pages"], snap["tool_limit_pages"]) == limits, snap
         assert destroy_session(client, dom_id)["used_pages_after"] == 0
     print(f"PASS [quota]: session=16..32768, {len(invalid)} rejected, 4/4 slots usable, receipts exact, used_after=0")
+
+
+def reconnect_and_reconcile(client: VxCrClient, uds_path: str) -> VxCrClient:
+    boot_id = client.locked_boot_id
+    agent = "/usr/bin/cr_mock_agent"
+    dom = prepare_session(client, {
+        "run_id": "e2e-5-reconnect",
+        "argv": [agent, "--mode", "contest", "--problem-id", "RESTART", "--large-submit", "100000"],
+    })
+    put_input_file(client, dom, "problem.txt", b"RESTART")
+    start_session(client, dom)
+    tracker = HostSessionTracker(dom)
+    while "model.infer" not in tracker.ops_seen:
+        msg = client.recv_matching(lambda m: m.msg_type == MSG_BROKER_IPC and m.session_domain_id == dom)
+        handle_broker_ipc_for_tracker(client, tracker, msg)
+
+    # Crash during the first outbound judge.submit chunk. Leave an old CANCEL
+    # queued behind its missing ACK, plus unfinished inbound VM and domain streams.
+    client.auto_ack = False
+    deadline = time.monotonic() + 30 * TIMEOUT_SCALE
+    while dom not in client.active_streams:
+        assert time.monotonic() < deadline, "missing outbound IPC chunk"
+        client.poll_once()
+    assert client.active_streams[dom][0] == MSG_BROKER_IPC
+    client.send_message(MSG_SESSION_CANCEL, dom, b"{}")
+    client.send_raw_frame(MSG_SESSION_PREPARE, FLAG_STREAM_CHUNK, 0, b"{")
+    last = client.send_raw_frame(MSG_INPUT_FILE_PUT, FLAG_STREAM_CHUNK, dom, b"partial")
+    while client.last_guest_ack_seq < last:
+        assert time.monotonic() < deadline, "missing ACK for partial input"
+        client.poll_once()
+    client.sock.close()
+
+    client = connect_com2(uds_path)
+    assert do_handshake(client)["boot_id_u64"] == boot_id
+    assert client.tx_seq == client.rx_expected_seq == 2
+    assert query_session(client, dom)["state"] == "alive"
+    assert query_session(client, 0)["state"] == "not_found"
+
+    # A second restart leaves a truncated physical header in the UART.
+    client._send_all(struct.pack("<IHH", VXCR_MAGIC, VXCR_VERSION, MSG_SESSION_QUERY))
+    client.sock.close()
+    time.sleep(0.2 * TIMEOUT_SCALE)
+    client = connect_com2(uds_path)
+    assert do_handshake(client)["boot_id_u64"] == boot_id
+    assert client.tx_seq == client.rx_expected_seq == 2
+    assert query_session(client, dom)["state"] == "alive"
+    cancel_session(client, dom)
+    stopped = query_session(client, dom)
+    assert stopped["state"] == "stopped" and stopped["flags"] & RECEIPT_FLAG_ABORTED
+    assert destroy_session(client, dom)["used_pages_after"] == 0
+    assert query_session(client, dom)["state"] == "not_found"
+    print(f"PASS [E2E-5]: Reconnect & Reconcile boot_id={boot_id:016x}, seq=1/2, "
+          "ACK wait + partial streams/header cleared, alive -> stopped -> not_found, used_after=0")
+    return client
 
 
 def run_all_tests(iso_path: str, repo_root: str) -> None:
@@ -988,7 +1050,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
                 "argv": ["/usr/bin/cr_mock_agent", "--mode", "contest"],
             },
         )
-        cancel_prepared(client, dom_prep)
+        cancel_session(client, dom_prep)
         # Attempting SESSION_START after Prepared cancel MUST fail with invalid_state
         client.send_message(MSG_SESSION_START, dom_prep, b"{}")
         prep_start_resp = json.loads(
@@ -1192,6 +1254,42 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         client2.sock.close()
         print("PASS [E2E-4]: corrupted CRC32 & non-consecutive seq both triggered immediate FAIL-CLOSED")
 
+        # E2E-5 uses one broker instance across both real UDS disconnects.
+        client, pos = launch_brokerd_and_connect(com1, uds_path, pos)
+        do_handshake(client)
+        client = reconnect_and_reconcile(client, uds_path)
+
+        # Each invalid reset must terminate that broker. In particular, a HELLO
+        # carrying the *current* boot and expected seq is invalid too.
+        for case in ("crc", "flags", "domain", "boot", "seq", "ordinary", "non-hello"):
+            if case != "crc":
+                client, pos = launch_brokerd_and_connect(com1, uds_path, pos)
+                do_handshake(client)
+            if case not in ("boot", "ordinary"):
+                client.locked_boot_id = None
+            client.send_raw_frame(
+                MSG_SESSION_QUERY if case == "non-hello" else MSG_HELLO_REQ,
+                FLAG_STREAM_CHUNK if case == "flags" else 0,
+                1 if case == "domain" else 0,
+                b'{"v":1}',
+                corrupt_crc=case == "crc",
+                override_seq=client.tx_seq if case in ("seq", "ordinary") else 1,
+            )
+            reason = {
+                "crc": "CRC32 mismatch",
+                "non-hello": "non-consecutive host seq",
+            }.get(case, "invalid HELLO_REQ envelope")
+            pos = com1.wait_for(f"[vexel_brokerd] FAIL-CLOSED: {reason}", start_pos=pos)
+            pos = com1.wait_for("vexel> ", start_pos=pos)
+            client.sock.close()
+        print("PASS [E2E-5]: malformed HELLO and non-HELLO sequence resets rejected")
+
+        # The shell's demo footer reports the kernel-wide active_domain_count().
+        com1.send_cmd("demo contracts")
+        pos = com1.wait_for("| dom=0 tcp=", start_pos=pos)
+        pos = com1.wait_for("vexel> ", start_pos=pos)
+        print("PASS [E2E-5]: kernel audit domains=0")
+
         # Sync filesystems via COM1 `halt` before terminating QEMU so e2fsck -fn is deterministic
         com1.send_cmd("halt")
         com1.wait_for("Syncing filesystems and halting CPU...", timeout_s=15.0 * TIMEOUT_SCALE, start_pos=pos)
@@ -1208,7 +1306,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
 
         subprocess.run(["e2fsck", "-fn", ext4_img], check=True)
         print("============================================================")
-        print("ALL M1 VEXEL-CR v1 BROKER E2E TESTS PASSED (E2E-1..E2E-4 + e2fsck=0)!")
+        print("ALL M1 VEXEL-CR v1 BROKER E2E TESTS PASSED (E2E-1..E2E-5 + e2fsck=0)!")
         print("============================================================")
     finally:
         if com1 is not None:
