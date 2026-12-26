@@ -1,7 +1,7 @@
 # VexelOS M3 及后续阶段架构演进路线图
 
 > **主干基线** `main@50c16a4`（M1） · **开发分支** `ycyc/m2-linux-abi-pilot@a1fdd20`（M2，PR #4）
-> **跨仓参照** ContestReplay `ycyc0421/phase2-vexelos-executor@5d5c58c` 的 `docs/vexelos-executor.md`（配额与输入限制），COM2 连接约束见后续 `fd88c0c` · **文档许可** [CC BY-SA 4.0](./LICENSE-DOCS.md)
+> **跨仓契约** ContestReplay RFC #13 与 Phase 2（`docs/vexelos-executor.md`）。已核对会话内存配额、输入文件上限（16 个）、相对路径上限（90 个 UTF-8 字节）及 COM2 收发序号连续性 · **文档许可** [CC BY-SA 4.0](./LICENSE-DOCS.md)
 
 M3 的验收从一份源码开始。执行域要能自己运行编译器、汇编器和链接器，再执行刚生成的程序。M4 把发起这些操作的 Harness 也放入域内。M5 在同一批题目上测量共用内核节约的资源，以及一次传输故障牵连的会话数。下文第一节记录已有实现，后续各节为设计与验收条件。阶段编号与源码中早期子系统的里程碑编号各自独立。
 
