@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -148,6 +149,35 @@ static int buffer_append_json_string(Buffer *buffer, const char *text, size_t le
     }
     for (index = 0; index < length; index++) {
         unsigned char value = (unsigned char)text[index];
+        size_t sequence_length = 0;
+        if (value >= 0xc2u && value <= 0xdfu) sequence_length = 2u;
+        else if (value >= 0xe0u && value <= 0xefu) sequence_length = 3u;
+        else if (value >= 0xf0u && value <= 0xf4u) sequence_length = 4u;
+        if (sequence_length != 0u) {
+            size_t tail;
+            int valid = index + sequence_length <= length;
+            for (tail = 1u; valid && tail < sequence_length; tail++) {
+                valid = ((unsigned char)text[index + tail] & 0xc0u) == 0x80u;
+            }
+            if (valid && sequence_length == 3u) {
+                unsigned char second = (unsigned char)text[index + 1u];
+                valid = !(value == 0xe0u && second < 0xa0u) &&
+                        !(value == 0xedu && second >= 0xa0u);
+            } else if (valid && sequence_length == 4u) {
+                unsigned char second = (unsigned char)text[index + 1u];
+                valid = !(value == 0xf0u && second < 0x90u) &&
+                        !(value == 0xf4u && second > 0x8fu);
+            }
+            if (valid) {
+                if (buffer_append_bytes(buffer, text + index, sequence_length) != 0) return -1;
+                index += sequence_length - 1u;
+                continue;
+            }
+        }
+        if (value >= 0x80u) {
+            if (buffer_append_text(buffer, "\ufffd") != 0) return -1;
+            continue;
+        }
         switch (value) {
         case '"':
             if (buffer_append_text(buffer, "\\\"") != 0) return -1;
@@ -261,6 +291,53 @@ static int read_file(const char *path, size_t maximum, Buffer *output) {
     }
     if (close(descriptor) != 0) {
         return -1;
+    }
+    return 0;
+}
+
+static int read_first_file(const char *const *paths, size_t path_count,
+                           size_t maximum, Buffer *output, const char **matched_path) {
+    size_t index;
+    buffer_reset(output);
+    for (index = 0; index < path_count; index++) {
+        if (read_file(paths[index], maximum, output) == 0) {
+            if (matched_path != NULL) *matched_path = paths[index];
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int problem_is_safe_utf8(const Buffer *problem) {
+    Buffer encoded;
+    buffer_init(&encoded);
+    if (buffer_append_json_string(&encoded, problem->data, problem->length) != 0) {
+        buffer_free(&encoded);
+        return 0;
+    }
+    /* Invalid bytes are replaced by U+FFFD by the encoder; detect that marker. */
+    if (memmem(encoded.data, encoded.length, "\ufffd", 6u) != NULL ||
+        (problem->length >= 5u && memcmp(problem->data, "%PDF-", 5u) == 0) ||
+        memchr(problem->data, 0, problem->length) != NULL) {
+        buffer_free(&encoded);
+        return 0;
+    }
+    buffer_free(&encoded);
+    return 1;
+}
+
+static int make_default_environment(void) {
+    const char *home = getenv("HOME");
+    const char *tmpdir = getenv("TMPDIR");
+    struct stat metadata;
+
+    if (home == NULL || home[0] == 0) {
+        if (setenv("HOME", "/workspace", 1) != 0) return -1;
+    }
+    if (tmpdir == NULL || tmpdir[0] == 0) {
+        if (mkdir("/workspace/.tmp", 0755) != 0 && errno != EEXIST) return -1;
+        if (stat("/workspace/.tmp", &metadata) != 0 || !S_ISDIR(metadata.st_mode)) return -1;
+        if (setenv("TMPDIR", "/workspace/.tmp", 1) != 0) return -1;
     }
     return 0;
 }
@@ -696,9 +773,9 @@ static int compile_source(ProcessResult *result) {
     return status;
 }
 
-static int run_solution(ProcessResult *result) {
+static int run_solution(const char *sample_path, ProcessResult *result) {
     char *arguments[] = {"/workspace/sol", NULL};
-    return run_process(arguments, "/inputs/sample.in", result);
+    return sample_path == NULL ? -1 : run_process(arguments, sample_path, result);
 }
 
 static void evaluation_init(Evaluation *evaluation) {
@@ -714,6 +791,7 @@ static void evaluation_free(Evaluation *evaluation) {
 
 static int evaluate_candidate(const Buffer *source,
                               const Buffer *expected,
+                              const char *sample_path,
                               Evaluation *evaluation) {
     evaluation_init(evaluation);
     if (write_file("/workspace/sol.c", source->data, source->length) != 0 ||
@@ -723,7 +801,7 @@ static int evaluate_candidate(const Buffer *source,
     if (evaluation->compile.exit_code != 0) {
         return 0;
     }
-    if (run_solution(&evaluation->local_run) != 0) {
+    if (run_solution(sample_path, &evaluation->local_run) != 0) {
         return -1;
     }
     evaluation->sample_matches =
@@ -893,9 +971,16 @@ static int submit_and_poll(int broker_fd,
             fprintf(stderr, "[cr-agent-harness] judge.status failed\n");
             goto cleanup;
         }
+        if (verdict.data == NULL || verdict.length == 0) {
+            buffer_free(&status_params);
+            buffer_free(&verdict);
+            fprintf(stderr, "[cr-agent-harness] empty judge verdict\n");
+            goto cleanup;
+        }
         printf("M4_STATUS_VERDICT=%s\n", verdict.data);
         fflush(stdout);
-        if (strcmp(verdict.data, "AC") == 0) {
+        if (strcasecmp(verdict.data, "AC") == 0 ||
+            strcasecmp(verdict.data, "accepted") == 0) {
             printf("M4_STATUS_POLLS=%d\n", poll_attempt + 1);
             fflush(stdout);
             buffer_free(&status_params);
@@ -903,9 +988,9 @@ static int submit_and_poll(int broker_fd,
             result = 0;
             goto cleanup;
         }
-        if (strcmp(verdict.data, "pending") != 0 &&
-            strcmp(verdict.data, "queued") != 0 &&
-            strcmp(verdict.data, "running") != 0) {
+        if (strcasecmp(verdict.data, "pending") != 0 &&
+            strcasecmp(verdict.data, "queued") != 0 &&
+            strcasecmp(verdict.data, "running") != 0) {
             fprintf(stderr, "[cr-agent-harness] non-AC judge verdict: %s\n", verdict.data);
             buffer_free(&status_params);
             buffer_free(&verdict);
@@ -954,6 +1039,11 @@ static int run_contest_loop(int broker_fd) {
     int completed_rounds = 0;
     int final_source_bytes = 0;
     int result = -1;
+    const char *problem_paths[] = {"/inputs/attachments/problem.txt", "/inputs/problem.txt", "/inputs/problems.pdf"};
+    const char *sample_in_paths[] = {"/inputs/attachments/sample.in", "/inputs/sample.in"};
+    const char *sample_out_paths[] = {"/inputs/attachments/sample.out", "/inputs/sample.out"};
+    const char *sample_path = NULL;
+    const char *problem_path = NULL;
 
     buffer_init(&problem);
     buffer_init(&sample_in);
@@ -961,11 +1051,19 @@ static int run_contest_loop(int broker_fd) {
     buffer_init(&prompt);
     buffer_init(&source);
     buffer_init(&expected);
-    if (read_file("/inputs/problem.txt", MAX_INPUT_BYTES, &problem) != 0 ||
-        read_file("/inputs/sample.in", MAX_INPUT_BYTES, &sample_in) != 0 ||
-        read_file("/inputs/sample.out", MAX_INPUT_BYTES, &expected) != 0) {
+    if (read_first_file(problem_paths, sizeof(problem_paths) / sizeof(problem_paths[0]), MAX_INPUT_BYTES, &problem, &problem_path) != 0 ||
+        read_first_file(sample_in_paths, sizeof(sample_in_paths) / sizeof(sample_in_paths[0]), MAX_INPUT_BYTES, &sample_in, &sample_path) != 0 ||
+        read_first_file(sample_out_paths, sizeof(sample_out_paths) / sizeof(sample_out_paths[0]), MAX_INPUT_BYTES, &expected, NULL) != 0) {
         fprintf(stderr, "[cr-agent-harness] failed to read /inputs files\n");
         goto cleanup;
+    }
+    if (!problem_is_safe_utf8(&problem)) {
+        struct stat metadata;
+        if (stat(problem_path, &metadata) != 0) goto cleanup;
+        buffer_reset(&problem);
+        if (buffer_append_format(&problem,
+                                 "[Problem statement unavailable as text: %s, %lld bytes.]",
+                                 problem_path, (long long)metadata.st_size) != 0) goto cleanup;
     }
     if (buffer_append_text(
             &prompt,
@@ -1004,7 +1102,7 @@ static int run_contest_loop(int broker_fd) {
         if (invoke_model(broker_fd, &sequence, &prompt, &source) != 0) {
             goto cleanup;
         }
-        if (evaluate_candidate(&source, &expected, &evaluation) != 0) {
+        if (evaluate_candidate(&source, &expected, sample_path, &evaluation) != 0) {
             evaluation_free(&evaluation);
             fprintf(stderr, "[cr-agent-harness] local toolchain execution setup failed\n");
             goto cleanup;
@@ -1099,6 +1197,7 @@ int main(int argument_count, char **arguments) {
     int broker_flags;
 
     if (argument_count == 2 && strcmp(arguments[1], "--verify-eacces") == 0) {
+        if (make_default_environment() != 0) return 1;
         return verify_workspace_exec_denied() == 0 ? 0 : 1;
     }
     broker_text = getenv("CR_BROKER_FD");
@@ -1108,6 +1207,7 @@ int main(int argument_count, char **arguments) {
                 broker_text != NULL ? broker_text : "(null)");
         return 9;
     }
+    if (make_default_environment() != 0) return 1;
     broker_fd = 3;
     broker_flags = fcntl(broker_fd, F_GETFD);
     if (broker_flags < 0 ||

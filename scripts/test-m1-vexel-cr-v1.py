@@ -546,11 +546,11 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
         tr.large_submit_source_len = len(params["source"])
         assert 1 <= len(params["source"].encode()) <= 200_000
         tr.submission_id = f"host-{tr.domain_id}"
-        result = {"submission_id": tr.submission_id, "verdict": "AC", "deduplicated": False}
+        result = {"submission_id": tr.submission_id, "verdict": "accepted", "deduplicated": False}
     elif op == "judge.status":
         assert tr.submission_id and params == {"submission_id": tr.submission_id}
         tr.judge_status_calls += 1
-        result = {"submission_id": params["submission_id"], "verdict": "AC"}
+        result = {"submission_id": params["submission_id"], "verdict": "AcCePtEd"}
     elif op == "contest.finish":
         assert params == {}
         result = {"finalized": True}
@@ -761,9 +761,9 @@ def run_e2e6(client: VxCrClient) -> None:
             "argv": ["/usr/bin/cr_agent_harness"],
         },
     )
-    put_input_file(client, domain, "problem.txt", M4_PROBLEM)
-    put_input_file(client, domain, "sample.in", M4_SAMPLE_IN)
-    put_input_file(client, domain, "sample.out", M4_SAMPLE_OUT)
+    put_input_file(client, domain, "problems.pdf", b"%PDF-1.7\x00\xffbinary-problem")
+    put_input_file(client, domain, "attachments/sample.in", M4_SAMPLE_IN)
+    put_input_file(client, domain, "attachments/sample.out", M4_SAMPLE_OUT)
     start_session(client, domain)
 
     tracker = HostSessionTracker(
@@ -809,7 +809,7 @@ def run_e2e6(client: VxCrClient) -> None:
     assert len(tracker.model_requests) == 2
     first_prompt = tracker.model_requests[0]["messages"][0]["content"]
     second_prompt = tracker.model_requests[1]["messages"][0]["content"]
-    assert M4_PROBLEM.decode().strip() in first_prompt
+    assert "Problem statement unavailable as text: /inputs/problems.pdf" in first_prompt
     assert M4_SAMPLE_OUT.decode().strip() in first_prompt
     assert "Compile succeeded" in second_prompt
     assert "Sample matched: no" in second_prompt
@@ -842,7 +842,7 @@ def run_e2e6(client: VxCrClient) -> None:
     assert "M4_ROUNDS=2" in stdout
     assert "M4_LOCAL_PASS=1" in stdout
     assert "M4_SUBMISSION_ID=host-" in stdout
-    assert "M4_STATUS_VERDICT=AC" in stdout
+    assert "M4_STATUS_VERDICT=AcCePtEd" in stdout
     assert "M4_HARNESS_DONE=1" in stdout
     assert stderr == "", f"E2E-6 unexpected harness stderr: {stderr!r}"
     assert tracker.receipt_196 is not None
