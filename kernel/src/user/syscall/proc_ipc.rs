@@ -587,6 +587,7 @@ pub(super) fn finish_exec_image(
     proc.set_personality(new_personality);
     proc.linux.execed.store(true, Ordering::Release);
     proc.linux.actions.lock().retain(|(_, action)| action.handler == 1);
+    proc.linux.set_cmdline(argv);
     if let Some(p) = new_exe_path {
         proc.set_exe_path(p);
     }
@@ -646,7 +647,7 @@ pub(super) fn sys_execve(
             BranchRoute::BranchRel { .. }
             | BranchRoute::ReadOnlyInputs { .. }
             | BranchRoute::PseudoDev(_)
-            | BranchRoute::ProcSelfExe => {
+            | BranchRoute::ReadOnlyProc | BranchRoute::ProcSelfExe => {
                 cap::record_cap_event(
                     proc.pid(),
                     AuditEventKind::CapDenied,

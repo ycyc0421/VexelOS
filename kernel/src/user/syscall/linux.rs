@@ -54,6 +54,7 @@ const LINUX_O_DIRECTORY: u32 = 0o200000;
 const LINUX_O_CLOEXEC: u32 = 0o2000000;
 
 const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_REMOVEDIR: u32 = 0x200;
 const AT_EMPTY_PATH: u32 = 0x1000;
 
@@ -201,7 +202,8 @@ pub(super) fn dispatch_linux(proc: Arc<UserProcess>, frame: &mut SyscallFrame) {
         1 => linux_write(&proc, a1, a2, a3),
         2 => linux_openat(&proc, AT_FDCWD as u64, a1, a2 as u32, a3 as u16),
         3 => fs::sys_close(&proc, a1),
-        4 | 6 => linux_stat_path(&proc, AT_FDCWD as u64, a1, a2, 0),
+        4 => linux_stat_path(&proc, AT_FDCWD as u64, a1, a2, 0),
+        6 => linux_stat_path(&proc, AT_FDCWD as u64, a1, a2, AT_SYMLINK_NOFOLLOW),
         5 => linux_fstat(&proc, a1, a2),
         7 => linux_poll(&proc, a1, a2, a3 as i32),
         8 => linux_lseek(&proc, a1, a2 as i64, a3),
@@ -851,7 +853,7 @@ fn linux_openat(
                 let norm_v = vfs::normalize_path(&full_path).ok();
                 target_host_path = Some((abs_path, true, norm_v));
             }
-            BranchRoute::ReadOnlySysBin => {
+            BranchRoute::ReadOnlySysBin | BranchRoute::ReadOnlyProc => {
                 if want_write || want_creat || want_trunc {
                     return EROFS;
                 }
@@ -913,6 +915,15 @@ fn linux_openat(
     };
     if (force_ro || resolved.fs.read_only()) && (want_write || want_creat || want_trunc) {
         return EROFS;
+    }
+
+    // A proc fd link describes an existing capability. Never reopen its target
+    // through the global namespace or derive fresh rights from the link.
+    if resolved.mountpoint == "/proc" && resolved.rel_path.contains("/fd/") {
+        return match resolved.fs.lookup(&resolved.rel_path) {
+            Ok(_) => EACCES,
+            Err(e) => vfs_err_linux(e),
+        };
     }
 
     let mut rights = CapRights::STAT | CapRights::DERIVE | CapRights::REVOKE;
@@ -1094,7 +1105,7 @@ fn stat_logical_path(proc: &UserProcess, full_path: &str) -> Result<LinuxStat, i
                 let meta = vfs::stat(&abs_path).map_err(vfs_err_linux)?;
                 return Ok(stat_from_meta(&meta));
             }
-            BranchRoute::ReadOnlySysBin => {
+            BranchRoute::ReadOnlySysBin | BranchRoute::ReadOnlyProc => {
                 let meta = vfs::stat(full_path).map_err(vfs_err_linux)?;
                 return Ok(stat_from_meta(&meta));
             }
@@ -1180,6 +1191,37 @@ fn linux_stat_path(
         Ok(p) => p,
         Err(e) => return e,
     };
+    if (flags & AT_SYMLINK_NOFOLLOW != 0 || full_path.contains("/fd/"))
+        && proc.branch_ctx().is_none_or(|ctx| {
+            matches!(
+                branch::route_posix_path(&ctx, &full_path, true),
+                BranchRoute::ReadOnlyProc | BranchRoute::ProcSelfExe
+            )
+        })
+        && let Ok(path) = vfs::resolve_from("/", &full_path)
+        && path.mountpoint == "/proc" && !path.trailing_slash
+    {
+        let meta = match path.fs.lookup(&path.rel_path) {
+            Ok(meta) => meta,
+            Err(e) => return vfs_err_linux(e),
+        };
+        if flags & AT_SYMLINK_NOFOLLOW != 0
+            && (path.rel_path == "self" || meta.file_type == FileType::Symlink)
+        {
+            let mut st = stat_from_meta(&meta);
+            st.st_mode = 0o120777;
+            st.st_size = match crate::fs::procfs::link(proc, &path.rel_path) {
+                Ok(link) => link.len() as i64,
+                Err(e) => return vfs_err_linux(e),
+            };
+            return copy_stat_to_user(proc, stat_ptr, &st);
+        }
+        if let Some((_, fd)) = path.rel_path.split_once("/fd/")
+            && let Ok(fd) = fd.parse()
+        {
+            return linux_fstat(proc, fd, stat_ptr);
+        }
+    }
     match stat_logical_path(proc, &full_path) {
         Ok(st) => copy_stat_to_user(proc, stat_ptr, &st),
         Err(e) => e,
@@ -1218,7 +1260,9 @@ fn linux_faccessat(proc: &UserProcess, dirfd_raw: u64, path_ptr: u64, mode: u32)
         && let Some(bctx) = proc.branch_ctx()
         && matches!(
             branch::route_posix_path(&bctx, &full_path, true),
-            BranchRoute::ReadOnlyInputs { .. } | BranchRoute::ReadOnlySysBin
+            BranchRoute::ReadOnlyInputs { .. }
+            | BranchRoute::ReadOnlySysBin
+            | BranchRoute::ReadOnlyProc | BranchRoute::ProcSelfExe
         )
     {
         return EROFS;
@@ -1669,7 +1713,9 @@ fn linux_mkdirat(proc: &UserProcess, dirfd_raw: u64, path_ptr: u64, mode: u16) -
                     Err(e) => checkout_err_linux(e),
                 }
             }
-            BranchRoute::ReadOnlyInputs { .. } | BranchRoute::ReadOnlySysBin => EROFS,
+            BranchRoute::ReadOnlyInputs { .. }
+            | BranchRoute::ReadOnlySysBin
+            | BranchRoute::ReadOnlyProc => EROFS,
             BranchRoute::PseudoDev(_) | BranchRoute::ProcSelfExe => EEXIST,
             BranchRoute::EscapeDenied(reason) => {
                 record_escape_deny(proc, bctx.branch_id, CapRights::WRITE, reason);
@@ -1726,7 +1772,9 @@ fn linux_unlinkat(proc: &UserProcess, dirfd_raw: u64, path_ptr: u64, flags: u32)
                     Err(e) => checkout_err_linux(e),
                 }
             }
-            BranchRoute::ReadOnlyInputs { .. } | BranchRoute::ReadOnlySysBin => EROFS,
+            BranchRoute::ReadOnlyInputs { .. }
+            | BranchRoute::ReadOnlySysBin
+            | BranchRoute::ReadOnlyProc => EROFS,
             BranchRoute::PseudoDev(_) | BranchRoute::ProcSelfExe => EACCES,
             BranchRoute::EscapeDenied(reason) => {
                 record_escape_deny(proc, bctx.branch_id, CapRights::WRITE, reason);
@@ -1807,6 +1855,8 @@ fn linux_renameat2(
             }
             (BranchRoute::ReadOnlyInputs { .. }, _)
             | (_, BranchRoute::ReadOnlyInputs { .. })
+            | (BranchRoute::ReadOnlyProc, _)
+            | (_, BranchRoute::ReadOnlyProc)
             | (BranchRoute::ReadOnlySysBin, _)
             | (_, BranchRoute::ReadOnlySysBin) => EROFS,
             (BranchRoute::EscapeDenied(reason), _) | (_, BranchRoute::EscapeDenied(reason)) => {
@@ -1893,7 +1943,9 @@ fn linux_utimensat(
                 Ok(_) => 0,
                 Err(e) => checkout_err_linux(e),
             },
-            BranchRoute::ReadOnlyInputs { .. } | BranchRoute::ReadOnlySysBin => EROFS,
+            BranchRoute::ReadOnlyInputs { .. }
+            | BranchRoute::ReadOnlySysBin
+            | BranchRoute::ReadOnlyProc => EROFS,
             BranchRoute::PseudoDev(_) => 0,
             BranchRoute::ProcSelfExe => EROFS,
             BranchRoute::EscapeDenied(reason) => {
@@ -1947,7 +1999,9 @@ fn linux_chmod(proc: &UserProcess, path_ptr: u64, mode: u16) -> i64 {
                 Ok(_) => 0,
                 Err(e) => checkout_err_linux(e),
             },
-            BranchRoute::ReadOnlyInputs { .. } | BranchRoute::ReadOnlySysBin => EROFS,
+            BranchRoute::ReadOnlyInputs { .. }
+            | BranchRoute::ReadOnlySysBin
+            | BranchRoute::ReadOnlyProc => EROFS,
             BranchRoute::EscapeDenied(reason) => {
                 record_escape_deny(proc, bctx.branch_id, CapRights::WRITE, reason);
                 EACCES
@@ -1998,18 +2052,7 @@ fn linux_readlinkat(
     // P1-1: 绝不在 BranchContext 路由前调用 normalize_path 吞掉 ".."，直接交由 route_posix_path 拦截逃逸并递增 sec_denies
     if let Some(bctx) = proc.branch_ctx() {
         match branch::route_posix_path(&bctx, &full, true) {
-            BranchRoute::ProcSelfExe => {
-                let exe = proc.exe_path();
-                if exe.is_empty() {
-                    return ENOENT;
-                }
-                let bytes = exe.as_bytes();
-                let n = bytes.len().min(bufsiz as usize);
-                return match uaccess::copy_to_user(&proc.address_space, buf_ptr, &bytes[..n]) {
-                    Ok(()) => n as i64,
-                    Err(e) => e,
-                };
-            }
+            BranchRoute::ProcSelfExe | BranchRoute::ReadOnlyProc => {}
             BranchRoute::EscapeDenied(reason) => {
                 record_escape_deny(proc, bctx.branch_id, CapRights::READ, reason);
                 return EACCES;
@@ -2024,15 +2067,14 @@ fn linux_readlinkat(
         }
     }
 
-    if full == "/proc/self/exe"
-        || (!full.contains("..")
-            && vfs::normalize_path(&full).as_deref() == Ok("/proc/self/exe"))
+    if let Ok(path) = vfs::resolve_from("/", &full)
+        && path.mountpoint == "/proc" && !path.trailing_slash
     {
-        let exe = proc.exe_path();
-        if exe.is_empty() {
-            return ENOENT;
-        }
-        let bytes = exe.as_bytes();
+        let link = match crate::fs::procfs::link(proc, &path.rel_path) {
+            Ok(link) => link,
+            Err(e) => return vfs_err_linux(e),
+        };
+        let bytes = link.as_bytes();
         let n = bytes.len().min(bufsiz as usize);
         return match uaccess::copy_to_user(&proc.address_space, buf_ptr, &bytes[..n]) {
             Ok(()) => n as i64,
@@ -2240,7 +2282,7 @@ fn linux_mmap(
         let sz = f.fs.stat_bound(&f.rel_path, f.ino).map(|m| m.size).unwrap_or(0);
         (f.mountpoint.clone(), sz)
     };
-    if mountpoint == "/wt" && prot_flags.contains(VmaFlags::EXEC) {
+    if mountpoint == "/proc" || (mountpoint == "/wt" && prot_flags.contains(VmaFlags::EXEC)) {
         return EACCES;
     }
     if mountpoint == "/mnt/ext4"
@@ -2467,6 +2509,7 @@ fn linux_execve(
             BranchRoute::BranchRel { .. }
             | BranchRoute::ReadOnlyInputs { .. }
             | BranchRoute::PseudoDev(_)
+            | BranchRoute::ReadOnlyProc
             | BranchRoute::ProcSelfExe => {
                 cap::record_cap_event(
                     proc.pid(),

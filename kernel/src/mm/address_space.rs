@@ -1740,7 +1740,10 @@ impl AddressSpace {
         self.zero_on_free
     }
 
-    #[cfg(feature = "qemu-test")]
+    pub(crate) fn user_vmas(&self) -> impl Iterator<Item = &VmaArea> {
+        self.vmas.iter().filter(|v| v.flags.contains(VmaFlags::USER))
+    }
+
     #[inline]
     pub const fn resident_pages(&self) -> usize {
         self.resident_pages

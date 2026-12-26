@@ -27,7 +27,8 @@ mod smp;
 mod wait;
 
 pub(crate) use lifecycle::{
-    current_linux_thread, exit_current, interrupt_linux, linux_targets, spawn_forked_user_task, spawn_linux_thread,
+    allowed_cpus, current_linux_thread, exit_current, interrupt_linux, linux_process,
+    linux_runtime, linux_targets, spawn_forked_user_task, spawn_linux_thread,
 };
 pub use lifecycle::{
     active_domain_sched_slot_count, alloc_domain_sched_slot, attach_current_to_domain_slot,

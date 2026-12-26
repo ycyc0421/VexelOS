@@ -97,6 +97,8 @@ pub enum BranchRoute {
     PseudoDev(crate::user::cap::PseudoDevKind),
     /// 只读 `/proc/self/exe`（供 `readlink`/`readlinkat` 返回当前可执行路径）。
     ProcSelfExe,
+    /// Linux scoped procfs entries, including process directories.
+    ReadOnlyProc,
     /// 企图逃逸出分支视图（越界 `..`、宿主机主树或其他 `/wt/<other>`），须拒绝并计入 `sec_denies` 与审计环。
     EscapeDenied(&'static str),
     /// 路径格式非法（如空串、NUL 字节或传统模式下指向分支根目录本身）。
@@ -170,6 +172,12 @@ pub fn route_posix_path(
 
     // 标准会话视图（`/workspace` RW + `/inputs` RO + `/tmp` RW + `/dev/{null,zero,urandom}` + `/proc/self/exe` + `/bin` & `/usr/bin` RO）
     if ctx.session_view {
+        // Never let VFS walk host directories on the way to a proc entry.
+        if (norm_abs == "/proc" || norm_abs.starts_with("/proc/"))
+            && raw_path.split('/').any(|part| part == "..")
+        {
+            return BranchRoute::EscapeDenied("session proc traversal");
+        }
         match norm_abs.as_str() {
             "/dev/null" => return BranchRoute::PseudoDev(crate::user::cap::PseudoDevKind::Null),
             "/dev/zero" => return BranchRoute::PseudoDev(crate::user::cap::PseudoDevKind::Zero),
@@ -177,6 +185,8 @@ pub fn route_posix_path(
                 return BranchRoute::PseudoDev(crate::user::cap::PseudoDevKind::Urandom);
             }
             "/proc/self/exe" => return BranchRoute::ProcSelfExe,
+            "/proc" => return BranchRoute::ReadOnlyProc,
+            _ if norm_abs.starts_with("/proc/") => return BranchRoute::ReadOnlyProc,
             "/workspace" => {
                 return BranchRoute::BranchRel {
                     branch_id: ctx.branch_id,

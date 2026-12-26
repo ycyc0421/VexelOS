@@ -1,12 +1,15 @@
 //! Linux 风格动态 `/proc` 伪文件系统（挂载于 `/proc`）。
 //!
-//! 每次读取均实时采集内核真实遥测快照并动态渲染：
+//! Linux 和受限域通过 scoped 模块读取会话视图。内核与未入域的原生诊断工具使用以下遥测：
 //! - `/proc/meminfo`   ：物理总/空闲内存、Buddy 占用、SLUB 活跃对象与页缓存占用；
 //! - `/proc/buddyinfo` ：Linux `Node 0, zone Normal` 0..=10 阶伙伴空闲块分布；
 //! - `/proc/slabinfo`  ：SLUB 全部通用对象缓存（16B..2048B）实时统计；
 //! - `/proc/schedstat` ：当前调度策略（EEVDF/MLFQ/RR）、任务数、切换次数与 PIP 继承计数；
 //! - `/proc/mounts`    ：标准 Linux `/proc/mounts` 挂载表；
 //! - `/proc/cacheinfo` ：页缓存策略（LRU/Clock）、命中率、脏页数、淘汰与回写统计。
+
+mod scoped;
+pub(crate) use scoped::link;
 
 use alloc::format;
 use alloc::string::String;
@@ -267,6 +270,9 @@ impl Filesystem for ProcFs {
 
     fn lookup(&self, rel_path: &str) -> Result<Metadata, VfsError> {
         let key = rel_path.trim_matches('/');
+        if let Some(proc) = scoped::caller() {
+            return scoped::lookup(&proc, key);
+        }
         if key.is_empty() {
             return Ok(Metadata {
                 ino: 1,
@@ -294,6 +300,9 @@ impl Filesystem for ProcFs {
 
     fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
         let key = rel_path.trim_matches('/');
+        if let Some(proc) = scoped::caller() {
+            return scoped::list(&proc, key);
+        }
         if !key.is_empty() {
             return if Self::entry_index(key).is_some() {
                 Err(VfsError::NotDir)
@@ -318,6 +327,14 @@ impl Filesystem for ProcFs {
         visitor: &mut dyn FnMut(&str, u64, FileType) -> Result<bool, VfsError>,
     ) -> Result<(), VfsError> {
         let key = rel_path.trim_matches('/');
+        if let Some(proc) = scoped::caller() {
+            for entry in scoped::list(&proc, key)? {
+                if !visitor(&entry.name, entry.ino, entry.file_type)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         if !key.is_empty() {
             return if Self::entry_index(key).is_some() {
                 Err(VfsError::NotDir)
@@ -335,6 +352,9 @@ impl Filesystem for ProcFs {
 
     fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let key = rel_path.trim_matches('/');
+        if let Some(proc) = scoped::caller() {
+            return self.read_bound(key, scoped::lookup(&proc, key)?.ino, offset, buf);
+        }
         if key.is_empty() {
             return Err(VfsError::IsDir);
         }
@@ -350,6 +370,9 @@ impl Filesystem for ProcFs {
         buf: &mut [u8],
     ) -> Result<usize, VfsError> {
         let key = rel_path.trim_matches('/');
+        if scoped::caller().is_some() {
+            return self.read_bound_with_snapshot(key, expected_ino, offset, buf, &mut None);
+        }
         if key.is_empty() {
             return if expected_ino == 1 {
                 Err(VfsError::IsDir)
@@ -373,6 +396,23 @@ impl Filesystem for ProcFs {
         snapshot: &mut Option<String>,
     ) -> Result<usize, VfsError> {
         let key = rel_path.trim_matches('/');
+        if let Some(proc) = scoped::caller() {
+            let meta = scoped::lookup(&proc, key)?;
+            if meta.ino != expected_ino {
+                return Err(VfsError::NotFound);
+            }
+            if meta.file_type == FileType::Dir {
+                return Err(VfsError::IsDir);
+            }
+            if offset == 0 || snapshot.is_none() {
+                *snapshot = Some(scoped::render(&proc, key)?);
+            }
+            let bytes = snapshot.as_deref().unwrap_or("").as_bytes();
+            let rest = bytes.get(offset as usize..).unwrap_or_default();
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            return Ok(n);
+        }
         if key.is_empty() {
             return if expected_ino == 1 {
                 Err(VfsError::IsDir)

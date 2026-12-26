@@ -653,6 +653,7 @@ impl UserProcess {
             .is_ok();
         if ok {
             self.domain_drop_guard.domain_id.store(id, Ordering::Release);
+            self.linux.session_start.store(crate::arch::pit::ticks(), Ordering::Release);
         }
         ok
     }
@@ -940,6 +941,7 @@ pub fn exec_elf_from_bytes_with_args_and_prompt(
         CapTable::new_with_stdio().map_err(|_| "failed to allocate stdio capability table")?;
     let proc = Arc::new(UserProcess::new(parent_pid, loaded.address_space, cap_table));
     proc.set_personality(loaded.personality);
+    proc.linux.set_cmdline(argv);
     if !name.is_empty() {
         let exe = if name.starts_with('/') {
             String::from(name)

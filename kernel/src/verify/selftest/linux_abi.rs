@@ -134,6 +134,7 @@ fn run_linux_in_session_domain(
     ));
     proc.set_personality(AbiPersonality::Linux);
     proc.set_cwd(String::from("/workspace"));
+    proc.linux.set_cmdline(&argv);
     proc.set_exe_path(String::from(bin_path));
 
     let initial_frame = UserEntryFrame::new_linux_user_entry(entry_rip, user_rsp);
@@ -807,5 +808,5 @@ fn test_m2_linux(wt_id: u64, inputs: &str, account: &Arc<SandboxMemAccount>) {
     );
     assert_eq!(rc, 0, "M2 ash rc={} output={}", rc, out);
     assert_eq!(out.trim(), "m2-data\nstatus=37");
-    crate::serial_println!("[PASS] M2 Linux ABI (SSE fork/exec, pipe, wait4, ash, signals, pthread, futex) cpus={}", cpus);
+    crate::serial_println!("[PASS] M2 Linux ABI (SSE fork/exec, pipe, wait4, ash, signals, pthread, futex, procfs, mmap/mprotect) cpus={}", cpus);
 }

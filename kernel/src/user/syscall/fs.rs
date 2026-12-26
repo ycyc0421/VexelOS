@@ -428,7 +428,7 @@ pub(super) fn sys_open(proc: &UserProcess, path_ptr: u64, flags: u32, mode: u16)
                     .commit_reserved_fd(fd, token_id, FdTarget::PseudoDev(kind));
                 return fd as i64;
             }
-            BranchRoute::ProcSelfExe => return EACCES,
+            BranchRoute::ReadOnlyProc | BranchRoute::ProcSelfExe => return EACCES,
             BranchRoute::EscapeDenied(reason) => {
                 cap::record_cap_event(
                     proc.pid(),
@@ -729,7 +729,7 @@ pub(super) fn sys_unlink(proc: &UserProcess, path_ptr: u64, expected_ino: u64) -
                 EACCES
             }
             BranchRoute::ReadOnlyInputs { .. } => EROFS,
-            BranchRoute::PseudoDev(_) | BranchRoute::ProcSelfExe => EACCES,
+            BranchRoute::PseudoDev(_) | BranchRoute::ReadOnlyProc | BranchRoute::ProcSelfExe => EACCES,
             BranchRoute::ReadOnlySysBin => {
                 cap::record_cap_event(
                     proc.pid(),

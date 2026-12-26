@@ -1948,23 +1948,55 @@ pub(crate) fn current_linux_thread() -> Option<Arc<Thread>> {
     sched.tasks.get(&percpu::current_tid())?.linux_thread.clone()
 }
 
+pub(crate) fn allowed_cpus() -> u16 {
+    let sched = SCHED.lock();
+    let tid = sched.current_tid_on(percpu::current_cpu_id());
+    let mask = sched.tasks.get(&tid).map_or(1, |task| task.cpu_mask);
+    let mut online = 0;
+    for cpu in 0..MAX_CPUS.min(16) {
+        if sched.cpu_sched_ready[cpu] {
+            online |= 1 << cpu;
+        }
+    }
+    (mask & online).max(1)
+}
+
+pub(crate) fn linux_runtime(proc: &UserProcess) -> (bool, u64) {
+    let sched = SCHED.lock();
+    let Some(task) = sched.tasks.get(&proc.pid()) else {
+        return (false, 0);
+    };
+    let sleeping = matches!(task.state, TaskState::Sleeping { .. } | TaskState::Blocked(_));
+    (sleeping, task.ticks_run)
+}
+
+fn visible_linux_task(caller: &UserProcess, task: &Task) -> bool {
+    task.state != TaskState::Exited && task.linux_thread.is_some()
+        && task.user_proc.as_ref().is_some_and(|p| {
+            p.personality() == AbiPersonality::Linux && p.domain_id() == caller.domain_id()
+                && p.linux.session.load(Ordering::Acquire) == caller.linux.session.load(Ordering::Acquire)
+        })
+}
+
+pub(crate) fn linux_process(caller: &UserProcess, pid: Tid) -> Option<Arc<UserProcess>> {
+    let sched = SCHED.lock();
+    let task = sched.tasks.get(&pid)?;
+    let proc = task.user_proc.as_ref()?;
+    (pid == proc.pid() && visible_linux_task(caller, task)).then(|| Arc::clone(proc))
+}
+
 /// Snapshot only Linux tasks in the caller's session AND execution domain.
 /// Return strong references so TID reuse cannot redirect a signal.
 pub(crate) fn linux_targets(caller: &UserProcess, threads: bool)
     -> Vec<(Tid, Arc<UserProcess>, Arc<Thread>)>
 {
-    let session = caller.linux.session.load(Ordering::Acquire);
-    let domain = caller.domain_id();
     let mut result = Vec::new();
     let sched = SCHED.lock();
     for task in sched.tasks.values() {
         let (Some(proc), Some(thread)) = (&task.user_proc, &task.linux_thread) else {
             continue;
         };
-        if task.state != TaskState::Exited && (threads || task.tid == proc.pid())
-            && proc.domain_id() == domain && proc.personality() == AbiPersonality::Linux
-            && proc.linux.session.load(Ordering::Acquire) == session
-        {
+        if (threads || task.tid == proc.pid()) && visible_linux_task(caller, task) {
             result.push((task.tid, Arc::clone(proc), Arc::clone(thread)));
         }
     }

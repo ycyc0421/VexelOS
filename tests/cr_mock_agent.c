@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <stdint.h>
@@ -80,7 +81,8 @@ static char *recv_frame(int fd, size_t *out_len) {
     return buf;
 }
 
-static int expect_ok_response(int fd, const char *expected_req_id, const char *expected_op) {
+static int receive_ok(int fd, const char *expected_req_id, const char *expected_op,
+                      char *status_params) {
     size_t rlen = 0;
     char *resp = recv_frame(fd, &rlen);
     if (!resp) {
@@ -91,12 +93,35 @@ static int expect_ok_response(int fd, const char *expected_req_id, const char *e
              (strstr(resp, "\"ok\":true") != NULL) &&
              (strstr(resp, expected_req_id) != NULL) &&
              (strstr(resp, expected_op) != NULL);
+    // Echo the JSON string literal, including any escapes. The broker may
+    // omit submission_id, in which case status accepts an empty object.
+    if (ok && status_params) {
+        const char *key = strstr(resp, "\"submission_id\":");
+        if (key) {
+            const char *start = key + strlen("\"submission_id\":");
+            const char *end = start;
+            if (*start == '"') {
+                for (++end; *end && *end != '"'; ++end)
+                    if (*end == '\\' && end[1]) ++end;
+            }
+            if (*end != '"' || end <= start + 1 || end - start > 385) {
+                ok = 0;
+            } else {
+                snprintf(status_params, 416, "{\"submission_id\":%.*s}",
+                         (int)(end - start + 1), start);
+            }
+        }
+    }
     free(resp);
     if (!ok) {
         fprintf(stderr, "[mock-agent] unexpected response for %s\n", expected_op);
         return -1;
     }
     return 0;
+}
+
+static int expect_ok_response(int fd, const char *req_id, const char *op) {
+    return receive_ok(fd, req_id, op, NULL);
 }
 
 static int run_mode_oom(int broker_fd) {
@@ -213,6 +238,27 @@ static int run_mode_contest(int broker_fd, const char *problem_id, size_t large_
     }
     pbuf[pn] = '\0';
 
+    /* E2E-2 keeps the other session live until this agent sends session.init. */
+    int probe = open("/inputs/foreign.pid", O_RDONLY);
+    if (probe >= 0) {
+        char pid[16] = {0}, path[64];
+        ssize_t len = read(probe, pid, sizeof pid - 1);
+        close(probe);
+        if (len <= 0 || strspn(pid, "0123456789") != (size_t)len) return 43;
+        snprintf(path, sizeof path, "/proc/%s/cmdline", pid);
+        if (open(path, O_RDONLY) != -1 || errno != ENOENT) return 44;
+        DIR *dir = opendir("/proc");
+        if (!dir) return 45;
+        int found_self = 0;
+        for (struct dirent *entry; (entry = readdir(dir)); ) {
+            if (!strcmp(entry->d_name, pid)) return 46;
+            if (atoi(entry->d_name) == getpid()) found_self = 1;
+        }
+        closedir(dir);
+        if (!found_self) return 47;
+        puts("PROC_ISOLATED=1");
+    }
+
     /* Optional full byte-by-byte verification of large chunked input file if present */
     size_t large_in_size = 0;
     int large_in_verified = 0;
@@ -311,13 +357,13 @@ static int run_mode_contest(int broker_fd, const char *problem_id, size_t large_
 
     const char *req3 =
         "{\"v\":1,\"kind\":\"req\",\"req_id\":\"req-2\",\"seq\":3,\"op\":\"model.infer\","
-        "\"params\":{\"prompt\":\"solve offline contest\",\"max_tokens\":128}}";
+        "\"params\":{\"messages\":[{\"role\":\"user\",\"content\":\"solve offline contest\"}],\"max_output_tokens\":128}}";
     if (send_frame(broker_fd, req3, strlen(req3)) != 0) return 34;
     if (expect_ok_response(broker_fd, "\"req-2\"", "\"model.infer\"") != 0) return 35;
 
     /* seq=4: judge.submit (strictObject code submission; optionally padded to ~100 KiB for COM2 chunking) */
     size_t src_len = large_submit_bytes > 64 ? large_submit_bytes : 48;
-    if (src_len > 262144) src_len = 262144;
+    if (src_len > 200000) src_len = 200000;
     char *sub_buf = (char *)malloc(src_len + 512);
     if (!sub_buf) return 36;
     int prefix_n = snprintf(
@@ -343,17 +389,19 @@ static int run_mode_contest(int broker_fd, const char *problem_id, size_t large_
     int sub_rc = send_frame(broker_fd, sub_buf, pos);
     free(sub_buf);
     if (sub_rc != 0) return 37;
-    if (expect_ok_response(broker_fd, "\"req-3\"", "\"judge.submit\"") != 0) return 38;
+    char status_params[416] = "{}";
+    if (receive_ok(broker_fd, "\"req-3\"", "\"judge.submit\"", status_params) != 0) return 38;
 
-    const char *req5 =
+    char req5[544];
+    snprintf(req5, sizeof req5,
         "{\"v\":1,\"kind\":\"req\",\"req_id\":\"req-4\",\"seq\":5,\"op\":\"judge.status\","
-        "\"params\":{\"submission_id\":\"sub-1\"}}";
+        "\"params\":%s}", status_params);
     if (send_frame(broker_fd, req5, strlen(req5)) != 0) return 39;
     if (expect_ok_response(broker_fd, "\"req-4\"", "\"judge.status\"") != 0) return 40;
 
     const char *req6 =
         "{\"v\":1,\"kind\":\"req\",\"req_id\":\"req-5\",\"seq\":6,\"op\":\"contest.finish\","
-        "\"params\":{\"summary\":\"completed_cleanly\"}}";
+        "\"params\":{}}";
     if (send_frame(broker_fd, req6, strlen(req6)) != 0) return 41;
     if (expect_ok_response(broker_fd, "\"req-5\"", "\"contest.finish\"") != 0) return 42;
 

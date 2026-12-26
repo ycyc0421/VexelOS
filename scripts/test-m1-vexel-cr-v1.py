@@ -481,6 +481,7 @@ class HostSessionTracker:
     events_seen: list[dict[str, Any]] = field(default_factory=list)
     large_submit_chunks: int = 0
     large_submit_source_len: int = 0
+    submission_id: str | None = None
     receipt_196: dict[str, Any] | None = None
     exited_json: dict[str, Any] | None = None
 
@@ -502,11 +503,16 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
     req_id = env.get("req_id")
     assert isinstance(req_id, str) and len(req_id) > 0, f"req_id must be non-empty string: {req_id!r}"
     tr.ops_seen.append(op)
-    params = env.get("params", {})
+    params = env["params"]
+    assert isinstance(params, dict)
 
     if op == "session.init":
         result = {"accepted": True, "session_domain_id": tr.domain_id}
     elif op == "model.infer":
+        assert set(params) == {"messages", "max_output_tokens"}
+        assert isinstance(params["messages"], list) and 1 <= len(params["messages"]) <= 1024
+        tokens = params["max_output_tokens"]
+        assert type(tokens) is int and 1 <= tokens <= 1_000_000
         result = {"text": "42", "tokens": 1}
     elif op == "judge.submit":
         assert set(params.keys()) == {"idempotency_key", "problem_id", "language", "source"}, (
@@ -514,10 +520,14 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
         )
         tr.large_submit_chunks = max(tr.large_submit_chunks, msg.chunks)
         tr.large_submit_source_len = len(params["source"])
-        result = {"submission_id": params["idempotency_key"], "status": "queued"}
+        assert 1 <= len(params["source"].encode()) <= 200_000
+        tr.submission_id = f"host-{tr.domain_id}"
+        result = {"submission_id": tr.submission_id, "verdict": "AC", "deduplicated": False}
     elif op == "judge.status":
+        assert tr.submission_id and params == {"submission_id": tr.submission_id}
         result = {"submission_id": params["submission_id"], "verdict": "AC"}
     elif op == "contest.finish":
+        assert params == {}
         result = {"finalized": True}
     else:
         raise AssertionError(f"unexpected guest op: {op}")
@@ -840,7 +850,8 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         )
         put_input_file(client, dom_a, "problem.txt", b"PROBLEM_X_ALPHA")
         put_input_file(client, dom_b, "problem.txt", b"PROBLEM_Y_BETA")
-        start_session(client, dom_a)
+        pid_a = start_session(client, dom_a)
+        put_input_file(client, dom_b, "foreign.pid", str(pid_a).encode())
         start_session(client, dom_b)
 
         tr_a = HostSessionTracker(dom_a)
@@ -863,7 +874,7 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
             if msg.msg_type == MSG_BROKER_IPC:
                 handle_broker_ipc_for_tracker(client, tr, msg)
                 if (
-                    msg.session_domain_id == dom_a
+                    "session.init" in tr_b.ops_seen
                     and not canceled_a
                     and any(
                         e.get("params", {}).get("message") == "hanging_with_child"
@@ -894,13 +905,14 @@ def run_all_tests(iso_path: str, repo_root: str) -> None:
         assert dest_a["used_pages_after"] == 0, f"E2E-2 Session A leaked pages: {dest_a}"
 
         out_b = tr_b.stdout.decode("utf-8")
+        assert "PROC_ISOLATED=1" in out_b
         assert "PROBLEM_Y_BETA" in out_b and "CONTEST_DONE=1" in out_b
         assert "PROBLEM_X_ALPHA" not in out_b, "E2E-2 cross-talk detected in Session B stdout!"
         assert tr_b.receipt_196 is not None and tr_b.receipt_196["receipt"]["exit_code"] == 0
         dest_b = destroy_session(client, dom_b)
         assert dest_b["used_pages_after"] == 0, f"E2E-2 Session B leaked pages: {dest_b}"
         print(
-            f"PASS [E2E-2]: dual concurrent sessions + Session A cancel (ABORTED, orphans_reaped={ra['orphans_reaped']}, "
+            f"PASS [E2E-2]: dual concurrent sessions + foreign /proc hidden + Session A cancel (ABORTED, orphans_reaped={ra['orphans_reaped']}, "
             f"used_after=0) + Session B uninterrupted contest finish (0 cross-talk, used_after=0)"
         )
 
