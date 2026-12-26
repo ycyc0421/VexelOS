@@ -10,7 +10,8 @@ use core::sync::atomic::Ordering;
 use crate::arch::percpu::{MAX_CPUS, PER_CPU, PERCPU_READY, PerCpu, percpu_addr};
 use crate::arch::x86_64::cpu;
 
-/// `IA32_GS_BASE` / `IA32_KERNEL_GS_BASE` MSR 地址。
+/// `IA32_FS_BASE` / `IA32_GS_BASE` / `IA32_KERNEL_GS_BASE` MSR 地址。
+pub const IA32_FS_BASE_MSR: u32 = 0xC000_0100;
 pub const IA32_GS_BASE_MSR: u32 = 0xC000_0101;
 pub const IA32_KERNEL_GS_BASE_MSR: u32 = 0xC000_0102;
 
@@ -36,6 +37,7 @@ pub fn init_bsp(lapic_id: u32) {
         (*slot).switches.store(0, Ordering::Relaxed);
         (*slot).online.store(true, Ordering::Release);
 
+        cpu::wrmsr(IA32_FS_BASE_MSR, 0);
         cpu::wrmsr(IA32_GS_BASE_MSR, base);
         cpu::wrmsr(IA32_KERNEL_GS_BASE_MSR, 0);
     }
@@ -79,6 +81,7 @@ pub unsafe fn init_ap(cpu_id: usize, lapic_id: u32, kernel_rsp0: u64, active_pml
         (*slot).idle_ticks.store(0, Ordering::Relaxed);
         (*slot).switches.store(0, Ordering::Relaxed);
 
+        cpu::wrmsr(IA32_FS_BASE_MSR, 0);
         cpu::wrmsr(IA32_GS_BASE_MSR, base);
         cpu::wrmsr(IA32_KERNEL_GS_BASE_MSR, 0);
     }

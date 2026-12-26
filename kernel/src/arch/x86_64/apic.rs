@@ -316,6 +316,8 @@ pub fn init_bsp(memory_regions: &[MemoryRegion]) -> bool {
 
     let irq0_ok = route_isa_irq(&madt, 0, pic::PIC1_OFFSET, bsp_id);
     let irq1_ok = route_isa_irq(&madt, 1, pic::PIC1_OFFSET + 1, bsp_id);
+    // 路由 ISA IRQ3 (COM2 0x2F8 -> 0x23) 供 128 KiB 中断驱动宿主机 Broker 协议通道使用
+    let _irq3_ok = route_isa_irq(&madt, 3, pic::PIC1_OFFSET + 3, bsp_id);
     // 同步路由 ISA IRQ12 (PS/2 AUX -> 0x2C) 以兜底排空虚拟机偶发注入的鼠标字节，防单字节 0x60 缓冲锁死 IRQ1
     let _irq12_ok = route_isa_irq(&madt, 12, pic::PIC2_OFFSET + 4, bsp_id);
     if !irq0_ok {

@@ -274,6 +274,21 @@ pub(super) unsafe fn switch_locked(
     };
 
     let policy = sched.policy;
+    #[cfg(target_arch = "x86_64")]
+    let (prev_pml4, prev_pcid, prev_fs_base) = match sched.tasks.get_mut(&prev_tid) {
+        Some(t) => {
+            if let Some(ref mut prev_fx) = t.fpu_state {
+                // SAFETY: 切出 Linux 用户任务时保存硬件 x87/SSE2 状态到每任务 16B 对齐保存区
+                unsafe {
+                    arch::x86_64::cpu::enable_linux_user_fpu();
+                    arch::x86_64::cpu::vexel_fpu_fxsave64(prev_fx.as_mut() as *mut _);
+                }
+            }
+            (t.pml4_phys, t.pcid, t.user_fs_base)
+        }
+        None => (vmm::kernel_pml4_phys(), 0u16, 0u64),
+    };
+    #[cfg(not(target_arch = "x86_64"))]
     let (prev_pml4, prev_pcid) = sched
         .tasks
         .get(&prev_tid)
@@ -283,6 +298,8 @@ pub(super) unsafe fn switch_locked(
     sched.total_switches = sched.total_switches.saturating_add(1);
     sched.pending_kick_mask |= extra_kick_mask;
 
+    #[cfg(target_arch = "x86_64")]
+    let (next_fs_base, next_fx_ptr): (u64, Option<*const arch::x86_64::cpu::FxSaveArea>);
     let (next_stack_top, next_pml4, next_pcid, next_user_ptr, migrated, wait_cycles, next_group) = {
         let next_task = sched
             .tasks
@@ -317,6 +334,14 @@ pub(super) unsafe fn switch_locked(
             .user_proc
             .as_ref()
             .map_or(0usize, |arc| Arc::as_ptr(arc) as usize);
+        #[cfg(target_arch = "x86_64")]
+        {
+            next_fs_base = next_task.user_fs_base;
+            next_fx_ptr = next_task
+                .fpu_state
+                .as_deref()
+                .map(|p| p as *const arch::x86_64::cpu::FxSaveArea);
+        }
         (
             stack_top,
             next_task.pml4_phys,
@@ -354,10 +379,41 @@ pub(super) unsafe fn switch_locked(
         .store(prev_action, Ordering::Release);
     pcpu.switches.fetch_add(1, Ordering::Relaxed);
 
-    // 无锁同步本核 CR3 (PML4 + PCID)、TSS.RSP0、SYSCALL 内核栈暂存区及每 CPU 当前任务/用户进程镜像
+    // 无锁同步本核 CR3 (PML4 + PCID)、IA32_FS_BASE、按人格差异化 FP/SSE2、TSS.RSP0 及每 CPU 当前任务/用户进程镜像
     if next_pml4 != prev_pml4 || next_pcid != prev_pcid {
         vmm::switch_cr3(next_pml4, next_pcid, true);
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // 凡涉及非零 TLS 基址均显式同步硬件 IA32_FS_BASE，防范 Ring 3 执行 `mov fs, 0` 清零硬件寄存器后切入同基址子进程失步
+        if next_fs_base != 0 || prev_fs_base != 0 {
+            // SAFETY: `next_fs_base` 写入前已经由 `arch_prctl` 严格校验 `< USER_LIMIT`
+            unsafe {
+                let _ = arch::x86_64::cpu::write_fs_base(next_fs_base);
+            }
+        }
+        if let Some(fx_ptr) = next_fx_ptr {
+            // SAFETY: 切入 `AbiPersonality::Linux` 用户任务，恢复其每任务 16B 对齐 x87/SSE2 状态
+            unsafe {
+                arch::x86_64::cpu::enable_linux_user_fpu();
+                arch::x86_64::cpu::vexel_fpu_fxrstor64(fx_ptr);
+            }
+            debug_assert!(
+                arch::x86_64::cpu::verify_linux_fpu_hw(),
+                "Linux user FPU/SSE2 policy must be active when switching to Linux task"
+            );
+        } else {
+            // SAFETY: 切入内核线程或 `VexelNative` 任务，恢复严格 FP/SIMD 硬件陷阱策略
+            unsafe {
+                arch::x86_64::cpu::restore_fp_trap_hw();
+            }
+            debug_assert!(
+                arch::cpu::verify_fp_trap_hw(),
+                "CR0/CR4 FP/SIMD trap policy must remain active for kernel/VexelNative tasks"
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     debug_assert!(
         arch::cpu::verify_fp_trap_hw(),
         "CR0/CR4 FP/SIMD trap policy must remain active across context switches"

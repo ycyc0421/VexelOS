@@ -15,20 +15,25 @@ use alloc::vec::Vec;
 
 use crate::arch::cpu;
 use crate::mm::addr::{
-    PAGE_SIZE_4K, USER_MIN_ADDR, USER_STACK_GUARD_VA, USER_STACK_PAGES, USER_STACK_TOP, VirtAddr,
-    align_down, align_up,
+    LINUX_USER_STACK_GUARD_VA, LINUX_USER_STACK_PREMAP_PAGES, PAGE_SIZE_4K, USER_MIN_ADDR,
+    USER_MMAP_BASE, USER_PIE_LOAD_BASE, USER_STACK_GUARD_VA, USER_STACK_PAGES, USER_STACK_TOP,
+    VirtAddr, align_down, align_up,
 };
-use crate::mm::address_space::{AddressSpace, SandboxMemAccount, vma_to_page_flags};
+use crate::mm::address_space::{
+    AddressSpace, MAX_USER_RESIDENT_PAGES, SandboxMemAccount, vma_to_page_flags,
+};
 use crate::mm::buddy::{self, KERNEL_BUDDY_HEADROOM_FRAMES};
 use crate::mm::elf_cache::{self, ELF_PERM_EXEC, ELF_PERM_READ, ImagePageKey};
 use crate::mm::vma::{VmaArea, VmaFlags, VmaKind};
 use crate::mm::vmm::{self, PageFlags};
+use crate::user::AbiPersonality;
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u8 = 1;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 #[cfg(target_arch = "x86_64")]
 const EM_TARGET: u16 = 62; // EM_X86_64
 #[cfg(target_arch = "riscv64")]
@@ -36,6 +41,29 @@ const EM_TARGET: u16 = 243; // EM_RISCV
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
+const PT_PHDR: u32 = 6;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+
+const NT_VEXEL_ABI: u32 = 1;
+const VEXEL_NOTE_NAME: &[u8; 8] = b"VexelOS\0";
+
+// Linux ELF Auxiliary Vector (auxv) 常量
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
+const AT_FLAGS: u64 = 8;
+const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
 
 const PF_X: u32 = 1 << 0;
 const PF_W: u32 = 1 << 1;
@@ -44,8 +72,6 @@ const PF_R: u32 = 1 << 2;
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
 const MAX_ELF_PHDRS: usize = 64;
-/// 单个静态 ELF64 镜像全部 `PT_LOAD` 段累计映射页数预算上限（512 页 = 2 MiB）。
-const MAX_ELF_TOTAL_PAGES: usize = 512;
 
 /// ELF64 加载失败错误分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +119,7 @@ pub struct ElfImageIdentity {
 /// 加载完毕的静态 ELF64 进程映像（持有隔离 `AddressSpace` 与 System V AMD64 初始入口上下文）。
 pub struct LoadedElf {
     pub address_space: AddressSpace,
+    pub personality: crate::user::AbiPersonality,
     pub entry_rip: u64,
     pub user_rsp: u64,
     pub argc: u64,
@@ -104,6 +131,59 @@ pub struct LoadedElf {
     pub pages_mapped: usize,
     #[allow(dead_code)]
     pub shared_ro_pages: usize,
+}
+
+fn has_vexel_abi_note(bytes: &[u8], p_offset: u64, p_filesz: u64) -> bool {
+    let Ok(start) = usize::try_from(p_offset) else {
+        return false;
+    };
+    let Ok(len) = usize::try_from(p_filesz) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if end > bytes.len() {
+        return false;
+    }
+    let mut cur = start;
+    while cur + 12 <= end {
+        let namesz = read_u32_le(bytes, cur) as usize;
+        let descsz = read_u32_le(bytes, cur + 4) as usize;
+        let note_type = read_u32_le(bytes, cur + 8);
+        let Some(name_start) = cur.checked_add(12) else {
+            break;
+        };
+        let Some(name_aligned) = namesz.checked_add(3).map(|n| n & !3) else {
+            break;
+        };
+        let Some(desc_start) = name_start.checked_add(name_aligned) else {
+            break;
+        };
+        let Some(desc_aligned) = descsz.checked_add(3).map(|n| n & !3) else {
+            break;
+        };
+        let Some(next) = desc_start.checked_add(desc_aligned) else {
+            break;
+        };
+        if name_start.checked_add(namesz).is_none_or(|e| e > end)
+            || desc_start.checked_add(descsz).is_none_or(|e| e > end)
+        {
+            break;
+        }
+        if namesz == VEXEL_NOTE_NAME.len()
+            && note_type == NT_VEXEL_ABI
+            && descsz >= 4
+            && &bytes[name_start..name_start + VEXEL_NOTE_NAME.len()] == VEXEL_NOTE_NAME
+        {
+            return true;
+        }
+        if next <= cur {
+            break;
+        }
+        cur = next;
+    }
+    false
 }
 
 #[inline]
@@ -152,23 +232,46 @@ fn write_stack_bytes(addr_space: &AddressSpace, mut va: u64, data: &[u8]) -> Res
     Ok(())
 }
 
-/// 在用户栈顶按 System V AMD64 ABI 布局写入 `[argc][argv_ptrs...][0][envp_ptrs...][0][strings...]`，
+struct AuxvInfo {
+    at_phdr: u64,
+    at_phent: u64,
+    at_phnum: u64,
+    at_entry: u64,
+}
+
+/// 在用户栈顶按 System V AMD64 ABI 布局写入
+/// `[argc][argv_ptrs...][0][envp_ptrs...][0][auxv... (Linux)][strings...][AT_RANDOM (Linux)]`，
 /// 返回 16 字节严格对齐的 `(user_rsp, argc, argv_ptr, envp_ptr)`。
 fn setup_sysv_stack(
     addr_space: &AddressSpace,
-    stack_base: u64,
+    premap_base: u64,
     argv: &[String],
     envp: &[String],
+    auxv_info: Option<AuxvInfo>,
 ) -> Result<(u64, u64, u64, u64), ElfError> {
     let mut str_cursor = USER_STACK_TOP;
     let mut argv_addrs = Vec::with_capacity(argv.len());
     let mut envp_addrs = Vec::with_capacity(envp.len());
 
+    // 若为 Linux ABI，在栈最高处写入 16 字节内核 ChaCha20 CSPRNG AT_RANDOM
+    let random_va = if auxv_info.is_some() {
+        if str_cursor < premap_base + 16 {
+            return Err(ElfError::BoundsViolation);
+        }
+        str_cursor -= 16;
+        let mut rand_bytes = [0u8; 16];
+        crate::arch::random::fill_bytes(&mut rand_bytes);
+        write_stack_bytes(addr_space, str_cursor, &rand_bytes)?;
+        str_cursor
+    } else {
+        0
+    };
+
     // 先写入 envp 字符串（末尾含 NUL），再写入 argv 字符串
     for s in envp.iter().rev() {
         let bytes = s.as_bytes();
         let need = (bytes.len() + 1) as u64;
-        if str_cursor < stack_base + need {
+        if str_cursor < premap_base + need {
             return Err(ElfError::BoundsViolation);
         }
         str_cursor -= need;
@@ -181,7 +284,7 @@ fn setup_sysv_stack(
     for s in argv.iter().rev() {
         let bytes = s.as_bytes();
         let need = (bytes.len() + 1) as u64;
-        if str_cursor < stack_base + need {
+        if str_cursor < premap_base + need {
             return Err(ElfError::BoundsViolation);
         }
         str_cursor -= need;
@@ -191,11 +294,38 @@ fn setup_sysv_stack(
     }
     argv_addrs.reverse();
 
-    // 对齐字符串区下界，再构造 `[argc][argv...][0][envp...][0]` 并强制 RSP 16 字节对齐
+    let auxv_entries: [(u64, u64); 15] = if let Some(info) = auxv_info.as_ref() {
+        [
+            (AT_PHDR, info.at_phdr),
+            (AT_PHENT, info.at_phent),
+            (AT_PHNUM, info.at_phnum),
+            (AT_PAGESZ, PAGE_SIZE_4K),
+            (AT_BASE, 0),
+            (AT_FLAGS, 0),
+            (AT_ENTRY, info.at_entry),
+            (AT_UID, 0),
+            (AT_EUID, 0),
+            (AT_GID, 0),
+            (AT_EGID, 0),
+            (AT_CLKTCK, 100),
+            (AT_SECURE, 0),
+            (AT_RANDOM, random_va),
+            (AT_NULL, 0),
+        ]
+    } else {
+        [(AT_NULL, 0); 15]
+    };
+    let auxv_qwords = if auxv_info.is_some() {
+        auxv_entries.len() * 2
+    } else {
+        0
+    };
+
+    // 对齐字符串区下界，再构造 `[argc][argv...][0][envp...][0][auxv...]` 并强制 RSP 16 字节对齐
     str_cursor &= !0xFu64;
-    let qwords = 1usize + argv.len() + 1 + envp.len() + 1;
+    let qwords = 1usize + argv.len() + 1 + envp.len() + 1 + auxv_qwords;
     let table_bytes = (qwords as u64) * 8;
-    if str_cursor < stack_base + table_bytes + 1024 {
+    if str_cursor < premap_base + table_bytes + 512 {
         return Err(ElfError::BoundsViolation);
     }
     let rsp = (str_cursor - table_bytes) & !0xFu64;
@@ -219,6 +349,16 @@ fn setup_sysv_stack(
         cur += 8;
     }
     write_stack_bytes(addr_space, cur, &0u64.to_le_bytes())?;
+    cur += 8;
+
+    if auxv_info.is_some() {
+        for &(key, val) in &auxv_entries {
+            write_stack_bytes(addr_space, cur, &key.to_le_bytes())?;
+            cur += 8;
+            write_stack_bytes(addr_space, cur, &val.to_le_bytes())?;
+            cur += 8;
+        }
+    }
 
     Ok((rsp, argc, argv_ptr, envp_ptr))
 }
@@ -271,7 +411,7 @@ pub fn load_elf64_into_with_identity(
     let e_phentsize = read_u16_le(bytes, 54) as usize;
     let e_phnum = read_u16_le(bytes, 56) as usize;
 
-    if e_type != ET_EXEC || e_machine != EM_TARGET || e_version != 1 {
+    if (e_type != ET_EXEC && e_type != ET_DYN) || e_machine != EM_TARGET || e_version != 1 {
         return Err(ElfError::UnsupportedArchOrType);
     }
     if e_phentsize != ELF64_PHDR_SIZE || e_phnum == 0 || e_phnum > MAX_ELF_PHDRS {
@@ -293,7 +433,82 @@ pub fn load_elf64_into_with_identity(
         return Err(ElfError::NxRequired);
     }
 
-    if !(USER_MIN_ADDR..USER_STACK_GUARD_VA).contains(&e_entry) {
+    // Pass 1: 预扫描全部 Program Header（识别 AbiPersonality、拒绝 PT_INTERP / 非法 PT_DYNAMIC / 可执行栈、计算静态 PIE load_bias）
+    let mut has_dynamic = false;
+    let mut personality = AbiPersonality::Linux;
+    let mut min_load_vaddr: Option<u64> = None;
+    let mut pt_phdr_info: Option<(u64, u64)> = None;
+
+    for i in 0..e_phnum {
+        let ph = ph_off_usize + i * ELF64_PHDR_SIZE;
+        let p_type = read_u32_le(bytes, ph);
+        let p_flags = read_u32_le(bytes, ph + 4);
+        let p_offset = read_u64_le(bytes, ph + 8);
+        let p_vaddr = read_u64_le(bytes, ph + 16);
+        let p_filesz = read_u64_le(bytes, ph + 32);
+        let p_memsz = read_u64_le(bytes, ph + 40);
+
+        match p_type {
+            PT_INTERP => return Err(ElfError::DynamicNotSupported),
+            PT_DYNAMIC => {
+                has_dynamic = true;
+            }
+            PT_NOTE => {
+                if has_vexel_abi_note(bytes, p_offset, p_filesz) {
+                    personality = AbiPersonality::VexelNative;
+                }
+            }
+            PT_GNU_STACK => {
+                if (p_flags & PF_X) != 0 {
+                    return Err(ElfError::WriteExecuteViolation);
+                }
+            }
+            PT_PHDR => {
+                pt_phdr_info = Some((p_vaddr, p_memsz));
+            }
+            PT_LOAD => {
+                if p_filesz > p_memsz {
+                    return Err(ElfError::BoundsViolation);
+                }
+                if p_memsz > 0 {
+                    min_load_vaddr = Some(match min_load_vaddr {
+                        Some(m) => m.min(p_vaddr),
+                        None => p_vaddr,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 对 ET_EXEC 仍严禁 PT_DYNAMIC；仅对无 PT_INTERP 的静态 PIE (ET_DYN) 放行 PT_DYNAMIC
+    if has_dynamic && e_type == ET_EXEC {
+        return Err(ElfError::DynamicNotSupported);
+    }
+    let Some(min_vaddr) = min_load_vaddr else {
+        return Err(ElfError::InvalidHeader);
+    };
+
+    let load_bias = if e_type == ET_DYN {
+        let min_page = align_down(min_vaddr, PAGE_SIZE_4K);
+        if min_page <= USER_PIE_LOAD_BASE {
+            USER_PIE_LOAD_BASE - min_page
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let entry_rip = e_entry
+        .checked_add(load_bias)
+        .ok_or(ElfError::BoundsViolation)?;
+
+    let (stack_guard_va, stack_premap_pages) = match personality {
+        AbiPersonality::VexelNative => (USER_STACK_GUARD_VA, USER_STACK_PAGES),
+        AbiPersonality::Linux => (LINUX_USER_STACK_GUARD_VA, LINUX_USER_STACK_PREMAP_PAGES),
+    };
+
+    if !(USER_MIN_ADDR..stack_guard_va).contains(&entry_rip) {
         return Err(ElfError::InvalidEntryPoint);
     }
 
@@ -306,6 +521,8 @@ pub fn load_elf64_into_with_identity(
     let mut shared_ro_pages = 0usize;
     let mut total_budget_pages = 0usize;
     let mut entry_in_exec_segment = false;
+    let mut max_load_page_end = USER_MIN_ADDR;
+    let mut at_phdr: Option<u64> = None;
 
     let alloc_elf_frame = |as_ref: &AddressSpace| -> Result<crate::mm::addr::PhysAddr, ElfError> {
         if charge_quota {
@@ -329,16 +546,12 @@ pub fn load_elf64_into_with_identity(
     for i in 0..e_phnum {
         let ph = ph_off_usize + i * ELF64_PHDR_SIZE;
         let p_type = read_u32_le(bytes, ph);
-        // 拒绝动态链接器/解释器段（仅支持静态 ELF64）
-        if p_type == PT_INTERP || p_type == PT_DYNAMIC {
-            return Err(ElfError::DynamicNotSupported);
-        }
         if p_type != PT_LOAD {
             continue;
         }
         let p_flags = read_u32_le(bytes, ph + 4);
         let p_offset = read_u64_le(bytes, ph + 8);
-        let p_vaddr = read_u64_le(bytes, ph + 16);
+        let raw_vaddr = read_u64_le(bytes, ph + 16);
         let p_filesz = read_u64_le(bytes, ph + 32);
         let p_memsz = read_u64_le(bytes, ph + 40);
 
@@ -365,36 +578,55 @@ pub fn load_elf64_into_with_identity(
         if file_end_u64 > bytes.len() as u64 {
             return Err(ElfError::BoundsViolation);
         }
+        let p_vaddr = raw_vaddr
+            .checked_add(load_bias)
+            .ok_or(ElfError::BoundsViolation)?;
         if p_vaddr < USER_MIN_ADDR {
             return Err(ElfError::BoundsViolation);
         }
         let seg_end = p_vaddr
             .checked_add(p_memsz)
             .ok_or(ElfError::BoundsViolation)?;
-        if seg_end > USER_STACK_GUARD_VA {
+        if seg_end > stack_guard_va {
             return Err(ElfError::BoundsViolation);
         }
 
         let page_start = align_down(p_vaddr, PAGE_SIZE_4K);
         let page_end = align_up(seg_end, PAGE_SIZE_4K);
-        if page_end <= page_start || page_end > USER_STACK_GUARD_VA {
+        if page_end <= page_start || page_end > stack_guard_va {
             return Err(ElfError::BoundsViolation);
         }
         if addr_space.has_vma_overlap(page_start, page_end) {
             return Err(ElfError::OverlappingSegments);
         }
 
-        // 强校验全部 PT_LOAD 段累计映射页预算上限，防止超大 .bss 耗尽物理内存
+        // 由单进程常驻页上限（MAX_USER_RESIDENT_PAGES）+ 沙箱配额 + Buddy 余量联合管控，防止超大 .bss DoS
         let seg_pages = ((page_end - page_start) / PAGE_SIZE_4K) as usize;
         total_budget_pages = total_budget_pages
             .checked_add(seg_pages)
             .ok_or(ElfError::BoundsViolation)?;
-        if total_budget_pages > MAX_ELF_TOTAL_PAGES {
+        if total_budget_pages.saturating_add(stack_premap_pages as usize) > MAX_USER_RESIDENT_PAGES {
             return Err(ElfError::OutOfMemory);
         }
+        max_load_page_end = max_load_page_end.max(page_end);
 
-        // 精确核验入口点 e_entry 落于某可执行 PT_LOAD 的字节区间 [p_vaddr, p_vaddr + p_memsz)（排除页对齐填充区）
-        if (p_flags & PF_X) != 0 && (p_vaddr..seg_end).contains(&e_entry) {
+        // 定位 AT_PHDR（优先 PT_PHDR，其次覆盖 [e_phoff, ph_end) 的 PT_LOAD）
+        if let Some((phdr_raw_vaddr, phdr_memsz)) = pt_phdr_info
+            && let Some(phdr_end) = phdr_raw_vaddr.checked_add(phdr_memsz)
+            && raw_vaddr <= phdr_raw_vaddr
+            && phdr_end <= raw_vaddr.saturating_add(p_memsz)
+        {
+            at_phdr = phdr_raw_vaddr.checked_add(load_bias);
+        }
+        if at_phdr.is_none()
+            && p_offset <= e_phoff
+            && e_phoff.saturating_add(ph_table_bytes as u64) <= file_end_u64
+        {
+            at_phdr = p_vaddr.checked_add(e_phoff - p_offset);
+        }
+
+        // 精确核验入口点 entry_rip 落于某可执行 PT_LOAD 的字节区间 [p_vaddr, p_vaddr + p_memsz)（排除页对齐填充区）
+        if (p_flags & PF_X) != 0 && (p_vaddr..seg_end).contains(&entry_rip) {
             entry_in_exec_segment = true;
         }
 
@@ -534,22 +766,92 @@ pub fn load_elf64_into_with_identity(
         return Err(ElfError::InvalidHeader);
     }
 
-    // 严格核验入口点 e_entry 落于已加载的可执行 PT_LOAD 字节区间（而非页对齐填充区）
+    // 严格核验入口点 entry_rip 落于已加载的可执行 PT_LOAD 字节区间（而非页对齐填充区）
     if !entry_in_exec_segment {
         return Err(ElfError::InvalidEntryPoint);
     }
-    let Some(entry_vma) = addr_space.find_vma(e_entry) else {
+    let Some(entry_vma) = addr_space.find_vma(entry_rip) else {
         return Err(ElfError::InvalidEntryPoint);
     };
     if !entry_vma.flags.contains(VmaFlags::USER | VmaFlags::EXEC) {
         return Err(ElfError::InvalidEntryPoint);
     }
 
-    // 映射带底端 4 KiB 未映射 Guard Page 的 16 KiB 用户栈（USER | WRITABLE | NX）
-    let stack_base = USER_STACK_GUARD_VA + PAGE_SIZE_4K;
+    // Linux ABI AT_PHDR 兜底映射：当无任何 PT_LOAD 覆盖 [e_phoff, ph_end) 时，映射只读 "elf.phdr" 页并计入配额
+    let final_at_phdr = if personality == AbiPersonality::Linux {
+        if let Some(va) = at_phdr {
+            va
+        } else {
+            let phdr_bytes_u64 = ph_table_bytes as u64;
+            let phdr_pages = align_up(phdr_bytes_u64, PAGE_SIZE_4K) / PAGE_SIZE_4K;
+            let phdr_va = align_up(max_load_page_end, PAGE_SIZE_4K);
+            let phdr_end_va = phdr_va
+                .checked_add(phdr_pages * PAGE_SIZE_4K)
+                .ok_or(ElfError::BoundsViolation)?;
+            if phdr_end_va > stack_guard_va || addr_space.has_vma_overlap(phdr_va, phdr_end_va) {
+                return Err(ElfError::BoundsViolation);
+            }
+            addr_space
+                .insert_vma(VmaArea {
+                    start: phdr_va,
+                    end: phdr_end_va,
+                    kind: VmaKind::UserData,
+                    flags: VmaFlags::USER | VmaFlags::READ,
+                    name: "elf.phdr",
+                })
+                .map_err(|_| ElfError::MapFailed)?;
+            let ro_flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::NO_EXECUTE;
+            let mut copied = 0usize;
+            for p in 0..phdr_pages {
+                let page_va = VirtAddr::new(phdr_va + p * PAGE_SIZE_4K);
+                let frame_pa = alloc_elf_frame(&addr_space)?;
+                let chunk = (ph_table_bytes - copied).min(PAGE_SIZE_4K as usize);
+                if chunk > 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bytes.as_ptr().add(ph_off_usize + copied),
+                            frame_pa.as_mut_ptr::<u8>(),
+                            chunk,
+                        );
+                    }
+                    copied += chunk;
+                }
+                if addr_space.map_user_page(page_va, frame_pa, ro_flags).is_err() {
+                    buddy::free_frame(frame_pa);
+                    if charge_quota {
+                        addr_space.mem_account().release_vm(1);
+                    }
+                    return Err(ElfError::MapFailed);
+                }
+                if charge_quota {
+                    addr_space.record_charged_vm_page();
+                }
+                pages_mapped += 1;
+            }
+            max_load_page_end = phdr_end_va;
+            phdr_va
+        }
+    } else {
+        0
+    };
+
+    // 初始化进程 brk 堆基址与上界（紧接全部加载段之后，限制虚拟跨度 <= 32 MiB 且不超过 USER_MMAP_BASE / stack_guard_va）
+    let brk_base = align_up(max_load_page_end, PAGE_SIZE_4K).max(USER_MIN_ADDR);
+    let brk_cap = brk_base.saturating_add(32 * 1024 * 1024);
+    let brk_max = if brk_base < USER_MMAP_BASE {
+        brk_cap.min(USER_MMAP_BASE).min(stack_guard_va)
+    } else {
+        brk_cap.min(stack_guard_va)
+    };
+    addr_space.init_brk(brk_base, brk_max);
+
+    // 映射带底端 4 KiB 未映射 Guard Page 的用户栈：
+    // - VexelNative：16 KiB（4 页全量预映射）
+    // - Linux：256 KiB（64 页 DEMAND VMA，仅预映射顶部 4 页装载 argv/envp/auxv，下方 60 页按需调页 1:1 计费）
+    let stack_base = stack_guard_va + PAGE_SIZE_4K;
     addr_space
         .insert_vma(VmaArea {
-            start: USER_STACK_GUARD_VA,
+            start: stack_guard_va,
             end: stack_base,
             kind: VmaKind::Guard,
             flags: VmaFlags::EMPTY,
@@ -557,20 +859,27 @@ pub fn load_elf64_into_with_identity(
         })
         .map_err(|_| ElfError::MapFailed)?;
 
+    let stack_vma_flags = match personality {
+        AbiPersonality::VexelNative => VmaFlags::USER | VmaFlags::READ | VmaFlags::WRITE,
+        AbiPersonality::Linux => {
+            VmaFlags::USER | VmaFlags::READ | VmaFlags::WRITE | VmaFlags::DEMAND
+        }
+    };
     addr_space
         .insert_vma(VmaArea {
             start: stack_base,
             end: USER_STACK_TOP,
             kind: VmaKind::UserStack,
-            flags: VmaFlags::USER | VmaFlags::READ | VmaFlags::WRITE,
+            flags: stack_vma_flags,
             name: "user.stack",
         })
         .map_err(|_| ElfError::MapFailed)?;
 
+    let premap_base = USER_STACK_TOP - stack_premap_pages * PAGE_SIZE_4K;
     let stack_flags =
         PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
-    for i in 0..USER_STACK_PAGES {
-        let page_va = VirtAddr::new(stack_base + i * PAGE_SIZE_4K);
+    for i in 0..stack_premap_pages {
+        let page_va = VirtAddr::new(premap_base + i * PAGE_SIZE_4K);
         let frame_pa = alloc_elf_frame(&addr_space)?;
         if addr_space
             .map_user_page(page_va, frame_pa, stack_flags)
@@ -593,12 +902,24 @@ pub fn load_elf64_into_with_identity(
         addr_space.enable_zero_on_free();
     }
 
-    // 按 System V AMD64 ABI 在用户栈顶写入 [argc][argv_ptrs...][0][envp_ptrs...][0][strings...]（严格 16B 对齐）
-    let (user_rsp, argc, argv_ptr, envp_ptr) = setup_sysv_stack(&addr_space, stack_base, argv, envp)?;
+    // 按 System V AMD64 ABI 在预映射栈顶写入参数与（Linux）auxv/AT_RANDOM（严格 16B 对齐）
+    let auxv_info = if personality == AbiPersonality::Linux {
+        Some(AuxvInfo {
+            at_phdr: final_at_phdr,
+            at_phent: ELF64_PHDR_SIZE as u64,
+            at_phnum: e_phnum as u64,
+            at_entry: entry_rip,
+        })
+    } else {
+        None
+    };
+    let (user_rsp, argc, argv_ptr, envp_ptr) =
+        setup_sysv_stack(&addr_space, premap_base, argv, envp, auxv_info)?;
 
     Ok(LoadedElf {
         address_space: addr_space,
-        entry_rip: e_entry,
+        personality,
+        entry_rip,
         user_rsp,
         argc,
         argv_ptr,

@@ -4,7 +4,7 @@ use crate::mm::addr::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use crate::mm::buddy;
 
 use super::{
-    PTE_D, PTE_G, PageFlags, PageSize, PageTable, PageWalkResult, VMM_LOCK, VmmError,
+    PTE_A, PTE_D, PTE_G, PageFlags, PageSize, PageTable, PageWalkResult, VMM_LOCK, VmmError,
     active_pml4_phys, decode_leaf_flags, encode_leaf_flags, encode_non_leaf_pte, encode_ppn,
     flush_tlb_current, flush_tlb_global, invalidate_all_pcids, invlpg, pte_is_leaf, pte_is_valid,
     pte_phys_addr, table_at, table_ref,
@@ -290,8 +290,12 @@ pub fn test_and_clear_dirty_4k_in(root_phys: PhysAddr, va: VirtAddr) -> bool {
     was_dirty
 }
 
-/// 修改单个已映射 4 KiB Sv39 叶页的权限并刷新本地及跨核 TLB。
-pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
+/// 修改指定 Sv39 根页表中单个已映射 4 KiB 叶页的权限并刷新本地及跨核 TLB。
+pub fn protect_4k_in(
+    root_phys: PhysAddr,
+    va: VirtAddr,
+    new_flags: PageFlags,
+) -> Result<(), VmmError> {
     if !va.is_canonical() {
         return Err(VmmError::NonCanonicalAddress);
     }
@@ -302,7 +306,7 @@ pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
 
     let _guard = VMM_LOCK.lock();
     unsafe {
-        let l2 = table_at(active_pml4_phys());
+        let l2 = table_at(root_phys);
         let l2e = l2.entries[va.pdpt_index()];
         if !pte_is_valid(l2e) {
             return Err(VmmError::NotMapped);
@@ -324,18 +328,26 @@ pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
             return Err(VmmError::NotMapped);
         }
         let pa = pte_phys_addr(*pte);
-        *pte = encode_ppn(pa) | encode_leaf_flags(new_flags | PageFlags::PRESENT);
+        let existing_ad = *pte & (PTE_A | PTE_D);
+        *pte = encode_ppn(pa) | encode_leaf_flags(new_flags | PageFlags::PRESENT) | existing_ad;
     }
 
-    invlpg(va);
+    if root_phys == active_pml4_phys() {
+        invlpg(va);
+    }
     invalidate_all_pcids();
     let target_root = if va.is_higher_half() {
         0
     } else {
-        active_pml4_phys().as_u64()
+        root_phys.as_u64()
     };
     crate::arch::smp::tlb_shootdown_range(target_root, va.as_u64(), 1);
     Ok(())
+}
+
+/// 修改单个已映射 4 KiB Sv39 叶页的权限并刷新本地及跨核 TLB。
+pub fn protect_4k(va: VirtAddr, new_flags: PageFlags) -> Result<(), VmmError> {
+    protect_4k_in(active_pml4_phys(), va, new_flags)
 }
 
 /// 在当前活跃页表中建立单个 Sv39 2 MiB 大页（L1 叶 PTE）。

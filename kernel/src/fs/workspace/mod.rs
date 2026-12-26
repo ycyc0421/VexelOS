@@ -38,8 +38,8 @@ pub use policy::{MAX_FROZEN_LAYERS, MEM_TIER_MAX_PAGES};
 #[cfg(feature = "qemu-test")]
 pub use vfs_adapter::{debug_verify_worktree_auth, list_in_checkout, readdir_bounded_by_id};
 pub use vfs_adapter::{
-    WorktreeFs, find_id_by_name, list_formatted_in_checkout, open_file_by_id, rename_in_checkout,
-    unlink_in_checkout,
+    WorktreeFs, find_id_by_name, list_formatted_in_checkout, mkdir_in_checkout, open_file_by_id,
+    open_node_by_id, rename_in_checkout, stat_in_checkout, unlink_in_checkout,
 };
 
 use alloc::collections::{BTreeMap, VecDeque};

@@ -178,6 +178,8 @@ pub extern "C" fn _start() -> ! {
             verify::selftest::test_stage2b_shell_repl();
             verify::selftest::test_domain_cpu_accounting_and_sched();
             verify::selftest::test_mem_perf_audit();
+            #[cfg(target_arch = "x86_64")]
+            verify::selftest::test_m1_linux_abi_and_busybox();
             console::refresh_status_bar();
             run_qemu_smoke_assertions(&meta);
         });

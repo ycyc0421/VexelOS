@@ -162,6 +162,19 @@ pub fn tsc_per_ms() -> u64 {
     }
 }
 
+/// 返回系统频标与单调时钟信息 `(clock_khz, mono_ticks, pit_hz, calibrated)`。
+#[inline]
+pub fn clock_info() -> (u64, u64, u32, bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::clock_info()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::clock_info()
+    }
+}
+
 /// 读取快速硬件周期计数（非序列化路径）。
 #[inline]
 pub fn read_cycles() -> u64 {

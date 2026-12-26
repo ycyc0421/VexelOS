@@ -23,10 +23,10 @@ use crate::mm::vma::{VmaArea, VmaError, VmaFlags, VmaKind, VmaMap};
 use crate::mm::vmm::{self, PageFlags, PageSize, VmmError};
 use crate::sync::IrqSpinLock;
 
-/// 单用户进程最大 VMA 数量配额（防止恶意无限 mmap 耗尽内核堆）。
-pub const MAX_USER_VMAS: usize = 64;
-/// 单用户进程最大常驻物理页数配额（2048 页 = 8 MiB）。
-pub const MAX_USER_RESIDENT_PAGES: usize = 2048;
+/// 单用户进程最大 VMA 数量配额（128 槽位，支持静态 PIE + musl `mallocng` 分段映射）。
+pub const MAX_USER_VMAS: usize = 128;
+/// 单用户进程最大常驻物理页数配额（4096 页 = 16 MiB，覆盖静态 BusyBox + 工作堆与栈）。
+pub const MAX_USER_RESIDENT_PAGES: usize = 4096;
 /// 单用户进程最大并发 2 MiB 共享模板 VMA 数（防止反复映射模板消耗页表帧）。
 const MAX_USER_TEMPLATE_VMAS: usize = 4;
 /// 单次文件 `SYS_MMAP_FILE` 允许映射的最大字节数（2 MiB）。
@@ -310,6 +310,8 @@ pub struct SandboxMemAccount {
     vm_pages: AtomicU32,
     wt_mem_pages: AtomicU32,
     quota_hits: AtomicU64,
+    /// 本子账本在向父 `Session` 账本扣费时触发的父级配额拒绝次数（精确每域归因，防误伤兄弟域）。
+    parent_quota_hits: AtomicU64,
 }
 
 impl SandboxMemAccount {
@@ -323,7 +325,28 @@ impl SandboxMemAccount {
             vm_pages: AtomicU32::new(0),
             wt_mem_pages: AtomicU32::new(0),
             quota_hits: AtomicU64::new(0),
+            parent_quota_hits: AtomicU64::new(0),
         }
+    }
+
+    /// 派生受父 `Session` 账本约束、自身不设额外子上限的轻量域级账本（精确隔离每域 `parent_quota_hits` 归因）。
+    pub fn derive_unlimited_child(parent: &Arc<Self>) -> Result<Arc<Self>, ()> {
+        if parent.parent.is_some() {
+            return Err(());
+        }
+        let child = Arc::new(Self {
+            account_id: alloc_sandbox_account_id(),
+            parent: Some(Arc::clone(parent)),
+            quota_pages: AtomicU32::new(MEM_QUOTA_UNLIMITED),
+            used_pages: AtomicU32::new(0),
+            peak_pages: AtomicU32::new(0),
+            vm_pages: AtomicU32::new(0),
+            wt_mem_pages: AtomicU32::new(0),
+            quota_hits: AtomicU64::new(0),
+            parent_quota_hits: AtomicU64::new(0),
+        });
+        Self::register(&child);
+        Ok(child)
     }
 
     /// 派生受父 `Session` 账本约束的短命 `ToolCall` 子账本（严格校验 `child_limit <= parent.limit` 且最多两级）。
@@ -350,6 +373,7 @@ impl SandboxMemAccount {
             vm_pages: AtomicU32::new(0),
             wt_mem_pages: AtomicU32::new(0),
             quota_hits: AtomicU64::new(0),
+            parent_quota_hits: AtomicU64::new(0),
         });
         Self::register(&child);
         Ok(child)
@@ -370,6 +394,7 @@ impl SandboxMemAccount {
             vm_pages: AtomicU32::new(0),
             wt_mem_pages: AtomicU32::new(0),
             quota_hits: AtomicU64::new(0),
+            parent_quota_hits: AtomicU64::new(0),
         }
     }
 
@@ -811,11 +836,34 @@ impl SandboxMemAccount {
         ACCOUNT_REGISTRY.lock().logical_summary()
     }
 
-    /// 同步递增本账本与全局沙箱硬配额拦截计数（用于预检拦截路径保持账本/全局遥测一致）。
+    /// 仅记录当前账本自身上限拒绝（绝不触碰父 `Session` 账本，杜绝多页申请被子配额拦截时误报 `SESSION` OOM）。
+    #[inline]
+    pub fn record_self_quota_hit(&self) {
+        self.quota_hits.fetch_add(1, Ordering::AcqRel);
+        SANDBOX_QUOTA_ENFORCED_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 同步递增本账本与全局沙箱硬配额拦截计数（用于 `is_at_or_over_quota_blocking()` 预检拦截路径，按实际超限层归因）。
     #[inline]
     pub fn record_quota_hit(&self) {
         self.quota_hits.fetch_add(1, Ordering::AcqRel);
+        let self_q = self.quota_pages.load(Ordering::Acquire);
+        let self_over =
+            self_q != MEM_QUOTA_UNLIMITED && self.used_pages.load(Ordering::Acquire) >= self_q;
+        if !self_over
+            && let Some(ref p) = self.parent
+            && let Some(pq) = p.quota_pages()
+            && p.used_pages.load(Ordering::Acquire) >= pq
+        {
+            p.quota_hits.fetch_add(1, Ordering::AcqRel);
+            self.parent_quota_hits.fetch_add(1, Ordering::AcqRel);
+        }
         SANDBOX_QUOTA_ENFORCED_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn parent_quota_hits(&self) -> u64 {
+        self.parent_quota_hits.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -900,13 +948,13 @@ impl SandboxMemAccount {
                 let cur_used = self.used_pages.load(Ordering::Acquire);
                 let Some(next_used) = cur_used.checked_add(extra_wt_pages) else {
                     if record_hit {
-                        self.record_quota_hit();
+                        self.record_self_quota_hit();
                     }
                     return Err(TightenChargeError::QuotaExceeded);
                 };
                 if next_used > new_limit {
                     if record_hit {
-                        self.record_quota_hit();
+                        self.record_self_quota_hit();
                     }
                     return Err(TightenChargeError::QuotaExceeded);
                 };
@@ -924,6 +972,7 @@ impl SandboxMemAccount {
                 self.rollback_used_self_only(extra_wt_pages);
                 if record_hit {
                     self.quota_hits.fetch_add(1, Ordering::AcqRel);
+                    self.parent_quota_hits.fetch_add(1, Ordering::AcqRel);
                 }
                 return Err(TightenChargeError::QuotaExceeded);
             }
@@ -936,7 +985,7 @@ impl SandboxMemAccount {
             }
             if self.used_pages.load(Ordering::Acquire) > new_limit {
                 if record_hit {
-                    self.record_quota_hit();
+                    self.record_self_quota_hit();
                 }
                 return Err(TightenChargeError::QuotaExceeded);
             }
@@ -1036,13 +1085,13 @@ impl SandboxMemAccount {
             let cur = self.used_pages.load(Ordering::Acquire);
             let Some(next) = cur.checked_add(pages) else {
                 if record_hit {
-                    self.record_quota_hit();
+                    self.record_self_quota_hit();
                 }
                 return Err(());
             };
             if quota != MEM_QUOTA_UNLIMITED && next > quota {
                 if record_hit {
-                    self.record_quota_hit();
+                    self.record_self_quota_hit();
                 }
                 return Err(());
             }
@@ -1071,6 +1120,7 @@ impl SandboxMemAccount {
             self.rollback_used_self_only(pages);
             if record_hit {
                 self.quota_hits.fetch_add(1, Ordering::AcqRel);
+                self.parent_quota_hits.fetch_add(1, Ordering::AcqRel);
             }
             return Err(());
         }
@@ -1416,6 +1466,9 @@ pub struct AddressSpace {
     vmas: VmaMap,
     file_mappings: BTreeMap<u64, FileVmaMeta>,
     next_mmap_va: u64,
+    brk_base: u64,
+    brk_current: u64,
+    brk_max: u64,
     resident_pages: usize,
     mem_account: Arc<SandboxMemAccount>,
     charged_vm_pages: u32,
@@ -1451,6 +1504,9 @@ impl AddressSpace {
             vmas: VmaMap::new(),
             file_mappings: BTreeMap::new(),
             next_mmap_va: USER_MMAP_BASE,
+            brk_base: 0,
+            brk_current: 0,
+            brk_max: USER_MMAP_BASE,
             resident_pages: 0,
             mem_account,
             charged_vm_pages: 0,
@@ -1464,6 +1520,21 @@ impl AddressSpace {
     #[inline]
     pub fn mem_account(&self) -> Arc<SandboxMemAccount> {
         Arc::clone(&self.mem_account)
+    }
+
+    /// 初始化用户态 `brk` 堆边界（由 ELF 加载器在映射完全部 `PT_LOAD` 与可选 `AT_PHDR` 段后调用）。
+    pub fn init_brk(&mut self, base: u64, max: u64) {
+        const MAX_USER_BRK_BYTES: u64 = 32 * 1024 * 1024;
+        let aligned = align_up(base, PAGE_SIZE_4K);
+        self.brk_base = aligned;
+        self.brk_current = aligned;
+        self.brk_max = max.min(aligned.saturating_add(MAX_USER_BRK_BYTES)).max(aligned);
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn brk_current(&self) -> u64 {
+        self.brk_current
     }
 
     /// 在 `ToolCall` 子域入域时将本地址空间原子切换至域专属子账本：
@@ -2359,6 +2430,9 @@ impl AddressSpace {
             .map(|a| (a.start, a.end))
             .collect();
         child.next_mmap_va = self.next_mmap_va;
+        child.brk_base = self.brk_base;
+        child.brk_current = self.brk_current;
+        child.brk_max = self.brk_max;
         child.resident_pages = self.resident_pages;
         child.shared_elf_pages = self.shared_elf_pages;
         child.shared_elf_charge = self.shared_elf_charge.clone();
@@ -3409,4 +3483,728 @@ pub fn vma_to_page_flags(flags: VmaFlags) -> PageFlags {
         pf |= PageFlags::NO_EXECUTE;
     }
     pf
+}
+
+#[allow(dead_code)]
+impl AddressSpace {
+    /// 供 Linux `brk (12)` 调整用户堆顶：
+    /// - 增长时按需扩展 `VmaKind::UserHeap`（`USER | READ | WRITE | DEMAND`，强制 `NX`）；
+    /// - 收缩时逐页解映射并精确退还 `SandboxMemAccount`（兼容 CoW 跨账本退费与 `Zero-on-Free`）；
+    /// - 失败或超界按 Linux ABI 语义返回当前未变更的 `brk_current`。
+    pub fn set_brk(&mut self, req_brk: u64) -> u64 {
+        if self.brk_base == 0 || req_brk == 0 || req_brk < self.brk_base || req_brk > self.brk_max {
+            return self.brk_current;
+        }
+        let old_end = align_up(self.brk_current, PAGE_SIZE_4K);
+        let new_end = align_up(req_brk, PAGE_SIZE_4K);
+        if new_end < req_brk || new_end > self.brk_max {
+            return self.brk_current;
+        }
+
+        let default_heap_flags =
+            VmaFlags::USER | VmaFlags::READ | VmaFlags::WRITE | VmaFlags::DEMAND;
+
+        if new_end > old_end {
+            if self.mem_account.is_at_or_over_quota_blocking() {
+                self.mem_account.record_quota_hit();
+                return self.brk_current;
+            }
+            if self.vmas.has_overlap(old_end, new_end) {
+                return self.brk_current;
+            }
+            // 仅当紧邻 old_end 的前驱 VMA 仍为完整默认属性的 UserHeap 时原地扩展，
+            // 若中段已被 mprotect/munmap 分裂则追加独立非重叠 UserHeap 段，严守 VmaMap 非重叠不变量。
+            if old_end > self.brk_base
+                && let Some(mut tail_heap) = self.vmas.find(old_end - PAGE_SIZE_4K)
+                && tail_heap.kind == VmaKind::UserHeap
+                && tail_heap.end == old_end
+                && tail_heap.flags == default_heap_flags
+            {
+                tail_heap.end = new_end;
+                self.vmas.replace_at(tail_heap);
+            } else {
+                if self.vmas.len() >= MAX_USER_VMAS {
+                    return self.brk_current;
+                }
+                if self
+                    .vmas
+                    .insert(VmaArea {
+                        start: old_end,
+                        end: new_end,
+                        kind: VmaKind::UserHeap,
+                        flags: default_heap_flags,
+                        name: "user.heap",
+                    })
+                    .is_err()
+                {
+                    return self.brk_current;
+                }
+            }
+            self.brk_current = req_brk;
+            return self.brk_current;
+        }
+
+        if new_end < old_end {
+            // 仅裁剪并解映射落于 [new_end, old_end) 内的 UserHeap 段，绝不误拆 MAP_FIXED 覆盖的非堆 VMA，也不留幽灵堆段
+            let overlaps = self.vmas.overlapping(new_end, old_end);
+            for area in overlaps {
+                if area.kind != VmaKind::UserHeap {
+                    continue;
+                }
+                let cut_start = area.start.max(new_end);
+                let cut_end = area.end.min(old_end);
+                if cut_end > cut_start {
+                    let _ = self.munmap_partial_range(cut_start, cut_end - cut_start);
+                }
+            }
+            self.brk_current = req_brk;
+            return self.brk_current;
+        }
+
+        self.brk_current = req_brk;
+        self.brk_current
+    }
+
+    fn pick_linux_mmap_va(
+        &mut self,
+        hint: u64,
+        aligned_len: u64,
+        fixed: bool,
+        fixed_noreplace: bool,
+    ) -> Result<u64, VmmError> {
+        if fixed || fixed_noreplace {
+            if !hint.is_multiple_of(PAGE_SIZE_4K) || hint < USER_MIN_ADDR {
+                return Err(VmmError::InvalidFlags);
+            }
+            let Some(end) = hint.checked_add(aligned_len) else {
+                return Err(VmmError::InvalidFlags);
+            };
+            if end > USER_MMAP_LIMIT {
+                return Err(VmmError::InvalidFlags);
+            }
+            if fixed_noreplace {
+                if self.vmas.len() >= MAX_USER_VMAS {
+                    return Err(VmmError::OutOfMemory);
+                }
+                if self.vmas.has_overlap(hint, end) {
+                    return Err(VmmError::AlreadyMapped);
+                }
+                return Ok(hint);
+            }
+            // MAP_FIXED 预检：计算裁剪区间 + 插入新 VMA 后的精确净槽位数，严禁超过 MAX_USER_VMAS
+            let overlaps = self.vmas.overlapping(hint, end);
+            let mut post_count = self.vmas.len();
+            for area in &overlaps {
+                if !area.flags.contains(VmaFlags::USER)
+                    || is_template_vma(area)
+                    || area.kind == VmaKind::Guard
+                {
+                    return Err(VmmError::PermissionDenied);
+                }
+                if area.start >= hint && area.end <= end {
+                    post_count = post_count.saturating_sub(1);
+                } else if area.start < hint && area.end > end {
+                    post_count = post_count.saturating_add(1);
+                }
+            }
+            if post_count.saturating_add(1) > MAX_USER_VMAS {
+                return Err(VmmError::OutOfMemory);
+            }
+            // MAP_FIXED: 先安全裁剪清除区间内已有用户 VMA（拒绝覆盖 Guard/模板）
+            self.munmap_partial_range(hint, aligned_len)?;
+            return Ok(hint);
+        }
+
+        if self.vmas.len() >= MAX_USER_VMAS {
+            return Err(VmmError::OutOfMemory);
+        }
+
+        // 若用户提供了合理页对齐提示且区间无重叠，优先满足提示地址
+        if hint >= USER_MMAP_BASE && hint.is_multiple_of(PAGE_SIZE_4K)
+            && let Some(end) = hint.checked_add(aligned_len)
+            && end <= USER_MMAP_LIMIT
+            && !self.vmas.has_overlap(hint, end)
+        {
+            return Ok(hint);
+        }
+
+        let mut cand = self.next_mmap_va.max(USER_MMAP_BASE);
+        let mut wrapped = false;
+        loop {
+            let Some(end) = cand.checked_add(aligned_len) else {
+                if wrapped {
+                    return Err(VmmError::NoVirtualSpace);
+                }
+                cand = USER_MMAP_BASE;
+                wrapped = true;
+                continue;
+            };
+            if end > USER_MMAP_LIMIT {
+                if wrapped {
+                    return Err(VmmError::NoVirtualSpace);
+                }
+                cand = USER_MMAP_BASE;
+                wrapped = true;
+                continue;
+            }
+            if !self.vmas.has_overlap(cand, end) {
+                self.next_mmap_va = end.saturating_add(PAGE_SIZE_4K);
+                return Ok(cand);
+            }
+            cand = end.saturating_add(PAGE_SIZE_4K);
+        }
+    }
+
+    /// 供 Linux 6 参数 `mmap` 分配匿名映射（支持 `PROT_NONE`、`MAP_FIXED` / `MAP_FIXED_NOREPLACE` 与严苛 `W^X`）。
+    pub fn alloc_anon_vma_linux(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot_flags: VmaFlags,
+        fixed: bool,
+        fixed_noreplace: bool,
+        name: &'static str,
+    ) -> Result<u64, VmmError> {
+        const MAX_LINUX_ANON_BYTES: u64 = (MAX_USER_RESIDENT_PAGES as u64) * PAGE_SIZE_4K;
+        if len == 0 || len > MAX_LINUX_ANON_BYTES {
+            return Err(VmmError::InvalidFlags);
+        }
+        if prot_flags.contains(VmaFlags::WRITE | VmaFlags::EXEC) {
+            return Err(VmmError::PermissionDenied);
+        }
+        if !fixed && self.vmas.len() >= MAX_USER_VMAS {
+            return Err(VmmError::OutOfMemory);
+        }
+        if prot_flags != VmaFlags::EMPTY && self.mem_account.is_at_or_over_quota_blocking() {
+            self.mem_account.record_quota_hit();
+            return Err(VmmError::OutOfMemory);
+        }
+        let aligned_len = align_up(len, PAGE_SIZE_4K);
+        if aligned_len < len {
+            return Err(VmmError::NoVirtualSpace);
+        }
+
+        let start = self.pick_linux_mmap_va(addr, aligned_len, fixed, fixed_noreplace)?;
+        let end = start + aligned_len;
+        let flags = if prot_flags == VmaFlags::EMPTY {
+            // PROT_NONE: 仅 USER 标记，无 READ/WRITE/EXEC/DEMAND，任何 Ring 3 访存确定性触发 #PF
+            VmaFlags::USER
+        } else {
+            prot_flags | VmaFlags::READ | VmaFlags::USER | VmaFlags::DEMAND
+        };
+        self.vmas
+            .insert(VmaArea {
+                start,
+                end,
+                kind: VmaKind::Anonymous,
+                flags,
+                name,
+            })
+            .map_err(|_| VmmError::NoVirtualSpace)?;
+        Ok(start)
+    }
+
+    /// 供 Linux `mmap(MAP_PRIVATE)` 映射非 ext4 文件（如 `/wt` Checkout 或只读 `initrd`）的私有预加载快照：
+    /// 逐页分配并受 `SandboxMemAccount` 与 `W^X` 管控，支持 `MAP_FIXED` / `MAP_FIXED_NOREPLACE`。
+    pub fn alloc_private_bytes_vma_linux(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot_flags: VmaFlags,
+        fixed: bool,
+        fixed_noreplace: bool,
+        data: &[u8],
+    ) -> Result<u64, VmmError> {
+        if len == 0 || len > MAX_FILE_MMAP_BYTES {
+            return Err(VmmError::InvalidFlags);
+        }
+        if prot_flags.contains(VmaFlags::WRITE | VmaFlags::EXEC) {
+            return Err(VmmError::PermissionDenied);
+        }
+        if !fixed && self.vmas.len() >= MAX_USER_VMAS {
+            return Err(VmmError::OutOfMemory);
+        }
+        let aligned_len = align_up(len, PAGE_SIZE_4K);
+        if aligned_len < len {
+            return Err(VmmError::NoVirtualSpace);
+        }
+        let pages = (aligned_len / PAGE_SIZE_4K) as usize;
+        if self.resident_pages.saturating_add(pages) > MAX_USER_RESIDENT_PAGES {
+            return Err(VmmError::OutOfMemory);
+        }
+        let start = self.pick_linux_mmap_va(addr, aligned_len, fixed, fixed_noreplace)?;
+        let end = start + aligned_len;
+        let vma_flags = if prot_flags == VmaFlags::EMPTY {
+            VmaFlags::USER
+        } else {
+            prot_flags | VmaFlags::READ | VmaFlags::USER
+        };
+        self.vmas
+            .insert(VmaArea {
+                start,
+                end,
+                kind: VmaKind::Anonymous,
+                flags: vma_flags,
+                name: "user.mmap.filepriv",
+            })
+            .map_err(|_| VmmError::NoVirtualSpace)?;
+
+        let hw_flags = if prot_flags == VmaFlags::EMPTY {
+            PageFlags::PRESENT | PageFlags::NO_EXECUTE
+        } else {
+            vma_to_page_flags(vma_flags)
+        };
+        let mut mapped = 0usize;
+        for i in 0..pages {
+            if self.mem_account.try_charge_vm_blocking(1).is_err() {
+                let _ = self.munmap_partial_range(start, aligned_len);
+                return Err(VmmError::OutOfMemory);
+            }
+            let Some(frame_pa) = buddy::alloc_user_frame_for_account(
+                KERNEL_BUDDY_HEADROOM_FRAMES,
+                self.zero_on_free,
+                self.mem_account.id(),
+            ) else {
+                self.mem_account.release_vm(1);
+                let _ = self.munmap_partial_range(start, aligned_len);
+                return Err(VmmError::OutOfMemory);
+            };
+            let src_off = i * (PAGE_SIZE_4K as usize);
+            if src_off < data.len() {
+                let copy_len = (data.len() - src_off).min(PAGE_SIZE_4K as usize);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(src_off),
+                        frame_pa.as_mut_ptr::<u8>(),
+                        copy_len,
+                    );
+                }
+            }
+            let page_va = VirtAddr::new(start + (i as u64) * PAGE_SIZE_4K);
+            if vmm::map_4k_in(self.pml4_phys, page_va, frame_pa, hw_flags).is_err() {
+                buddy::free_frame(frame_pa);
+                self.mem_account.release_vm(1);
+                let _ = self.munmap_partial_range(start, aligned_len);
+                return Err(VmmError::OutOfMemory);
+            }
+            self.resident_pages += 1;
+            self.charged_vm_pages = self.charged_vm_pages.saturating_add(1);
+            mapped += 1;
+        }
+        let _ = mapped;
+        Ok(start)
+    }
+
+    /// 供 Linux `munmap (11)` 与 `MAP_FIXED` 解除任意页对齐区间 `[addr, addr + align_up(len))`：
+    /// 支持跨多段与部分区间裁剪（按需分裂头/尾残段，兼容 musl `mallocng`），空洞返回 `Ok(())`。
+    pub fn munmap_partial_range(&mut self, addr: u64, len: u64) -> Result<(), VmmError> {
+        if len == 0 || !addr.is_multiple_of(PAGE_SIZE_4K) {
+            return Err(VmmError::InvalidFlags);
+        }
+        let aligned_len = align_up(len, PAGE_SIZE_4K);
+        if aligned_len < len {
+            return Err(VmmError::InvalidFlags);
+        }
+        let Some(end) = addr.checked_add(aligned_len) else {
+            return Err(VmmError::InvalidFlags);
+        };
+        if end > USER_LIMIT {
+            return Err(VmmError::InvalidFlags);
+        }
+
+        let overlaps = self.vmas.overlapping(addr, end);
+        if overlaps.is_empty() {
+            return Ok(());
+        }
+        for area in &overlaps {
+            if !area.flags.contains(VmaFlags::USER)
+                || is_template_vma(area)
+                || matches!(area.kind, VmaKind::Guard | VmaKind::UserStack)
+            {
+                return Err(VmmError::PermissionDenied);
+            }
+        }
+
+        for area in overlaps {
+            let cut_start = area.start.max(addr);
+            let cut_end = area.end.min(end);
+            let has_left = area.start < cut_start;
+            let has_right = cut_end < area.end;
+            if has_left && has_right && self.vmas.len() >= MAX_USER_VMAS {
+                return Err(VmmError::OutOfMemory);
+            }
+
+            let mut file_meta = self.file_mappings.remove(&area.start);
+            let _ = self.vmas.remove(area.start);
+
+            let mut harvested_shared_dirty = false;
+            let mut va = cut_start;
+            while va < cut_end {
+                let vaddr = VirtAddr::new(va);
+                let walk = vmm::walk_va_in(self.pml4_phys, vaddr);
+                if walk.mapped {
+                    let pte_dirty = walk.flags.contains(PageFlags::DIRTY);
+                    if let Ok(old_pa) = vmm::unmap_4k_in(self.pml4_phys, vaddr) {
+                        self.resident_pages = self.resident_pages.saturating_sub(1);
+                        if let Some(ref mut meta) = file_meta
+                            && let Some(phys_blk) = meta.pinned_blocks.remove(&va)
+                        {
+                            let shared_dirty = meta.shared && meta.writable && pte_dirty;
+                            if shared_dirty {
+                                harvested_shared_dirty = true;
+                            }
+                            crate::fs::page_cache::unpin_mmap_only(
+                                meta.dev_id,
+                                phys_blk,
+                                shared_dirty,
+                            );
+                            self.mem_account.release_vm(1);
+                            self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
+                        }
+                        let (rem_rc, freed_acct) = buddy::dec_page_refcount_and_free_tagged(old_pa);
+                        if rem_rc == 0
+                            && let Some(acct_id) = freed_acct
+                        {
+                            if acct_id == self.mem_account.id() {
+                                self.mem_account.release_vm(1);
+                                self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
+                            } else {
+                                SandboxMemAccount::release_vm_by_id(acct_id, 1);
+                            }
+                        }
+                    }
+                }
+                va += PAGE_SIZE_4K;
+            }
+
+            // 放回左/右残段 VMA 与对应拆分的 FileVmaMeta
+            if let Some(mut meta) = file_meta {
+                if harvested_shared_dirty {
+                    crate::agent::checkout::note_host_path_change(&meta.abs_path);
+                }
+                if !has_left && !has_right {
+                    for (_, phys_blk) in meta.pinned_blocks {
+                        crate::fs::page_cache::unpin_mmap_only(meta.dev_id, phys_blk, false);
+                        self.mem_account.release_vm(1);
+                        self.charged_vm_pages = self.charged_vm_pages.saturating_sub(1);
+                    }
+                    meta.ext4
+                        .dec_mmap_inode(meta.ino, meta.shared && meta.writable, meta.executable);
+                } else if has_left && !has_right {
+                    let _ = self.vmas.insert(VmaArea {
+                        start: area.start,
+                        end: cut_start,
+                        ..area
+                    });
+                    self.file_mappings.insert(area.start, meta);
+                } else if !has_left && has_right {
+                    meta.file_offset = meta.file_offset.saturating_add(cut_end - area.start);
+                    meta.start = cut_end;
+                    let _ = self.vmas.insert(VmaArea {
+                        start: cut_end,
+                        end: area.end,
+                        ..area
+                    });
+                    self.file_mappings.insert(cut_end, meta);
+                } else {
+                    // 两端均保留：拆分 pinned_blocks 并为右段递增一次 ext4 mmap_inode 引用
+                    let sw = meta.shared && meta.writable;
+                    let _ = meta.ext4.inc_mmap_inode(meta.ino, sw, meta.executable);
+                    let right_pinned = meta.pinned_blocks.split_off(&cut_end);
+                    let right_meta = FileVmaMeta {
+                        start: cut_end,
+                        abs_path: Arc::clone(&meta.abs_path),
+                        ext4: Arc::clone(&meta.ext4),
+                        dev_id: meta.dev_id,
+                        dev: Arc::clone(&meta.dev),
+                        ino: meta.ino,
+                        file_offset: meta.file_offset.saturating_add(cut_end - area.start),
+                        shared: meta.shared,
+                        writable: meta.writable,
+                        executable: meta.executable,
+                        pinned_blocks: right_pinned,
+                    };
+                    let _ = self.vmas.insert(VmaArea {
+                        start: area.start,
+                        end: cut_start,
+                        ..area
+                    });
+                    let _ = self.vmas.insert(VmaArea {
+                        start: cut_end,
+                        end: area.end,
+                        ..area
+                    });
+                    self.file_mappings.insert(area.start, meta);
+                    self.file_mappings.insert(cut_end, right_meta);
+                }
+            } else {
+                if has_left {
+                    let _ = self.vmas.insert(VmaArea {
+                        start: area.start,
+                        end: cut_start,
+                        ..area
+                    });
+                }
+                if has_right {
+                    let _ = self.vmas.insert(VmaArea {
+                        start: cut_end,
+                        end: area.end,
+                        ..area
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 供 Linux `mprotect (10)` 修改页对齐区间权限（严格维护 `W^X` 与 `VmaFlags::COW` 硬件只读不变量，支持区间分裂与跨核 TLB Shootdown）。
+    pub fn mprotect_range(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot_flags: VmaFlags,
+    ) -> Result<(), VmmError> {
+        if !addr.is_multiple_of(PAGE_SIZE_4K) {
+            return Err(VmmError::InvalidFlags);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if prot_flags.contains(VmaFlags::WRITE | VmaFlags::EXEC) {
+            return Err(VmmError::PermissionDenied);
+        }
+        let aligned_len = align_up(len, PAGE_SIZE_4K);
+        if aligned_len < len {
+            return Err(VmmError::InvalidFlags);
+        }
+        let Some(end) = addr.checked_add(aligned_len) else {
+            return Err(VmmError::InvalidFlags);
+        };
+        if end > USER_LIMIT {
+            return Err(VmmError::InvalidFlags);
+        }
+
+        // 1. 预检区间完整性与安全约束（绝不半途修改）
+        let overlaps = self.vmas.overlapping(addr, end);
+        if overlaps.is_empty() {
+            return Err(VmmError::NotMapped);
+        }
+        let mut covered = addr;
+        let mut extra_splits = 0usize;
+        for area in &overlaps {
+            if area.start > covered {
+                return Err(VmmError::NotMapped);
+            }
+            if !area.flags.contains(VmaFlags::USER)
+                || is_template_vma(area)
+                || area.kind == VmaKind::Guard
+            {
+                return Err(VmmError::PermissionDenied);
+            }
+            // P0-1: 严格禁止 mprotect 向全局共享 elf_cache 代码/只读段或只读 FileShared 提权 WRITE，
+            // 也禁止向非原始可执行 FilePrivate 提权 EXEC 绕过双 VMA W^X 计数与 Capsicum 权限
+            if prot_flags.contains(VmaFlags::WRITE) {
+                if area.kind == VmaKind::UserCode
+                    || area.name == "elf.rodata"
+                    || area.name == "elf.phdr"
+                {
+                    return Err(VmmError::PermissionDenied);
+                }
+                if area.kind == VmaKind::FileShared
+                    && self
+                        .file_mappings
+                        .get(&area.start)
+                        .map_or(true, |m| !m.writable)
+                {
+                    return Err(VmmError::PermissionDenied);
+                }
+            }
+            if prot_flags.contains(VmaFlags::EXEC) {
+                if matches!(
+                    area.kind,
+                    VmaKind::UserHeap | VmaKind::UserStack | VmaKind::FileShared
+                ) || matches!(area.name, "user.mmap.wt.priv" | "user.mmap.filepriv")
+                {
+                    return Err(VmmError::PermissionDenied);
+                }
+                if area.kind == VmaKind::FilePrivate
+                    && self
+                        .file_mappings
+                        .get(&area.start)
+                        .map_or(true, |m| !m.executable)
+                {
+                    return Err(VmmError::PermissionDenied);
+                }
+            }
+            if area.start < addr {
+                extra_splits += 1;
+            }
+            if area.end > end {
+                extra_splits += 1;
+            }
+            covered = area.end.min(end);
+        }
+        if covered < end {
+            return Err(VmmError::NotMapped);
+        }
+        if self.vmas.len().saturating_add(extra_splits) > MAX_USER_VMAS {
+            return Err(VmmError::OutOfMemory);
+        }
+
+        // 2. 分裂边界 VMA（同步拆分关联的 FileVmaMeta）
+        for split_va in [addr, end] {
+            if let Some(area) = self.vmas.find(split_va)
+                && area.start < split_va
+                && split_va < area.end
+            {
+                let _ = self.vmas.split(split_va);
+                if let Some(mut meta) = self.file_mappings.remove(&area.start) {
+                    let sw = meta.shared && meta.writable;
+                    let _ = meta.ext4.inc_mmap_inode(meta.ino, sw, meta.executable);
+                    let right_pinned = meta.pinned_blocks.split_off(&split_va);
+                    let right_meta = FileVmaMeta {
+                        start: split_va,
+                        abs_path: Arc::clone(&meta.abs_path),
+                        ext4: Arc::clone(&meta.ext4),
+                        dev_id: meta.dev_id,
+                        dev: Arc::clone(&meta.dev),
+                        ino: meta.ino,
+                        file_offset: meta.file_offset.saturating_add(split_va - area.start),
+                        shared: meta.shared,
+                        writable: meta.writable,
+                        executable: meta.executable,
+                        pinned_blocks: right_pinned,
+                    };
+                    self.file_mappings.insert(area.start, meta);
+                    self.file_mappings.insert(split_va, right_meta);
+                }
+            }
+        }
+
+        // 3. 逐个更新目标区间内的已映射 4 KiB 硬件 PTE 与 VMA 标志（硬件修改全部成功后再落盘 VMA 标志，杜绝脱节）
+        let targets = self.vmas.overlapping(addr, end);
+        for mut area in targets {
+            let preserve_cow = area.flags & VmaFlags::COW;
+            let preserve_demand = area.flags & VmaFlags::DEMAND;
+            let mut new_flags = if prot_flags == VmaFlags::EMPTY {
+                // PROT_NONE
+                VmaFlags::USER | preserve_cow
+            } else {
+                let mut f =
+                    prot_flags | VmaFlags::READ | VmaFlags::USER | preserve_cow | preserve_demand;
+                // P1-3: 恢复文件映射与匿名/堆/栈 VMA 的 DEMAND 标志，防止 PROT_NONE -> PROT_READ 后未缺页区域 SIGSEGV
+                if matches!(
+                    area.kind,
+                    VmaKind::Anonymous
+                        | VmaKind::UserHeap
+                        | VmaKind::UserStack
+                        | VmaKind::FileShared
+                        | VmaKind::FilePrivate
+                ) {
+                    f |= VmaFlags::DEMAND;
+                }
+                // P0-1: 对 FilePrivate 赋予 WRITE 必须强制挂载 VmaFlags::COW，绝不直接写穿共享 PageCache 物理帧
+                if area.kind == VmaKind::FilePrivate && prot_flags.contains(VmaFlags::WRITE) {
+                    f |= VmaFlags::COW;
+                }
+                f
+            };
+
+            // P0-1 & P0-2 纵深防线：对非 FileShared VMA 提权 WRITE 前扫描已映射 4 KiB 帧，
+            // 若任一物理帧 refcount > 1（共享帧/CoW 帧），强制置位 VmaFlags::COW 保持硬件只读走 #PF 私有化！
+            if area.kind != VmaKind::FileShared
+                && new_flags.contains(VmaFlags::WRITE)
+                && !new_flags.contains(VmaFlags::COW)
+            {
+                let mut check_va = area.start;
+                while check_va < area.end {
+                    let walk = vmm::walk_va_in(self.pml4_phys, VirtAddr::new(check_va));
+                    if walk.mapped
+                        && walk.page_size == Some(PageSize::Size4K)
+                        && let Some(pa) = walk.phys_addr
+                        && buddy::page_refcount(pa) > 1
+                    {
+                        new_flags |= VmaFlags::COW;
+                        break;
+                    }
+                    check_va += PAGE_SIZE_4K;
+                }
+            }
+
+            let hw_flags = if prot_flags == VmaFlags::EMPTY {
+                // 清零 USER 位禁止 Ring 3 访存，同时保留 PRESENT 与底层物理页数据
+                PageFlags::PRESENT | PageFlags::NO_EXECUTE
+            } else {
+                let mut pf = vma_to_page_flags(new_flags);
+                // 关键不变量：携带 VmaFlags::COW 时硬件 PTE 绝不可直接置位 WRITABLE，必须走 CoW #PF 私有化！
+                if new_flags.contains(VmaFlags::COW) {
+                    pf = PageFlags::from_bits_truncate(pf.bits() & !PageFlags::WRITABLE.bits());
+                }
+                pf
+            };
+
+            let fs_downgrade_write = area.kind == VmaKind::FileShared
+                && area.flags.contains(VmaFlags::WRITE)
+                && (prot_flags == VmaFlags::EMPTY || !new_flags.contains(VmaFlags::WRITE));
+            let fs_upgrade_write = area.kind == VmaKind::FileShared
+                && !area.flags.contains(VmaFlags::WRITE)
+                && prot_flags != VmaFlags::EMPTY
+                && new_flags.contains(VmaFlags::WRITE);
+
+            // P1: FileShared 降权去写前将硬件 PTE.DIRTY 刷入 PageCache 并触发 Change-Time Fence
+            if fs_downgrade_write
+                && let Some(meta) = self.file_mappings.get(&area.start)
+            {
+                let mut saw_hw_dirty = false;
+                for (&page_va, &phys_blk) in meta.pinned_blocks.range(area.start..area.end) {
+                    if vmm::test_and_clear_dirty_4k_in(self.pml4_phys, VirtAddr::new(page_va)) {
+                        let _ = crate::fs::page_cache::mark_block_dirty(meta.dev_id, phys_blk);
+                        saw_hw_dirty = true;
+                    }
+                }
+                if saw_hw_dirty {
+                    crate::agent::checkout::note_host_path_change(&meta.abs_path);
+                }
+            }
+
+            let mut va = area.start;
+            while va < area.end {
+                let vaddr = VirtAddr::new(va);
+                let walk = vmm::walk_va_in(self.pml4_phys, vaddr);
+                if walk.mapped && walk.page_size == Some(PageSize::Size4K) {
+                    // P1: FileShared 升权加写时，解映射不在 pinned_blocks 中的稀疏零页，强制走写缺页分配 ext4 块
+                    let is_sparse_zero = fs_upgrade_write
+                        && self
+                            .file_mappings
+                            .get(&area.start)
+                            .is_some_and(|meta| !meta.pinned_blocks.contains_key(&va));
+                    if is_sparse_zero {
+                        if let Ok(old_pa) = vmm::unmap_4k_in(self.pml4_phys, vaddr) {
+                            self.resident_pages = self.resident_pages.saturating_sub(1);
+                            let (rem_rc, freed_acct) =
+                                buddy::dec_page_refcount_and_free_tagged(old_pa);
+                            if rem_rc == 0
+                                && let Some(acct_id) = freed_acct
+                            {
+                                if acct_id == self.mem_account.id() {
+                                    self.mem_account.release_vm(1);
+                                    self.charged_vm_pages =
+                                        self.charged_vm_pages.saturating_sub(1);
+                                } else {
+                                    SandboxMemAccount::release_vm_by_id(acct_id, 1);
+                                }
+                            }
+                        }
+                        va += PAGE_SIZE_4K;
+                        continue;
+                    }
+                    vmm::protect_4k_in(self.pml4_phys, vaddr, hw_flags)?;
+                }
+                va += PAGE_SIZE_4K;
+            }
+            area.flags = new_flags;
+            self.vmas.replace_at(area);
+        }
+        Ok(())
+    }
 }

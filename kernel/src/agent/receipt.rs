@@ -78,3 +78,30 @@ pub struct DomainCpuStats {
 }
 
 const _: () = assert!(core::mem::size_of::<DomainCpuStats>() == 56);
+
+/// [`DomainQuotaSnapshot`] 结构版本号。
+pub const DOMAIN_QUOTA_SNAPSHOT_VERSION: u32 = 1;
+/// 两级配额 OOM 归因范围：`0 = none`, `1 = tool_subdomain`, `2 = session`。
+pub const DOMAIN_OOM_SCOPE_NONE: u32 = 0;
+pub const DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN: u32 = 1;
+pub const DOMAIN_OOM_SCOPE_SESSION: u32 = 2;
+
+/// 执行域两级配额（父 `Session` + 子 `ToolCall`）与 `oom_scope` 冻结快照（严格 64 字节 `#[repr(C)]`，零隐式填充）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DomainQuotaSnapshot {
+    pub version: u32,
+    pub oom_scope: u32,
+    pub tool_limit_pages: u32,
+    pub tool_used_pages: u32,
+    pub tool_peak_pages: u32,
+    pub session_limit_pages: u32,
+    pub session_used_pages: u32,
+    pub session_peak_pages: u32,
+    pub tool_quota_hits: u64,
+    pub session_quota_hits_total: u64,
+    pub session_quota_hits_delta: u64,
+    pub reserved: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<DomainQuotaSnapshot>() == 64);

@@ -243,6 +243,10 @@ pub trait Filesystem: Send + Sync {
     fn unlink_bound(&self, _rel_path: &str, _expected_ino: u64) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }
+    /// 若底层文件系统由静态不可变只读内存镜像支撑（如 `InitrdFs`），直接返回零拷贝字节切片以避开大块连续堆分配。
+    fn static_slice(&self, _rel_path: &str) -> Option<&'static [u8]> {
+        None
+    }
 }
 
 /// 挂载条目描述（用于 `/proc/mounts` 与 `mount` 命令）。
@@ -581,10 +585,19 @@ pub fn read_at(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsErro
     r.fs.read_at(&r.rel_path, offset, buf)
 }
 
-/// 读取完整文件内容到 `Vec<u8>`（受限于内核单次 Buddy 连续分配上限，最大读取 2 MiB）。
+/// 若路径位于只读零拷贝内存镜像（如 `InitrdFs`），直接返回静态字节切片（零堆分配）。
+pub fn read_static_slice(path: &str) -> Option<&'static [u8]> {
+    let r = resolve_from("/", path).ok()?;
+    if r.trailing_slash || r.leaf_is_dot_or_dotdot {
+        return None;
+    }
+    r.fs.static_slice(&r.rel_path)
+}
+
+/// 读取完整文件内容到 `Vec<u8>`（受限于内核单次 Buddy 连续分配上限，最大读取 4 MiB，优先精确预留容量防翻倍扩容）。
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
 pub fn read_to_vec(path: &str) -> Result<Vec<u8>, VfsError> {
-    const MAX_READ_TO_VEC_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_READ_TO_VEC_BYTES: usize = 4 * 1024 * 1024;
     let r = resolve_from("/", path)?;
     if r.trailing_slash {
         return Err(VfsError::NotDir);
@@ -593,7 +606,14 @@ pub fn read_to_vec(path: &str) -> Result<Vec<u8>, VfsError> {
     if meta.file_type == FileType::Dir {
         return Err(VfsError::IsDir);
     }
-    let mut out = Vec::with_capacity((meta.size as usize).min(64 * 1024));
+    if meta.size > MAX_READ_TO_VEC_BYTES as u64 {
+        return Err(VfsError::NoSpace);
+    }
+    let mut out = Vec::new();
+    let reserve_hint = (meta.size as usize).min(MAX_READ_TO_VEC_BYTES);
+    if reserve_hint > 0 && out.try_reserve_exact(reserve_hint).is_err() {
+        return Err(VfsError::QuotaExceeded);
+    }
     let mut chunk = alloc::vec![0u8; 4096];
     let mut snap: Option<String> = None;
     let mut off = 0u64;
@@ -606,6 +626,9 @@ pub fn read_to_vec(path: &str) -> Result<Vec<u8>, VfsError> {
         }
         if out.len().saturating_add(n) > MAX_READ_TO_VEC_BYTES {
             return Err(VfsError::NoSpace);
+        }
+        if out.capacity() < out.len() + n && out.try_reserve(n).is_err() {
+            return Err(VfsError::QuotaExceeded);
         }
         out.extend_from_slice(&chunk[..n]);
         off = off.saturating_add(n as u64);

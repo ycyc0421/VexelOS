@@ -568,6 +568,10 @@ pub struct Task {
     // M3b 每进程地址空间与 Ring 3 进程状态（内核线程固定使用内核 PML4、pcid=0、user_proc=None）
     pub pml4_phys: PhysAddr,
     pub pcid: u16,
+    #[cfg(target_arch = "x86_64")]
+    pub user_fs_base: u64,
+    #[cfg(target_arch = "x86_64")]
+    pub fpu_state: Option<Box<crate::arch::x86_64::cpu::FxSaveArea>>,
     pub user_proc: Option<Arc<crate::user::UserProcess>>,
     /// 内联存储的 Ring 3 初始入口帧（在跳入 `iretq` 前 `.take()` 至当前受保护内核栈，彻底消除 128B 堆闭包泄露）。
     pub initial_user_frame: Option<crate::arch::syscall::UserEntryFrame>,
@@ -641,6 +645,10 @@ impl Task {
             last_enqueue_cycles: 0,
             pml4_phys: vmm::kernel_pml4_phys(),
             pcid: 0,
+            #[cfg(target_arch = "x86_64")]
+            user_fs_base: 0,
+            #[cfg(target_arch = "x86_64")]
+            fpu_state: None,
             user_proc: None,
             initial_user_frame: None,
             ctx,
@@ -716,6 +724,10 @@ impl Task {
             last_enqueue_cycles: 0,
             pml4_phys,
             pcid,
+            #[cfg(target_arch = "x86_64")]
+            user_fs_base: 0,
+            #[cfg(target_arch = "x86_64")]
+            fpu_state: None,
             user_proc: Some(user_proc),
             initial_user_frame: Some(initial_user_frame),
             ctx,
@@ -774,6 +786,10 @@ impl Task {
             last_enqueue_cycles: 0,
             pml4_phys: vmm::kernel_pml4_phys(),
             pcid: 0,
+            #[cfg(target_arch = "x86_64")]
+            user_fs_base: 0,
+            #[cfg(target_arch = "x86_64")]
+            fpu_state: None,
             user_proc: None,
             initial_user_frame: None,
             ctx: CpuContext::default(),

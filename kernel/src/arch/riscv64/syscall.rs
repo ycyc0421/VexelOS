@@ -114,6 +114,35 @@ impl SyscallFrame {
         }
     }
 
+    /// 构造用于 `AbiPersonality::Linux` ELF 的干净用户态入口帧（通用寄存器清零）。
+    #[inline]
+    pub fn new_linux_user_entry(ip: u64, sp: u64) -> Self {
+        Self {
+            sepc: ip,
+            sp,
+            sstatus: USER_SSTATUS_CLEAN,
+            ..Self::default()
+        }
+    }
+
+    /// 按 `AbiPersonality` 分流构造用户态入口帧。
+    #[inline]
+    pub fn new_user_entry_for_personality(
+        personality: crate::user::AbiPersonality,
+        ip: u64,
+        sp: u64,
+        argc: u64,
+        argv_ptr: u64,
+        envp_ptr: u64,
+    ) -> Self {
+        match personality {
+            crate::user::AbiPersonality::VexelNative => {
+                Self::new_user_entry(ip, sp, argc, argv_ptr, envp_ptr)
+            }
+            crate::user::AbiPersonality::Linux => Self::new_linux_user_entry(ip, sp),
+        }
+    }
+
     #[inline]
     pub const fn nr(&self) -> u64 {
         self.a7

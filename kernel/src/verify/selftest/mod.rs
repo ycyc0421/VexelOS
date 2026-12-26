@@ -23,6 +23,8 @@ mod domain_cpu_sched;
 mod fs_crash;
 #[cfg(feature = "qemu-test")]
 mod hud_m7;
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+mod linux_abi;
 #[cfg(feature = "qemu-test")]
 mod mem_perf_audit;
 #[cfg(feature = "qemu-test")]
@@ -53,6 +55,8 @@ pub use fs_crash::{
 };
 #[cfg(feature = "qemu-test")]
 pub use hud_m7::run_all_m4_selftests;
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+pub use linux_abi::test_m1_linux_abi_and_busybox;
 #[cfg(feature = "qemu-test")]
 pub use mem_perf_audit::test_mem_perf_audit;
 #[cfg(feature = "qemu-test")]
@@ -66,9 +70,21 @@ pub use user_ring3::run_all_m3b_selftests;
 #[cfg(feature = "qemu-test")]
 use alloc::vec::Vec;
 
-/// 构造最小合法静态 ELF64 探测镜像（1 个 R|X `PT_LOAD` 段于 `0x0040_0000`，`e_entry = 0x0040_0000`）。
+/// 构造最小合法静态 ELF64 探测镜像（含 `PT_LOAD` @ `0x0040_0000` 与原生 `VexelOS` `PT_NOTE` @ `0x200`）。
 #[cfg(feature = "qemu-test")]
 pub(super) fn build_synthetic_elf64(code: &[u8]) -> Vec<u8> {
+    build_synthetic_elf64_inner(code, true)
+}
+
+/// 构造不含 `VexelOS` `PT_NOTE` 的最小静态 ELF64 探测镜像（用于验证 `AbiPersonality::Linux` 自动分流）。
+#[cfg(feature = "qemu-test")]
+#[allow(dead_code)]
+pub(super) fn build_synthetic_linux_elf64(code: &[u8]) -> Vec<u8> {
+    build_synthetic_elf64_inner(code, false)
+}
+
+#[cfg(feature = "qemu-test")]
+fn build_synthetic_elf64_inner(code: &[u8], with_vexel_note: bool) -> Vec<u8> {
     assert!(!code.is_empty() && code.len() <= 4096);
     let mut img = alloc::vec![0u8; 0x1000 + code.len()];
     img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
@@ -86,7 +102,8 @@ pub(super) fn build_synthetic_elf64(code: &[u8]) -> Vec<u8> {
     img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
     img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
     img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    img[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    let phnum: u16 = if with_vexel_note { 2 } else { 1 };
+    img[56..58].copy_from_slice(&phnum.to_le_bytes()); // e_phnum
 
     // Program header 0: PT_LOAD (PF_R | PF_X)
     img[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
@@ -97,6 +114,22 @@ pub(super) fn build_synthetic_elf64(code: &[u8]) -> Vec<u8> {
     img[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes()); // p_filesz
     img[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes()); // p_memsz
     img[112..120].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+    if with_vexel_note {
+        // Program header 1: PT_NOTE @ offset 0x200 (24-byte VexelOS ABI Note)
+        img[120..124].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+        img[124..128].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+        img[128..136].copy_from_slice(&0x200u64.to_le_bytes()); // p_offset
+        img[152..160].copy_from_slice(&24u64.to_le_bytes()); // p_filesz
+        img[160..168].copy_from_slice(&24u64.to_le_bytes()); // p_memsz
+        img[168..176].copy_from_slice(&4u64.to_le_bytes()); // p_align
+        // Note payload @ 0x200: namesz=8, descsz=4, type=1, "VexelOS\0", abi_ver=1
+        img[0x200..0x204].copy_from_slice(&8u32.to_le_bytes());
+        img[0x204..0x208].copy_from_slice(&4u32.to_le_bytes());
+        img[0x208..0x20c].copy_from_slice(&1u32.to_le_bytes());
+        img[0x20c..0x214].copy_from_slice(b"VexelOS\0");
+        img[0x214..0x218].copy_from_slice(&1u32.to_le_bytes());
+    }
 
     img[0x1000..0x1000 + code.len()].copy_from_slice(code);
     img

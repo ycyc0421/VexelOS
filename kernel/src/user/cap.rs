@@ -10,6 +10,7 @@
 //! - 定长静态安全审计环形缓冲区（零堆分配记录，支持 `#PF` 非阻塞写入），记录派生、吊销、权限拒绝、
 //!   级联吊销拒绝、用户态非法内存故障及 `SYSRET` 拦截事件，供 `audit` 命令与 M4 HUD 消费。
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -24,11 +25,11 @@ use crate::net::tcp::{self, TcpHandle};
 use crate::sched::task::Tid;
 use crate::sync::{IrqSpinLock, TaskMutex};
 
-/// 每个进程最大并发打开文件描述符数。
-pub const MAX_FDS: usize = 32;
+/// 每个进程最大并发打开文件描述符数（堆分配 `Box<[CapSlot]>`，不占 16 KiB 内核栈）。
+pub const MAX_FDS: usize = 64;
 
 /// 全局 Capsicum 能力派生树节点总数上限（防止无限派生/吊销耗尽内核堆或引发长关中断遍历）。
-pub const MAX_CAP_NODES: usize = 512;
+pub const MAX_CAP_NODES: usize = 1024;
 
 /// Capsicum 能力派生最大深度上限（根节点深度为 0，最大允许派生深度为 16）。
 pub const MAX_CAP_DEPTH: u8 = 16;
@@ -466,6 +467,12 @@ pub struct OpenFileInner {
     #[allow(dead_code)]
     pub open_flags: u32,
     pub proc_snapshot: Option<String>,
+    /// 目录读取游标（供 Linux `getdents64` 分页枚举使用）。
+    #[allow(dead_code)]
+    pub dir_cursor: usize,
+    /// 可选会话虚拟路径（如 `"/workspace/sub"` 或 `"/inputs"`，供 `fchdir` / `openat(dirfd, ...)` 保持隔离视图一致）。
+    #[allow(dead_code)]
+    pub virtual_path: Option<String>,
 }
 
 /// 跨 `fork()` 安全共享的稳定打开文件描述句柄。
@@ -519,6 +526,14 @@ impl Drop for TcpSocketFd {
     }
 }
 
+/// 安全无副作用伪字符设备类别（`/dev/null`, `/dev/zero`, `/dev/urandom`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PseudoDevKind {
+    Null,
+    Zero,
+    Urandom,
+}
+
 /// 文件描述符底层指向目标。
 #[derive(Clone)]
 pub enum FdTarget {
@@ -530,12 +545,15 @@ pub enum FdTarget {
     Pipe(crate::user::ipc::PipeEnd),
     IpcChannel(crate::user::ipc::IpcChannelEnd),
     EventPoll(Arc<crate::user::epoll::EventPoll>),
+    PseudoDev(PseudoDevKind),
+    BrokerChannel(#[allow(dead_code)] Arc<crate::drivers::com2::BrokerChannelHandle>),
 }
 
 /// 单个带能力令牌的进程文件描述符槽位。
 pub struct CapFdEntry {
     pub token_id: CapTokenId,
     pub target: FdTarget,
+    pub cloexec: bool,
 }
 
 enum CapSlot {
@@ -544,14 +562,25 @@ enum CapSlot {
     Occupied(CapFdEntry),
 }
 
-/// 每进程 Capsicum 能力文件描述符表（固定 32 槽位，支持先占位后提交以消除 `EMFILE` 副作用）。
+/// 每进程 Capsicum 能力文件描述符表（堆分配 `MAX_FDS` 槽位，支持先占位后提交以消除 `EMFILE` 副作用）。
 pub struct CapTable {
-    entries: [CapSlot; MAX_FDS],
+    entries: Box<[CapSlot]>,
+}
+
+fn alloc_empty_cap_slots() -> Result<Box<[CapSlot]>, CapError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(MAX_FDS)
+        .map_err(|_| CapError::QuotaExceeded)?;
+    for _ in 0..MAX_FDS {
+        v.push(CapSlot::Empty);
+    }
+    Ok(v.into_boxed_slice())
 }
 
 impl CapTable {
     /// 创建带标准输入/输出/错误（fd 0/1/2）的新能力 FD 表。
     pub fn new_with_stdio() -> Result<Self, CapError> {
+        let mut entries = alloc_empty_cap_slots()?;
         let t0 = create_root_token(CapRights::READ | CapRights::STAT | CapRights::DERIVE)?;
         let t1 = match create_root_token(CapRights::WRITE | CapRights::STAT | CapRights::DERIVE) {
             Ok(id) => id,
@@ -568,58 +597,82 @@ impl CapTable {
                 return Err(e);
             }
         };
-        let mut entries: [CapSlot; MAX_FDS] = [const { CapSlot::Empty }; MAX_FDS];
         entries[0] = CapSlot::Occupied(CapFdEntry {
             token_id: t0,
             target: FdTarget::ConsoleStdin,
+            cloexec: false,
         });
         entries[1] = CapSlot::Occupied(CapFdEntry {
             token_id: t1,
             target: FdTarget::ConsoleStdout,
+            cloexec: false,
         });
         entries[2] = CapSlot::Occupied(CapFdEntry {
             token_id: t2,
             target: FdTarget::ConsoleStderr,
+            cloexec: false,
         });
         Ok(Self { entries })
     }
 
     #[cfg(feature = "qemu-test")]
-    pub const fn new_empty_for_test() -> Self {
-        Self {
-            entries: [const { CapSlot::Empty }; MAX_FDS],
-        }
+    pub fn try_new_empty_for_test() -> Option<Self> {
+        alloc_empty_cap_slots().ok().map(|entries| Self { entries })
     }
 
     /// 为 `fork()` 克隆整个能力 FD 表：共享同一 `CapTokenId`（递增 `open_refs`）与同一 `OpenFile` 描述，
-    /// 使父进程吊销可实时级联至子进程且共享偏移经 `RtMutex` 串行化安全推进。
-    pub fn clone_for_fork(&self) -> Self {
-        let mut entries: [CapSlot; MAX_FDS] = [const { CapSlot::Empty }; MAX_FDS];
+    /// 使父进程吊销可实时级联至子进程且共享偏移经 `TaskMutex` 串行化安全推进。
+    pub fn clone_for_fork(&self) -> Result<Self, CapError> {
+        let mut entries = alloc_empty_cap_slots()?;
         for (i, slot) in self.entries.iter().enumerate() {
             if let CapSlot::Occupied(entry) = slot {
+                // 特权宿主机 COM2 通道句柄绝不跨 fork 继承给任何子进程/沙箱
+                if matches!(entry.target, FdTarget::BrokerChannel(_)) {
+                    continue;
+                }
                 clone_token_ref(entry.token_id);
                 entries[i] = CapSlot::Occupied(CapFdEntry {
                     token_id: entry.token_id,
                     target: entry.target.clone(),
+                    cloexec: entry.cloexec,
                 });
             }
         }
-        Self { entries }
+        Ok(Self { entries })
+    }
+
+    /// 摘除所有标记了 `cloexec` 的槽位（供 `execve`/`fexecve` 成功后在锁外安全析构），同时释放对应令牌引用。
+    pub fn take_cloexec_fds(&mut self) -> Vec<CapFdEntry> {
+        let mut removed = Vec::new();
+        for slot in self.entries.iter_mut() {
+            let is_cloexec = matches!(
+                slot,
+                CapSlot::Occupied(e) if e.cloexec || matches!(e.target, FdTarget::BrokerChannel(_))
+            );
+            if is_cloexec {
+                let old = core::mem::replace(slot, CapSlot::Empty);
+                if let CapSlot::Occupied(entry) = old {
+                    release_token(entry.token_id);
+                    removed.push(entry);
+                }
+            }
+        }
+        removed
     }
 
     /// 剥离并关闭当前进程 FD 表中所有 `FdTarget::TcpSocket` 槽位（供 `DOMAIN_OP_ENTER` 强制零网络执行），
     /// 返回被摘除的条目向量，由调用方在释放 `cap_table` 锁后安全析构以严格遵守锁序。
     pub fn strip_tcp_sockets(&mut self) -> Vec<CapFdEntry> {
         let mut removed = Vec::new();
-        for slot in &mut self.entries {
-            let is_tcp = matches!(
+        for slot in self.entries.iter_mut() {
+            let is_privileged = matches!(
                 slot,
                 CapSlot::Occupied(CapFdEntry {
-                    target: FdTarget::TcpSocket(_),
+                    target: FdTarget::TcpSocket(_) | FdTarget::BrokerChannel(_),
                     ..
                 })
             );
-            if is_tcp {
+            if is_privileged {
                 let old = core::mem::replace(slot, CapSlot::Empty);
                 if let CapSlot::Occupied(entry) = old {
                     release_token(entry.token_id);
@@ -632,7 +685,15 @@ impl CapTable {
 
     /// 预留最低可用 FD 槽位（用于 `SYS_OPEN` / `SYS_CAP_DERIVE` 在任何文件系统或树变更前消除 `EMFILE` 副作用）。
     pub fn reserve_fd(&mut self) -> Result<usize, CapError> {
-        for (fd, slot) in self.entries.iter_mut().enumerate() {
+        self.reserve_fd_from(0)
+    }
+
+    /// 预留 `>= min_fd` 的最低可用 FD 槽位。
+    pub fn reserve_fd_from(&mut self, min_fd: usize) -> Result<usize, CapError> {
+        if min_fd >= self.entries.len() {
+            return Err(CapError::TableFull);
+        }
+        for (fd, slot) in self.entries.iter_mut().enumerate().skip(min_fd) {
             if matches!(slot, CapSlot::Empty) {
                 *slot = CapSlot::Reserved;
                 return Ok(fd);
@@ -641,11 +702,27 @@ impl CapTable {
         Err(CapError::TableFull)
     }
 
-    /// 将已预留的 FD 槽位提交为正式打开的能力描述符。
+    /// 将已预留的 FD 槽位提交为正式打开的能力描述符（默认 `cloexec = false`）。
     pub fn commit_reserved_fd(&mut self, fd: usize, token_id: CapTokenId, target: FdTarget) {
+        self.commit_reserved_fd_ex(fd, token_id, target, false);
+    }
+
+    /// 将已预留的 FD 槽位提交为正式打开的能力描述符（可显式指定 `cloexec`）。
+    pub fn commit_reserved_fd_ex(
+        &mut self,
+        fd: usize,
+        token_id: CapTokenId,
+        target: FdTarget,
+        cloexec: bool,
+    ) {
         if let Some(slot) = self.entries.get_mut(fd) {
             debug_assert!(matches!(slot, CapSlot::Reserved));
-            *slot = CapSlot::Occupied(CapFdEntry { token_id, target });
+            let effective_cloexec = cloexec || matches!(target, FdTarget::BrokerChannel(_));
+            *slot = CapSlot::Occupied(CapFdEntry {
+                token_id,
+                target,
+                cloexec: effective_cloexec,
+            });
         }
     }
 
@@ -666,6 +743,47 @@ impl CapTable {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn get_cloexec(&self, fd: usize) -> Result<bool, CapError> {
+        match self.entries.get(fd) {
+            Some(CapSlot::Occupied(e)) => Ok(e.cloexec),
+            _ => Err(CapError::BadFd),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_cloexec(&mut self, fd: usize, cloexec: bool) -> Result<(), CapError> {
+        match self.entries.get_mut(fd) {
+            Some(CapSlot::Occupied(e)) => {
+                e.cloexec = cloexec || matches!(e.target, FdTarget::BrokerChannel(_));
+                Ok(())
+            }
+            _ => Err(CapError::BadFd),
+        }
+    }
+
+    /// 将 `old_fd` 复制到 `>= min_fd` 的最低空闲槽位，并设置目标槽位的 `cloexec`。
+    #[allow(dead_code)]
+    pub fn dup_from(
+        &mut self,
+        old_fd: usize,
+        min_fd: usize,
+        cloexec: bool,
+    ) -> Result<usize, CapError> {
+        if old_fd >= self.entries.len() {
+            return Err(CapError::BadFd);
+        }
+        let (token_id, target) = match &self.entries[old_fd] {
+            CapSlot::Occupied(e) => (e.token_id, e.target.clone()),
+            _ => return Err(CapError::BadFd),
+        };
+        let effective_cloexec = cloexec || matches!(target, FdTarget::BrokerChannel(_));
+        let new_fd = self.reserve_fd_from(min_fd)?;
+        clone_token_ref(token_id);
+        self.commit_reserved_fd_ex(new_fd, token_id, target, effective_cloexec);
+        Ok(new_fd)
+    }
+
     /// 将 `old_fd` 精确复制到 `new_fd`（保留完全相同的 `CapTokenId` 与单调衰减权限，绝不提权）：
     /// - 若 `old_fd == new_fd`，核验 `old_fd` 合法后返回 `Ok(None)`；
     /// - 若 `new_fd` 原先已被占用，释放原令牌引用并返回旧 [`CapFdEntry`] 供调用方在**释放锁后**析构。
@@ -674,7 +792,17 @@ impl CapTable {
         old_fd: usize,
         new_fd: usize,
     ) -> Result<Option<CapFdEntry>, CapError> {
-        if old_fd >= MAX_FDS || new_fd >= MAX_FDS {
+        self.dup2_with_cloexec(old_fd, new_fd, false)
+    }
+
+    /// 带 `cloexec` 控制的 `dup2`/`dup3`。
+    pub fn dup2_with_cloexec(
+        &mut self,
+        old_fd: usize,
+        new_fd: usize,
+        cloexec: bool,
+    ) -> Result<Option<CapFdEntry>, CapError> {
+        if old_fd >= self.entries.len() || new_fd >= self.entries.len() {
             return Err(CapError::BadFd);
         }
         let (token_id, target) = match &self.entries[old_fd] {
@@ -687,10 +815,15 @@ impl CapTable {
         if matches!(self.entries[new_fd], CapSlot::Reserved) {
             return Err(CapError::BadFd);
         }
+        let effective_cloexec = cloexec || matches!(target, FdTarget::BrokerChannel(_));
         clone_token_ref(token_id);
         let prev = core::mem::replace(
             &mut self.entries[new_fd],
-            CapSlot::Occupied(CapFdEntry { token_id, target }),
+            CapSlot::Occupied(CapFdEntry {
+                token_id,
+                target,
+                cloexec: effective_cloexec,
+            }),
         );
         match prev {
             CapSlot::Occupied(old_entry) => {
@@ -724,7 +857,7 @@ impl CapTable {
 
 impl Drop for CapTable {
     fn drop(&mut self) {
-        for slot in &mut self.entries {
+        for slot in self.entries.iter_mut() {
             if let CapSlot::Occupied(entry) = core::mem::replace(slot, CapSlot::Empty) {
                 release_token(entry.token_id);
             }

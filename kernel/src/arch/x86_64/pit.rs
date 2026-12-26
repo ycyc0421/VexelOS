@@ -242,6 +242,18 @@ pub fn tsc_per_tick() -> u64 {
     TSC_PER_TICK.load(Ordering::Acquire)
 }
 
+/// 返回已标定的 TSC 频标 `(clock_khz, calibrated)`（`1 tick = 10 ms`，故 `cycles/ms == kHz`）。
+#[inline]
+pub fn tsc_khz() -> (u64, bool) {
+    let cal = is_calibrated();
+    let khz = if cal {
+        (tsc_per_tick() / 10).max(1)
+    } else {
+        0
+    };
+    (khz, cal)
+}
+
 /// 根据标定结果估算 CPU 主频（MHz）；若尚未标定返回 0。
 #[inline]
 pub fn estimated_cpu_mhz() -> u64 {

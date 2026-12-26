@@ -37,8 +37,11 @@ pub use lifecycle::{
     set_domain_slot_weight, set_hierarchical_sched_enabled, snapshot_domain_sched_slot, spawn,
     spawn_in_domain_slot_on_cpu, spawn_on_cpu, spawn_user_task_with_role_and_hook,
     spawn_with_config, spawn_with_config_on_cpu, status, task_snapshots,
-    try_handle_current_user_pf, update_current_address_space,
+    try_handle_current_user_pf, update_current_exec_state,
 };
+#[cfg(target_arch = "x86_64")]
+#[allow(unused_imports)]
+pub use lifecycle::{current_user_fs_base, set_current_user_fs_base};
 #[cfg(feature = "qemu-test")]
 pub use lifecycle::{spawn_user_task, total_ipi_resched};
 #[cfg(feature = "qemu-test")]

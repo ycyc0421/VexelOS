@@ -45,4 +45,8 @@ path = "src/bin/contract_demo.rs"
 name = "sh"
 path = "src/bin/sh/main.rs"
 
+[[bin]]
+name = "vexel_brokerd"
+path = "src/bin/vexel_brokerd.rs"
+
 [dependencies]

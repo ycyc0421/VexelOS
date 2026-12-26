@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         binutils-riscv64-linux-gnu \
         binutils-riscv64-unknown-elf \
         build-essential \
+        busybox-static \
         ca-certificates \
         curl \
         dosfstools \
@@ -20,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         git \
         make \
         mtools \
+        musl-tools \
         nasm \
         opensbi \
         ovmf \

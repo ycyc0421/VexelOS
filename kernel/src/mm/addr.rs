@@ -114,10 +114,19 @@ pub const USER_MIN_ADDR: u64 = PAGE_SIZE_4K;
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_F000_0000;
 #[cfg(target_arch = "riscv64")]
 pub const USER_STACK_TOP: u64 = 0x0000_003F_F000_0000;
-/// 用户态栈页数（4 页 = 16 KiB）。
+/// 用户态栈页数（原生 VexelNative：4 页 = 16 KiB）。
 pub const USER_STACK_PAGES: u64 = 4;
-/// 用户态栈底端未映射 Guard Page 起始地址。
+/// 用户态栈底端未映射 Guard Page 起始地址（原生 VexelNative）。
 pub const USER_STACK_GUARD_VA: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE_SIZE_4K;
+/// Linux ABI 用户态初始栈页数（64 页 = 256 KiB，仅预映射顶部 4 页，下方 60 页按需调页）。
+pub const LINUX_USER_STACK_PAGES: u64 = 64;
+/// Linux ABI 用户态栈顶预映射页数（4 页 = 16 KiB，装载 `argv`/`envp`/`auxv`/`AT_RANDOM`）。
+pub const LINUX_USER_STACK_PREMAP_PAGES: u64 = 4;
+/// Linux ABI 用户态栈底端未映射 Guard Page 起始地址。
+pub const LINUX_USER_STACK_GUARD_VA: u64 =
+    USER_STACK_TOP - (LINUX_USER_STACK_PAGES + 1) * PAGE_SIZE_4K;
+/// 静态 PIE (`ET_DYN`, 无 `PT_INTERP`) 加载基址（256 MiB，位于 `USER_MMAP_BASE` 之下，预留 768 MiB `brk` 堆空间）。
+pub const USER_PIE_LOAD_BASE: u64 = 0x0000_0000_1000_0000;
 /// 用户态 `SYS_MMAP_ANON` 动态匿名映射区起始基址与上界。
 pub const USER_MMAP_BASE: u64 = 0x0000_0000_4000_0000;
 #[cfg(target_arch = "x86_64")]

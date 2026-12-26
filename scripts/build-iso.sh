@@ -79,7 +79,11 @@ rm -rf "${STAGE_DIR}"
 echo "==> [build-iso] Generating InitRD (with /bin/*.elf) & ext4 (JBD2) disk images..."
 IMG_DIR="${STAGE_DIR}/boot"
 mkdir -p build "${STAGE_DIR}/boot/limine" "${STAGE_DIR}/EFI/BOOT" "${STAGE_DIR}/notices"
-USER_BIN_DIR="${USER_BIN_DIR}" bash scripts/gen-disk-images.sh "${IMG_DIR}"
+INCLUDE_LINUX_TOOLS_FLAG=0
+if [[ "${MODE}" == "smoke" ]]; then
+    INCLUDE_LINUX_TOOLS_FLAG=1
+fi
+USER_BIN_DIR="${USER_BIN_DIR}" INCLUDE_LINUX_TOOLS="${INCLUDE_LINUX_TOOLS_FLAG}" bash scripts/gen-disk-images.sh "${IMG_DIR}"
 
 cp "${KERNEL_ELF}" "${STAGE_DIR}/boot/vexel-os"
 cp "${LIMINE_CONF}" "${STAGE_DIR}/boot/limine/limine.conf"

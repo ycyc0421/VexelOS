@@ -26,6 +26,7 @@ pub enum VmaKind {
     HugePage,
     UserCode,
     UserData,
+    UserHeap,
     UserStack,
     FileShared,
     FilePrivate,
@@ -45,6 +46,7 @@ impl fmt::Display for VmaKind {
             Self::HugePage => "hugepage",
             Self::UserCode => "user-text",
             Self::UserData => "user-data",
+            Self::UserHeap => "user-heap",
             Self::UserStack => "user-stack",
             Self::FileShared => "file-shared",
             Self::FilePrivate => "file-private",
@@ -220,6 +222,30 @@ impl VmaMap {
         self.areas.remove(&start)
     }
 
+    /// 收集与半开区间 `[start, end)` 相交的全部有序 VMA（供部分 `munmap` / `mprotect` 使用）。
+    #[allow(dead_code)]
+    pub fn overlapping(&self, start: u64, end: u64) -> Vec<VmaArea> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((_, prev)) = self.areas.range(..start).next_back()
+            && prev.end > start
+        {
+            out.push(*prev);
+        }
+        for (_, area) in self.areas.range(start..end) {
+            out.push(*area);
+        }
+        out
+    }
+
+    /// 原地更新已登记 VMA（保持 `area.start` 不变）。
+    #[allow(dead_code)]
+    pub fn replace_at(&mut self, area: VmaArea) {
+        self.areas.insert(area.start, area);
+    }
+
     /// 零分配直接迭代当前全部有序 VMA（供 `fork()` 避免构造大 `Vec` 快照）。
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = &VmaArea> {
@@ -232,13 +258,14 @@ impl VmaMap {
         self.areas.values().copied().collect()
     }
 
-    /// 供 CoW `fork()` 批量为全部可写用户 VMA 附加 `VmaFlags::COW` 标志（跳过 `VmaKind::FileShared`）。
+    /// 供 CoW `fork()` 批量为全部非共享文件/非 Guard 的用户 VMA 附加 `VmaFlags::COW` 标志
+    /// （含只读与 `PROT_NONE` 映射，防止子进程经 `mprotect(PROT_READ|PROT_WRITE)` 写穿父进程共享物理帧）。
     pub fn mark_writable_user_cow(&mut self) {
         for area in self.areas.values_mut() {
-            if area.kind == VmaKind::FileShared {
+            if matches!(area.kind, VmaKind::FileShared | VmaKind::Guard) {
                 continue;
             }
-            if area.flags.contains(VmaFlags::USER | VmaFlags::WRITE) {
+            if area.flags.contains(VmaFlags::USER) {
                 area.flags |= VmaFlags::COW;
             }
         }

@@ -418,4 +418,14 @@ impl Filesystem for InitrdFs {
         buf[..n].copy_from_slice(&node.data[off..off + n]);
         Ok(n)
     }
+
+    fn static_slice(&self, rel_path: &str) -> Option<&'static [u8]> {
+        let key = rel_path.trim_matches('/');
+        let node = self.nodes.get(key)?;
+        if node.file_type == FileType::File {
+            Some(node.data)
+        } else {
+            None
+        }
+    }
 }

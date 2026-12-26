@@ -49,7 +49,13 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
     };
     let child_pml4 = child_as.pml4_phys();
     let child_pcid = child_as.pcid();
-    let child_caps = parent.cap_table.lock().clone_for_fork();
+    let child_caps = match parent.cap_table.lock().clone_for_fork() {
+        Ok(c) => c,
+        Err(_) => {
+            parent.cancel_child_slot();
+            return ENOMEM;
+        }
+    };
 
     let child_proc = Arc::new(UserProcess::new_full(
         parent_pid,
@@ -62,6 +68,9 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
         parent.allowed_net_endpoint(),
         parent.child_lineage_pids(),
     ));
+    child_proc.set_personality(parent.personality());
+    child_proc.set_cwd(parent.cwd());
+    child_proc.set_exe_path(parent.exe_path());
     let mut child_frame = *parent_frame;
     child_frame.set_ret(0); // fork() 在子进程中返回 0
 
@@ -96,11 +105,29 @@ pub(super) fn sys_fork(parent: &Arc<UserProcess>, parent_frame: &SyscallFrame) -
 }
 
 pub(super) fn sys_waitpid(proc: &Arc<UserProcess>, target_pid: i64, status_ptr: u64) -> i64 {
-    let (waited_pid, exit_code) =
-        match user::waitpid_peek_for_parent(proc.pid(), target_pid, Some(proc)) {
-            Ok(pair) => pair,
-            Err(e) => return e,
-        };
+    sys_waitpid_inner(proc, target_pid, status_ptr, false)
+}
+
+pub(super) fn sys_waitpid_nohang(proc: &Arc<UserProcess>, target_pid: i64, status_ptr: u64) -> i64 {
+    sys_waitpid_inner(proc, target_pid, status_ptr, true)
+}
+
+fn sys_waitpid_inner(
+    proc: &Arc<UserProcess>,
+    target_pid: i64,
+    status_ptr: u64,
+    nohang: bool,
+) -> i64 {
+    let (waited_pid, exit_code) = match user::waitpid_peek_for_parent_ex(
+        proc.pid(),
+        target_pid,
+        Some(proc),
+        nohang,
+    ) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return 0,
+        Err(e) => return e,
+    };
 
     if status_ptr != 0 {
         let bytes = exit_code.to_le_bytes();
@@ -180,6 +207,8 @@ pub(super) fn sys_cap_derive(proc: &UserProcess, fd_raw: u64, mask_bits: u32) ->
                 offset: 0,
                 open_flags: orig.open_flags,
                 proc_snapshot: None,
+                dir_cursor: 0,
+                virtual_path: orig.virtual_path.clone(),
             })))
         }
         other => other,
@@ -422,7 +451,7 @@ fn copy_user_str_array(
 }
 
 /// 在修改当前进程地址空间之前完整提取并校验 `argv` / `envp`。
-fn copy_exec_argv_envp(
+pub(super) fn copy_exec_argv_envp(
     proc: &UserProcess,
     argv_ptr: u64,
     envp_ptr: u64,
@@ -434,7 +463,7 @@ fn copy_exec_argv_envp(
 }
 
 /// 在不修改共享文件偏移的前提下从指定 VFS 绑定文件读入完整 ELF64 字节（受 `MAX_EXEC_ELF_BYTES` 约束）。
-fn read_elf_from_bound_fs(
+pub(super) fn read_elf_from_bound_fs(
     fs: &Arc<dyn crate::fs::vfs::Filesystem>,
     rel_path: &str,
     ino: u64,
@@ -471,13 +500,14 @@ fn read_elf_from_bound_fs(
 
 /// 用新加载的静态 `W^X` ELF64 映像原子替换当前进程地址空间与 `SyscallFrame`（保留 FD 表、能力模式、配额与绑定状态）。
 #[inline(never)]
-fn finish_exec_image(
+pub(super) fn finish_exec_image(
     proc: &UserProcess,
     frame: &mut SyscallFrame,
     raw_bytes: &[u8],
     argv: &[String],
     envp: &[String],
     image_identity: Option<elf::ElfImageIdentity>,
+    new_exe_path: Option<String>,
 ) -> i64 {
     let zero_on_free = proc.address_space.lock().zero_on_free_enabled();
     let loaded = match elf::load_elf64_into_with_identity(
@@ -507,6 +537,7 @@ fn finish_exec_image(
 
     let new_pml4 = loaded.address_space.pml4_phys();
     let new_pcid = loaded.address_space.pcid();
+    let new_personality = loaded.personality;
     let entry_rip = loaded.entry_rip;
     let user_rsp = loaded.user_rsp;
     let argc = loaded.argc;
@@ -518,15 +549,37 @@ fn finish_exec_image(
         let mut as_guard = proc.address_space.lock();
         core::mem::replace(&mut *as_guard, loaded.address_space)
     };
-    // 2. 在 SCHED 关中断临界区内原子更新 Task.pml4_phys/pcid 并切换硬件 CR3
-    sched::update_current_address_space(new_pml4, new_pcid);
+    // 2. 在 SCHED 关中断临界区内原子更新 Task.pml4_phys/pcid、清零 IA32_FS_BASE、按人格切换 FPU 并加载硬件 CR3
+    if sched::update_current_exec_state(new_pml4, new_pcid, new_personality).is_err() {
+        let failed_as = {
+            let mut as_guard = proc.address_space.lock();
+            core::mem::replace(&mut *as_guard, old_as)
+        };
+        drop(failed_as);
+        return ENOMEM;
+    }
     // 3. 在开中断锁外安全销毁旧 AddressSpace（触发跨核 IPI TLB Shootdown、Zero-on-Free 与零泄漏回收）
     drop(old_as);
+    // 3b. 关闭所有标记了 FD_CLOEXEC 的描述符（严格在锁外析构，避免锁内 TcpSocketFd/Pipe drop）
+    let cloexec_entries = proc.cap_table.lock().take_cloexec_fds();
+    drop(cloexec_entries);
+    // 3c. 随新映像切换 ABI 人格并更新 /proc/self/exe
+    proc.set_personality(new_personality);
+    if let Some(p) = new_exe_path {
+        proc.set_exe_path(p);
+    }
     // 4. 擦除旧任务私有 Prompt（新映像参数经由 System V argv/envp 传递）
     proc.scrub_prompt();
 
-    // 5. 清洗全部通用寄存器防止旧映像寄存器泄漏，并配置用户态返回新入口
-    *frame = SyscallFrame::new_user_entry(entry_rip, user_rsp, argc, argv_ptr, envp_ptr);
+    // 5. 清洗全部通用寄存器防止旧映像寄存器泄漏，并按人格配置用户态返回新入口
+    *frame = SyscallFrame::new_user_entry_for_personality(
+        new_personality,
+        entry_rip,
+        user_rsp,
+        argc,
+        argv_ptr,
+        envp_ptr,
+    );
     0
 }
 
@@ -564,7 +617,10 @@ pub(super) fn sys_execve(
     if let Some(bctx) = proc.branch_ctx() {
         match branch::route_posix_path(&bctx, &raw_path, true) {
             BranchRoute::ReadOnlySysBin => {}
-            BranchRoute::BranchRel { .. } => {
+            BranchRoute::BranchRel { .. }
+            | BranchRoute::ReadOnlyInputs { .. }
+            | BranchRoute::PseudoDev(_)
+            | BranchRoute::ProcSelfExe => {
                 cap::record_cap_event(
                     proc.pid(),
                     AuditEventKind::CapDenied,
@@ -606,10 +662,6 @@ pub(super) fn sys_execve(
     if meta.file_type != FileType::File || (meta.mode & 0o111) == 0 {
         return EACCES;
     }
-    let raw_bytes = match read_elf_from_bound_fs(&resolved.fs, &resolved.rel_path, meta.ino) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
     let image_identity = if resolved.fs.fs_type() == "initrd" && meta.ino != 0 {
         Some(elf::ElfImageIdentity {
             image_generation: crate::mm::elf_cache::INITRD_IMAGE_GENERATION,
@@ -619,7 +671,31 @@ pub(super) fn sys_execve(
         None
     };
 
-    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity)
+    if let Some(static_bytes) = resolved.fs.static_slice(&resolved.rel_path) {
+        return finish_exec_image(
+            proc,
+            frame,
+            static_bytes,
+            &argv,
+            &envp,
+            image_identity,
+            Some(resolved.abs_path),
+        );
+    }
+    let raw_bytes = match read_elf_from_bound_fs(&resolved.fs, &resolved.rel_path, meta.ino) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+
+    finish_exec_image(
+        proc,
+        frame,
+        &raw_bytes,
+        &argv,
+        &envp,
+        image_identity,
+        Some(resolved.abs_path),
+    )
 }
 
 /// M12 `SYS_FEXECVE(elf_fd, argv_ptr, envp_ptr) -> 0 (不返旧映像) | -errno`（支持 `cap_mode`，要求持有 `CapRights::EXEC`）。
@@ -644,7 +720,7 @@ pub(super) fn sys_fexecve(
         Err(e) => return e,
     };
 
-    let (raw_bytes, image_identity) = {
+    let (static_slice_opt, raw_bytes_opt, image_identity, exe_path) = {
         let f = file_arc.lock();
         if proc.has_branch_ctx() && f.fs.fs_type() == "checkout" {
             cap::record_cap_event(
@@ -658,10 +734,6 @@ pub(super) fn sys_fexecve(
             );
             return EACCES;
         }
-        let bytes = match read_elf_from_bound_fs(&f.fs, &f.rel_path, f.ino) {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
         let identity = if f.fs.fs_type() == "initrd" && f.ino != 0 {
             Some(elf::ElfImageIdentity {
                 image_generation: crate::mm::elf_cache::INITRD_IMAGE_GENERATION,
@@ -670,15 +742,40 @@ pub(super) fn sys_fexecve(
         } else {
             None
         };
-        (bytes, identity)
+        let abs = if f.mountpoint == "/" {
+            alloc::format!("/{}", f.rel_path)
+        } else if f.rel_path.is_empty() {
+            f.mountpoint.clone()
+        } else {
+            alloc::format!("{}/{}", f.mountpoint, f.rel_path)
+        };
+        if let Some(sl) = f.fs.static_slice(&f.rel_path) {
+            (Some(sl), None, identity, Some(abs))
+        } else {
+            let bytes = match read_elf_from_bound_fs(&f.fs, &f.rel_path, f.ino) {
+                Ok(b) => b,
+                Err(e) => return e,
+            };
+            (None, Some(bytes), identity, Some(abs))
+        }
     };
 
-    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity)
+    if let Some(sl) = static_slice_opt {
+        return finish_exec_image(proc, frame, sl, &argv, &envp, image_identity, exe_path);
+    }
+    let raw_bytes = raw_bytes_opt.unwrap_or_default();
+    finish_exec_image(proc, frame, &raw_bytes, &argv, &envp, image_identity, exe_path)
 }
 
-/// M12 `SYS_IPC_PAIR(fds_out_ptr) -> 0 | -errno`（创建双向能力传递 IPC 通道对，允许在 `cap_mode` 下调用）。
+const IPC_PAIR_NONBLOCK_A: u64 = 1 << 0;
+const IPC_PAIR_NONBLOCK_B: u64 = 1 << 1;
+
+/// M12 `SYS_IPC_PAIR(fds_out_ptr, flags) -> 0 | -errno`（创建双向能力传递 IPC 通道对，允许在 `cap_mode` 下调用）。
 #[inline(never)]
-pub(super) fn sys_ipc_pair(proc: &UserProcess, fds_out_ptr: u64) -> i64 {
+pub(super) fn sys_ipc_pair(proc: &UserProcess, fds_out_ptr: u64, flags: u64) -> i64 {
+    if (flags & !(IPC_PAIR_NONBLOCK_A | IPC_PAIR_NONBLOCK_B)) != 0 {
+        return EINVAL;
+    }
     if let Err(e) = uaccess::validate_user_range(fds_out_ptr, 16) {
         return e;
     }
@@ -724,7 +821,10 @@ pub(super) fn sys_ipc_pair(proc: &UserProcess, fds_out_ptr: u64) -> i64 {
         }
     };
 
-    let (end_a, end_b) = IpcChannelEnd::new_pair();
+    let (end_a, end_b) = IpcChannelEnd::new_pair_ex(
+        (flags & IPC_PAIR_NONBLOCK_A) != 0,
+        (flags & IPC_PAIR_NONBLOCK_B) != 0,
+    );
     {
         let mut tbl = proc.cap_table.lock();
         tbl.commit_reserved_fd(fd_a, tok_a, FdTarget::IpcChannel(end_a));
@@ -796,8 +896,11 @@ pub(super) fn sys_ipc_send(
             };
             (entry.token_id, entry.target.clone())
         };
-        // 防循环 FD 传递环路：严禁在 IPC 通道中传递 IpcChannel 或 EventPoll 句柄（彻底杜绝 Arc 循环引用泄漏）
-        if matches!(parent_target, FdTarget::IpcChannel(_) | FdTarget::EventPoll(_)) {
+        // 防循环 FD 传递环路与特权通道泄露：严禁在 IPC 通道中传递 IpcChannel / EventPoll / BrokerChannel 句柄
+        if matches!(
+            parent_target,
+            FdTarget::IpcChannel(_) | FdTarget::EventPoll(_) | FdTarget::BrokerChannel(_)
+        ) {
             return EINVAL;
         }
 
@@ -844,6 +947,8 @@ pub(super) fn sys_ipc_send(
                     offset: 0,
                     open_flags: orig.open_flags,
                     proc_snapshot: None,
+                    dir_cursor: 0,
+                    virtual_path: orig.virtual_path.clone(),
                 })))
             }
             other => other,

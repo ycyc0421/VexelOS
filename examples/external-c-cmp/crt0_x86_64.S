@@ -19,3 +19,12 @@ _start:
 1:
     jmp 1b
 .size _start, . - _start
+
+/* Native VexelOS ABI identification ELF Note (PT_NOTE, 24 bytes, 4-byte aligned) */
+.section .note.vexelos, "a", @note
+.balign 4
+.long 8               /* namesz = sizeof("VexelOS\0") */
+.long 4               /* descsz = sizeof(uint32_t)    */
+.long 1               /* type   = NT_VEXEL_ABI (1)    */
+.asciz "VexelOS"      /* 8 bytes including NUL        */
+.long 1               /* abi_version = 1              */

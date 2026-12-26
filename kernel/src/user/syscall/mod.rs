@@ -43,6 +43,7 @@
 mod agent;
 mod domain;
 mod fs;
+mod linux;
 mod mm;
 mod net;
 mod proc_ipc;
@@ -53,6 +54,8 @@ pub use agent::{test_sandbox_allow_net, test_sandbox_bind_wt, test_sandbox_tty_f
 pub use domain::test_agent_domain;
 #[cfg(feature = "qemu-test")]
 pub use fs::{test_sys_close, test_sys_open, test_sys_read, test_sys_write};
+#[cfg(all(feature = "qemu-test", target_arch = "x86_64"))]
+pub use linux::test_linux_readlink_capmode;
 #[cfg(feature = "qemu-test")]
 pub use mm::{test_sys_mmap_file, test_sys_munmap};
 #[cfg(feature = "qemu-test")]
@@ -90,6 +93,8 @@ pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAITPID: u64 = 61;
+pub const SYS_MKDIR: u64 = 83;
+pub const SYS_RMDIR: u64 = 84;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_CAP_DERIVE: u64 = 200;
 pub const SYS_CAP_REVOKE: u64 = 201;
@@ -111,6 +116,7 @@ pub const SYS_IPC_RECV: u64 = 232;
 pub const SYS_EPOLL_CREATE: u64 = 233;
 pub const SYS_EPOLL_CTL: u64 = 234;
 pub const SYS_EPOLL_WAIT: u64 = 235;
+pub const SYS_IPC_PAIR_EX: u64 = 236;
 
 // `SYS_SANDBOX_CTL` 子操作码
 pub const SANDBOX_OP_SET_ROLE: u64 = 1;
@@ -125,6 +131,9 @@ pub const SANDBOX_OP_GET_PROMPT: u64 = 9;
 pub const SANDBOX_OP_TTY_FG: u64 = 10;
 pub const SANDBOX_OP_PERF_CTL: u64 = 11;
 pub const SANDBOX_OP_GET_MM_ACCT: u64 = 12;
+pub const SANDBOX_OP_OPEN_BROKER_COM2: u64 = 13;
+pub const SANDBOX_OP_GET_CLOCK_INFO: u64 = 14;
+pub const SANDBOX_OP_WAITPID_NOHANG: u64 = 15;
 
 // `SYS_AGENT_DOMAIN` 子操作码
 pub const DOMAIN_OP_CREATE: u64 = 1;
@@ -140,6 +149,7 @@ pub const DOMAIN_OP_APPLY_IF_GEN: u64 = 10;
 pub const DOMAIN_OP_STATS_V1: u64 = 11;
 pub const DOMAIN_OP_SET_CPU_WEIGHT: u64 = 12;
 pub const DOMAIN_OP_SCHED_CTL: u64 = 13;
+pub const DOMAIN_OP_QUOTA_SNAPSHOT: u64 = 14;
 
 // `SYS_WT_CTL` 子操作码
 pub const WT_OP_OPEN: u64 = 1;
@@ -446,6 +456,13 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         user::terminate_current_user_task(code);
     }
 
+    // 按 AbiPersonality 零锁分流：Linux 进程走独立 Linux x86_64 分发器，绝不暴露 VexelOS 200..=235 特权号
+    // 注意：按值传入 `proc` 并在内部决定是否写回 `frame.set_ret(ret)`，防止 `execve` 成功后覆写新入口帧寄存器！
+    if proc.personality() == crate::user::AbiPersonality::Linux {
+        linux::dispatch_linux(proc, frame);
+        return;
+    }
+
     let nr = frame.nr();
     let a1 = frame.arg1();
     let a2 = frame.arg2();
@@ -512,6 +529,14 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             user::terminate_current_user_task(status);
         }
         SYS_WAITPID => proc_ipc::sys_waitpid(&proc, a1 as i64, a2),
+        SYS_MKDIR => {
+            let Ok(mode) = u16::try_from(a2) else {
+                frame.set_ret(EINVAL);
+                return;
+            };
+            fs::sys_mkdir(&proc, a1, mode)
+        }
+        SYS_RMDIR => fs::sys_rmdir(&proc, a1),
         SYS_UNLINK => fs::sys_unlink(&proc, a1, a2),
         SYS_CAP_DERIVE => {
             let Ok(mask_bits) = u32::try_from(a2) else {
@@ -523,6 +548,9 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_CAP_REVOKE => proc_ipc::sys_cap_revoke(&proc, a1),
         SYS_CAP_RIGHTS => proc_ipc::sys_cap_rights(&proc, a1),
         SYS_CAP_ENTER => proc_ipc::sys_cap_enter(&proc),
+        SYS_SANDBOX_CTL if a1 == SANDBOX_OP_WAITPID_NOHANG => {
+            proc_ipc::sys_waitpid_nohang(&proc, a2 as i64, a3)
+        }
         SYS_SANDBOX_CTL => agent::sys_sandbox_ctl(&proc, a1, a2, a3),
         SYS_FEXECVE => {
             let rc = proc_ipc::sys_fexecve(&proc, frame, a1, a2, a3);
@@ -539,7 +567,8 @@ pub extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_NET_RESOLVE => net::sys_net_resolve(&proc, a1, a2, a3),
         SYS_NET_INFO => net::sys_net_info(&proc, a1),
         SYS_GETRANDOM => net::sys_getrandom(&proc, a1, a2, a3),
-        SYS_IPC_PAIR => proc_ipc::sys_ipc_pair(&proc, a1),
+        SYS_IPC_PAIR => proc_ipc::sys_ipc_pair(&proc, a1, 0),
+        SYS_IPC_PAIR_EX => proc_ipc::sys_ipc_pair(&proc, a1, a2),
         SYS_IPC_SEND => proc_ipc::sys_ipc_send(&proc, a1, a2, a3, a4 as i64, a5),
         SYS_IPC_RECV => proc_ipc::sys_ipc_recv(&proc, a1, a2, a3, a4, a5),
         SYS_EPOLL_CREATE => proc_ipc::sys_epoll_create(&proc, a1),
