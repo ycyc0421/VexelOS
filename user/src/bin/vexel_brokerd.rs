@@ -82,6 +82,7 @@ const DESTROYED_HISTORY_CAP: usize = 16;
 const RECEIPT_FLAG_ABORTED: u32 = 1 << 1;
 const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
+const EEXIST: i64 = -17;
 
 // Arena 分区尺寸（经 sys_mmap_anon 按需分配，零静态 .bss 膨胀、零 16 KiB 栈溢）
 const COM2_RX_ACC_CAP: usize = 131_072; // 128 KiB
@@ -540,6 +541,8 @@ struct SessionSlot {
     // 冻结回执快照与延迟收尾状态
     has_receipt: bool,
     finalize_pending: bool,
+    finalize_abort: bool,
+    domain_closed: bool,
     has_reaped_exit: bool,
     reaped_exit_status: i32,
     domain_destroyed: bool,
@@ -574,6 +577,8 @@ impl SessionSlot {
         self.reasm_len = 0;
         self.has_receipt = false;
         self.finalize_pending = false;
+        self.finalize_abort = false;
+        self.domain_closed = false;
         self.has_reaped_exit = false;
         self.reaped_exit_status = 0;
         self.domain_destroyed = false;
@@ -1147,16 +1152,30 @@ impl BrokerDaemon {
         {
             return false;
         }
+        // 首次进入收尾时锁定原始 abort 语义，后续重试严格沿用，绝不被 DESTROY/后台轮询篡改
+        if !self.sessions[idx].finalize_pending {
+            self.sessions[idx].finalize_abort = abort;
+        }
+        let effective_abort = self.sessions[idx].finalize_abort;
         let dom_id = self.sessions[idx].domain_id;
         let cpid = self.sessions[idx].child_pid;
         if reaped_exit.is_none() && self.sessions[idx].has_reaped_exit {
             reaped_exit = Some(self.sessions[idx].reaped_exit_status);
         }
 
-        // 1. 先关域强杀所有残留孤儿进程（确保管道与 IPC 写端 writers == 0），彻底消除孤儿持管导致的排空死锁
-        let flags = if abort { DOMAIN_CLOSE_ABORT } else { 0 };
-        let mut receipt = ExecutionReceipt::default();
-        let close_rc = sys_domain_close(dom_id, flags, Some(&mut receipt));
+        // 1. 先关域强杀所有残留孤儿进程（确保管道与 IPC 写端 writers == 0），已关闭的域在重试时跳过重复 close 并保留原回执
+        let (close_rc, mut receipt) = if !self.sessions[idx].domain_closed {
+            let flags = if effective_abort { DOMAIN_CLOSE_ABORT } else { 0 };
+            let mut r = ExecutionReceipt::default();
+            let rc = sys_domain_close(dom_id, flags, Some(&mut r));
+            if rc == 0 {
+                self.sessions[idx].domain_closed = true;
+                self.sessions[idx].receipt = r;
+            }
+            (rc, r)
+        } else {
+            (0, self.sessions[idx].receipt)
+        };
 
         if cpid > 0 {
             let mut st = 0i32;
@@ -1172,16 +1191,17 @@ impl BrokerDaemon {
         }
 
         // 若子进程在 sys_domain_enter_session 前失败退出（内核域未记录到 root_pid 退出码），回填 waitpid 退出码
-        if !abort && receipt.exit_code == 0 {
+        if !effective_abort && self.sessions[idx].domain_closed && receipt.exit_code == 0 {
             if let Some(st) = reaped_exit {
                 if st != 0 {
                     receipt.exit_code = st as i64;
+                    self.sessions[idx].receipt.exit_code = receipt.exit_code;
                 }
             }
         }
 
         // 2. 域已关闭且所有写端已退出：完整排空 stdout、stderr、fd_broker 至 EOF（不截断在 16 KiB，尾排空禁重入）
-        if !abort && close_rc == 0 {
+        if !effective_abort && self.sessions[idx].domain_closed {
             while !self.protocol_failed && self.sessions[idx].fd_stdout >= 0 {
                 if !self.drain_pipe_to_host(idx, false) {
                     break;
@@ -1198,12 +1218,23 @@ impl BrokerDaemon {
                 }
             }
         }
-        self.close_session_fds(idx);
+        // 自然退出且 sys_domain_close 失败时保留输出 FD，待重试关域成功并完成排空后再关闭
+        if effective_abort || self.sessions[idx].domain_closed {
+            self.close_session_fds(idx);
+        }
 
         let mut cpu_stats = DomainCpuStats::default();
-        let stats_rc = sys_domain_stats_v1(dom_id, &mut cpu_stats);
+        let stats_rc = if self.sessions[idx].domain_closed {
+            sys_domain_stats_v1(dom_id, &mut cpu_stats)
+        } else {
+            close_rc
+        };
         let mut quota_snap = DomainQuotaSnapshot::default();
-        let quota_rc = sys_domain_quota_snapshot(dom_id, &mut quota_snap);
+        let quota_rc = if self.sessions[idx].domain_closed {
+            sys_domain_quota_snapshot(dom_id, &mut quota_snap)
+        } else {
+            close_rc
+        };
 
         if close_rc != 0 || stats_rc != 0 || quota_rc != 0 {
             print("[vexel_brokerd] finalize_session syscall failed dom=");
@@ -1215,7 +1246,7 @@ impl BrokerDaemon {
             print(" quota=");
             print_i64(quota_rc);
             print("\n");
-            if close_rc == 0 {
+            if self.sessions[idx].domain_closed {
                 self.sessions[idx].state = SessionState::Stopped;
             }
             self.sessions[idx].has_receipt = false;
@@ -1234,7 +1265,7 @@ impl BrokerDaemon {
         self.build_receipt_196(idx, &mut bin_rcpt);
         self.send_message(MSG_RECEIPT_SNAPSHOT, dom_id, &bin_rcpt);
 
-        if !abort {
+        if !effective_abort {
             let mut jbuf = [0u8; 256];
             let mut w = BufWriter::new(&mut jbuf);
             w.push_bytes(b"{\"session_domain_id\":");
@@ -1280,7 +1311,8 @@ impl BrokerDaemon {
                 } else {
                     None
                 };
-                let _ = self.finalize_session(i, false, st);
+                let orig_abort = self.sessions[i].finalize_abort;
+                let _ = self.finalize_session(i, orig_abort, st);
             }
             i += 1;
         }
@@ -1916,13 +1948,21 @@ impl BrokerDaemon {
             return;
         }
 
-        // 若 rel_path 含子目录，创建中间目录并登记
+        // 若 rel_path 含子目录，创建中间目录并校验 sys_mkdir 返回值（仅接受 0 或 -EEXIST），成功即登记
         let mut scan = prefix_len;
         while scan < full_len {
             if full_path[scan] == b'/' {
                 let saved = full_path[scan];
                 full_path[scan] = 0;
-                let _ = sys_mkdir(&full_path[..scan + 1], 0o755);
+                let mk_rc = sys_mkdir(&full_path[..scan + 1], 0o755);
+                if mk_rc != 0 && mk_rc != EEXIST {
+                    self.send_message(
+                        MSG_INPUT_FILE_PUT_ACK,
+                        session_domain_id,
+                        b"{\"ok\":false,\"error\":\"mkdir_failed\"}",
+                    );
+                    return;
+                }
                 let s = &mut self.sessions[idx];
                 let mut seen = false;
                 let mut d_i = 0;
@@ -1959,24 +1999,44 @@ impl BrokerDaemon {
             );
             return;
         }
+
+        // 文件一旦创建立即登记清理责任（去重覆盖同路径）；写失败时尝试 unlink，仅 unlink 成功/ENOENT 才撤销登记
+        let mut newly_registered = false;
+        {
+            let s = &mut self.sessions[idx];
+            let mut seen_file = false;
+            let mut f_i = 0;
+            while f_i < s.input_file_count {
+                if s.input_file_lens[f_i] == full_len
+                    && &s.input_files[f_i][..full_len] == &full_path[..full_len]
+                {
+                    seen_file = true;
+                    break;
+                }
+                f_i += 1;
+            }
+            if !seen_file && s.input_file_count < MAX_INPUT_FILES {
+                let slot = s.input_file_count;
+                s.input_files[slot][..full_len + 1].copy_from_slice(&full_path[..full_len + 1]);
+                s.input_file_lens[slot] = full_len;
+                s.input_file_count += 1;
+                newly_registered = true;
+            }
+        }
+
         let ok = write_all_raw(fd as u64, file_bytes);
         let _ = sys_close(fd as u64);
         if !ok {
+            let ul_rc = sys_unlink(&full_path[..full_len + 1], 0);
+            if newly_registered && (ul_rc == 0 || ul_rc == ENOENT) {
+                self.sessions[idx].input_file_count -= 1;
+            }
             self.send_message(
                 MSG_INPUT_FILE_PUT_ACK,
                 session_domain_id,
                 b"{\"ok\":false,\"error\":\"write_failed\"}",
             );
             return;
-        }
-
-        // 登记文件以便 SESSION_DESTROY 时干净清理
-        let s = &mut self.sessions[idx];
-        if s.input_file_count < MAX_INPUT_FILES {
-            let slot = s.input_file_count;
-            s.input_files[slot][..full_len + 1].copy_from_slice(&full_path[..full_len + 1]);
-            s.input_file_lens[slot] = full_len;
-            s.input_file_count += 1;
         }
 
         let mut resp = [0u8; 96];
@@ -2271,6 +2331,7 @@ impl BrokerDaemon {
                 let mut quota_snap = DomainQuotaSnapshot::default();
                 let quota_rc = sys_domain_quota_snapshot(session_domain_id, &mut quota_snap);
                 if close_rc == 0 {
+                    self.sessions[idx].domain_closed = true;
                     self.sessions[idx].inputs_frozen = true;
                     self.sessions[idx].state = SessionState::Stopped;
                 }
@@ -2359,7 +2420,12 @@ impl BrokerDaemon {
         };
         if self.sessions[idx].state == SessionState::Running || self.sessions[idx].finalize_pending
         {
-            if !self.finalize_session(idx, true, None) {
+            let target_abort = if self.sessions[idx].finalize_pending {
+                self.sessions[idx].finalize_abort
+            } else {
+                true
+            };
+            if !self.finalize_session(idx, target_abort, None) {
                 self.send_message(
                     MSG_DESTROY_CONFIRMED,
                     session_domain_id,
@@ -2377,6 +2443,7 @@ impl BrokerDaemon {
                 );
                 return;
             }
+            self.sessions[idx].domain_closed = true;
             self.sessions[idx].state = SessionState::Stopped;
         }
         let wt_id = self.sessions[idx].wt_id;
