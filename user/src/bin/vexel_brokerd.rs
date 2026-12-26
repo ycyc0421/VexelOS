@@ -3,7 +3,7 @@
 //! 核心职责：
 //! - 通过 `SANDBOX_OP_OPEN_BROKER_COM2` 独占打开 `COM2 (0x2F8, IRQ 3)` 128 KiB 中断驱动双工通道；
 //! - 严格逐字节实现 `VXCR v1` 40B 小端帧头 + 载荷 + 4B IEEE 802.3 CRC32：
-//!   - 双向 1-based 严格递增 `seq`（包含 `0x010F FRAME_ACK` 在内零特例豁免）；
+//!   - 每次合法 HELLO 握手后双向 1-based 严格递增 `seq`（包含 `0x010F FRAME_ACK` 在内零特例豁免）；
 //!   - 非零随机 `guest_boot_id`（`SYS_GETRANDOM`）握手锁定；
 //!   - 单片消息绝不单独置 `STREAM_EOF`，多片大消息支持至 `524_292` B / `512` 片并逐片 `ACK_REQ` + `0x010F FRAME_ACK`（方案 A：`session_domain_id=0, payload_len=8, ack_seq:u64_le`）；
 //!   - 任何魔数/版本/未知类型/CRC32/seq/boot_id/分片违规或 COM2 RX overrun (`-EIO`) 立即 Fail-Closed；
@@ -73,6 +73,9 @@ const MSG_STDOUT_CHUNK: u16 = 0x0210;
 const MSG_STDERR_CHUNK: u16 = 0x0211;
 
 const MAX_SESSIONS: usize = 4;
+const MIN_SESSION_QUOTA_PAGES: u32 = 16;
+const MAX_SESSION_QUOTA_PAGES: u32 = 32_768;
+const DEFAULT_SESSION_QUOTA_PAGES: u32 = 4096;
 const MAX_INPUT_FILES: usize = 16;
 const MAX_INPUT_DIRS: usize = 32;
 const MAX_ARGS: usize = 12;
@@ -362,6 +365,34 @@ fn json_get_u64(json: &[u8], key: &[u8]) -> Option<u64> {
     if digits > 0 { Some(val) } else { None }
 }
 
+// Missing and zero quotas request defaults. A malformed or overflowing value
+// must never fall back to a different budget or be parsed as a numeric prefix.
+fn quota_pages(json: &[u8], key: &[u8]) -> Option<u32> {
+    let Some(start) = find_json_key(json, key) else {
+        return Some(0);
+    };
+    let rest = &json[start..];
+    let end = rest.iter().position(|&b| matches!(b, b',' | b'}'))?;
+    let digits = rest[..end].trim_ascii_end();
+    if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0')
+        || !digits.iter().all(u8::is_ascii_digit)
+        || find_json_key(&rest[end..], key).is_some()
+    {
+        return None;
+    }
+    core::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+fn session_quotas(payload: &[u8]) -> Option<(u32, u32)> {
+    let session = match quota_pages(payload, b"session_quota_pages")? {
+        0 => DEFAULT_SESSION_QUOTA_PAGES,
+        pages @ MIN_SESSION_QUOTA_PAGES..=MAX_SESSION_QUOTA_PAGES => pages,
+        _ => return None,
+    };
+    let tool = quota_pages(payload, b"tool_quota_pages")?;
+    (tool <= session).then_some((session, tool))
+}
+
 fn json_parse_string_at(json: &[u8], start_quote: usize, out: &mut [u8]) -> Option<(usize, usize)> {
     if start_quote >= json.len() || json[start_quote] != b'"' {
         return None;
@@ -451,6 +482,30 @@ fn oom_scope_str(code: u32) -> &'static [u8] {
         DOMAIN_OOM_SCOPE_SESSION => b"session",
         _ => b"none",
     }
+}
+
+// Only the payload length varies within a fresh HELLO header.
+fn hello_prefix(bytes: &[u8]) -> bool {
+    let mut header = [0u8; VXCR_HEADER_LEN];
+    header[..4].copy_from_slice(&VXCR_MAGIC.to_le_bytes());
+    header[4..6].copy_from_slice(&VXCR_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&MSG_HELLO_REQ.to_le_bytes());
+    header[32..40].copy_from_slice(&1u64.to_le_bytes());
+    bytes.iter().zip(header).enumerate().all(|(i, (&actual, expected))| {
+        (12..16).contains(&i) || actual == expected
+    })
+}
+
+// None means incomplete. Length and CRC must both pass before resynchronizing.
+fn frame_crc_valid(bytes: &[u8]) -> Option<bool> {
+    let header = bytes.get(..VXCR_HEADER_LEN)?;
+    let len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;
+    if len > VXCR_MAX_FRAME_PAYLOAD {
+        return Some(false);
+    }
+    let end = VXCR_HEADER_LEN + len;
+    let crc = u32::from_le_bytes(bytes.get(end..end + VXCR_CRC_LEN)?.try_into().ok()?);
+    Some(crc32_ieee_parts(header, &bytes[VXCR_HEADER_LEN..end]) == crc)
 }
 
 fn is_known_msg_type(mt: u16) -> bool {
@@ -552,6 +607,13 @@ struct SessionSlot {
 }
 
 impl SessionSlot {
+    fn reset_reassembly(&mut self) {
+        self.reasm_active = false;
+        self.reasm_msg_type = 0;
+        self.reasm_chunks = 0;
+        self.reasm_len = 0;
+    }
+
     fn reset_runtime(&mut self) {
         self.state = SessionState::Empty;
         self.domain_id = 0;
@@ -571,10 +633,7 @@ impl SessionSlot {
         self.ipc_rx_len = 0;
         self.ipc_tx_off = 0;
         self.ipc_tx_len = 0;
-        self.reasm_active = false;
-        self.reasm_msg_type = 0;
-        self.reasm_chunks = 0;
-        self.reasm_len = 0;
+        self.reset_reassembly();
         self.has_receipt = false;
         self.finalize_pending = false;
         self.finalize_abort = false;
@@ -615,7 +674,7 @@ struct BrokerDaemon {
     boot_id: u64,
     clock_khz: u64,
     clock_calibrated: bool,
-    handshake_done: bool,
+    connection_epoch: u64,
     protocol_failed: bool,
     in_send_ack_wait: bool,
 
@@ -626,6 +685,7 @@ struct BrokerDaemon {
     // Arena pointers
     com2_rx_ptr: *mut u8,
     com2_rx_len: usize,
+    idle_rx_len: usize,
     com2_tx_ptr: *mut u8,
     vm_reasm_ptr: *mut u8,
     vm_reasm_active: bool,
@@ -868,24 +928,32 @@ impl BrokerDaemon {
             // 使用仅注册 com2_fd 的专用 com2_epfd，彻底杜绝并发会话水平触发 FD 0ms 惊群唤醒打满 spin 或饿死 COM2；
             // 等待期间仅实时处理 FRAME_ACK，其余完整逻辑消息暂存至 deferred 队列待外层循环分发。
             let mut spin = 0u32;
-            let prev_wait = self.in_send_ack_wait;
+            let epoch = self.connection_epoch;
             self.in_send_ack_wait = true;
             while !self.protocol_failed && self.last_rx_ack_seq < chunk_seq {
                 let ack_before = self.last_rx_ack_seq;
                 let mut evs = [EpollEvent::default(); 2];
                 let n = sys_epoll_wait(self.com2_epfd, &mut evs, 20);
+                if n == 0 {
+                    self.note_rx_idle();
+                }
                 if n > 0 {
                     let mut k = 0usize;
                     while k < n as usize && !self.protocol_failed {
                         let (kind, _) = decode_ev(evs[k].data);
                         if kind == EV_KIND_COM2 {
                             if (evs[k].events & EPOLLERR) != 0 {
-                                self.in_send_ack_wait = prev_wait;
+                                self.in_send_ack_wait = false;
                                 self.enter_fail_closed("COM2 EPOLLERR waiting for FRAME_ACK");
                                 return;
                             }
                             if (evs[k].events & EPOLLIN) != 0 {
                                 self.on_com2_readable();
+                                if self.connection_epoch != epoch {
+                                    // The new peer never saw the old stream's first chunk.
+                                    self.in_send_ack_wait = false;
+                                    return;
+                                }
                             }
                         }
                         k += 1;
@@ -894,7 +962,7 @@ impl BrokerDaemon {
                 if self.last_rx_ack_seq == ack_before {
                     spin += 1;
                     if spin > 1000 {
-                        self.in_send_ack_wait = prev_wait;
+                        self.in_send_ack_wait = false;
                         self.enter_fail_closed("timeout waiting for host FRAME_ACK");
                         return;
                     }
@@ -902,7 +970,7 @@ impl BrokerDaemon {
                     spin = 0;
                 }
             }
-            self.in_send_ack_wait = prev_wait;
+            self.in_send_ack_wait = false;
             off = end;
         }
     }
@@ -1324,6 +1392,23 @@ impl BrokerDaemon {
     // COM2 帧解析与分片重组
     // ========================================================================
 
+    // UART has no socket EOF. Remember a possible disconnect only at an idle
+    // boundary with an unfinished frame. Never scan arbitrary payload offsets.
+    fn note_rx_idle(&mut self) {
+        if self.connection_epoch != 0 && self.idle_rx_len == 0 {
+            self.idle_rx_len = self.com2_rx_len;
+        }
+    }
+
+    // Keep any bytes pipelined after this frame, including a partial next header.
+    fn consume_frame(&mut self, len: usize) {
+        self.idle_rx_len = 0;
+        self.com2_rx_len -= len;
+        unsafe {
+            ptr::copy(self.com2_rx_ptr.add(len), self.com2_rx_ptr, self.com2_rx_len);
+        }
+    }
+
     #[inline(never)]
     fn on_com2_readable(&mut self) {
         if self.protocol_failed {
@@ -1347,6 +1432,26 @@ impl BrokerDaemon {
             ptr::copy_nonoverlapping(tmp.as_ptr(), self.com2_rx_ptr.add(self.com2_rx_len), add);
         }
         self.com2_rx_len += add;
+
+        if self.idle_rx_len > 0 {
+            let bytes = unsafe { core::slice::from_raw_parts(self.com2_rx_ptr, self.com2_rx_len) };
+            // A complete valid original frame always takes precedence, even
+            // when its payload contains another encoded frame.
+            if !matches!(frame_crc_valid(bytes), Some(true)) {
+                let fresh = &bytes[self.idle_rx_len..];
+                if hello_prefix(fresh) {
+                    match frame_crc_valid(fresh) {
+                        None => return,
+                        Some(false) => {
+                            self.enter_fail_closed("CRC32 mismatch");
+                            return;
+                        }
+                        Some(true) => self.consume_frame(self.idle_rx_len),
+                    }
+                }
+            }
+            self.idle_rx_len = 0;
+        }
 
         loop {
             if self.protocol_failed || self.com2_rx_len < VXCR_HEADER_LEN {
@@ -1417,36 +1522,34 @@ impl BrokerDaemon {
                 break;
             }
 
-            let crc_off = VXCR_HEADER_LEN + payload_len;
-            let expected_crc = u32::from_le_bytes([
-                rx_slice[crc_off],
-                rx_slice[crc_off + 1],
-                rx_slice[crc_off + 2],
-                rx_slice[crc_off + 3],
-            ]);
-            let actual_crc = crc32_ieee_parts(&rx_slice[0..40], &rx_slice[40..crc_off]);
-            if actual_crc != expected_crc {
+            if frame_crc_valid(rx_slice) != Some(true) {
                 self.enter_fail_closed("CRC32 mismatch");
+                return;
+            }
+            // Only a fully validated, standalone HELLO can start a new sequence
+            // space. Handle it immediately, even inside a previous FRAME_ACK wait.
+            if msg_type == MSG_HELLO_REQ {
+                if flags != 0 || session_domain_id != 0 || boot_id != 0 || seq != 1 {
+                    self.enter_fail_closed("invalid HELLO_REQ envelope");
+                    return;
+                }
+                self.consume_frame(total_frame);
+                self.handle_hello_req();
+                continue;
+            }
+            if self.connection_epoch == 0 {
+                self.enter_fail_closed("non-HELLO frame before handshake");
                 return;
             }
             if seq != self.rx_expected_seq {
                 self.enter_fail_closed("non-consecutive host seq");
                 return;
             }
-            self.rx_expected_seq = self.rx_expected_seq.wrapping_add(1);
-
-            if self.handshake_done {
-                if boot_id != self.boot_id {
-                    self.enter_fail_closed("boot_id mismatch after handshake");
-                    return;
-                }
-            } else if msg_type != MSG_HELLO_REQ {
-                self.enter_fail_closed("non-HELLO frame before handshake");
-                return;
-            } else if boot_id != 0 && boot_id != self.boot_id {
-                self.enter_fail_closed("invalid HELLO_REQ boot_id");
+            if boot_id != self.boot_id {
+                self.enter_fail_closed("boot_id mismatch after handshake");
                 return;
             }
+            self.rx_expected_seq = self.rx_expected_seq.wrapping_add(1);
 
             let is_chunk = (flags & VXCR_FLAG_STREAM_CHUNK) != 0;
             let is_eof = (flags & VXCR_FLAG_STREAM_EOF) != 0;
@@ -1568,14 +1671,7 @@ impl BrokerDaemon {
                 }
             }
 
-            // 消费该完整帧
-            let rem = self.com2_rx_len - total_frame;
-            if rem > 0 {
-                unsafe {
-                    ptr::copy(self.com2_rx_ptr.add(total_frame), self.com2_rx_ptr, rem);
-                }
-            }
-            self.com2_rx_len = rem;
+            self.consume_frame(total_frame);
 
             // 收到带 ACK_REQ 或 STREAM_CHUNK 的合法帧立即回复锁版方案 A 0x010F FRAME_ACK
             if msg_type != MSG_FRAME_ACK && (ack_req || is_chunk) {
@@ -1596,9 +1692,7 @@ impl BrokerDaemon {
                 let mt = self.sessions[sidx].reasm_msg_type;
                 let len = self.sessions[sidx].reasm_len;
                 let p = self.sessions[sidx].reasm_ptr;
-                self.sessions[sidx].reasm_active = false;
-                self.sessions[sidx].reasm_len = 0;
-                self.sessions[sidx].reasm_chunks = 0;
+                self.sessions[sidx].reset_reassembly();
                 self.dispatch_complete_msg(mt, session_domain_id, p, len);
             }
         }
@@ -1669,7 +1763,6 @@ impl BrokerDaemon {
     #[inline(never)]
     fn dispatch_logical_msg(&mut self, msg_type: u16, session_domain_id: u64, payload: &[u8]) {
         match msg_type {
-            MSG_HELLO_REQ => self.handle_hello_req(),
             MSG_SESSION_PREPARE => self.handle_session_prepare(payload),
             MSG_INPUT_FILE_PUT => self.handle_input_file_put(session_domain_id, payload),
             MSG_SESSION_START => self.handle_session_start(session_domain_id),
@@ -1682,12 +1775,17 @@ impl BrokerDaemon {
     }
 
     fn flush_deferred_msgs(&mut self) {
+        let epoch = self.connection_epoch;
         let mut idx = 0usize;
         while idx < self.deferred_count && !self.protocol_failed {
             let m = self.deferred_msgs[idx];
             let slice =
                 unsafe { core::slice::from_raw_parts(self.deferred_data_ptr.add(m.off), m.len) };
             self.dispatch_logical_msg(m.msg_type, m.session_domain_id, slice);
+            if self.connection_epoch != epoch {
+                // The queue now belongs to the new peer. Start at its first entry.
+                return;
+            }
             idx += 1;
         }
         self.deferred_count = 0;
@@ -1695,7 +1793,22 @@ impl BrokerDaemon {
     }
 
     fn handle_hello_req(&mut self) {
-        self.handshake_done = true;
+        // Reset only VXCR transport state. The VM identity, domain lifetimes,
+        // guest IPC buffers and destroy receipts survive supervisor restarts.
+        self.connection_epoch = self.connection_epoch.wrapping_add(1).max(1);
+        self.rx_expected_seq = 2;
+        self.tx_seq = 1;
+        self.last_rx_ack_seq = 0;
+        self.deferred_count = 0;
+        self.deferred_data_len = 0;
+        self.vm_reasm_active = false;
+        self.vm_reasm_msg_type = 0;
+        self.vm_reasm_chunks = 0;
+        self.vm_reasm_len = 0;
+        for session in &mut self.sessions {
+            session.reset_reassembly();
+        }
+
         let mut out = [0u8; 512];
         let mut w = BufWriter::new(&mut out);
         w.push_bytes(b"{\"v\":1,\"boot_id\":\"");
@@ -1708,6 +1821,10 @@ impl BrokerDaemon {
         w.push_bool(self.clock_calibrated);
         w.push_bytes(b",\"max_concurrent_sessions\":");
         w.push_u64(MAX_SESSIONS as u64);
+        w.push_bytes(b",\"min_session_quota_pages\":");
+        w.push_u64(MIN_SESSION_QUOTA_PAGES as u64);
+        w.push_bytes(b",\"max_session_quota_pages\":");
+        w.push_u64(MAX_SESSION_QUOTA_PAGES as u64);
         w.push_bytes(
             b",\"capabilities\":[\"multi_session_shared_host\",\"execution_receipt_v1\",\"domain_cpu_stats_v1\",\"reconcile_after_restart\",\"broker_fd_v1\"]}",
         );
@@ -1716,6 +1833,14 @@ impl BrokerDaemon {
 
     #[inline(never)]
     fn handle_session_prepare(&mut self, payload: &[u8]) {
+        let Some((session_quota_pages, tool_quota_pages)) = session_quotas(payload) else {
+            self.send_message(
+                MSG_SESSION_PREPARE,
+                0,
+                b"{\"ok\":false,\"error\":\"quota_out_of_range\"}",
+            );
+            return;
+        };
         let Some(slot_idx) = self.alloc_slot() else {
             self.send_message(
                 MSG_SESSION_PREPARE,
@@ -1725,12 +1850,6 @@ impl BrokerDaemon {
             return;
         };
 
-        let session_quota_pages = json_get_u64(payload, b"session_quota_pages")
-            .unwrap_or(4096)
-            .clamp(16, 32_768) as u32;
-        let tool_quota_pages = json_get_u64(payload, b"tool_quota_pages")
-            .unwrap_or(0)
-            .min(session_quota_pages as u64) as u32;
         let cpu_weight = json_get_u64(payload, b"cpu_weight")
             .unwrap_or(100)
             .clamp(10, 1000) as u32;
@@ -2636,6 +2755,9 @@ impl BrokerDaemon {
         let mut events = [EpollEvent::default(); 16];
         while !self.protocol_failed {
             let n = sys_epoll_wait(self.epfd, &mut events, 50);
+            if n == 0 {
+                self.note_rx_idle();
+            }
             if n > 0 {
                 let mut i = 0usize;
                 while i < n as usize && !self.protocol_failed {

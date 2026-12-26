@@ -1,5 +1,6 @@
 //! Linux process-wide state lives with the shared address space. Thread state
 //! follows the scheduler task, including across CPU migrations.
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -34,6 +35,8 @@ impl Thread {
 }
 
 pub(crate) struct Process {
+    pub cmdline: IrqSpinLock<String>,
+    pub session_start: AtomicU64,
     pub workers: AtomicU32,
     pub session: AtomicU32,
     pub pgid: AtomicU32,
@@ -48,6 +51,8 @@ pub(crate) struct Process {
 impl Process {
     pub fn new() -> Self {
         Self {
+            cmdline: IrqSpinLock::new(String::new()),
+            session_start: AtomicU64::new(pit::ticks()),
             workers: AtomicU32::new(0),
             session: AtomicU32::new(0),
             pgid: AtomicU32::new(0),
@@ -60,7 +65,18 @@ impl Process {
         }
     }
 
+    pub fn set_cmdline(&self, argv: &[String]) {
+        let mut args = String::new();
+        for arg in argv {
+            args.push_str(arg);
+            args.push('\0');
+        }
+        *self.cmdline.lock() = args;
+    }
+
     pub fn inherit(&self, parent: &Self) {
+        *self.cmdline.lock() = parent.cmdline.lock().clone();
+        self.session_start.store(parent.session_start.load(Ordering::Acquire), Ordering::Release);
         self.session
             .store(parent.session.load(Ordering::Acquire), Ordering::Release);
         self.pgid

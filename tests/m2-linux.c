@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dirent.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -181,12 +184,122 @@ struct worker {
     pid_t pid;
 };
 
+static void check_self(void) {
+    char link[32], pid[32];
+    int len = snprintf(pid, sizeof pid, "%d", getpid());
+    CHECK(readlink("/proc/self", link, sizeof link) == len);
+    CHECK(!memcmp(pid, link, len));
+}
+
+static char contents[16384];
+
+static size_t read_proc(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    size_t used = 0;
+    for (;;) {
+        CHECK(used + 47 < sizeof contents);
+        ssize_t n = read(fd, contents + used, 47);
+        CHECK(n >= 0);
+        if (!n) break;
+        used += n;
+    }
+    contents[used] = 0;
+    CHECK(read(fd, contents, 1) == 0 && close(fd) == 0);
+    return used;
+}
+
+static void proc_tests(const char *mode) {
+    check_self();
+    struct stat st;
+    CHECK(lstat("/proc/self", &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(stat("/proc/self", &st) == 0 && S_ISDIR(st.st_mode));
+    char path[96], link[96] = {0};
+    const char exe[] = "/usr/bin/m2_linux";
+    CHECK(readlink("/proc/self/exe", link, sizeof link) == sizeof exe - 1);
+    CHECK(!strcmp(link, exe));
+    CHECK(readlink("/proc/self/exe", link, 2) == 2);
+    CHECK(read_proc("/proc/self/cmdline") == sizeof "m2_linux" + strlen(mode) + 1);
+    CHECK(!strcmp(contents, "m2_linux") && !strcmp(contents + sizeof "m2_linux", mode));
+    CHECK(read_proc("/proc/self/status") && strstr(contents, "Threads:\t1\n"));
+    snprintf(path, sizeof path, "Pid:\t%d\n", getpid());
+    CHECK(strstr(contents, path));
+    CHECK(read_proc("/proc/self/stat"));
+    snprintf(path, sizeof path, "%d (m2_linux) ", getpid());
+    CHECK(!strncmp(contents, path, strlen(path)));
+    CHECK(read_proc("/proc/meminfo") && strstr(contents, "MemTotal: 16384 kB\n"));
+    CHECK(!strstr(contents, "Slab"));
+    CHECK(read_proc("/proc/cpuinfo") && strstr(contents, "processor"));
+    CHECK(read_proc("/proc/uptime") && strchr(contents, '.'));
+    CHECK(open("/proc/schedstat", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(open("/proc/4294967296/status", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(open("/proc/self/maps/other", O_RDONLY) == -1 && errno == ENOTDIR);
+    CHECK(open("/proc/self/status", O_RDWR) == -1 && errno == EROFS);
+    CHECK(open("/proc/meminfo", O_RDONLY | O_TRUNC) == -1 && errno == EROFS);
+    CHECK(open("/proc/self/../../mnt/ext4", O_RDONLY) == -1 && errno == EACCES);
+
+    int fd = open("/proc/self", O_DIRECTORY | O_RDONLY);
+    CHECK(fd >= 0);
+    int maps = openat(fd, "maps", O_RDONLY);
+    CHECK(maps >= 0);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", maps);
+    memset(link, 0, sizeof link);
+    CHECK(readlink(path, link, sizeof link) > 0 && !strcmp(link, "/proc/self/maps"));
+    CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(stat(path, &st) == 0 && S_ISREG(st.st_mode));
+    CHECK(open(path, O_RDONLY) == -1 && errno == EACCES);
+    CHECK(open("/proc/self/fd/4294967295", O_RDONLY) == -1 && errno == ENOENT);
+    DIR *dir = opendir("/proc/self/fd");
+    CHECK(dir);
+    int seen = 0;
+    for (struct dirent *e; (e = readdir(dir)); )
+        if (!strcmp(e->d_name, strrchr(path, '/') + 1)) seen = e->d_type == DT_LNK;
+    CHECK(seen && !closedir(dir));
+    CHECK(!close(maps) && !close(fd));
+    CHECK(readlink(path, link, sizeof link) == -1 && errno == ENOENT);
+
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    CHECK(mmap(NULL, 0, PROT_READ, flags, -1, 0) == MAP_FAILED && errno == EINVAL);
+    char *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, flags, -1, 0);
+    CHECK(mem != MAP_FAILED);
+    mem[0] = 42;
+    // musl rounds addresses down before invoking the kernel.
+    CHECK(syscall(SYS_mprotect, mem + 1, 1, PROT_READ) == -1 && errno == EINVAL);
+    CHECK(!mprotect(mem, 4096, PROT_READ) && mem[0] == 42);
+    snprintf(path, sizeof path, "%08lx-%08lx r--p", (unsigned long)mem, (unsigned long)mem + 4096);
+    CHECK(read_proc("/proc/self/maps") && strstr(contents, path) && strstr(contents, "[stack]"));
+    CHECK(!mprotect(mem, 4096, PROT_READ | PROT_WRITE));
+    mem[0] = 43;
+    CHECK(!munmap(mem, 4096));
+    CHECK(mprotect(mem, 4096, PROT_READ) == -1 && errno == ENOMEM);
+
+    pid_t parent = getpid();
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        check_self();
+        const char *files[] = {"cmdline", "stat", "status", "maps"};
+        for (unsigned i = 0; i < sizeof files / sizeof files[0]; i++) {
+            snprintf(path, sizeof path, "/proc/%d/%s", parent, files[i]);
+            CHECK(read_proc(path));
+        }
+        snprintf(path, sizeof path, "/proc/%d/fd/1", parent);
+        CHECK(readlink(path, link, sizeof link) == -1 && errno == ENOENT);
+        _exit(0);
+    }
+    CHECK(reap(child) == 0);
+    snprintf(path, sizeof path, "/proc/%d/status", child);
+    CHECK(open(path, O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(syscall(SYS_wait4, child, NULL, 0, NULL) == -1 && errno == ECHILD);
+}
+
 static void *run(void *arg) {
     struct worker *w = arg;
     CHECK(local == 0);
     local = w->step;
     w->tid = syscall(SYS_gettid);
     w->pid = getpid();
+    check_self();
     CHECK(!pthread_mutex_lock(&mutex));
     ready++;
     CHECK(!pthread_cond_broadcast(&cond));
@@ -270,12 +383,15 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(argv[1], "exec")) {
+        CHECK(read_proc("/proc/self/cmdline") == sizeof "m2_linux\0exec");
+        CHECK(!memcmp(contents, "m2_linux\0exec", sizeof "m2_linux\0exec"));
         CHECK(fcntl(20, F_GETFD) == -1 && errno == EBADF);
         CHECK(fcntl(21, F_GETFD) == 0);
         return 42;
     }
 
     int p[2];
+    proc_tests(argv[1]);
     CHECK(syscall(SYS_pipe, p) == 0);
     _mm_setcsr(0x7f80);
     long pid, inherited;
