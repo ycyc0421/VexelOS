@@ -64,7 +64,7 @@ DEFAULT_ISO_DEPS := \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker-*.ld kernel/src/*.rs kernel/src/*/*.rs kernel/src/*/*/*.rs kernel/src/*/*/*/*.rs) \
 	$(wildcard user/Cargo.toml user/build.rs user/linker-*.ld user/src/*.rs user/src/*/*.rs user/src/bin/*.rs user/src/bin/*/*.rs user/src/exp_e/*.rs)
 
-.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke test-m1-broker test-m4-harness test-m2-linux test-m3-dyn bench screenshot grade check-labs check-solutions iso-rv64 iso-smoke-rv64 verify-iso-rv64 test-smoke-rv64 clean
+.PHONY: help all docker-image build iso iso-smoke verify-iso verify-x86_64 run run-bios run-uefi test-smoke test-m1-broker test-m4-harness test-m5-bench test-m2-linux test-m3-dyn bench screenshot grade check-labs check-solutions iso-rv64 iso-smoke-rv64 verify-iso-rv64 test-smoke-rv64 clean
 
 help:
 	@echo "VexelOS v0.7.0 Makefile targets:"
@@ -115,6 +115,8 @@ iso-smoke:
 verify-iso: $(DEFAULT_ISO)
 	$(DOCKER_RUN) bash scripts/verify-iso.sh $(DEFAULT_ISO)
 
+verify-x86_64: verify-iso
+
 run: run-uefi
 
 run-bios: $(DEFAULT_ISO)
@@ -151,6 +153,9 @@ test-m1-broker: $(DEFAULT_ISO)
 
 test-m4-harness: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) python3 scripts/test-m1-vexel-cr-v1.py --iso $(DEFAULT_ISO) --m4-only
+
+test-m5-bench: $(DEFAULT_ISO)
+	$(DOCKER_RUN_KVM) python3 scripts/bench-m5-1vm-nagent.py --iso $(DEFAULT_ISO)
 
 bench: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) bash scripts/run-bench.sh $(DEFAULT_ISO) $(BENCH_OUT)

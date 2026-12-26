@@ -7,7 +7,7 @@
 //!   - 非零随机 `guest_boot_id`（`SYS_GETRANDOM`）握手锁定；
 //!   - 单片消息绝不单独置 `STREAM_EOF`，多片大消息支持至 `524_292` B / `512` 片并逐片 `ACK_REQ` + `0x010F FRAME_ACK`（方案 A：`session_domain_id=0, payload_len=8, ack_seq:u64_le`）；
 //!   - 任何魔数/版本/未知类型/CRC32/seq/boot_id/分片违规或 COM2 RX overrun (`-EIO`) 立即 Fail-Closed；
-//! - 单 VM 多并发独立会话（`MAX_SESSIONS = 4`）：每个会话独立父 `Session` 账本、独立 `/wt` 工作空间分支、
+//! - 单 VM 多并发独立会话（`MAX_SESSIONS = 8`）：每个会话独立父 `Session` 账本、独立 `/wt` 工作空间分支、
 //!   独立只读冻结 `/inputs` 目录与独立 `AgentDomain`，单会话 `SESSION_CANCEL` 跨核强杀进程树对其他并发会话零波及；
 //! - 向子进程注入收窄能力句柄 `FD 3`（`CR_BROKER_FD=3`，仅 `READ|WRITE|STAT`）与 stdout/stderr 管道，
 //!   在 `EventPoll` 循环中无阻塞双向中继 `[u32_le len][utf8_json]` (`0x0201`) 与 `0x0210/0x0211`（绝不混入 `COM1`），
@@ -73,7 +73,7 @@ const MSG_BROKER_IPC: u16 = 0x0201;
 const MSG_STDOUT_CHUNK: u16 = 0x0210;
 const MSG_STDERR_CHUNK: u16 = 0x0211;
 
-const MAX_SESSIONS: usize = 4;
+const MAX_SESSIONS: usize = 8;
 const MIN_SESSION_QUOTA_PAGES: u32 = 16;
 const MAX_SESSION_QUOTA_PAGES: u32 = 32_768;
 const DEFAULT_SESSION_QUOTA_PAGES: u32 = 4096;
@@ -737,6 +737,8 @@ struct BrokerDaemon {
     tx_seq: u64,
     rx_expected_seq: u64,
     last_rx_ack_seq: u64,
+    // 数据面轮转游标；控制面仍在每轮 epoll 的第一阶段处理。
+    tx_rr_cursor: usize,
 
     // Arena pointers
     com2_rx_ptr: *mut u8,
@@ -844,6 +846,7 @@ impl BrokerDaemon {
             d.clock_calibrated = clk.calibrated != 0;
             d.tx_seq = 1;
             d.rx_expected_seq = 1;
+            d.tx_rr_cursor = 0;
         }
         true
     }
@@ -1877,6 +1880,8 @@ impl BrokerDaemon {
         w.push_bool(self.clock_calibrated);
         w.push_bytes(b",\"max_concurrent_sessions\":");
         w.push_u64(MAX_SESSIONS as u64);
+        w.push_bytes(b",\"max_sessions\":");
+        w.push_u64(MAX_SESSIONS as u64);
         w.push_bytes(b",\"min_session_quota_pages\":");
         w.push_u64(MIN_SESSION_QUOTA_PAGES as u64);
         w.push_bytes(b",\"max_session_quota_pages\":");
@@ -2830,45 +2835,57 @@ impl BrokerDaemon {
                 self.note_rx_idle();
             }
             if n > 0 {
+                // Phase 1 is exclusively COM2.  This makes incoming control
+                // frames (cancel/destroy/query and FRAME_ACK) observable before
+                // any tenant can consume another data-plane quantum.
                 let mut i = 0usize;
                 while i < n as usize && !self.protocol_failed {
                     let ev = events[i];
-                    let (kind, slot) = decode_ev(ev.data);
-                    match kind {
-                        EV_KIND_COM2 => {
-                            if (ev.events & EPOLLERR) != 0 {
-                                self.enter_fail_closed("COM2 EPOLLERR (overrun)");
-                                break;
-                            }
-                            if (ev.events & EPOLLIN) != 0 {
-                                self.on_com2_readable();
-                            }
+                    let (kind, _) = decode_ev(ev.data);
+                    if kind == EV_KIND_COM2 {
+                        if (ev.events & EPOLLERR) != 0 {
+                            self.enter_fail_closed("COM2 EPOLLERR (overrun)");
+                            break;
                         }
-                        EV_KIND_BROKER_IPC if slot < MAX_SESSIONS => {
-                            if (ev.events & EPOLLOUT) != 0 {
-                                self.flush_session_ipc_tx(slot);
-                            }
-                            if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
-                                let _ = self.on_broker_ipc_readable(slot, true);
-                            }
-                        }
-                        EV_KIND_STDOUT if slot < MAX_SESSIONS => {
-                            if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
-                                let _ = self.drain_pipe_to_host(slot, false);
-                            }
-                        }
-                        EV_KIND_STDERR if slot < MAX_SESSIONS => {
-                            if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
-                                let _ = self.drain_pipe_to_host(slot, true);
-                            }
-                        }
-                        _ => {}
-                    }
-                    if !self.protocol_failed && self.deferred_count > 0 {
-                        self.flush_deferred_msgs();
+                        if (ev.events & EPOLLIN) != 0 { self.on_com2_readable(); }
                     }
                     i += 1;
                 }
+                // Phase 2 gives each ready domain exactly one bounded quantum,
+                // beginning at the rotating cursor.  A noisy domain therefore
+                // cannot monopolize COM2 with repeated stdout/stderr reads.
+                let start = self.tx_rr_cursor % MAX_SESSIONS;
+                let mut step = 0usize;
+                while step < MAX_SESSIONS && !self.protocol_failed {
+                    let slot = (start + step) % MAX_SESSIONS;
+                    let mut j = 0usize;
+                    while j < n as usize && !self.protocol_failed {
+                        let ev = events[j];
+                        let (kind, ev_slot) = decode_ev(ev.data);
+                        if ev_slot == slot {
+                            match kind {
+                                EV_KIND_BROKER_IPC => {
+                                    if (ev.events & EPOLLOUT) != 0 { self.flush_session_ipc_tx(slot); }
+                                    if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
+                                        let _ = self.on_broker_ipc_readable(slot, true);
+                                    }
+                                }
+                                EV_KIND_STDOUT if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 => {
+                                    let _ = self.drain_pipe_to_host(slot, false);
+                                }
+                                EV_KIND_STDERR if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 => {
+                                    let _ = self.drain_pipe_to_host(slot, true);
+                                }
+                                _ => {}
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !self.protocol_failed && self.deferred_count > 0 { self.flush_deferred_msgs(); }
+                    step += 1;
+                }
+                self.tx_rr_cursor = (start + 1) % MAX_SESSIONS;
             }
             if !self.protocol_failed && self.deferred_count > 0 {
                 self.flush_deferred_msgs();
