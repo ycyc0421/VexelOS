@@ -102,6 +102,9 @@ const EV_KIND_COM2: u64 = 1;
 const EV_KIND_BROKER_IPC: u64 = 2;
 const EV_KIND_STDOUT: u64 = 3;
 const EV_KIND_STDERR: u64 = 4;
+const COM2_SLOT: usize = u32::MAX as usize;
+const SESSION_KINDS: [u64; 3] = [EV_KIND_BROKER_IPC, EV_KIND_STDOUT, EV_KIND_STDERR];
+const MAX_EVENTS: usize = 1 + MAX_SESSIONS * SESSION_KINDS.len();
 
 #[inline]
 const fn encode_ev(kind: u64, slot: usize) -> u64 {
@@ -613,6 +616,9 @@ struct SessionSlot {
     fd_stdout: i64,
     fd_stderr: i64,
     broker_epoll_out: bool,
+    fd_rr_cursor: usize,
+    readable: [bool; SESSION_KINDS.len()],
+    broker_writable: bool,
     inputs_frozen: bool,
     workspace_exec: bool,
 
@@ -678,6 +684,9 @@ impl SessionSlot {
         self.fd_stdout = -1;
         self.fd_stderr = -1;
         self.broker_epoll_out = false;
+        self.fd_rr_cursor = 0;
+        self.readable = [false; SESSION_KINDS.len()];
+        self.broker_writable = false;
         self.inputs_frozen = false;
         self.workspace_exec = false;
         self.inputs_dir_len = 0;
@@ -2826,30 +2835,70 @@ impl BrokerDaemon {
         self.flush_session_ipc_tx(idx);
     }
 
+    fn service_ready_fd(&mut self, slot: usize) {
+        let session = &mut self.sessions[slot];
+        let fds = [session.fd_broker, session.fd_stdout, session.fd_stderr];
+        for offset in 0..SESSION_KINDS.len() {
+            let index = (session.fd_rr_cursor + offset) % SESSION_KINDS.len();
+            let kind = SESSION_KINDS[index];
+            let read = session.readable[index];
+            let write = kind == EV_KIND_BROKER_IPC && session.broker_writable
+                && session.ipc_tx_off < session.ipc_tx_len;
+            if fds[index] < 0 || !(read || write) {
+                continue;
+            }
+
+            // Advance before callbacks so a slot reset always wins.
+            session.fd_rr_cursor = (index + 1) % SESSION_KINDS.len();
+            if kind == EV_KIND_BROKER_IPC {
+                if write {
+                    self.flush_session_ipc_tx(slot);
+                }
+                if read && self.sessions[slot].fd_broker >= 0 {
+                    let _ = self.on_broker_ipc_readable(slot, true);
+                }
+            } else {
+                let _ = self.drain_pipe_to_host(slot, kind == EV_KIND_STDERR);
+            }
+            return;
+        }
+    }
+
     #[inline(never)]
     fn run_loop(&mut self) -> ! {
-        let mut events = [EpollEvent::default(); 16];
+        let mut events = [EpollEvent::default(); MAX_EVENTS];
         while !self.protocol_failed {
             let n = sys_epoll_wait(self.epfd, &mut events, 50);
             if n == 0 {
                 self.note_rx_idle();
             }
             if n > 0 {
-                // Phase 1 is exclusively COM2.  This makes incoming control
-                // frames (cancel/destroy/query and FRAME_ACK) observable before
-                // any tenant can consume another data-plane quantum.
-                let mut i = 0usize;
-                while i < n as usize && !self.protocol_failed {
-                    let ev = events[i];
-                    let (kind, _) = decode_ev(ev.data);
+                // Snapshot before control dispatch. Destroy/recreate clears the
+                // old readiness through reset_runtime, even during deferred work.
+                for session in &mut self.sessions {
+                    session.readable.fill(false);
+                    session.broker_writable = false;
+                }
+                let mut control = 0;
+                for ev in &events[..n as usize] {
+                    let (kind, slot) = decode_ev(ev.data);
                     if kind == EV_KIND_COM2 {
-                        if (ev.events & EPOLLERR) != 0 {
-                            self.enter_fail_closed("COM2 EPOLLERR (overrun)");
-                            break;
+                        control |= ev.events;
+                    } else if slot < MAX_SESSIONS {
+                        if let Some(index) = SESSION_KINDS.iter().position(|&k| k == kind) {
+                            let session = &mut self.sessions[slot];
+                            session.readable[index] |= ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR) != 0;
+                            if kind == EV_KIND_BROKER_IPC {
+                                session.broker_writable |= ev.events & EPOLLOUT != 0;
+                            }
                         }
-                        if (ev.events & EPOLLIN) != 0 { self.on_com2_readable(); }
                     }
-                    i += 1;
+                }
+                // Phase 1 handles control before any tenant I/O.
+                if control & EPOLLERR != 0 {
+                    self.enter_fail_closed("COM2 EPOLLERR (overrun)");
+                } else if control & EPOLLIN != 0 {
+                    self.on_com2_readable();
                 }
                 // Phase 2 gives each ready domain exactly one bounded quantum,
                 // beginning at the rotating cursor.  A noisy domain therefore
@@ -2858,30 +2907,7 @@ impl BrokerDaemon {
                 let mut step = 0usize;
                 while step < MAX_SESSIONS && !self.protocol_failed {
                     let slot = (start + step) % MAX_SESSIONS;
-                    let mut j = 0usize;
-                    while j < n as usize && !self.protocol_failed {
-                        let ev = events[j];
-                        let (kind, ev_slot) = decode_ev(ev.data);
-                        if ev_slot == slot {
-                            match kind {
-                                EV_KIND_BROKER_IPC => {
-                                    if (ev.events & EPOLLOUT) != 0 { self.flush_session_ipc_tx(slot); }
-                                    if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
-                                        let _ = self.on_broker_ipc_readable(slot, true);
-                                    }
-                                }
-                                EV_KIND_STDOUT if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 => {
-                                    let _ = self.drain_pipe_to_host(slot, false);
-                                }
-                                EV_KIND_STDERR if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 => {
-                                    let _ = self.drain_pipe_to_host(slot, true);
-                                }
-                                _ => {}
-                            }
-                            break;
-                        }
-                        j += 1;
-                    }
+                    self.service_ready_fd(slot);
                     if !self.protocol_failed && self.deferred_count > 0 { self.flush_deferred_msgs(); }
                     step += 1;
                 }
@@ -2926,11 +2952,11 @@ pub extern "C" fn _start() -> ! {
     let com2_fd = com2_raw as u64;
     let epfd = epfd_raw as u64;
     let com2_epfd = com2_epfd_raw as u64;
-    if sys_epoll_ctl(epfd, EPOLL_CTL_ADD, com2_fd, EPOLLIN, encode_ev(EV_KIND_COM2, 0)) != 0 {
+    if sys_epoll_ctl(epfd, EPOLL_CTL_ADD, com2_fd, EPOLLIN, encode_ev(EV_KIND_COM2, COM2_SLOT)) != 0 {
         print("[vexel_brokerd] epoll_ctl COM2 failed\n");
         sys_exit(4);
     }
-    if sys_epoll_ctl(com2_epfd, EPOLL_CTL_ADD, com2_fd, EPOLLIN, encode_ev(EV_KIND_COM2, 0)) != 0 {
+    if sys_epoll_ctl(com2_epfd, EPOLL_CTL_ADD, com2_fd, EPOLLIN, encode_ev(EV_KIND_COM2, COM2_SLOT)) != 0 {
         print("[vexel_brokerd] epoll_ctl com2_epfd failed\n");
         sys_exit(4);
     }
