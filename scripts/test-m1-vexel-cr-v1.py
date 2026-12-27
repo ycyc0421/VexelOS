@@ -433,6 +433,16 @@ def build_input_put_payload(rel_path: str, data: bytes, mode: int = 0o644) -> by
 
 
 def build_mock_agent_ext4(work_dir: str, repo_root: str) -> str:
+    # Both broker suites gate image creation on the host-side harness tests.
+    with tempfile.TemporaryDirectory(dir=work_dir) as unit_dir:
+        unit_src = os.path.join(repo_root, "tests", "cr_agent_harness_unit.c")
+        unit_bin = os.path.join(unit_dir, "cr_agent_harness_unit")
+        subprocess.run(
+            ["musl-gcc", "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-o", unit_bin, unit_src],
+            check=True,
+        )
+        subprocess.run([unit_bin], cwd=unit_dir, check=True, timeout=15)
+
     agent_src = os.path.join(repo_root, "tests", "cr_mock_agent.c")
     agent_bin = os.path.join(work_dir, "cr_mock_agent")
     subprocess.run(
@@ -895,6 +905,7 @@ def run_e2e6(client: VxCrClient) -> None:
     assert "M4_LOCAL_PASS=1" in stdout
     assert "M4_SUBMISSION_ID=host-" in stdout
     assert "M4_STATUS_VERDICT=AcCePtEd" in stdout
+    assert "M4_JUDGE_OUTCOME=accepted" in stdout
     assert "M4_HARNESS_DONE=1" in stdout
     assert stderr == "", f"E2E-6 unexpected harness stderr: {stderr!r}"
     assert tracker.receipt_196 is not None
