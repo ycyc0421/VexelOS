@@ -64,7 +64,7 @@ DEFAULT_ISO_DEPS := \
 	$(wildcard kernel/Cargo.toml kernel/build.rs kernel/linker-*.ld kernel/src/*.rs kernel/src/*/*.rs kernel/src/*/*/*.rs kernel/src/*/*/*/*.rs) \
 	$(wildcard user/Cargo.toml user/build.rs user/linker-*.ld user/src/*.rs user/src/*/*.rs user/src/bin/*.rs user/src/bin/*/*.rs user/src/exp_e/*.rs)
 
-.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke test-m1-broker test-m4-harness test-m2-linux test-m3-dyn bench screenshot grade check-labs check-solutions iso-rv64 iso-smoke-rv64 verify-iso-rv64 test-smoke-rv64 clean
+.PHONY: help all docker-image build iso iso-smoke verify-iso run run-bios run-uefi test-smoke test-m1-broker test-m4-harness test-m5-bench test-m2-linux test-m3-dyn bench screenshot grade check-labs check-solutions iso-rv64 iso-smoke-rv64 verify-iso-rv64 test-smoke-rv64 clean
 
 help:
 	@echo "VexelOS v0.7.0 Makefile targets:"
@@ -82,6 +82,7 @@ help:
 	@echo "  make test-m3-dyn   Run 4-core musl dynamic ELF and shared library tests"
 	@echo "  make test-m1-broker Run 4-core UEFI QEMU COM2 UDS E2E suite (vexel-brokerd VXCR v1 + CR_BROKER_FD=3 musl agent)"
 	@echo "  make test-m4-harness Run 4-core QEMU E2E-6 native Coding Agent loop (tcc compile, local run, fix, submit)"
+	@echo "  make test-m5-bench   Run single-VM 1/2/4/8-agent benchmark, overlap check, chaos and recovery"
 	@echo "  make bench         Run automated quantitative + 5-group ablation suite -> build/bench-report.md"
 	@echo "  make screenshot    Capture all 4 1280x800 4-core HUD screenshots -> docs/images/*.png"
 	@echo "  make grade         Run headless 4-core QEMU fine-grained auto-grader for Labs 1-5 (500 points)"
@@ -151,6 +152,9 @@ test-m1-broker: $(DEFAULT_ISO)
 
 test-m4-harness: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) python3 scripts/test-m1-vexel-cr-v1.py --iso $(DEFAULT_ISO) --m4-only
+
+test-m5-bench: $(DEFAULT_ISO)
+	$(DOCKER_RUN_KVM) python3 scripts/bench-m5-1vm-nagent.py --iso $(DEFAULT_ISO)
 
 bench: $(DEFAULT_ISO)
 	$(DOCKER_RUN_KVM) bash scripts/run-bench.sh $(DEFAULT_ISO) $(BENCH_OUT)

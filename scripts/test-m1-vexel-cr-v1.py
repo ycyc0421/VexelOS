@@ -164,6 +164,7 @@ class LogicalMsg:
     session_domain_id: int
     payload: bytes
     chunks: int = 1
+    received_at: float = field(default_factory=time.monotonic, compare=False)
 
 
 class Com1Monitor:
