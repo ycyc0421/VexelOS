@@ -12,7 +12,7 @@ use core::mem::size_of;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "qemu-test")]
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicU32;
 
 use crate::boot::{MAX_MEMORY_REGIONS, MemoryRegion, MemoryRegionKind};
 use crate::mm::addr::{PAGE_SHIFT_4K, PAGE_SIZE_4K, PhysAddr, align_down, align_up};
@@ -1328,33 +1328,61 @@ static DEFERRED_REF_RELEASES: IrqSpinLock<DeferredRefQueue> =
 /// 已预留与已入队的延迟物理帧释放槽位总数（严格满足 `q.len + active_reservations == DEFERRED_REF_RESERVED <= DEFERRED_REF_SLOTS`）。
 static DEFERRED_REF_RESERVED: AtomicUsize = AtomicUsize::new(0);
 
-/// P1-2 测试专用排空门控，保持刻意分阶段构造的队列直到首次缺页断言完成。
+/// P1-2 仅允许持有门控的任务执行阻塞排空，跨核迁移时仍按 TID 识别。
 #[cfg(feature = "qemu-test")]
-static TEST_DEFERRED_REF_DRAIN_PAUSED: AtomicBool = AtomicBool::new(false);
+static TEST_DEFERRED_REF_DRAIN_OWNER: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "qemu-test")]
 static TEST_DEFERRED_REF_DRAIN_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "qemu-test")]
-/// 持有期间禁止任务态延迟释放排空；销毁时无条件恢复排空。
 #[must_use]
-pub struct DeferredRefDrainPauseGuard;
+pub struct DeferredRefDrainPauseGuard {
+    _private: (),
+}
 
 #[cfg(feature = "qemu-test")]
 impl DeferredRefDrainPauseGuard {
     pub fn new() -> Self {
-        TEST_DEFERRED_REF_DRAIN_PAUSED.store(true, Ordering::SeqCst);
-        while TEST_DEFERRED_REF_DRAIN_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        let tid = crate::sched::current_tid_lockfree();
+        assert_ne!(tid, 0, "P1-2 requires task context");
+        TEST_DEFERRED_REF_DRAIN_OWNER
+            .compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst)
+            .expect("P1-2 nested deferred drain guard");
+        let guard = Self { _private: () };
+        Self::wait_until(|| TEST_DEFERRED_REF_DRAIN_IN_FLIGHT.load(Ordering::SeqCst) == 0);
+        guard.drain();
+        guard
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if ready() {
+                return;
+            }
             crate::arch::smp::poll_pending_tlb_shootdown();
-            core::hint::spin_loop();
+            crate::sched::sleep_ticks(1);
         }
-        Self
+        assert!(ready(), "P1-2 deferred drain timed out");
+    }
+
+    pub fn drain(&self) {
+        // 两级出队后仍可能在锁外退费，等待 reserved 全部归零。
+        Self::wait_until(|| {
+            drain_deferred_refcount_releases();
+            !has_pending_deferred_ref_releases()
+                && !crate::mm::address_space::SandboxMemAccount::has_pending_deferred_vm_refunds()
+        });
+    }
+
+    pub fn queued(&self) -> usize {
+        DEFERRED_REF_RELEASES.lock().len
     }
 }
 
 #[cfg(feature = "qemu-test")]
 impl Drop for DeferredRefDrainPauseGuard {
     fn drop(&mut self) {
-        TEST_DEFERRED_REF_DRAIN_PAUSED.store(false, Ordering::SeqCst);
+        TEST_DEFERRED_REF_DRAIN_OWNER.store(0, Ordering::SeqCst);
     }
 }
 
@@ -1531,10 +1559,6 @@ fn try_drain_deferred_ref_releases_slow() {
 /// 并严格保持 `DEFERRED_REF_RESERVED > 0` 直至锁外 `release_vm_by_id` 全部落地。
 #[inline]
 pub fn drain_deferred_refcount_releases() {
-    #[cfg(feature = "qemu-test")]
-    if TEST_DEFERRED_REF_DRAIN_PAUSED.load(Ordering::Acquire) {
-        return;
-    }
     if DEFERRED_REF_RESERVED.load(Ordering::Acquire) > 0 {
         drain_deferred_refcount_releases_slow();
     }
@@ -1543,14 +1567,18 @@ pub fn drain_deferred_refcount_releases() {
 
 #[inline(never)]
 fn drain_deferred_refcount_releases_slow() {
-    #[cfg(feature = "qemu-test")]
-    let _in_flight = DeferredRefDrainInFlightGuard::new();
-    #[cfg(feature = "qemu-test")]
-    if TEST_DEFERRED_REF_DRAIN_PAUSED.load(Ordering::SeqCst) {
-        return;
-    }
     loop {
         let irq_guard = LocalIrqGuard::new();
+        // 先登记再复查门控；整批计数都在关中断区内，避免同核 idle 被抢占后无法退出。
+        #[cfg(feature = "qemu-test")]
+        let in_flight = DeferredRefDrainInFlightGuard::new();
+        #[cfg(feature = "qemu-test")]
+        {
+            let owner = TEST_DEFERRED_REF_DRAIN_OWNER.load(Ordering::SeqCst);
+            if owner != 0 && owner != crate::sched::current_tid_lockfree() {
+                return;
+            }
+        }
         let mut refunds = [0u32; 32];
         let mut refund_cnt = 0usize;
         let (take, done) = {
@@ -1610,6 +1638,8 @@ fn drain_deferred_refcount_releases_slow() {
         if take > 0 {
             DEFERRED_REF_RESERVED.fetch_sub(take, Ordering::Release);
         }
+        #[cfg(feature = "qemu-test")]
+        drop(in_flight);
         drop(irq_guard);
         if take == 0 || (done && DEFERRED_REF_RESERVED.load(Ordering::Acquire) == 0) {
             break;
