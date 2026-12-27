@@ -3,6 +3,7 @@
 #include "cr_agent_harness.c"
 #undef main
 #include <assert.h>
+#include <sys/socket.h>
 
 static void check_utf8(void) {
     Buffer empty = {0};
@@ -71,6 +72,12 @@ static void check_sample_pairs(void) {
     assert(!load_samples(paths, &input, &expected));
     assert(rmdir(paths[0].output) == 0);
     assert(rmdir("attachments") == 0);
+    assert(write_file("sample.in", "", 0) == 0 && write_file("sample.out", "", 0) == 0);
+    assert(load_samples(paths, &input, &expected) == paths[1].input);
+    ProcessResult run = {0};
+    assert(!input.length && !expected.length && sample_matches(&run, &expected));
+    run.exit_code = 1;
+    assert(!sample_matches(&run, &expected));
     assert(unlink("sample.in") == 0 && unlink("sample.out") == 0);
     buffer_free(&input);
     buffer_free(&expected);
@@ -94,6 +101,92 @@ static void check_tmpdir(void) {
     assert(unlink(".tmp") == 0);
 }
 
+static void check_problem(void) {
+    Buffer problem = {0};
+    assert(write_file("attached", "\xff", 1) == 0);
+    assert(write_file("flat", "wrong statement", 15) == 0);
+    assert(write_file("paper.pdf", "%PDF-", 5) == 0);
+    assert(load_problem(&problem, "attached", "flat", "paper.pdf") == 0);
+    assert(problem.data && strstr(problem.data, "paper.pdf, 5 bytes") && !strstr(problem.data, "wrong"));
+    assert(unlink("attached") == 0);
+    assert(load_problem(&problem, "attached", "flat", "paper.pdf") == 0);
+    assert(problem.data && !strcmp(problem.data, "wrong statement"));
+    assert(unlink("flat") == 0 && unlink("paper.pdf") == 0);
+    buffer_free(&problem);
+}
+
+static void check_feedback(void) {
+    Buffer large = {0}, prompt = {0}, params = {0}, empty = {0};
+    Evaluation evaluation = {0};
+    assert(buffer_reserve(&large, MAX_OUTPUT_BYTES) == 0);
+    memset(large.data, 1, MAX_OUTPUT_BYTES);
+    large.length = MAX_OUTPUT_BYTES;
+    memcpy(large.data + large.length - 4, "TAIL", 4);
+    assert(append_prompt_section(&prompt, &empty) == 0);
+    for (int i = 0; i < 3; ++i) assert(append_prompt_section(&prompt, &large) == 0);
+    evaluation.local_run.stdout_data = large;
+    evaluation.local_run.stderr_data = large;
+    assert(build_failure_feedback(&large, &evaluation, &large, &prompt) == 0);
+    assert(build_model_params(&prompt, &params) == 0 && params.length + 256 < MAX_BROKER_FRAME);
+    assert(params.data && strstr(params.data, "Expected stdout:") && strstr(params.data, "Actual stdout:"));
+    assert(strstr(params.data, "Program stderr:") && strstr(params.data, "Previous source:"));
+    assert(strstr(params.data, "[truncated]") && strstr(params.data, "TAIL"));
+    buffer_reset(&prompt);
+    evaluation.compile.exit_code = 1;
+    evaluation.compile.stderr_data = large;
+    assert(build_failure_feedback(&large, &evaluation, &empty, &prompt) == 0);
+    assert(build_model_params(&prompt, &params) == 0 && params.length + 256 < MAX_BROKER_FRAME);
+    assert(strstr(params.data, "Compiler stderr:") && strstr(params.data, "TAIL"));
+    buffer_free(&large);
+    buffer_free(&prompt);
+    buffer_free(&params);
+}
+
+static void reply(int fd, int seq, const char *op, const char *verdict) {
+    Buffer frame = {0};
+    assert(buffer_append_format(&frame,
+        "{\"v\":1,\"kind\":\"res\",\"req_id\":\"req-%d\",\"seq\":%d,"
+        "\"op\":\"%s\",\"ok\":true,\"result\":", seq, seq, op) == 0);
+    if (verdict) {
+        assert(buffer_append_format(&frame, "{\"submission_id\":\"job\",\"verdict\":\"%s\"}}",
+                                    verdict) == 0);
+    } else {
+        assert(buffer_append_text(&frame, "{\"status\":\"finished\"}}") == 0);
+    }
+    assert(send_frame(fd, &frame) == 0);
+    buffer_free(&frame);
+}
+
+/* Preload broker frames. EOF makes an unexpected extra poll fail immediately. */
+static void check_settlement(const char *status, JudgeOutcome expected) {
+    int fd[2], sequence = 1;
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    Session session = {.problem = "A", .language = "C11", .deadline = monotonic_ms() + 10000};
+    char code[] = "int main(void){}";
+    Buffer source = {.data = code, .length = sizeof(code) - 1};
+    reply(fd[1], 1, "judge.submit", "pending");
+    if (status) reply(fd[1], 2, "judge.status", status);
+    /* Either the budget has expired or it cannot accommodate a second poll. */
+    if (expected == JUDGE_PENDING) session.deadline = status ? monotonic_ms() + 2500 : 0;
+    if (expected != JUDGE_FAILED) reply(fd[1], status ? 3 : 2, "contest.finish", NULL);
+    assert(shutdown(fd[1], SHUT_WR) == 0);
+    assert(submit_and_finish(fd[0], &sequence, &session, &source) == expected);
+    assert(shutdown(fd[0], SHUT_WR) == 0);
+    Buffer request = {0};
+    assert(receive_frame(fd[1], &request) == 0 && literal(member(request.data, "op"), "\"judge.submit\""));
+    if (status || expected != JUDGE_PENDING) {
+        assert(receive_frame(fd[1], &request) == 0 && literal(member(request.data, "op"), "\"judge.status\""));
+        assert(literal(member(member(request.data, "params"), "submission_id"), "\"job\""));
+    }
+    if (expected != JUDGE_FAILED) {
+        assert(receive_frame(fd[1], &request) == 0 && literal(member(request.data, "op"), "\"contest.finish\""));
+    }
+    assert(receive_frame(fd[1], &request) != 0);
+    buffer_free(&request);
+    close(fd[0]);
+    close(fd[1]);
+}
+
 int main(void) {
     check_utf8();
     check_session("codeforces", "[\"cpp17\",\"C11\"]", "C11");
@@ -104,6 +197,17 @@ int main(void) {
 
     char scratch[] = "/tmp/cr-harness-unit-XXXXXX";
     assert(mkdtemp(scratch) && chdir(scratch) == 0);
+    check_problem();
+    check_feedback();
+    check_settlement("partial", JUDGE_NON_AC);
+    check_settlement("wrong_answer", JUDGE_NON_AC);
+    check_settlement("AC", JUDGE_ACCEPTED);
+    check_settlement("pending", JUDGE_PENDING);
+    check_settlement(NULL, JUDGE_PENDING);
+    check_settlement("", JUDGE_FAILED);
+    check_settlement("unknown_submission", JUDGE_FAILED);
+    check_settlement("judge_error", JUDGE_FAILED);
+    check_settlement(NULL, JUDGE_FAILED); /* EOF awaiting status */
     check_sample_pairs();
     check_tmpdir();
     assert(chdir("/") == 0 && rmdir(scratch) == 0);

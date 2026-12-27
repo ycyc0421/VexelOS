@@ -341,22 +341,21 @@ static int problem_is_safe_utf8(const Buffer *problem) {
     return 1;
 }
 
-static int load_problem(Buffer *problem) {
-    const char *paths[] = {"/inputs/attachments/problem.txt", "/inputs/problem.txt"};
-    const char *fallback = "/inputs/problems.pdf";
+static int load_problem(Buffer *problem, const char *attachment, const char *flat, const char *pdf) {
+    const char *paths[] = {attachment, flat};
     struct stat metadata;
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
         int status = read_file(paths[i], MAX_INPUT_BYTES, problem);
         if (status < 0) return -1;
         if (status == 0) {
             if (problem_is_safe_utf8(problem)) return 0;
-            fallback = paths[i];
+            break;
         }
     }
-    if (stat(fallback, &metadata) != 0 || !S_ISREG(metadata.st_mode)) return -1;
+    if (stat(pdf, &metadata) != 0 || !S_ISREG(metadata.st_mode)) return -1;
     buffer_reset(problem);
     return buffer_append_format(problem, "[Problem statement unavailable as text: %s, %lld bytes.]",
-                                fallback, (long long)metadata.st_size);
+                                pdf, (long long)metadata.st_size);
 }
 
 static int prepare_tmpdir(const char *default_path) {
@@ -439,6 +438,7 @@ static int receive_frame(int descriptor, Buffer *message) {
         read_exact(descriptor, message->data, length) != 0) {
         return -1;
     }
+    if (memchr(message->data, 0, length)) return -1;
     message->length = length;
     message->data[length] = '\0';
     return 0;
@@ -866,6 +866,11 @@ static void evaluation_free(Evaluation *evaluation) {
     process_result_free(&evaluation->local_run);
 }
 
+static int sample_matches(const ProcessResult *run, const Buffer *expected) {
+    return run->exit_code == 0 && run->stdout_data.length == expected->length &&
+           (!expected->length || !memcmp(run->stdout_data.data, expected->data, expected->length));
+}
+
 static int evaluate_candidate(const Buffer *source,
                               const Buffer *expected,
                               const char *sample_path,
@@ -881,11 +886,7 @@ static int evaluate_candidate(const Buffer *source,
     if (run_solution(sample_path, &evaluation->local_run) != 0) {
         return -1;
     }
-    evaluation->sample_matches =
-        evaluation->local_run.exit_code == 0 &&
-        evaluation->local_run.stdout_data.length == expected->length &&
-        (expected->length == 0 ||
-         memcmp(evaluation->local_run.stdout_data.data, expected->data, expected->length) == 0);
+    evaluation->sample_matches = sample_matches(&evaluation->local_run, expected);
     return 0;
 }
 
@@ -952,6 +953,32 @@ cleanup:
     return result;
 }
 
+/* Seven variable sections share the second request. Leave 8 KiB for labels,
+ * truncation markers, model parameters and the broker envelope. */
+static int append_prompt_section(Buffer *prompt, const Buffer *section) {
+    const size_t budget = (MAX_BROKER_FRAME - 8192u) / 7u;
+    size_t used = 0, prefix = 0;
+    for (size_t i = 0; i < section->length;) {
+        unsigned char ch = (unsigned char)section->data[i];
+        size_t width = utf8_width(section->data, section->length, i);
+        size_t encoded = width ? width : 3u; /* Invalid byte becomes U+FFFD. */
+        if (ch < 0x20) encoded = ch && strchr("\b\f\n\r\t", ch) ? 2u : 6u;
+        if (ch == '"' || ch == '\\') encoded = 2u;
+        used += encoded;
+        i += width ? width : 1;
+        /* Keep the last KiB too, even for six-byte escapes. */
+        if (used <= budget - 6u * 1024u) prefix = i;
+        if (used > budget) {
+            size_t tail = section->length - 1024u;
+            while (tail < section->length && (section->data[tail] & 0xc0) == 0x80) ++tail;
+            if (buffer_append_bytes(prompt, section->data, prefix) != 0 ||
+                buffer_append_text(prompt, "\n[truncated]\n") != 0) return -1;
+            return buffer_append_bytes(prompt, section->data + tail, section->length - tail);
+        }
+    }
+    return buffer_append_bytes(prompt, section->data, section->length);
+}
+
 static int build_failure_feedback(const Buffer *previous_source,
                                   const Evaluation *evaluation,
                                   const Buffer *expected,
@@ -968,9 +995,7 @@ static int build_failure_feedback(const Buffer *previous_source,
                                  "Compile command: /usr/bin/tcc /workspace/sol.c -o /workspace/sol\n"
                                  "Compile exit code: %d\nCompiler stderr:\n",
                                  evaluation->compile.exit_code) != 0 ||
-            buffer_append_bytes(prompt,
-                                evaluation->compile.stderr_data.data,
-                                evaluation->compile.stderr_data.length) != 0) {
+            append_prompt_section(prompt, &evaluation->compile.stderr_data) != 0) {
             return -1;
         }
     } else {
@@ -980,20 +1005,16 @@ static int build_failure_feedback(const Buffer *previous_source,
                 "Expected stdout:\n",
                 evaluation->local_run.exit_code,
                 evaluation->sample_matches ? "yes" : "no") != 0 ||
-            buffer_append_bytes(prompt, expected->data, expected->length) != 0 ||
+            append_prompt_section(prompt, expected) != 0 ||
             buffer_append_text(prompt, "\nActual stdout:\n") != 0 ||
-            buffer_append_bytes(prompt,
-                                evaluation->local_run.stdout_data.data,
-                                evaluation->local_run.stdout_data.length) != 0 ||
+            append_prompt_section(prompt, &evaluation->local_run.stdout_data) != 0 ||
             buffer_append_text(prompt, "\nProgram stderr:\n") != 0 ||
-            buffer_append_bytes(prompt,
-                                evaluation->local_run.stderr_data.data,
-                                evaluation->local_run.stderr_data.length) != 0) {
+            append_prompt_section(prompt, &evaluation->local_run.stderr_data) != 0) {
             return -1;
         }
     }
     if (buffer_append_text(prompt, "\nPrevious source:\n") != 0 ||
-        buffer_append_bytes(prompt, previous_source->data, previous_source->length) != 0) {
+        append_prompt_section(prompt, previous_source) != 0) {
         return -1;
     }
     return 0;
@@ -1072,24 +1093,43 @@ static int select_session(const char *result, Session *session) {
     return 0;
 }
 
-static int submit_and_poll(int broker_fd,
-                           int *sequence,
-                           const Session *session,
-                           const Buffer *source) {
+typedef enum {
+    JUDGE_FAILED = -1,
+    JUDGE_PENDING,
+    JUDGE_ACCEPTED,
+    JUDGE_NON_AC
+} JudgeOutcome;
+
+static JudgeOutcome classify_verdict(const char *value) {
+    /* CR match.ts faults on judge_error. Only these non-AC verdicts settle normally. */
+    static const char *const non_ac[] = {
+        "partial", "wrong_answer", "time_limit_exceeded", "memory_limit_exceeded",
+        "runtime_error", "compilation_error", "presentation_error", "idleness_limit_exceeded", "other"
+    };
+    if (!value || !*value) return JUDGE_FAILED;
+    if (!strcasecmp(value, "accepted") || !strcasecmp(value, "AC")) return JUDGE_ACCEPTED;
+    if (!strcasecmp(value, "pending") || !strcasecmp(value, "queued") ||
+        !strcasecmp(value, "running")) return JUDGE_PENDING;
+    for (size_t i = 0; i < sizeof(non_ac) / sizeof(non_ac[0]); ++i) {
+        if (!strcasecmp(value, non_ac[i])) return JUDGE_NON_AC;
+    }
+    return JUDGE_FAILED;
+}
+
+static JudgeOutcome submit_and_poll(int broker_fd, int *sequence,
+                                    const Session *session, const Buffer *source) {
     Buffer params;
     Buffer response;
     Buffer submission_id;
-    Buffer submitted_verdict;
-    Buffer status_id;
-    int result = -1;
-    int poll_attempt;
+    Buffer verdict = {0};
+    Buffer status_id = {0};
+    JudgeOutcome result = JUDGE_FAILED;
+    JudgeOutcome state;
+    int polls = 0;
 
     buffer_init(&params);
     buffer_init(&response);
     buffer_init(&submission_id);
-    buffer_init(&submitted_verdict);
-    buffer_init(&status_id);
-    buffer_reset(&params);
     if (buffer_append_format(&params,
             "{\"idempotency_key\":\"m4-tcc-harness-final\",\"problem_id\":\"%s\","
             "\"language\":\"%s\",\"source\":", session->problem, session->language) != 0 ||
@@ -1097,91 +1137,68 @@ static int submit_and_poll(int broker_fd,
         buffer_append_char(&params, '}') != 0 ||
         broker_request(broker_fd, sequence, "judge.submit", &params, &response) != 0 ||
         extract_json_string(member(response.data, "result"), "submission_id", &submission_id) != 0 ||
-        extract_json_string(member(response.data, "result"), "verdict", &submitted_verdict) != 0 ||
-        !submitted_verdict.length || submission_id.length == 0 || submission_id.length > 64) {
+        extract_json_string(member(response.data, "result"), "verdict", &verdict) != 0 ||
+        (state = classify_verdict(verdict.data)) == JUDGE_FAILED ||
+        submission_id.length == 0 || submission_id.length > 64) {
         fprintf(stderr, "[cr-agent-harness] judge.submit failed\n");
         goto cleanup;
     }
     printf("M4_SUBMISSION_ID=%s\n", submission_id.data);
     fflush(stdout);
 
+    buffer_reset(&params);
+    if (buffer_append_text(&params, "{\"submission_id\":") != 0 ||
+        buffer_append_json_string(&params, submission_id.data, submission_id.length) != 0 ||
+        buffer_append_char(&params, '}') != 0) goto cleanup;
+
     int64_t start = monotonic_ms();
     if (start < 0) goto cleanup;
     int64_t deadline = start + STATUS_TIMEOUT_MS;
-    if (session->deadline < deadline) deadline = session->deadline;
+    /* Reserve time for contest.finish before the host closes the match. */
+    if (session->deadline - 500 < deadline) deadline = session->deadline - 500;
     /* The guest poll syscall ignores its timeout. Sleep between match.status snapshots. */
-    for (poll_attempt = 0; poll_attempt <= STATUS_TIMEOUT_MS / STATUS_INTERVAL_MS; ++poll_attempt) {
+    while (polls < STATUS_TIMEOUT_MS / STATUS_INTERVAL_MS) {
         int64_t now = monotonic_ms();
-        if (now < 0 || now >= deadline) break;
-        if (poll_attempt) {
-            int64_t wait_ms = STATUS_INTERVAL_MS;
-            if (deadline - now <= wait_ms) {
-                /* Leave time for the final response and contest.finish. */
-                wait_ms = deadline - now - 100;
-                if (wait_ms <= 0) break;
-            }
-            struct timespec delay = {wait_ms / 1000, (wait_ms % 1000) * 1000000};
+        if (now < 0) goto cleanup;
+        if (now >= deadline) break;
+        if (polls) {
+            if (deadline - now <= STATUS_INTERVAL_MS) break;
+            struct timespec delay = {STATUS_INTERVAL_MS / 1000, (STATUS_INTERVAL_MS % 1000) * 1000000};
             while (nanosleep(&delay, &delay) != 0) {
                 if (errno != EINTR) goto cleanup;
             }
             now = monotonic_ms();
-            if (now < 0 || now >= deadline) break;
+            if (now < 0) goto cleanup;
+            if (now >= deadline) break;
         }
-        Buffer status_params;
-        Buffer verdict;
-
-        buffer_init(&status_params);
-        buffer_init(&verdict);
-        if (buffer_append_text(&status_params, "{\"submission_id\":") != 0 ||
-            buffer_append_json_string(&status_params,
-                                      submission_id.data,
-                                      submission_id.length) != 0 ||
-            buffer_append_char(&status_params, '}') != 0 ||
-            broker_request(broker_fd, sequence, "judge.status", &status_params, &response) != 0 ||
+        if (broker_request(broker_fd, sequence, "judge.status", &params, &response) != 0 ||
             extract_json_string(member(response.data, "result"), "submission_id", &status_id) != 0 ||
             status_id.length != submission_id.length ||
             memcmp(status_id.data, submission_id.data, submission_id.length) != 0 ||
             extract_json_string(member(response.data, "result"), "verdict", &verdict) != 0) {
-            buffer_free(&status_params);
-            buffer_free(&verdict);
             fprintf(stderr, "[cr-agent-harness] judge.status failed\n");
             goto cleanup;
         }
-        if (verdict.data == NULL || verdict.length == 0) {
-            buffer_free(&status_params);
-            buffer_free(&verdict);
-            fprintf(stderr, "[cr-agent-harness] empty judge verdict\n");
+        ++polls;
+        state = classify_verdict(verdict.data);
+        if (state == JUDGE_FAILED) {
+            fprintf(stderr, "[cr-agent-harness] %s judge verdict\n",
+                    verdict.length ? "invalid" : "empty");
             goto cleanup;
         }
         printf("M4_STATUS_VERDICT=%s\n", verdict.data);
         fflush(stdout);
-        if (strcasecmp(verdict.data, "AC") == 0 ||
-            strcasecmp(verdict.data, "accepted") == 0) {
-            printf("M4_STATUS_POLLS=%d\n", poll_attempt + 1);
-            fflush(stdout);
-            buffer_free(&status_params);
-            buffer_free(&verdict);
-            result = 0;
-            goto cleanup;
-        }
-        if (strcasecmp(verdict.data, "pending") != 0 &&
-            strcasecmp(verdict.data, "queued") != 0 &&
-            strcasecmp(verdict.data, "running") != 0) {
-            fprintf(stderr, "[cr-agent-harness] non-AC judge verdict: %s\n", verdict.data);
-            buffer_free(&status_params);
-            buffer_free(&verdict);
-            goto cleanup;
-        }
-        buffer_free(&status_params);
-        buffer_free(&verdict);
+        if (state != JUDGE_PENDING) break;
     }
-    fprintf(stderr, "[cr-agent-harness] judge.status polling timed out\n");
+    /* A confirmed pending submission is settled by the host after contest.finish. */
+    result = state;
+    printf("M4_STATUS_POLLS=%d\n", polls);
 
 cleanup:
     buffer_free(&params);
     buffer_free(&response);
     buffer_free(&submission_id);
-    buffer_free(&submitted_verdict);
+    buffer_free(&verdict);
     buffer_free(&status_id);
     return result;
 }
@@ -1207,6 +1224,18 @@ static int finish_contest(int broker_fd, int *sequence) {
     buffer_free(&params);
     buffer_free(&response);
     return result;
+}
+
+static JudgeOutcome submit_and_finish(int broker_fd, int *sequence,
+                                      const Session *session, const Buffer *source) {
+    JudgeOutcome outcome = submit_and_poll(broker_fd, sequence, session, source);
+    if (outcome == JUDGE_FAILED) return JUDGE_FAILED;
+    const char *label = "non_ac";
+    if (outcome == JUDGE_PENDING) label = "pending_settlement";
+    if (outcome == JUDGE_ACCEPTED) label = "accepted";
+    printf("M4_JUDGE_OUTCOME=%s\n", label);
+    fflush(stdout);
+    return finish_contest(broker_fd, sequence) == 0 ? outcome : JUDGE_FAILED;
 }
 
 static int run_contest_loop(int broker_fd) {
@@ -1252,7 +1281,8 @@ static int run_contest_loop(int broker_fd) {
         buffer_free(&init_response);
     }
 
-    if (load_problem(&problem) != 0) {
+    if (load_problem(&problem, "/inputs/attachments/problem.txt", "/inputs/problem.txt",
+                     "/inputs/problems.pdf") != 0) {
         fprintf(stderr, "[cr-agent-harness] failed to load problem text or PDF metadata\n");
         goto cleanup;
     }
@@ -1264,11 +1294,11 @@ static int run_contest_loop(int broker_fd) {
             "Solve the following programming problem in ISO C. Read from stdin and "
             "write only the required answer to stdout. Return only complete C source "
             "code without Markdown fences.\n\nProblem:\n") != 0 ||
-        buffer_append_bytes(&prompt, problem.data, problem.length) != 0 ||
+        append_prompt_section(&prompt, &problem) != 0 ||
         buffer_append_text(&prompt, "\nSample input:\n") != 0 ||
-        buffer_append_bytes(&prompt, sample_in.data, sample_in.length) != 0 ||
+        append_prompt_section(&prompt, &sample_in) != 0 ||
         buffer_append_text(&prompt, "\nSample output:\n") != 0 ||
-        buffer_append_bytes(&prompt, expected.data, expected.length) != 0) {
+        append_prompt_section(&prompt, &expected) != 0) {
         goto cleanup;
     }
     for (round_number = 1; round_number <= session.rounds; round_number++) {
@@ -1305,8 +1335,7 @@ static int run_contest_loop(int broker_fd) {
     printf("M4_FINAL_SOURCE_BYTES=%d\n", final_source_bytes);
     fflush(stdout);
 
-    if (submit_and_poll(broker_fd, &sequence, &session, &source) != 0 ||
-        finish_contest(broker_fd, &sequence) != 0) {
+    if (submit_and_finish(broker_fd, &sequence, &session, &source) == JUDGE_FAILED) {
         goto cleanup;
     }
     printf("M4_HARNESS_DONE=1\n");
