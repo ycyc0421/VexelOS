@@ -487,6 +487,8 @@ class HostSessionTracker:
     ops_seen: list[str] = field(default_factory=list)
     events_seen: list[dict[str, Any]] = field(default_factory=list)
     model_responses: list[str] = field(default_factory=list)
+    harness_init: dict[str, Any] | None = None
+    verdicts: tuple[str, ...] = ("AcCePtEd",)
     model_requests: list[dict[str, Any]] = field(default_factory=list)
     submitted_source: str | None = None
     submitted_language: str | None = None
@@ -520,7 +522,12 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
     assert isinstance(params, dict)
 
     if op == "session.init":
-        result = {"accepted": True, "session_domain_id": tr.domain_id}
+        if tr.harness_init is not None:
+            assert params == {"agent_name": "cr-agent-harness", "agent_version": "1.0.0"}
+            assert tr.ops_seen == ["session.init"]
+            result = tr.harness_init
+        else:
+            result = {"accepted": True, "session_domain_id": tr.domain_id}
     elif op == "model.infer":
         assert set(params) == {"messages", "max_output_tokens"}
         assert isinstance(params["messages"], list) and 1 <= len(params["messages"]) <= 1024
@@ -533,13 +540,26 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
                 f"unexpected extra model.infer round {model_index + 1}"
             )
             model_text = tr.model_responses[model_index]
-            result = {"text": model_text, "tokens": max(1, len(model_text) // 4)}
+            assert len(params["messages"]) == 1
+            message = params["messages"][0]
+            assert message["role"] == "user" and isinstance(message["content"], str)
+            result = {
+                "turn": model_index + 1, "model": "offline-c", "text": model_text,
+                "finish_reason": "stop", "duration_ms": 1,
+                "usage": {"input_tokens": 100, "output_tokens": max(1, len(model_text) // 4)},
+            }
         else:
             result = {"text": "42", "tokens": 1}
     elif op == "judge.submit":
         assert set(params.keys()) == {"idempotency_key", "problem_id", "language", "source"}, (
             f"judge.submit params violated strictObject schema: {list(params.keys())}"
         )
+        if tr.harness_init is not None:
+            key = params["idempotency_key"]
+            assert isinstance(key, str) and 1 <= len(key) <= 64
+            assert all(33 <= ord(ch) <= 126 for ch in key)
+            assert params["problem_id"] == tr.harness_init["problems"][0]["id"]
+            assert params["language"] in tr.harness_init["allowed_languages"]
         tr.submitted_source = params["source"]
         tr.submitted_language = params["language"]
         tr.submitted_problem_id = params["problem_id"]
@@ -547,14 +567,16 @@ def handle_broker_ipc_for_tracker(client: VxCrClient, tr: HostSessionTracker, ms
         tr.large_submit_source_len = len(params["source"])
         assert 1 <= len(params["source"].encode()) <= 200_000
         tr.submission_id = f"host-{tr.domain_id}"
-        result = {"submission_id": tr.submission_id, "verdict": "AC", "deduplicated": False}
+        verdict = "pending" if tr.harness_init is not None else "accepted"
+        result = {"submission_id": tr.submission_id, "verdict": verdict, "deduplicated": False}
     elif op == "judge.status":
         assert tr.submission_id and params == {"submission_id": tr.submission_id}
+        verdict = tr.verdicts[tr.judge_status_calls] if tr.harness_init is not None else "AcCePtEd"
         tr.judge_status_calls += 1
-        result = {"submission_id": params["submission_id"], "verdict": "AC"}
+        result = {"submission_id": params["submission_id"], "verdict": verdict}
     elif op == "contest.finish":
         assert params == {}
-        result = {"finalized": True}
+        result = {"status": "finished"} if tr.harness_init is not None else {"finalized": True}
     else:
         raise AssertionError(f"unexpected guest op: {op}")
 
@@ -750,11 +772,29 @@ M4_FIXED_SOURCE = (
 )
 
 
-def run_e2e6(client: VxCrClient) -> None:
+def harness_session(problem_id: str, language: str, text: bool) -> dict[str, Any]:
+    attachments = ["sample.in", "sample.out"]
+    if text:
+        attachments.append("problem.txt")
+    return {
+        "run_id": "e2e-6-" + problem_id, "session_id": "session-" + problem_id,
+        "contest_id": "offline", "data_version": 1, "scoring_mode": "icpc",
+        "judge_kind": "codeforces", "problems": [{"id": problem_id, "max_points": 100}],
+        "allowed_languages": ["cpp17", language],
+        "rules": {"time_limit_ms": 120000, "remaining_ms": 119999,
+                  "max_submissions": 3, "max_turns": 2},
+        "materials": {"pdf_path": "/inputs/problems.pdf",
+                      "attachments": ["/inputs/attachments/" + name for name in attachments]},
+    }
+
+
+def run_harness_case(client: VxCrClient, problem_id: str, language: str, *,
+                     text: bool, responses: list[str], verdicts: tuple[str, ...]) -> HostSessionTracker:
+    init = harness_session(problem_id, language, text)
     domain = prepare_session(
         client,
         {
-            "run_id": "e2e-6-m4-real-tcc",
+            "run_id": init["run_id"],
             "session_quota_pages": 4096,
             "tool_quota_pages": 3072,
             "workspace_exec": True,
@@ -762,14 +802,17 @@ def run_e2e6(client: VxCrClient) -> None:
             "argv": ["/usr/bin/cr_agent_harness"],
         },
     )
-    put_input_file(client, domain, "problem.txt", M4_PROBLEM)
-    put_input_file(client, domain, "sample.in", M4_SAMPLE_IN)
-    put_input_file(client, domain, "sample.out", M4_SAMPLE_OUT)
+    pdf = b"%PDF-1.7\x00\xffbinary-problem" + bytes(65536)
+    put_input_file(client, domain, "problems.pdf", pdf)
+    if text:
+        put_input_file(client, domain, "attachments/problem.txt", M4_PROBLEM + "合法�".encode())
+    put_input_file(client, domain, "attachments/sample.in", M4_SAMPLE_IN)
+    put_input_file(client, domain, "attachments/sample.out", M4_SAMPLE_OUT)
     start_session(client, domain)
 
     tracker = HostSessionTracker(
         domain,
-        model_responses=[M4_BUGGY_SOURCE, M4_FIXED_SOURCE],
+        harness_init=init, model_responses=responses, verdicts=verdicts,
     )
     deadline = time.monotonic() + 120.0 * TIMEOUT_SCALE
     while tracker.exited_json is None:
@@ -795,6 +838,13 @@ def run_e2e6(client: VxCrClient) -> None:
         elif message.msg_type == MSG_SESSION_EXITED:
             tracker.exited_json = json.loads(message.payload.decode("utf-8"))
 
+    return tracker
+
+
+def run_e2e6(client: VxCrClient) -> None:
+    tracker = run_harness_case(client, "M4-TCC-SUM", "c", text=False,
+                               responses=[M4_BUGGY_SOURCE, M4_FIXED_SOURCE], verdicts=("AcCePtEd",))
+    domain = tracker.domain_id
     assert tracker.ops_seen == [
         "session.init",
         "model.infer",
@@ -810,7 +860,8 @@ def run_e2e6(client: VxCrClient) -> None:
     assert len(tracker.model_requests) == 2
     first_prompt = tracker.model_requests[0]["messages"][0]["content"]
     second_prompt = tracker.model_requests[1]["messages"][0]["content"]
-    assert M4_PROBLEM.decode().strip() in first_prompt
+    assert "Problem statement unavailable as text: /inputs/problems.pdf" in first_prompt
+    assert "binary-problem" not in first_prompt
     assert M4_SAMPLE_OUT.decode().strip() in first_prompt
     assert "Compile succeeded" in second_prompt
     assert "Sample matched: no" in second_prompt
@@ -843,7 +894,7 @@ def run_e2e6(client: VxCrClient) -> None:
     assert "M4_ROUNDS=2" in stdout
     assert "M4_LOCAL_PASS=1" in stdout
     assert "M4_SUBMISSION_ID=host-" in stdout
-    assert "M4_STATUS_VERDICT=AC" in stdout
+    assert "M4_STATUS_VERDICT=AcCePtEd" in stdout
     assert "M4_HARNESS_DONE=1" in stdout
     assert stderr == "", f"E2E-6 unexpected harness stderr: {stderr!r}"
     assert tracker.receipt_196 is not None
@@ -852,6 +903,30 @@ def run_e2e6(client: VxCrClient) -> None:
     positive_destroy = destroy_session(client, domain)
     assert positive_destroy["used_pages_after"] == 0, positive_destroy
     assert query_session(client, domain)["state"] == "not_found"
+
+    for problem_id, verdicts in [("A", ("pending", "pending", "AC")), ("B", ("",))]:
+        one = run_harness_case(client, problem_id, "C11", text=True,
+                               responses=[M4_FIXED_SOURCE], verdicts=verdicts)
+        expected_ops = ["session.init", "model.infer", "judge.submit"] + ["judge.status"] * len(verdicts)
+        assert one.receipt_196 is not None
+        exit_code = one.receipt_196["receipt"]["exit_code"]
+        assert one.submitted_source == M4_FIXED_SOURCE
+        assert one.submitted_problem_id == problem_id and one.submitted_language == "C11"
+        prompt = one.model_requests[0]["messages"][0]["content"]
+        assert f"Problem ID: {problem_id}\n" in prompt
+        assert M4_PROBLEM.decode() + "合法�" in prompt and "problems.pdf" not in prompt
+        assert b"M4_ROUNDS=1\n" in one.stdout and b"M4_ROUND1_MATCH=1\n" in one.stdout
+        if verdicts[-1]:
+            expected_ops.append("contest.finish")
+            assert exit_code == 0 and not one.stderr
+            assert one.stdout.count(b"M4_STATUS_VERDICT=pending\n") == 2
+            assert b"M4_STATUS_POLLS=3\n" in one.stdout and b"M4_HARNESS_DONE=1\n" in one.stdout
+        else:
+            assert exit_code != 0 and b"empty judge verdict" in one.stderr
+            assert b"M4_HARNESS_DONE" not in one.stdout
+        assert one.ops_seen == expected_ops
+        assert destroy_session(client, one.domain_id)["used_pages_after"] == 0
+        assert query_session(client, one.domain_id)["state"] == "not_found"
 
     denied_domain = prepare_session(
         client,
