@@ -42,6 +42,58 @@ static void check_session(const char *kind, const char *languages, const char *e
     buffer_free(&result);
 }
 
+static void check_sample_pairs(void) {
+    const SamplePaths paths[] = {
+        {"attachments/sample.in", "attachments/sample.out"},
+        {"sample.in", "sample.out"},
+    };
+    Buffer input = {0}, expected = {0};
+    assert(mkdir("attachments", 0700) == 0);
+    assert(!load_samples(paths, &input, &expected));
+    assert(write_file("sample.in", "1", 1) == 0);
+    assert(!load_samples(paths, &input, &expected));
+    assert(write_file("sample.out", "2", 1) == 0);
+    assert(load_samples(paths, &input, &expected) == paths[1].input);
+    assert(!strcmp(input.data, "1") && !strcmp(expected.data, "2"));
+
+    /* A complete flat pair must not mask either missing attachment. */
+    assert(write_file(paths[0].input, "3", 1) == 0);
+    assert(!load_samples(paths, &input, &expected));
+    assert(write_file(paths[0].output, "4", 1) == 0);
+    assert(load_samples(paths, &input, &expected) == paths[0].input);
+    assert(!strcmp(input.data, "3") && !strcmp(expected.data, "4"));
+    assert(unlink(paths[0].input) == 0);
+    assert(!load_samples(paths, &input, &expected));
+    assert(unlink(paths[0].output) == 0);
+
+    /* Directory read errors are fatal even when the other attachment is absent. */
+    assert(mkdir(paths[0].output, 0700) == 0);
+    assert(!load_samples(paths, &input, &expected));
+    assert(rmdir(paths[0].output) == 0);
+    assert(rmdir("attachments") == 0);
+    assert(unlink("sample.in") == 0 && unlink("sample.out") == 0);
+    buffer_free(&input);
+    buffer_free(&expected);
+}
+
+static void check_tmpdir(void) {
+    assert(setenv("TMPDIR", ".tmp", 1) == 0);
+    assert(prepare_tmpdir(".tmp") == 0);
+    assert(rmdir(".tmp") == 0);
+    assert(unsetenv("TMPDIR") == 0);
+    assert(prepare_tmpdir(".tmp") == 0);
+    const char *tmpdir = getenv("TMPDIR");
+    assert(tmpdir && !strcmp(tmpdir, ".tmp"));
+    assert(rmdir(".tmp") == 0);
+    assert(write_file(".tmp", "", 0) == 0);
+    assert(prepare_tmpdir(".tmp") < 0 && errno == ENOTDIR);
+    assert(setenv("TMPDIR", "external", 1) == 0);
+    assert(prepare_tmpdir(".tmp") == 0);
+    tmpdir = getenv("TMPDIR");
+    assert(tmpdir && !strcmp(tmpdir, "external"));
+    assert(unlink(".tmp") == 0);
+}
+
 int main(void) {
     check_utf8();
     check_session("codeforces", "[\"cpp17\",\"C11\"]", "C11");
@@ -50,10 +102,13 @@ int main(void) {
     check_session("hydro", "[\"cpp17\"]", NULL);
     check_session("vjudge", "[]", NULL);
 
-    /* A directory read error must prevent fallback to the readable second path. */
-    const char *paths[] = {".", "/dev/null"};
+    char scratch[] = "/tmp/cr-harness-unit-XXXXXX";
+    assert(mkdtemp(scratch) && chdir(scratch) == 0);
+    check_sample_pairs();
+    check_tmpdir();
+    assert(chdir("/") == 0 && rmdir(scratch) == 0);
+
     Buffer data = {0};
-    assert(read_first_file(paths, 2, MAX_INPUT_BYTES, &data, NULL) < 0);
     assert(extract_json_string("{\"nested\":{\"verdict\":\"AC\"},\"verdict\":\"\"}",
                                "verdict", &data) == 0 && data.length == 0);
     buffer_free(&data);

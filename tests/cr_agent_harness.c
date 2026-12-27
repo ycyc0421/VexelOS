@@ -304,19 +304,30 @@ static int read_file(const char *path, size_t maximum, Buffer *output) {
     return 0;
 }
 
-static int read_first_file(const char *const *paths, size_t path_count,
-                           size_t maximum, Buffer *output, const char **matched_path) {
-    size_t index;
-    buffer_reset(output);
-    for (index = 0; index < path_count; index++) {
-        int status = read_file(paths[index], maximum, output);
-        if (status < 0) return -1;
-        if (status == 0) {
-            if (matched_path != NULL) *matched_path = paths[index];
-            return 0;
+typedef struct {
+    const char *input;
+    const char *output;
+} SamplePaths;
+
+static const char *load_samples(const SamplePaths paths[2], Buffer *input, Buffer *expected) {
+    for (size_t i = 0; i < 2; ++i) {
+        int in = read_file(paths[i].input, MAX_INPUT_BYTES, input);
+        int out = read_file(paths[i].output, MAX_INPUT_BYTES, expected);
+        if (in < 0 || out < 0) {
+            fprintf(stderr, "[cr-agent-harness] cannot read %s (limit 64 KiB)\n",
+                    in < 0 ? paths[i].input : paths[i].output);
+            return NULL;
         }
+        if (in == 0 && out == 0) return paths[i].input;
+        if (in != out) {
+            fprintf(stderr, "[cr-agent-harness] incomplete sample pair: missing %s\n",
+                    in ? paths[i].input : paths[i].output);
+            return NULL;
+        }
+        /* Only two ENOENT results allow trying the flat layout. */
     }
-    return -1;
+    fprintf(stderr, "[cr-agent-harness] missing sample.in and sample.out\n");
+    return NULL;
 }
 
 static int problem_is_safe_utf8(const Buffer *problem) {
@@ -348,19 +359,30 @@ static int load_problem(Buffer *problem) {
                                 fallback, (long long)metadata.st_size);
 }
 
-static int make_default_environment(void) {
-    const char *home = getenv("HOME");
-    const char *tmpdir;
+static int prepare_tmpdir(const char *default_path) {
+    const char *tmpdir = getenv("TMPDIR");
+    int use_default = !tmpdir || !*tmpdir;
     struct stat metadata;
 
-    if (home == NULL || home[0] == 0) {
-        if (setenv("HOME", "/workspace", 1) != 0) return -1;
+    if (!use_default && strcmp(tmpdir, default_path) != 0) return 0;
+    if (mkdir(default_path, 0755) != 0 && errno != EEXIST) return -1;
+    if (stat(default_path, &metadata) != 0) return -1;
+    if (!S_ISDIR(metadata.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
     }
-    tmpdir = getenv("TMPDIR");
-    if (tmpdir == NULL || tmpdir[0] == 0) {
-        if (mkdir("/workspace/.tmp", 0755) != 0 && errno != EEXIST) return -1;
-        if (stat("/workspace/.tmp", &metadata) != 0 || !S_ISDIR(metadata.st_mode)) return -1;
-        if (setenv("TMPDIR", "/workspace/.tmp", 1) != 0) return -1;
+    return use_default ? setenv("TMPDIR", default_path, 1) : 0;
+}
+
+static int make_default_environment(void) {
+    const char *home = getenv("HOME");
+    if ((!home || !*home) && setenv("HOME", "/workspace", 1) != 0) {
+        perror("[cr-agent-harness] set HOME=/workspace");
+        return -1;
+    }
+    if (prepare_tmpdir("/workspace/.tmp") != 0) {
+        perror("[cr-agent-harness] prepare TMPDIR=/workspace/.tmp");
+        return -1;
     }
     return 0;
 }
@@ -1198,9 +1220,11 @@ static int run_contest_loop(int broker_fd) {
     int completed_rounds = 0;
     int final_source_bytes = 0;
     int result = -1;
-    const char *sample_in_paths[] = {"/inputs/attachments/sample.in", "/inputs/sample.in"};
-    const char *sample_out_paths[] = {"/inputs/attachments/sample.out", "/inputs/sample.out"};
-    const char *sample_path = NULL;
+    const SamplePaths samples[] = {
+        {"/inputs/attachments/sample.in", "/inputs/attachments/sample.out"},
+        {"/inputs/sample.in", "/inputs/sample.out"},
+    };
+    const char *sample_path;
     Session session = {0};
 
     buffer_init(&problem);
@@ -1232,11 +1256,8 @@ static int run_contest_loop(int broker_fd) {
         fprintf(stderr, "[cr-agent-harness] failed to load problem text or PDF metadata\n");
         goto cleanup;
     }
-    if (read_first_file(sample_in_paths, 2, MAX_INPUT_BYTES, &sample_in, &sample_path) != 0 ||
-        read_first_file(sample_out_paths, 2, MAX_INPUT_BYTES, &expected, NULL) != 0) {
-        fprintf(stderr, "[cr-agent-harness] requires readable sample.in and sample.out (up to 64 KiB each)\n");
-        goto cleanup;
-    }
+    sample_path = load_samples(samples, &sample_in, &expected);
+    if (!sample_path) goto cleanup;
     if (buffer_append_format(&prompt, "Problem ID: %s\n", session.problem) != 0 ||
         buffer_append_text(
             &prompt,
@@ -1356,7 +1377,6 @@ int main(int argument_count, char **arguments) {
                 broker_text != NULL ? broker_text : "(null)");
         return 9;
     }
-    if (make_default_environment() != 0) return 1;
     broker_fd = 3;
     broker_flags = fcntl(broker_fd, F_GETFD);
     if (broker_flags < 0 ||
@@ -1364,5 +1384,6 @@ int main(int argument_count, char **arguments) {
         fprintf(stderr, "[cr-agent-harness] failed to mark broker FD close-on-exec\n");
         return 10;
     }
+    if (make_default_environment() != 0) return 1;
     return run_contest_loop(broker_fd) == 0 ? 0 : 1;
 }
