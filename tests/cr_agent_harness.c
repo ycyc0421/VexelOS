@@ -3,9 +3,9 @@
  *
  * Compiled by the image builder as a static-musl ELF and launched by
  * vexel-brokerd inside an Execution Domain with CR_BROKER_FD=3. The harness
- * performs two model.infer rounds, writes real C source, invokes /usr/bin/tcc,
- * runs the generated executable with /inputs/sample.in on stdin, compares its
- * stdout with /inputs/sample.out, feeds real local failures into the second
+ * performs up to two model.infer rounds, writes real C source, invokes /usr/bin/tcc,
+ * runs the generated executable with /inputs/attachments/sample.in on stdin, compares its
+ * stdout with /inputs/attachments/sample.out, feeds real local failures into the second
  * inference round, and finally submits the verified source through broker-fd-v1.
  */
 #define _GNU_SOURCE
@@ -27,7 +27,9 @@
 #define MAX_BROKER_FRAME 524288u
 #define MAX_INPUT_BYTES 65536u
 #define MAX_OUTPUT_BYTES (256u * 1024u)
-#define PROBLEM_ID "M4-TCC-SUM"
+#define MAX_SOURCE_BYTES 200000u
+#define STATUS_INTERVAL_MS 2500
+#define STATUS_TIMEOUT_MS 60000
 
 extern char **environ;
 
@@ -141,6 +143,33 @@ static int buffer_append_format(Buffer *buffer, const char *format, ...) {
     return 0;
 }
 
+static size_t utf8_width(const char *text, size_t length, size_t index) {
+    unsigned char value = (unsigned char)text[index];
+    if (value < 0x80u) return 1;
+    size_t sequence_length = 0;
+    if (value >= 0xc2u && value <= 0xdfu) sequence_length = 2u;
+    else if (value >= 0xe0u && value <= 0xefu) sequence_length = 3u;
+    else if (value >= 0xf0u && value <= 0xf4u) sequence_length = 4u;
+    if (sequence_length != 0u) {
+        size_t tail;
+        int valid = sequence_length <= length - index;
+        for (tail = 1u; valid && tail < sequence_length; tail++) {
+            valid = ((unsigned char)text[index + tail] & 0xc0u) == 0x80u;
+        }
+        if (valid && sequence_length == 3u) {
+            unsigned char second = (unsigned char)text[index + 1u];
+            valid = !(value == 0xe0u && second < 0xa0u) &&
+                    !(value == 0xedu && second >= 0xa0u);
+        } else if (valid && sequence_length == 4u) {
+            unsigned char second = (unsigned char)text[index + 1u];
+            valid = !(value == 0xf0u && second < 0x90u) &&
+                    !(value == 0xf4u && second > 0x8fu);
+        }
+        if (valid) return sequence_length;
+    }
+    return 0;
+}
+
 static int buffer_append_json_string(Buffer *buffer, const char *text, size_t length) {
     size_t index;
 
@@ -149,30 +178,11 @@ static int buffer_append_json_string(Buffer *buffer, const char *text, size_t le
     }
     for (index = 0; index < length; index++) {
         unsigned char value = (unsigned char)text[index];
-        size_t sequence_length = 0;
-        if (value >= 0xc2u && value <= 0xdfu) sequence_length = 2u;
-        else if (value >= 0xe0u && value <= 0xefu) sequence_length = 3u;
-        else if (value >= 0xf0u && value <= 0xf4u) sequence_length = 4u;
-        if (sequence_length != 0u) {
-            size_t tail;
-            int valid = index + sequence_length <= length;
-            for (tail = 1u; valid && tail < sequence_length; tail++) {
-                valid = ((unsigned char)text[index + tail] & 0xc0u) == 0x80u;
-            }
-            if (valid && sequence_length == 3u) {
-                unsigned char second = (unsigned char)text[index + 1u];
-                valid = !(value == 0xe0u && second < 0xa0u) &&
-                        !(value == 0xedu && second >= 0xa0u);
-            } else if (valid && sequence_length == 4u) {
-                unsigned char second = (unsigned char)text[index + 1u];
-                valid = !(value == 0xf0u && second < 0x90u) &&
-                        !(value == 0xf4u && second > 0x8fu);
-            }
-            if (valid) {
-                if (buffer_append_bytes(buffer, text + index, sequence_length) != 0) return -1;
-                index += sequence_length - 1u;
-                continue;
-            }
+        size_t sequence_length = utf8_width(text, length, index);
+        if (sequence_length > 1) {
+            if (buffer_append_bytes(buffer, text + index, sequence_length) != 0) return -1;
+            index += sequence_length - 1;
+            continue;
         }
         if (value >= 0x80u) {
             if (buffer_append_text(buffer, "\ufffd") != 0) return -1;
@@ -263,13 +273,12 @@ static int make_descriptor_nonblocking(int descriptor) {
     return 0;
 }
 
+/* Only ENOENT permits trying a legacy path. Other failures are fatal. */
 static int read_file(const char *path, size_t maximum, Buffer *output) {
     int descriptor = open(path, O_RDONLY);
     char chunk[4096];
 
-    if (descriptor < 0) {
-        return -1;
-    }
+    if (descriptor < 0) return errno == ENOENT ? 1 : -1;
     buffer_reset(output);
     for (;;) {
         ssize_t received = read(descriptor, chunk, sizeof(chunk));
@@ -300,7 +309,9 @@ static int read_first_file(const char *const *paths, size_t path_count,
     size_t index;
     buffer_reset(output);
     for (index = 0; index < path_count; index++) {
-        if (read_file(paths[index], maximum, output) == 0) {
+        int status = read_file(paths[index], maximum, output);
+        if (status < 0) return -1;
+        if (status == 0) {
             if (matched_path != NULL) *matched_path = paths[index];
             return 0;
         }
@@ -309,31 +320,43 @@ static int read_first_file(const char *const *paths, size_t path_count,
 }
 
 static int problem_is_safe_utf8(const Buffer *problem) {
-    Buffer encoded;
-    buffer_init(&encoded);
-    if (buffer_append_json_string(&encoded, problem->data, problem->length) != 0) {
-        buffer_free(&encoded);
-        return 0;
+    if (!problem || !problem->data || !problem->length ||
+        (problem->length >= 5 && !memcmp(problem->data, "%PDF-", 5))) return 0;
+    for (size_t i = 0; i < problem->length;) {
+        size_t width = utf8_width(problem->data, problem->length, i);
+        if (!width || !problem->data[i]) return 0;
+        i += width;
     }
-    /* Invalid bytes are replaced by U+FFFD by the encoder; detect that marker. */
-    if (memmem(encoded.data, encoded.length, "\ufffd", 6u) != NULL ||
-        (problem->length >= 5u && memcmp(problem->data, "%PDF-", 5u) == 0) ||
-        memchr(problem->data, 0, problem->length) != NULL) {
-        buffer_free(&encoded);
-        return 0;
-    }
-    buffer_free(&encoded);
     return 1;
+}
+
+static int load_problem(Buffer *problem) {
+    const char *paths[] = {"/inputs/attachments/problem.txt", "/inputs/problem.txt"};
+    const char *fallback = "/inputs/problems.pdf";
+    struct stat metadata;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        int status = read_file(paths[i], MAX_INPUT_BYTES, problem);
+        if (status < 0) return -1;
+        if (status == 0) {
+            if (problem_is_safe_utf8(problem)) return 0;
+            fallback = paths[i];
+        }
+    }
+    if (stat(fallback, &metadata) != 0 || !S_ISREG(metadata.st_mode)) return -1;
+    buffer_reset(problem);
+    return buffer_append_format(problem, "[Problem statement unavailable as text: %s, %lld bytes.]",
+                                fallback, (long long)metadata.st_size);
 }
 
 static int make_default_environment(void) {
     const char *home = getenv("HOME");
-    const char *tmpdir = getenv("TMPDIR");
+    const char *tmpdir;
     struct stat metadata;
 
     if (home == NULL || home[0] == 0) {
         if (setenv("HOME", "/workspace", 1) != 0) return -1;
     }
+    tmpdir = getenv("TMPDIR");
     if (tmpdir == NULL || tmpdir[0] == 0) {
         if (mkdir("/workspace/.tmp", 0755) != 0 && errno != EEXIST) return -1;
         if (stat("/workspace/.tmp", &metadata) != 0 || !S_ISDIR(metadata.st_mode)) return -1;
@@ -443,32 +466,58 @@ static int append_utf8_codepoint(Buffer *output, uint32_t codepoint) {
     return -1;
 }
 
-static int extract_json_string(const Buffer *json, const char *key, Buffer *value) {
-    Buffer pattern;
-    const char *cursor;
-    const char *end;
+/* Walk JSON.stringify output at the requested depth, skipping quoted content. */
+static const char *skip_space(const char *p) {
+    return p + strspn(p, " \t\r\n");
+}
 
-    buffer_init(&pattern);
-    if (buffer_append_format(&pattern, "\"%s\"", key) != 0) {
-        buffer_free(&pattern);
-        return -1;
+static const char *next_delimiter(const char *p) {
+    int depth = 0;
+    while (*p) {
+        if (*p == '"') {
+            ++p;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) ++p;
+                ++p;
+            }
+            if (!*p) return p;
+        } else if (*p == '[' || *p == '{') {
+            ++depth;
+        } else if (*p == ']' || *p == '}') {
+            if (!depth) return p;
+            --depth;
+        } else if (*p == ',' && !depth) {
+            return p;
+        }
+        ++p;
     }
-    cursor = strstr(json->data, pattern.data);
-    buffer_free(&pattern);
-    if (cursor == NULL) {
-        return -1;
-    }
-    cursor += strlen(key) + 2u;
-    while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' || *cursor == '\n') {
-        cursor++;
-    }
-    if (*cursor != ':') {
-        return -1;
-    }
-    cursor++;
-    while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' || *cursor == '\n') {
-        cursor++;
-    }
+    return p;
+}
+
+static const char *member(const char *object, const char *key) {
+    const char *p = skip_space(object);
+    size_t n = strlen(key);
+    if (*p != '{') return "";
+    do {
+        p = skip_space(p + 1);
+        if (*p == '"' && !strncmp(p + 1, key, n) && p[n + 1] == '"') {
+            p = skip_space(p + n + 2);
+            return *p == ':' ? skip_space(p + 1) : "";
+        }
+        p = next_delimiter(p);
+    } while (*p == ',');
+    return "";
+}
+
+static int literal(const char *p, const char *token) {
+    if (strncmp(p, token, strlen(token))) return 0;
+    p = skip_space(p + strlen(token));
+    return *p == ',' || *p == '}' || *p == ']';
+}
+
+static int extract_json_string(const char *object, const char *key, Buffer *value) {
+    const char *cursor = member(object, key);
+    const char *end;
     if (*cursor != '"') {
         return -1;
     }
@@ -524,7 +573,8 @@ static int extract_json_string(const Buffer *json, const char *key, Buffer *valu
                 cursor += 6;
                 codepoint = 0x10000u + ((codepoint - 0xd800u) << 10) + (low - 0xdc00u);
             }
-            if (append_utf8_codepoint(value, codepoint) != 0) {
+            if (!codepoint || (codepoint >= 0xdc00u && codepoint <= 0xdfffu) ||
+                append_utf8_codepoint(value, codepoint) != 0) {
                 return -1;
             }
             break;
@@ -549,6 +599,7 @@ static int broker_request(int broker_fd,
     Buffer response_request;
     Buffer response_operation;
     char request_name[32];
+    char expected_sequence[32];
     int current_sequence = *sequence;
     int result = -1;
 
@@ -556,6 +607,7 @@ static int broker_request(int broker_fd,
     buffer_init(&response_kind);
     buffer_init(&response_request);
     buffer_init(&response_operation);
+    snprintf(expected_sequence, sizeof(expected_sequence), "%d", current_sequence);
     if (snprintf(request_name, sizeof(request_name), "req-%d", current_sequence) < 0) {
         goto cleanup;
     }
@@ -569,16 +621,19 @@ static int broker_request(int broker_fd,
             params->data) != 0 ||
         send_frame(broker_fd, &request) != 0 ||
         receive_frame(broker_fd, response) != 0 ||
-        extract_json_string(response, "kind", &response_kind) != 0 ||
-        extract_json_string(response, "req_id", &response_request) != 0 ||
-        extract_json_string(response, "op", &response_operation) != 0 ||
+        extract_json_string(response->data, "kind", &response_kind) != 0 ||
+        extract_json_string(response->data, "req_id", &response_request) != 0 ||
+        extract_json_string(response->data, "op", &response_operation) != 0 ||
         response_kind.data == NULL ||
         strcmp(response_kind.data, "res") != 0 ||
         response_request.data == NULL ||
         strcmp(response_request.data, request_name) != 0 ||
         response_operation.data == NULL ||
         strcmp(response_operation.data, operation) != 0 ||
-        strstr(response->data, "\"ok\":true") == NULL) {
+        !literal(member(response->data, "seq"), expected_sequence) ||
+        !literal(member(response->data, "v"), "1") ||
+        !literal(member(response->data, "ok"), "true") ||
+        *member(response->data, "result") != '{') {
         fprintf(stderr, "[cr-agent-harness] broker response error for %s\n", operation);
         goto cleanup;
     }
@@ -807,7 +862,8 @@ static int evaluate_candidate(const Buffer *source,
     evaluation->sample_matches =
         evaluation->local_run.exit_code == 0 &&
         evaluation->local_run.stdout_data.length == expected->length &&
-        memcmp(evaluation->local_run.stdout_data.data, expected->data, expected->length) == 0;
+        (expected->length == 0 ||
+         memcmp(evaluation->local_run.stdout_data.data, expected->data, expected->length) == 0);
     return 0;
 }
 
@@ -860,8 +916,9 @@ static int invoke_model(int broker_fd,
     buffer_init(&response);
     if (build_model_params(prompt, &params) != 0 ||
         broker_request(broker_fd, sequence, "model.infer", &params, &response) != 0 ||
-        extract_json_string(&response, "text", source) != 0 ||
-        source->length == 0) {
+        extract_json_string(member(response.data, "result"), "text", source) != 0 ||
+        source->length == 0 || source->length > MAX_SOURCE_BYTES ||
+        memchr(source->data, 0, source->length)) {
         fprintf(stderr, "[cr-agent-harness] model.infer failed\n");
         goto cleanup;
     }
@@ -877,10 +934,9 @@ static int build_failure_feedback(const Buffer *previous_source,
                                   const Evaluation *evaluation,
                                   const Buffer *expected,
                                   Buffer *prompt) {
-    buffer_reset(prompt);
     if (buffer_append_text(
             prompt,
-            "The previous C solution failed real local verification inside the "
+            "\n\nThe previous C solution failed real local verification inside the "
             "VexelOS Execution Domain. Use the exact toolchain feedback below to "
             "repair it, then return only the complete corrected C source code.\n\n") != 0) {
         return -1;
@@ -921,39 +977,134 @@ static int build_failure_feedback(const Buffer *previous_source,
     return 0;
 }
 
-static int parse_submission_id(const Buffer *response, Buffer *submission_id) {
-    return extract_json_string(response, "submission_id", submission_id);
+typedef struct {
+    char problem[129];
+    char language[129];
+    int rounds;
+    int64_t deadline;
+} Session;
+
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* CR config identifiers contain only ASCII letters, digits, dots, dashes and underscores. */
+static int read_id(const char *p, char out[129]) {
+    if (*p != '"' || !p[1] || strchr("._-", p[1])) return -1;
+    size_t n = strspn(p + 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-");
+    if (!n || n > 128 || p[n + 1] != '"') return -1;
+    memcpy(out, p + 1, n);
+    out[n] = 0;
+    return 0;
+}
+
+static int select_session(const char *result, Session *session) {
+    const char *kind = member(result, "judge_kind");
+    const char *problems = member(result, "problems");
+    const char *languages = member(result, "allowed_languages");
+    const char *rules = member(result, "rules");
+    const char *materials = member(result, "materials");
+    const char *c_keys[] = {"c", "c11", "c17", "c99", "gnu11", "gnu17", "gnu99", "gcc"};
+    int64_t now = monotonic_ms();
+    long remaining = strtol(member(rules, "remaining_ms"), NULL, 10);
+    long turns = strtol(member(rules, "max_turns"), NULL, 10);
+
+    if (!literal(kind, "\"codeforces\"") && !literal(kind, "\"qoj\"") &&
+        !literal(kind, "\"hydro\"") && !literal(kind, "\"vjudge\"")) {
+        fprintf(stderr, "[cr-agent-harness] unsupported judge_kind (requires program judge)\n");
+        return -1;
+    }
+    if (*problems != '[' || read_id(member(problems + 1, "id"), session->problem) != 0 ||
+        *languages != '[' || *member(materials, "attachments") != '[' ||
+        !literal(member(materials, "pdf_path"), "\"/inputs/problems.pdf\"") ||
+        turns < 1 || strtol(member(rules, "max_submissions"), NULL, 10) < 1 ||
+        now < 0 || remaining <= 0 || remaining > 8 * 60 * 60 * 1000) {
+        fprintf(stderr, "[cr-agent-harness] invalid session materials, problems or rules\n");
+        return -1;
+    }
+    session->rounds = turns > 1 ? 2 : 1;
+    session->deadline = now + remaining;
+    session->language[0] = 0;
+    size_t best = sizeof(c_keys) / sizeof(c_keys[0]);
+    const char *p = languages;
+    do {
+        char key[129];
+        p = skip_space(p + 1);
+        if (*p == ']') break;
+        if (read_id(p, key) != 0) return -1;
+        for (size_t i = 0; i < best; ++i) {
+            if (!strcasecmp(key, c_keys[i])) {
+                strcpy(session->language, key);
+                best = i;
+                break;
+            }
+        }
+        p = next_delimiter(p);
+    } while (*p == ',');
+    if (*p != ']' || !session->language[0]) {
+        fprintf(stderr, "[cr-agent-harness] no supported C language in allowed_languages\n");
+        return -1;
+    }
+    return 0;
 }
 
 static int submit_and_poll(int broker_fd,
                            int *sequence,
+                           const Session *session,
                            const Buffer *source) {
     Buffer params;
     Buffer response;
     Buffer submission_id;
+    Buffer submitted_verdict;
+    Buffer status_id;
     int result = -1;
     int poll_attempt;
 
     buffer_init(&params);
     buffer_init(&response);
     buffer_init(&submission_id);
+    buffer_init(&submitted_verdict);
+    buffer_init(&status_id);
     buffer_reset(&params);
-    if (buffer_append_text(
-            &params,
-            "{\"idempotency_key\":\"m4-tcc-harness-final\",\"problem_id\":\"" PROBLEM_ID
-            "\",\"language\":\"c\",\"source\":") != 0 ||
+    if (buffer_append_format(&params,
+            "{\"idempotency_key\":\"m4-tcc-harness-final\",\"problem_id\":\"%s\","
+            "\"language\":\"%s\",\"source\":", session->problem, session->language) != 0 ||
         buffer_append_json_string(&params, source->data, source->length) != 0 ||
         buffer_append_char(&params, '}') != 0 ||
         broker_request(broker_fd, sequence, "judge.submit", &params, &response) != 0 ||
-        parse_submission_id(&response, &submission_id) != 0 ||
-        submission_id.length == 0) {
+        extract_json_string(member(response.data, "result"), "submission_id", &submission_id) != 0 ||
+        extract_json_string(member(response.data, "result"), "verdict", &submitted_verdict) != 0 ||
+        !submitted_verdict.length || submission_id.length == 0 || submission_id.length > 64) {
         fprintf(stderr, "[cr-agent-harness] judge.submit failed\n");
         goto cleanup;
     }
     printf("M4_SUBMISSION_ID=%s\n", submission_id.data);
     fflush(stdout);
 
-    for (poll_attempt = 0; poll_attempt < 8; poll_attempt++) {
+    int64_t start = monotonic_ms();
+    if (start < 0) goto cleanup;
+    int64_t deadline = start + STATUS_TIMEOUT_MS;
+    if (session->deadline < deadline) deadline = session->deadline;
+    /* The guest poll syscall ignores its timeout. Sleep between match.status snapshots. */
+    for (poll_attempt = 0; poll_attempt <= STATUS_TIMEOUT_MS / STATUS_INTERVAL_MS; ++poll_attempt) {
+        int64_t now = monotonic_ms();
+        if (now < 0 || now >= deadline) break;
+        if (poll_attempt) {
+            int64_t wait_ms = STATUS_INTERVAL_MS;
+            if (deadline - now <= wait_ms) {
+                /* Leave time for the final response and contest.finish. */
+                wait_ms = deadline - now - 100;
+                if (wait_ms <= 0) break;
+            }
+            struct timespec delay = {wait_ms / 1000, (wait_ms % 1000) * 1000000};
+            while (nanosleep(&delay, &delay) != 0) {
+                if (errno != EINTR) goto cleanup;
+            }
+            now = monotonic_ms();
+            if (now < 0 || now >= deadline) break;
+        }
         Buffer status_params;
         Buffer verdict;
 
@@ -965,7 +1116,10 @@ static int submit_and_poll(int broker_fd,
                                       submission_id.length) != 0 ||
             buffer_append_char(&status_params, '}') != 0 ||
             broker_request(broker_fd, sequence, "judge.status", &status_params, &response) != 0 ||
-            extract_json_string(&response, "verdict", &verdict) != 0) {
+            extract_json_string(member(response.data, "result"), "submission_id", &status_id) != 0 ||
+            status_id.length != submission_id.length ||
+            memcmp(status_id.data, submission_id.data, submission_id.length) != 0 ||
+            extract_json_string(member(response.data, "result"), "verdict", &verdict) != 0) {
             buffer_free(&status_params);
             buffer_free(&verdict);
             fprintf(stderr, "[cr-agent-harness] judge.status failed\n");
@@ -1005,6 +1159,8 @@ cleanup:
     buffer_free(&params);
     buffer_free(&response);
     buffer_free(&submission_id);
+    buffer_free(&submitted_verdict);
+    buffer_free(&status_id);
     return result;
 }
 
@@ -1022,6 +1178,10 @@ static int finish_contest(int broker_fd, int *sequence) {
         return -1;
     }
     result = broker_request(broker_fd, sequence, "contest.finish", &params, &response);
+    if (!result && !literal(member(member(response.data, "result"), "status"), "\"finished\"")) {
+        fprintf(stderr, "[cr-agent-harness] invalid contest.finish status\n");
+        result = -1;
+    }
     buffer_free(&params);
     buffer_free(&response);
     return result;
@@ -1030,7 +1190,6 @@ static int finish_contest(int broker_fd, int *sequence) {
 static int run_contest_loop(int broker_fd) {
     Buffer problem;
     Buffer sample_in;
-    Buffer sample_out;
     Buffer prompt;
     Buffer source;
     Buffer expected;
@@ -1039,33 +1198,47 @@ static int run_contest_loop(int broker_fd) {
     int completed_rounds = 0;
     int final_source_bytes = 0;
     int result = -1;
-    const char *problem_paths[] = {"/inputs/attachments/problem.txt", "/inputs/problem.txt", "/inputs/problems.pdf"};
     const char *sample_in_paths[] = {"/inputs/attachments/sample.in", "/inputs/sample.in"};
     const char *sample_out_paths[] = {"/inputs/attachments/sample.out", "/inputs/sample.out"};
     const char *sample_path = NULL;
-    const char *problem_path = NULL;
+    Session session = {0};
 
     buffer_init(&problem);
     buffer_init(&sample_in);
-    buffer_init(&sample_out);
     buffer_init(&prompt);
     buffer_init(&source);
     buffer_init(&expected);
-    if (read_first_file(problem_paths, sizeof(problem_paths) / sizeof(problem_paths[0]), MAX_INPUT_BYTES, &problem, &problem_path) != 0 ||
-        read_first_file(sample_in_paths, sizeof(sample_in_paths) / sizeof(sample_in_paths[0]), MAX_INPUT_BYTES, &sample_in, &sample_path) != 0 ||
-        read_first_file(sample_out_paths, sizeof(sample_out_paths) / sizeof(sample_out_paths[0]), MAX_INPUT_BYTES, &expected, NULL) != 0) {
-        fprintf(stderr, "[cr-agent-harness] failed to read /inputs files\n");
+    {
+        Buffer init_params;
+        Buffer init_response;
+
+        buffer_init(&init_params);
+        buffer_init(&init_response);
+        buffer_reset(&init_params);
+        if (buffer_append_text(
+                &init_params,
+                "{\"agent_name\":\"cr-agent-harness\",\"agent_version\":\"1.0.0\"}") != 0 ||
+            broker_request(broker_fd, &sequence, "session.init", &init_params, &init_response) != 0 ||
+            select_session(member(init_response.data, "result"), &session) != 0) {
+            buffer_free(&init_params);
+            buffer_free(&init_response);
+            goto cleanup;
+        }
+        buffer_free(&init_params);
+        buffer_free(&init_response);
+    }
+
+    if (load_problem(&problem) != 0) {
+        fprintf(stderr, "[cr-agent-harness] failed to load problem text or PDF metadata\n");
         goto cleanup;
     }
-    if (!problem_is_safe_utf8(&problem)) {
-        struct stat metadata;
-        if (stat(problem_path, &metadata) != 0) goto cleanup;
-        buffer_reset(&problem);
-        if (buffer_append_format(&problem,
-                                 "[Problem statement unavailable as text: %s, %lld bytes.]",
-                                 problem_path, (long long)metadata.st_size) != 0) goto cleanup;
+    if (read_first_file(sample_in_paths, 2, MAX_INPUT_BYTES, &sample_in, &sample_path) != 0 ||
+        read_first_file(sample_out_paths, 2, MAX_INPUT_BYTES, &expected, NULL) != 0) {
+        fprintf(stderr, "[cr-agent-harness] requires readable sample.in and sample.out (up to 64 KiB each)\n");
+        goto cleanup;
     }
-    if (buffer_append_text(
+    if (buffer_append_format(&prompt, "Problem ID: %s\n", session.problem) != 0 ||
+        buffer_append_text(
             &prompt,
             "Solve the following programming problem in ISO C. Read from stdin and "
             "write only the required answer to stdout. Return only complete C source "
@@ -1077,26 +1250,7 @@ static int run_contest_loop(int broker_fd) {
         buffer_append_bytes(&prompt, expected.data, expected.length) != 0) {
         goto cleanup;
     }
-    {
-        Buffer init_params;
-        Buffer init_response;
-
-        buffer_init(&init_params);
-        buffer_init(&init_response);
-        buffer_reset(&init_params);
-        if (buffer_append_text(
-                &init_params,
-                "{\"agent_name\":\"cr-agent-harness\",\"agent_version\":\"1.0.0\"}") != 0 ||
-            broker_request(broker_fd, &sequence, "session.init", &init_params, &init_response) != 0) {
-            buffer_free(&init_params);
-            buffer_free(&init_response);
-            goto cleanup;
-        }
-        buffer_free(&init_params);
-        buffer_free(&init_response);
-    }
-
-    for (round_number = 1; round_number <= 2; round_number++) {
+    for (round_number = 1; round_number <= session.rounds; round_number++) {
         Evaluation evaluation;
 
         if (invoke_model(broker_fd, &sequence, &prompt, &source) != 0) {
@@ -1114,9 +1268,9 @@ static int run_contest_loop(int broker_fd) {
             evaluation_free(&evaluation);
             break;
         }
-        if (round_number == 2) {
+        if (round_number == session.rounds) {
             evaluation_free(&evaluation);
-            fprintf(stderr, "[cr-agent-harness] second round still failed local sample\n");
+            fprintf(stderr, "[cr-agent-harness] last round failed local sample\n");
             goto cleanup;
         }
         if (build_failure_feedback(&source, &evaluation, &expected, &prompt) != 0) {
@@ -1125,16 +1279,12 @@ static int run_contest_loop(int broker_fd) {
         }
         evaluation_free(&evaluation);
     }
-    if (completed_rounds != 2) {
-        fprintf(stderr, "[cr-agent-harness] expected a real two-round correction\n");
-        goto cleanup;
-    }
     printf("M4_ROUNDS=%d\n", completed_rounds);
     printf("M4_LOCAL_PASS=1\n");
     printf("M4_FINAL_SOURCE_BYTES=%d\n", final_source_bytes);
     fflush(stdout);
 
-    if (submit_and_poll(broker_fd, &sequence, &source) != 0 ||
+    if (submit_and_poll(broker_fd, &sequence, &session, &source) != 0 ||
         finish_contest(broker_fd, &sequence) != 0) {
         goto cleanup;
     }
@@ -1145,7 +1295,6 @@ static int run_contest_loop(int broker_fd) {
 cleanup:
     buffer_free(&problem);
     buffer_free(&sample_in);
-    buffer_free(&sample_out);
     buffer_free(&prompt);
     buffer_free(&source);
     buffer_free(&expected);
