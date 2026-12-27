@@ -229,7 +229,7 @@ fn slice_c_test_p1_1_atomic_mmap_pin_and_rollback() {
 
 #[inline(never)]
 fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
-    buddy::drain_deferred_refcount_releases();
+    let gate = buddy::DeferredRefDrainPauseGuard::new();
 
     // Part A: `#PF` 路径（`quota_pages = 1`）：
     // 将属于本账本的带 `PG_VM_QUOTA_CHARGED` 帧压入 `buddy::DEFERRED_REF_RELEASES` 栈底（index 0），
@@ -249,6 +249,7 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
             .expect("P1-2 alloc 2p demand VMA");
 
         acct.try_charge_vm(1).expect("P1-2 pre-charge 1 page");
+        assert_eq!(acct.used_pages(), 2);
         let charged_pa = buddy::alloc_user_frame_for_account(
             KERNEL_BUDDY_HEADROOM_FRAMES,
             false,
@@ -265,16 +266,23 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
             buddy::commit_deferred_frame_free_untagged_from_pf(filler_pa);
         }
         assert!(buddy::has_pending_deferred_ref_releases());
+        // 调度恢复会以当前 TID 执行 reap，不能代替首次 #PF 排空。
+        sched::sleep_ticks(1);
+        assert_eq!(gate.queued(), 17);
 
-        // 首轮 #PF：非阻塞排空顶部 16 个 filler 后，栈底 charged_pa 仍待排空 -> 必须返回 Retry 且零误记 quota_hits
-        let first_pf = user_as
-            .try_handle_user_page_fault(va, 0x6)
-            .expect("P1-2 first #PF");
-        assert_eq!(
-            first_pf,
-            UserPfOutcome::Retry,
-            "P1-2 #PF must return Retry (not QuotaExceeded) while deferred release queue still holds frames"
-        );
+        // 页表或 Buddy 争用也会返回 Retry。仅在整批尚未出队时重试，避免误过或排掉底帧。
+        for _ in 0..1000 {
+            let first_pf = user_as
+                .try_handle_user_page_fault(va, 0x6)
+                .expect("P1-2 first #PF");
+            assert_eq!(first_pf, UserPfOutcome::Retry);
+            if gate.queued() != 17 {
+                break;
+            }
+            smp::poll_pending_tlb_shootdown();
+            sched::sleep_ticks(1);
+        }
+        assert_eq!(gate.queued(), 1);
         assert_eq!(
             acct.quota_hits(),
             0,
@@ -282,22 +290,25 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
         );
 
         // 次轮 #PF：彻底排空栈底 charged_pa 并退还 1 页配额后，按需缺页成功映射（容忍 4 核瞬态 BUDDY 争用 Retry）
-        buddy::drain_deferred_refcount_releases();
-        SandboxMemAccount::drain_deferred_vm_refunds();
-        let mut second_retries = 0u32;
-        let second_pf = loop {
-            match user_as
-                .try_handle_user_page_fault(va, 0x6)
-                .expect("P1-2 second #PF")
-            {
-                UserPfOutcome::Retry if second_retries < 10_000 => {
-                    second_retries += 1;
-                    smp::poll_pending_tlb_shootdown();
-                    core::hint::spin_loop();
+        gate.drain();
+        assert_eq!(acct.used_pages(), 1);
+        let mut fault_after_drain = |addr| {
+            for _ in 0..1000 {
+                // 映射回滚可能再次提交计费帧，排空与缺页重试共用等待预算。
+                if gate.try_drain() {
+                    let outcome = user_as
+                        .try_handle_user_page_fault(addr, 0x6)
+                        .expect("P1-2 #PF after drain");
+                    if outcome != UserPfOutcome::Retry {
+                        return outcome;
+                    }
                 }
-                other => break other,
+                smp::poll_pending_tlb_shootdown();
+                sched::sleep_ticks(1);
             }
+            panic!("P1-2 #PF retry limit reached")
         };
+        let second_pf = fault_after_drain(va);
         assert_eq!(second_pf, UserPfOutcome::DemandPaged);
         assert_eq!(acct.quota_hits(), 0);
         assert_eq!(acct.used_pages(), 2);
@@ -305,9 +316,7 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
         // 延迟队列为空时真正超额访问第 2 页：确定性返回 QuotaExceeded 且精确记 1 次 quota_hits
         assert!(!buddy::has_pending_deferred_ref_releases());
         assert!(!SandboxMemAccount::has_pending_deferred_vm_refunds());
-        let over_pf = user_as
-            .try_handle_user_page_fault(va + PAGE_SIZE_4K, 0x6)
-            .expect("P1-2 genuine over-quota #PF");
+        let over_pf = fault_after_drain(va + PAGE_SIZE_4K);
         assert!(
             matches!(over_pf, UserPfOutcome::QuotaExceeded(_)),
             "P1-2 genuine quota breach with empty deferred queues must return QuotaExceeded"
@@ -326,7 +335,9 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
         let mut task_as =
             AddressSpace::new_user_with_account(Arc::clone(&acct2), false).expect("P1-2 task_as");
 
+        gate.drain();
         acct2.try_charge_vm(1).expect("P1-2 task pre-charge 1 page");
+        assert_eq!(acct2.used_pages(), 1);
         let charged_pa2 = buddy::alloc_user_frame_for_account(
             KERNEL_BUDDY_HEADROOM_FRAMES,
             false,
@@ -342,9 +353,13 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
             buddy::commit_deferred_frame_free_untagged_from_pf(filler_pa);
         }
 
+        // used_pages() 会协助排空，此处只读队列，保留阻塞慢路径的前提。
+        assert_eq!(gate.queued(), 21);
         let va2 = task_as
             .alloc_anon_vma(PAGE_SIZE_4K, VmaFlags::READ | VmaFlags::WRITE, "p12.task")
             .expect("P1-2 task alloc_anon_vma must drain >16 deferred frames without false OOM");
+        assert!(!buddy::has_pending_deferred_ref_releases());
+        assert!(!SandboxMemAccount::has_pending_deferred_vm_refunds());
         task_as
             .populate_private_page(va2, b"P12-TASK-DRAIN", true)
             .expect("P1-2 task populate_private_page must succeed after draining deferred queue");
@@ -352,7 +367,7 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
         assert_eq!(acct2.used_pages(), 1);
     }
 
-    buddy::drain_deferred_refcount_releases();
+    gate.drain();
 }
 
 #[inline(never)]
