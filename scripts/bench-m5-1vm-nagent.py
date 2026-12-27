@@ -43,11 +43,9 @@ def config(run_id, role):
 
 
 def inputs(x):
-    # Both harness generations see the same text and samples.
-    for prefix in ("", "attachments/"):
-        yield prefix + "problem.txt", x.M4_PROBLEM
-        yield prefix + "sample.in", x.M4_SAMPLE_IN
-        yield prefix + "sample.out", x.M4_SAMPLE_OUT
+    yield "attachments/problem.txt", x.M4_PROBLEM
+    yield "attachments/sample.in", x.M4_SAMPLE_IN
+    yield "attachments/sample.out", x.M4_SAMPLE_OUT
     yield "problems.pdf", b"%PDF-1.7\x00\xffbinary-problem"
 
 
@@ -79,7 +77,7 @@ def collect(x, client, trackers, roles, deadline):
             if domain in ends or (kind == x.MSG_SESSION_CANCEL_ACK) != (roles[domain] == "cancel"):
                 raise ValueError(f"unexpected terminal message for {domain}")
             # start_session may have queued another domain's exit while waiting.
-            ends[domain] = msg.received_at if hasattr(msg, "received_at") else time.monotonic()
+            ends[domain] = msg.received_at
             if kind == x.MSG_SESSION_CANCEL_ACK:
                 cancel_ack = json.loads(msg.payload)
             else:
@@ -122,7 +120,7 @@ def valid(x, tr, role, stopped, ack):
             and tr.submitted_source == x.M4_FIXED_SOURCE
             and tr.submitted_language == "c" and tr.submitted_problem_id == "M4-TCC-SUM"
             and tr.judge_status_calls == 1 and not tr.stderr
-            and verdicts in (["ac"], ["accepted"])
+            and verdicts == ["accepted"]
             and {"M4_ROUND1_MATCH=0", "M4_ROUND2_MATCH=1",
                  "M4_ROUNDS=2", "M4_LOCAL_PASS=1", "M4_HARNESS_DONE=1",
                  f"M4_SUBMISSION_ID=host-{tr.domain_id}"} <= set(lines))
@@ -176,12 +174,12 @@ def cleanup(x, client, domains):
 def make_tracker(x, domain, role, run_id):
     if role == "oom":
         return x.HostSessionTracker(domain)
-    options = dict(model_responses=[x.M4_BUGGY_SOURCE, x.M4_FIXED_SOURCE])
-    if hasattr(x, "harness_session"):
-        init = x.harness_session("M4-TCC-SUM", "c", text=True)
-        init.update(run_id=run_id, session_id=f"session-{run_id}")
-        options.update(harness_init=init, verdicts=("accepted",))
-    return x.HostSessionTracker(domain, **options)
+    init = x.harness_session("M4-TCC-SUM", "c", text=True)
+    init.update(run_id=run_id, session_id=f"session-{run_id}")
+    return x.HostSessionTracker(
+        domain, harness_init=init, model_responses=[x.M4_BUGGY_SOURCE, x.M4_FIXED_SOURCE],
+        verdicts=("accepted",),
+    )
 
 
 def batch(x, c, n, chaos=False, *, recovery=False):

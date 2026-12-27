@@ -77,7 +77,7 @@ class BatchTest(unittest.TestCase):
                     params = dict(submission_id=f"host-{d}")
                 add(x.MSG_BROKER_IPC, x.encode_inner_ipc(dict(
                     v=1, kind="req", seq=seq, req_id=str(seq), op=op, params=params)))
-            verdict = "AC" if d % 2 else "AcCePtEd"
+            verdict = "AC" if self.bad == "legacy" else "AcCePtEd"
             if self.bad == "judge" and d == 8:
                 verdict = "WA"
             add(x.MSG_STDOUT_CHUNK, (
@@ -116,8 +116,14 @@ class BatchTest(unittest.TestCase):
                 self.assertEqual(row["p95_latency_seconds"], 28)
                 self.assertEqual(row["latencies_seconds"], list(range(30 - 2*n, 29, 2)))
         paths = {call.args[2] for call in self.api.put_input_file.call_args_list}
-        self.assertTrue({"problems.pdf", "sample.in", "attachments/sample.in",
-                         "sample.out", "attachments/sample.out", "problem.txt"} <= paths)
+        self.assertEqual(paths, {"problems.pdf", "attachments/problem.txt",
+                                 "attachments/sample.in", "attachments/sample.out"})
+
+    def test_reject_legacy_verdict(self):
+        self.bad = "legacy"
+        row = self.batch(1)
+        self.assertFalse(row["all_pass"])
+        self.assertEqual(row["passed"], 0)
 
     def test_failed_receipt(self):
         self.bad = "identity"
@@ -182,13 +188,12 @@ class BatchTest(unittest.TestCase):
         self.assertTrue(row["all_pass"])
 
     def test_harness_metadata(self):
-        api = Mock(M4_BUGGY_SOURCE=x.M4_BUGGY_SOURCE, M4_FIXED_SOURCE=x.M4_FIXED_SOURCE)
-        api.harness_session.side_effect = lambda *args, **kwargs: dict(run_id="default")
-        bench["make_tracker"](api, 23, "healthy", "m5-recovery-0")
-        api.harness_session.assert_called_once_with("M4-TCC-SUM", "c", text=True)
-        api.HostSessionTracker.assert_called_once_with(
-            23, harness_init=dict(run_id="m5-recovery-0", session_id="session-m5-recovery-0"),
-            model_responses=[x.M4_BUGGY_SOURCE, x.M4_FIXED_SOURCE], verdicts=("accepted",))
+        tracker = bench["make_tracker"](x, 23, "healthy", "m5-recovery-0")
+        expected = x.harness_session("M4-TCC-SUM", "c", text=True)
+        expected.update(run_id="m5-recovery-0", session_id="session-m5-recovery-0")
+        self.assertEqual(tracker.harness_init, expected)
+        self.assertEqual(tracker.model_responses, [x.M4_BUGGY_SOURCE, x.M4_FIXED_SOURCE])
+        self.assertEqual(tracker.verdicts, ("accepted",))
 
     def test_fingerprint(self):
         with tempfile.TemporaryDirectory() as wd:
