@@ -9,7 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 bench = runpy.run_path(str(Path(__file__).with_name("bench-m5-1vm-nagent.py")))
 x = bench["m1"](bench["ROOT"])
@@ -60,13 +60,16 @@ class BatchTest(unittest.TestCase):
         messages = []
 
         def add(kind, payload):
-            messages.append(x.LogicalMsg(kind, d, payload, received_at=30 - d))
+            end = 8 if d == 1 and self.bad == "no_overlap" else 30 - d
+            messages.append(x.LogicalMsg(kind, d, payload, received_at=end))
 
         if not (oom or cancel):
             for seq, op in enumerate(bench["OPS"], 1):
                 params = {}
+                if op == "session.init":
+                    params = dict(agent_name="cr-agent-harness", agent_version="1.0.0")
                 if op == "model.infer":
-                    params = dict(messages=[{}], max_output_tokens=10)
+                    params = dict(messages=[dict(role="user", content="sum")], max_output_tokens=10)
                 if op == "judge.submit":
                     params = dict(idempotency_key="k", problem_id="M4-TCC-SUM",
                                   language="c", source=x.M4_FIXED_SOURCE)
@@ -108,6 +111,7 @@ class BatchTest(unittest.TestCase):
                 row = self.batch(n)
                 self.assertTrue(row["all_pass"])
                 self.assertEqual(row["passed"], n)
+                self.assertEqual(row["common_overlap_seconds"], 30 - 2 * n)
                 self.assertEqual(row["p50_latency_seconds"], 29 - n)
                 self.assertEqual(row["p95_latency_seconds"], 28)
                 self.assertEqual(row["latencies_seconds"], list(range(30 - 2*n, 29, 2)))
@@ -131,6 +135,8 @@ class BatchTest(unittest.TestCase):
                 self.assertEqual(row["all_pass"], bad is None)
                 self.assertEqual(row["passed"], 5 if bad == "judge" else 6)
                 self.assertEqual(len(row["receipts"]), 8)
+                self.assertEqual(row["common_overlap_seconds"], 14)
+                self.assertFalse(row["overlap_required"])
         self.assertEqual(self.api.destroy_session.call_count, 32)
         self.assertEqual(self.api.query_session.call_count, 64)
 
@@ -159,25 +165,82 @@ class BatchTest(unittest.TestCase):
             self.batch(2)
         self.assertEqual(self.api.destroy_session.call_count, 2)
 
+    def test_no_overlap(self):
+        self.bad = "no_overlap"
+        row = self.batch()
+        self.assertEqual(row["passed"], 8)
+        self.assertEqual(row["common_overlap_seconds"], 0)
+        self.assertFalse(row["all_pass"])
+        row["domains"][0]["end"] = 7
+        self.assertEqual(bench["summarize"](row["domains"])["common_overlap_seconds"], 0)
+
+    def test_no_overlap_in_chaos(self):
+        self.chaos = True
+        self.bad = "no_overlap"
+        row = self.batch()
+        self.assertEqual(row["common_overlap_seconds"], 0)
+        self.assertTrue(row["all_pass"])
+
+    def test_harness_metadata(self):
+        api = Mock(M4_BUGGY_SOURCE=x.M4_BUGGY_SOURCE, M4_FIXED_SOURCE=x.M4_FIXED_SOURCE)
+        api.harness_session.side_effect = lambda *args, **kwargs: dict(run_id="default")
+        bench["make_tracker"](api, 23, "healthy", "m5-recovery-0")
+        api.harness_session.assert_called_once_with("M4-TCC-SUM", "c", text=True)
+        api.HostSessionTracker.assert_called_once_with(
+            23, harness_init=dict(run_id="m5-recovery-0", session_id="session-m5-recovery-0"),
+            model_responses=[x.M4_BUGGY_SOURCE, x.M4_FIXED_SOURCE], verdicts=("accepted",))
+
+    def test_fingerprint(self):
+        with tempfile.TemporaryDirectory() as wd:
+            iso = Path(wd) / "mock.iso"
+            iso.write_bytes(b"abc")
+            with patch("subprocess.check_output", return_value="mock version\ncopyright") as probe:
+                info = bench["fingerprint"](iso)
+            probe.assert_called_once_with([bench["QEMU"], "--version"], text=True, timeout=10)
+            self.assertEqual(info["qemu_version"], "mock version")
+            self.assertEqual(info["iso_sha256"],
+                             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
     def test_report(self):
-        def fake_run(x, iso, wd, result):
-            result["matrix"] = [dict(agents=n, passed=n, all_pass=True) for n in bench["MATRIX"]]
-            result["chaos_isolation"] = dict(all_pass=True)
-            if fail:
+        def fake_batch(api, client, n, chaos=False, *, recovery=False):
+            passed = 6 if chaos else n
+            if recovery and failure == "slot":
+                raise RuntimeError("no free slot")
+            if recovery and failure == "recovery":
+                passed = 0
+            overlap = 0 if failure == "overlap" and n == 8 and not chaos else 1
+            return dict(agents=n, passed=passed, all_pass=passed > 0, common_overlap_seconds=overlap,
+                        wall_seconds=1, p95_latency_seconds=1, canceled=chaos, oom_verified=chaos)
+
+        def fake_run(api, iso, wd, result):
+            batches = bench["run_batches"]
+            mock_batch = Mock(side_effect=fake_batch)
+            with patch.dict(batches.__globals__, batch=mock_batch):
+                batches(api, self.client, result)
+            self.assertEqual(mock_batch.call_args_list, [call(api, self.client, n) for n in (1, 2, 4, 8)] + [
+                call(api, self.client, 8, True), call(api, self.client, 1, recovery=True)])
+            if failure == "halt":
                 raise TimeoutError("halt")
 
         main = bench["main"]
         with tempfile.TemporaryDirectory() as wd:
             path = Path(wd) / "report.json"
-            for fail in (False, True):
+            for failure in (None, "recovery", "slot", "overlap", "halt"):
                 with (
                     patch.dict(main.__globals__, run=fake_run),
                     patch.object(sys, "argv", ["bench", "--json-out", str(path)]),
                     contextlib.redirect_stdout(io.StringIO()),
                     contextlib.redirect_stderr(io.StringIO()),
                 ):
-                    self.assertEqual(main(), int(fail))
-                self.assertEqual(json.loads(path.read_text())["all_pass"], not fail)
+                    self.assertEqual(main(), int(failure is not None))
+                report = json.loads(path.read_text())
+                self.assertEqual(report["all_pass"], failure is None)
+                self.assertEqual([r["agents"] for r in report["matrix"]], [1, 2, 4, 8])
+                if failure == "slot":
+                    self.assertIn("no free slot", report["recovery"]["error"])
+                else:
+                    self.assertEqual(report["recovery"]["passed"], int(failure != "recovery"))
+                self.assertEqual("error" in report, failure in ("slot", "halt"))
 
 
 if __name__ == "__main__":

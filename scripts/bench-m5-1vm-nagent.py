@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -15,6 +16,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+QEMU = "qemu-system-x86_64"
 MATRIX = (1, 2, 4, 8)
 OPS = ["session.init", "model.infer", "model.infer", "judge.submit",
        "judge.status", "contest.finish"]
@@ -132,14 +134,19 @@ def summarize(records):
     latencies = sorted(r["latency_seconds"] for r in healthy)
     passed = sum(r["ok"] for r in healthy)
     wall = max(r["end"] for r in records) - min(r["start"] for r in records)
+    overlap = max(0.0, min(r["end"] for r in records) - max(r["start"] for r in records))
+    require_overlap = len(healthy) == 8
     return {
+        "common_overlap_seconds": overlap,
+        "overlap_required": require_overlap,
         "agents": len(records), "wall_seconds": wall,
         "latencies_seconds": latencies,
         "p50_latency_seconds": statistics.median(latencies),
         "p95_latency_seconds": latencies[math.ceil(.95 * len(latencies)) - 1],
         "throughput_agents_per_second": passed / wall,
         "peak_pages": max(r["receipt"]["peak_pages"] for r in records),
-        "passed": passed, "all_pass": all(r["ok"] for r in records),
+        "passed": passed,
+        "all_pass": all(r["ok"] for r in records) and (not require_overlap or overlap > 0),
         "receipts": [r["receipt"] for r in records], "domains": records,
         "canceled": any(r["role"] == "cancel" and r["ok"] for r in records),
         "oom_verified": any(r["role"] == "oom" and r["ok"] for r in records),
@@ -166,9 +173,25 @@ def cleanup(x, client, domains):
         raise RuntimeError(", ".join(errors))
 
 
-def batch(x, c, n, chaos=False):
-    if n not in MATRIX or (chaos and n != 8):
+def make_tracker(x, domain, role, run_id):
+    if role == "oom":
+        return x.HostSessionTracker(domain)
+    options = dict(model_responses=[x.M4_BUGGY_SOURCE, x.M4_FIXED_SOURCE])
+    if hasattr(x, "harness_session"):
+        init = x.harness_session("M4-TCC-SUM", "c", text=True)
+        init.update(run_id=run_id, session_id=f"session-{run_id}")
+        options.update(harness_init=init, verdicts=("accepted",))
+    return x.HostSessionTracker(domain, **options)
+
+
+def batch(x, c, n, chaos=False, *, recovery=False):
+    if n not in MATRIX or (chaos and n != 8) or (recovery and n != 1):
         raise ValueError("invalid M5 batch size")
+    group = str(n)
+    if chaos:
+        group = "chaos"
+    elif recovery:
+        group = "recovery"
     roles = {}
     trackers = {}
     starts = {}
@@ -176,13 +199,12 @@ def batch(x, c, n, chaos=False):
     try:
         for i in range(n):
             role = ("oom", "cancel")[i] if chaos and i < 2 else "healthy"
-            run_id = f"m5-{'chaos' if chaos else n}-{i}"
+            run_id = f"m5-{group}-{i}"
             domain = x.prepare_session(c, config(run_id, role))
             if domain in roles:
                 raise ValueError(f"duplicate domain {domain}")
             roles[domain] = role
-            trackers[domain] = x.HostSessionTracker(
-                domain, model_responses=[x.M4_BUGGY_SOURCE, x.M4_FIXED_SOURCE])
+            trackers[domain] = make_tracker(x, domain, role, run_id)
             if role != "oom":
                 for path, data in inputs(x):
                     x.put_input_file(c, domain, path, data)
@@ -218,7 +240,7 @@ def batch(x, c, n, chaos=False):
 
 def command(iso, img, uds, backend):
     args = [
-        "qemu-system-x86_64", "-M", "q35", "-smp", "4", "-m", "1024M",
+        QEMU, "-M", "q35", "-smp", "4", "-m", "1024M",
         "-display", "none", "-monitor", "none", "-no-reboot", "-no-shutdown", "-net", "none",
         "-drive", "if=pflash,unit=0,format=raw,file=/usr/share/OVMF/OVMF_CODE_4M.fd,readonly=on",
         "-cdrom", str(iso), "-drive", f"id=sataext4,file={img},format=raw,if=none",
@@ -231,7 +253,35 @@ def command(iso, img, uds, backend):
     return args
 
 
+def run_batches(x, client, result):
+    for n in MATRIX:
+        row = batch(x, client, n)
+        result["matrix"].append(row)
+        print(f'{n:>2} agents PASS={row["all_pass"]} wall={row["wall_seconds"]:.3f}s '
+              f'p95={row["p95_latency_seconds"]:.3f}s')
+    chaos = batch(x, client, 8, True)
+    result["chaos_isolation"] = dict(
+        healthy_passed=chaos["passed"], row=chaos,
+        all_pass=chaos["all_pass"] and chaos["passed"] == 6
+        and chaos["oom_verified"] and chaos["canceled"])
+    try:
+        result["recovery"] = batch(x, client, 1, recovery=True)
+    except Exception as exc:
+        result["recovery"] = dict(agents=1, all_pass=False, error=repr(exc))
+        raise
+
+
+def fingerprint(iso):
+    digest = hashlib.sha256()
+    with iso.open("rb") as image:
+        for chunk in iter(lambda: image.read(1024 * 1024), b""):
+            digest.update(chunk)
+    version = subprocess.check_output([QEMU, "--version"], text=True, timeout=10)
+    return dict(iso_sha256=digest.hexdigest(), qemu_version=version.splitlines()[0])
+
+
 def run(x, iso, wd, result):
+    result["environment"].update(fingerprint(iso))
     img = x.build_mock_agent_ext4(wd, str(ROOT))
     uds = os.path.join(wd, "cr_mux.sock")
     args = command(iso, img, uds, result["environment"]["backend"])
@@ -245,16 +295,7 @@ def run(x, iso, wd, result):
             try:
                 if x.do_handshake(client)["max_concurrent_sessions"] < 8:
                     raise RuntimeError("broker requires eight session slots")
-                for n in MATRIX:
-                    row = batch(x, client, n)
-                    result["matrix"].append(row)
-                    print(f'{n:>2} agents PASS={row["all_pass"]} wall={row["wall_seconds"]:.3f}s '
-                          f'p95={row["p95_latency_seconds"]:.3f}s')
-                chaos = batch(x, client, 8, True)
-                result["chaos_isolation"] = dict(
-                    healthy_passed=chaos["passed"], row=chaos,
-                    all_pass=chaos["all_pass"] and chaos["passed"] == 6
-                    and chaos["oom_verified"] and chaos["canceled"])
+                run_batches(x, client, result)
 
                 # Follow M4's fail-closed broker exit before issuing shell commands.
                 client.send_raw_frame(x.MSG_SESSION_QUERY, 0, 0, b"{}", corrupt_crc=True)
@@ -287,6 +328,11 @@ def main():
     args = parser.parse_args()
     backend = "KVM" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "TCG"
     result = dict(schema="vexel.m5.bench.v1", all_pass=False, matrix=[],
+                  timing=dict(clock="host monotonic seconds",
+                              start="before SESSION_START request",
+                              end="SESSION_EXITED or cancellation ACK received by host",
+                              scope="Host-observed intervals include transport and scheduling. "
+                                    "Guest execution latency is not measured."),
                   environment=dict(backend=backend, vcpus=4, memory_mib=1024))
     try:
         with tempfile.TemporaryDirectory(prefix="vexel-m5-") as wd:
@@ -294,7 +340,11 @@ def main():
         result["all_pass"] = (tuple(r["agents"] for r in result["matrix"]) == MATRIX
                               and all(r["all_pass"] and r["passed"] == r["agents"]
                                       for r in result["matrix"])
-                              and result["chaos_isolation"]["all_pass"])
+                              and result["matrix"][-1]["common_overlap_seconds"] > 0
+                              and result["chaos_isolation"]["all_pass"]
+                              and result["recovery"]["agents"] == 1
+                              and result["recovery"]["passed"] == 1
+                              and result["recovery"]["all_pass"])
     except Exception as exc:
         result["error"] = repr(exc)
         print(result["error"], file=sys.stderr)

@@ -82,6 +82,7 @@ help:
 	@echo "  make test-m3-dyn   Run 4-core musl dynamic ELF and shared library tests"
 	@echo "  make test-m1-broker Run 4-core UEFI QEMU COM2 UDS E2E suite (vexel-brokerd VXCR v1 + CR_BROKER_FD=3 musl agent)"
 	@echo "  make test-m4-harness Run 4-core QEMU E2E-6 native Coding Agent loop (tcc compile, local run, fix, submit)"
+	@echo "  make test-m5-bench   Run single-VM 1/2/4/8-agent benchmark, overlap check, chaos and recovery"
 	@echo "  make bench         Run automated quantitative + 5-group ablation suite -> build/bench-report.md"
 	@echo "  make screenshot    Capture all 4 1280x800 4-core HUD screenshots -> docs/images/*.png"
 	@echo "  make grade         Run headless 4-core QEMU fine-grained auto-grader for Labs 1-5 (500 points)"
