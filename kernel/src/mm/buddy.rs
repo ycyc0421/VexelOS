@@ -1328,7 +1328,7 @@ static DEFERRED_REF_RELEASES: IrqSpinLock<DeferredRefQueue> =
 /// 已预留与已入队的延迟物理帧释放槽位总数（严格满足 `q.len + active_reservations == DEFERRED_REF_RESERVED <= DEFERRED_REF_SLOTS`）。
 static DEFERRED_REF_RESERVED: AtomicUsize = AtomicUsize::new(0);
 
-/// P1-2 仅允许持有门控的任务执行阻塞排空，跨核迁移时仍按 TID 识别。
+/// P1-2 仅放行持有者显式排空及配额慢路径。调度恢复时 reap 也会使用持有者的 TID。
 #[cfg(feature = "qemu-test")]
 static TEST_DEFERRED_REF_DRAIN_OWNER: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "qemu-test")]
@@ -1367,11 +1367,13 @@ impl DeferredRefDrainPauseGuard {
 
     pub fn drain(&self) {
         // 两级出队后仍可能在锁外退费，等待 reserved 全部归零。
-        Self::wait_until(|| {
-            drain_deferred_refcount_releases();
-            !has_pending_deferred_ref_releases()
-                && !crate::mm::address_space::SandboxMemAccount::has_pending_deferred_vm_refunds()
-        });
+        Self::wait_until(|| self.try_drain());
+    }
+
+    pub fn try_drain(&self) -> bool {
+        drain_deferred_for_quota();
+        !has_pending_deferred_ref_releases()
+            && !crate::mm::address_space::SandboxMemAccount::has_pending_deferred_vm_refunds()
     }
 
     pub fn queued(&self) -> usize {
@@ -1559,14 +1561,29 @@ fn try_drain_deferred_ref_releases_slow() {
 /// 并严格保持 `DEFERRED_REF_RESERVED > 0` 直至锁外 `release_vm_by_id` 全部落地。
 #[inline]
 pub fn drain_deferred_refcount_releases() {
+    #[cfg(feature = "qemu-test")]
+    if TEST_DEFERRED_REF_DRAIN_OWNER.load(Ordering::SeqCst) != 0 {
+        return;
+    }
     if DEFERRED_REF_RESERVED.load(Ordering::Acquire) > 0 {
+        #[cfg(feature = "qemu-test")]
+        drain_deferred_refcount_releases_slow(false);
+        #[cfg(not(feature = "qemu-test"))]
         drain_deferred_refcount_releases_slow();
     }
     crate::mm::address_space::SandboxMemAccount::drain_deferred_vm_refunds();
 }
 
+#[cfg(feature = "qemu-test")]
+pub(super) fn drain_deferred_for_quota() {
+    if has_pending_deferred_ref_releases() {
+        drain_deferred_refcount_releases_slow(true);
+    }
+    crate::mm::address_space::SandboxMemAccount::drain_deferred_vm_refunds();
+}
+
 #[inline(never)]
-fn drain_deferred_refcount_releases_slow() {
+fn drain_deferred_refcount_releases_slow(#[cfg(feature = "qemu-test")] allow_owner: bool) {
     loop {
         let irq_guard = LocalIrqGuard::new();
         // 先登记再复查门控；整批计数都在关中断区内，避免同核 idle 被抢占后无法退出。
@@ -1575,7 +1592,7 @@ fn drain_deferred_refcount_releases_slow() {
         #[cfg(feature = "qemu-test")]
         {
             let owner = TEST_DEFERRED_REF_DRAIN_OWNER.load(Ordering::SeqCst);
-            if owner != 0 && owner != crate::sched::current_tid_lockfree() {
+            if owner != 0 && (!allow_owner || owner != crate::sched::current_tid_lockfree()) {
                 return;
             }
         }

@@ -266,6 +266,8 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
             buddy::commit_deferred_frame_free_untagged_from_pf(filler_pa);
         }
         assert!(buddy::has_pending_deferred_ref_releases());
+        // 调度恢复会以当前 TID 执行 reap，不能代替首次 #PF 排空。
+        sched::sleep_ticks(1);
         assert_eq!(gate.queued(), 17);
 
         // 页表或 Buddy 争用也会返回 Retry。仅在整批尚未出队时重试，避免误过或排掉底帧。
@@ -291,15 +293,16 @@ fn slice_c_test_p1_2_deferred_ref_release_quota_sync() {
         gate.drain();
         assert_eq!(acct.used_pages(), 1);
         let mut fault_after_drain = |addr| {
-            for _ in 0..10_000 {
-                let outcome = user_as
-                    .try_handle_user_page_fault(addr, 0x6)
-                    .expect("P1-2 #PF after drain");
-                if outcome != UserPfOutcome::Retry {
-                    return outcome;
+            for _ in 0..1000 {
+                // 映射回滚可能再次提交计费帧，排空与缺页重试共用等待预算。
+                if gate.try_drain() {
+                    let outcome = user_as
+                        .try_handle_user_page_fault(addr, 0x6)
+                        .expect("P1-2 #PF after drain");
+                    if outcome != UserPfOutcome::Retry {
+                        return outcome;
+                    }
                 }
-                // 映射争用回滚可能再次提交计费帧。
-                gate.drain();
                 smp::poll_pending_tlb_shootdown();
                 sched::sleep_ticks(1);
             }

@@ -500,6 +500,9 @@ impl SandboxMemAccount {
             || Self::has_pending_deferred_vm_refunds())
             && spins < MAX_DEFERRED_QUOTA_WAIT_SPINS
         {
+            #[cfg(feature = "qemu-test")]
+            buddy::drain_deferred_for_quota();
+            #[cfg(not(feature = "qemu-test"))]
             buddy::drain_deferred_refcount_releases();
             Self::drain_deferred_vm_refunds();
             if try_op() {
