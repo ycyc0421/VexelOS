@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -895,7 +896,8 @@ static int submit_and_poll(int broker_fd,
         }
         printf("M4_STATUS_VERDICT=%s\n", verdict.data);
         fflush(stdout);
-        if (strcmp(verdict.data, "AC") == 0) {
+        if (strcasecmp(verdict.data, "AC") == 0 ||
+            strcasecmp(verdict.data, "accepted") == 0) {
             printf("M4_STATUS_POLLS=%d\n", poll_attempt + 1);
             fflush(stdout);
             buffer_free(&status_params);

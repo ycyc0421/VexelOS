@@ -1,58 +1,311 @@
 #!/usr/bin/env python3
+"""Measure concurrent harness sessions on one VXCR connection."""
 from __future__ import annotations
-import argparse, importlib.util, json, os, statistics, subprocess, tempfile, time, shutil, sys
+
+import argparse
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+MATRIX = (1, 2, 4, 8)
+OPS = ["session.init", "model.infer", "model.infer", "judge.submit",
+       "judge.status", "contest.finish"]
+
 
 def m1(root):
-    s=importlib.util.spec_from_file_location('m1',os.path.join(root,'scripts/test-m1-vexel-cr-v1.py'))
-    x=importlib.util.module_from_spec(s); sys.modules['m1']=x; s.loader.exec_module(x); return x
+    spec = importlib.util.spec_from_file_location(
+        "m1", Path(root) / "scripts/test-m1-vexel-cr-v1.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["m1"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def config(run_id, role):
+    if role == "oom":
+        # Same session-level probe as M1 E2E-3. Disable the tool limit.
+        binary = "/usr/bin/cr_mock_agent"
+        return dict(run_id=run_id, session_quota_pages=96, tool_quota_pages=0,
+                    bin_path=binary, argv=[binary, "--mode", "oom"])
+    binary = "/usr/bin/cr_agent_harness"
+    return dict(run_id=run_id, session_quota_pages=4096, tool_quota_pages=3072,
+                workspace_exec=True, bin_path=binary, argv=[binary])
+
+
+def inputs(x):
+    # Both harness generations see the same text and samples.
+    for prefix in ("", "attachments/"):
+        yield prefix + "problem.txt", x.M4_PROBLEM
+        yield prefix + "sample.in", x.M4_SAMPLE_IN
+        yield prefix + "sample.out", x.M4_SAMPLE_OUT
+    yield "problems.pdf", b"%PDF-1.7\x00\xffbinary-problem"
+
+
+def collect(x, client, trackers, roles, deadline):
+    ends = {}
+    cancel_ack = None
+    pending = set(trackers)
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"M5 pending domains {sorted(pending)}")
+        msg = client.recv_matching(lambda m: m.session_domain_id in trackers,
+                                   timeout_s=remaining)
+        domain = msg.session_domain_id
+        tr = trackers[domain]
+        kind = msg.msg_type
+        if kind == x.MSG_BROKER_IPC:
+            if roles[domain] != "cancel":
+                x.handle_broker_ipc_for_tracker(client, tr, msg)
+        elif kind == x.MSG_STDOUT_CHUNK:
+            tr.stdout.extend(msg.payload)
+        elif kind == x.MSG_STDERR_CHUNK:
+            tr.stderr.extend(msg.payload)
+        elif kind == x.MSG_RECEIPT_SNAPSHOT:
+            if tr.receipt_196 is not None:
+                raise ValueError(f"duplicate receipt for {domain}")
+            tr.receipt_196 = x.parse_receipt_196(msg.payload)
+        elif kind in (x.MSG_SESSION_EXITED, x.MSG_SESSION_CANCEL_ACK):
+            if domain in ends or (kind == x.MSG_SESSION_CANCEL_ACK) != (roles[domain] == "cancel"):
+                raise ValueError(f"unexpected terminal message for {domain}")
+            # start_session may have queued another domain's exit while waiting.
+            ends[domain] = msg.received_at if hasattr(msg, "received_at") else time.monotonic()
+            if kind == x.MSG_SESSION_CANCEL_ACK:
+                cancel_ack = json.loads(msg.payload)
+            else:
+                tr.exited_json = json.loads(msg.payload)
+        if domain in ends and tr.receipt_196 is not None:
+            pending.discard(domain)
+    return ends, cancel_ack
+
+
+def valid(x, tr, role, stopped, ack):
+    snapshot = tr.receipt_196
+    if (snapshot["clock_khz"] <= 0 or snapshot["cpu_stats"]["version"] != 1
+            or snapshot["quota_snap"]["version"] != 1):
+        return False
+    receipt = snapshot["receipt"]
+    scope = snapshot["quota_snap"]["oom_scope"]
+    flags = receipt["flags"]
+    aborted = bool(flags & x.RECEIPT_FLAG_ABORTED)
+    oom = bool(flags & x.RECEIPT_FLAG_OOM_HIT)
+    if receipt["domain_id"] != tr.domain_id or stopped.get("state") != "stopped":
+        return False
+    expected = dict(session_domain_id=tr.domain_id, exit_code=receipt["exit_code"],
+                    flags=flags, oom_scope="session" if role == "oom" else "none")
+    if not expected.items() <= stopped.items():
+        return False
+    if role == "cancel":
+        return (aborted and not oom and scope == 0 and ack.get("ok") is True
+                and ack.get("aborted") is True and ack.get("session_domain_id") == tr.domain_id)
+    if aborted or not expected.items() <= tr.exited_json.items():
+        return False
+    if role == "oom":
+        return oom and scope == 2 and receipt["exit_code"] != 0
+
+    lines = tr.stdout.decode(errors="replace").splitlines()
+    verdicts = [line.partition("=")[2].casefold() for line in lines
+                if line.startswith("M4_STATUS_VERDICT=")]
+    return (not oom and scope == 0 and receipt["exit_code"] == 0
+            and bool(flags & x.RECEIPT_FLAG_EXITED)
+            and tr.ops_seen == OPS and len(tr.model_requests) == 2
+            and tr.submitted_source == x.M4_FIXED_SOURCE
+            and tr.submitted_language == "c" and tr.submitted_problem_id == "M4-TCC-SUM"
+            and tr.judge_status_calls == 1 and not tr.stderr
+            and verdicts in (["ac"], ["accepted"])
+            and {"M4_ROUND1_MATCH=0", "M4_ROUND2_MATCH=1",
+                 "M4_ROUNDS=2", "M4_LOCAL_PASS=1", "M4_HARNESS_DONE=1",
+                 f"M4_SUBMISSION_ID=host-{tr.domain_id}"} <= set(lines))
+
+
+def summarize(records):
+    # Fault probes affect elapsed wall time, but are not harness completions.
+    healthy = [r for r in records if r["role"] == "healthy"]
+    latencies = sorted(r["latency_seconds"] for r in healthy)
+    passed = sum(r["ok"] for r in healthy)
+    wall = max(r["end"] for r in records) - min(r["start"] for r in records)
+    return {
+        "agents": len(records), "wall_seconds": wall,
+        "latencies_seconds": latencies,
+        "p50_latency_seconds": statistics.median(latencies),
+        "p95_latency_seconds": latencies[math.ceil(.95 * len(latencies)) - 1],
+        "throughput_agents_per_second": passed / wall,
+        "peak_pages": max(r["receipt"]["peak_pages"] for r in records),
+        "passed": passed, "all_pass": all(r["ok"] for r in records),
+        "receipts": [r["receipt"] for r in records], "domains": records,
+        "canceled": any(r["role"] == "cancel" and r["ok"] for r in records),
+        "oom_verified": any(r["role"] == "oom" and r["ok"] for r in records),
+    }
+
+
+def cleanup(x, client, domains):
+    errors = []
+    for domain in domains:
+        try:
+            result = x.destroy_session(client, domain)
+            if (result.get("confirmed") is not True or result.get("domain_destroyed") is not True
+                    or result.get("used_pages_after") != 0):
+                errors.append(f"{domain} destroy {result}")
+        except Exception as exc:
+            errors.append(f"{domain} destroy {exc!r}")
+        try:
+            state = x.query_session(client, domain)
+            if state.get("state") != "not_found":
+                errors.append(f"{domain} after destroy {state}")
+        except Exception as exc:
+            errors.append(f"{domain} query {exc!r}")
+    if errors:
+        raise RuntimeError(", ".join(errors))
+
 
 def batch(x, c, n, chaos=False):
-    t=time.monotonic(); ds=[]; ts={}
-    for i in range(n):
-        q=64 if chaos and i==0 else 4096
-        d=x.prepare_session(c,{'run_id':f'm5-{n}-{i}','session_quota_pages':q,'tool_quota_pages':min(q,3072),'workspace_exec':True,'bin_path':'/usr/bin/cr_agent_harness','argv':['/usr/bin/cr_agent_harness']}); ds.append(d)
-        for k,v in [('problem.txt',x.M4_PROBLEM),('sample.in',x.M4_SAMPLE_IN),('sample.out',x.M4_SAMPLE_OUT)]: x.put_input_file(c,d,k,v)
-    for d in ds: x.start_session(c,d)
-    canceled = ds[1] if chaos else None
-    oom = ds[0] if chaos else None
-    if canceled: x.cancel_session(c,canceled)
-    for d in ds:
-        if d != canceled and d != oom: ts[d]=x.HostSessionTracker(d,model_responses=[x.M4_BUGGY_SOURCE,x.M4_FIXED_SOURCE])
-    end=time.monotonic()+180*x.TIMEOUT_SCALE
-    while any(t.exited_json is None for t in ts.values()):
-        if time.monotonic()>end: raise TimeoutError('M5 batch timeout')
-        z=c.recv_matching(lambda q:q.session_domain_id in ts,timeout_s=30); tr=ts[z.session_domain_id]
-        if z.msg_type==x.MSG_BROKER_IPC:x.handle_broker_ipc_for_tracker(c,tr,z)
-        elif z.msg_type==x.MSG_STDOUT_CHUNK:tr.stdout.extend(z.payload)
-        elif z.msg_type==x.MSG_STDERR_CHUNK:tr.stderr.extend(z.payload)
-        elif z.msg_type==x.MSG_RECEIPT_SNAPSHOT:tr.receipt_196=x.parse_receipt_196(z.payload)
-        elif z.msg_type==x.MSG_SESSION_EXITED:tr.exited_json=json.loads(z.payload)
-    good=[]; peaks=[]; lat=[]
-    for d,tr in ts.items():
-        r=tr.receipt_196; peaks += [r['receipt']['peak_pages']] if r else []
-        good.append(tr.ops_seen==['session.init','model.infer','model.infer','judge.submit','judge.status','contest.finish'] and r and r['receipt']['exit_code']==0)
-        lat.append(time.monotonic()-t); x.destroy_session(c,d); assert x.query_session(c,d)['state']=='not_found'
-    wall=time.monotonic()-t
-    if canceled: x.destroy_session(c,canceled); x.query_session(c,canceled)
-    if oom: x.destroy_session(c,oom); x.query_session(c,oom)
-    return {'agents':n,'wall_seconds':round(wall,3),'p50_latency_seconds':round(statistics.median(lat),3),'p95_latency_seconds':round(sorted(lat)[max(0,int(.95*len(lat))-1)],3),'throughput_agents_per_second':round(n/wall,3),'peak_pages':max(peaks or [0]),'passed':sum(good),'all_pass':all(good), 'receipts':[tr.receipt_196['receipt'] if tr.receipt_196 else None for tr in ts.values()], 'canceled':bool(canceled)}
+    if n not in MATRIX or (chaos and n != 8):
+        raise ValueError("invalid M5 batch size")
+    roles = {}
+    trackers = {}
+    starts = {}
+    records = []
+    try:
+        for i in range(n):
+            role = ("oom", "cancel")[i] if chaos and i < 2 else "healthy"
+            run_id = f"m5-{'chaos' if chaos else n}-{i}"
+            domain = x.prepare_session(c, config(run_id, role))
+            if domain in roles:
+                raise ValueError(f"duplicate domain {domain}")
+            roles[domain] = role
+            trackers[domain] = x.HostSessionTracker(
+                domain, model_responses=[x.M4_BUGGY_SOURCE, x.M4_FIXED_SOURCE])
+            if role != "oom":
+                for path, data in inputs(x):
+                    x.put_input_file(c, domain, path, data)
+
+        for domain in roles:
+            starts[domain] = time.monotonic()
+            x.start_session(c, domain)
+        if chaos:
+            canceled = next(d for d in roles if roles[d] == "cancel")
+            c.send_message(x.MSG_SESSION_CANCEL, canceled, b"{}")
+        deadline = min(starts.values()) + 180 * x.TIMEOUT_SCALE
+        ends, ack = collect(x, c, trackers, roles, deadline)
+        stopped_states = {domain: x.query_session(c, domain) for domain in roles}
+        for domain, tr in trackers.items():
+            role = roles[domain]
+            stopped = stopped_states[domain]
+            if ends[domain] <= starts[domain]:
+                raise ValueError(f"invalid terminal timestamp for {domain}")
+            records.append(dict(
+                domain_id=domain, role=role, start=starts[domain], end=ends[domain],
+                latency_seconds=ends[domain] - starts[domain],
+                receipt=tr.receipt_196["receipt"], quota_snap=tr.receipt_196["quota_snap"],
+                terminal=ack if role == "cancel" else tr.exited_json,
+                stopped=stopped, ops=tr.ops_seen, ok=valid(x, tr, role, stopped, ack)))
+    finally:
+        cleanup(x, c, roles)
+    for msg in c.msg_queue:
+        if msg.session_domain_id in roles and msg.msg_type in (
+                x.MSG_SESSION_EXITED, x.MSG_SESSION_CANCEL_ACK, x.MSG_RECEIPT_SNAPSHOT):
+            raise ValueError(f"extra terminal message for {msg.session_domain_id}")
+    return summarize(records)
+
+
+def command(iso, img, uds, backend):
+    args = [
+        "qemu-system-x86_64", "-M", "q35", "-smp", "4", "-m", "1024M",
+        "-display", "none", "-monitor", "none", "-no-reboot", "-no-shutdown", "-net", "none",
+        "-drive", "if=pflash,unit=0,format=raw,file=/usr/share/OVMF/OVMF_CODE_4M.fd,readonly=on",
+        "-cdrom", str(iso), "-drive", f"id=sataext4,file={img},format=raw,if=none",
+        "-device", "ide-hd,drive=sataext4,bus=ide.0", "-serial", "stdio",
+        "-chardev", f"socket,id=cr_mux,path={uds},server=on,wait=off",
+        "-device", "isa-serial,chardev=cr_mux,iobase=0x2f8,irq=3",
+    ]
+    if backend == "KVM":
+        args.append("-enable-kvm")
+    return args
+
+
+def run(x, iso, wd, result):
+    img = x.build_mock_agent_ext4(wd, str(ROOT))
+    uds = os.path.join(wd, "cr_mux.sock")
+    args = command(iso, img, uds, result["environment"]["backend"])
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as proc:
+        mon = None
+        try:
+            mon = x.Com1Monitor(proc)
+            pos = mon.wait_for("vexel> ", 60)
+            client, pos = x.launch_brokerd_and_connect(mon, uds, pos)
+            try:
+                if x.do_handshake(client)["max_concurrent_sessions"] < 8:
+                    raise RuntimeError("broker requires eight session slots")
+                for n in MATRIX:
+                    row = batch(x, client, n)
+                    result["matrix"].append(row)
+                    print(f'{n:>2} agents PASS={row["all_pass"]} wall={row["wall_seconds"]:.3f}s '
+                          f'p95={row["p95_latency_seconds"]:.3f}s')
+                chaos = batch(x, client, 8, True)
+                result["chaos_isolation"] = dict(
+                    healthy_passed=chaos["passed"], row=chaos,
+                    all_pass=chaos["all_pass"] and chaos["passed"] == 6
+                    and chaos["oom_verified"] and chaos["canceled"])
+
+                # Follow M4's fail-closed broker exit before issuing shell commands.
+                client.send_raw_frame(x.MSG_SESSION_QUERY, 0, 0, b"{}", corrupt_crc=True)
+                pos = mon.wait_for("[vexel_brokerd] FAIL-CLOSED: CRC32 mismatch", start_pos=pos)
+                pos = mon.wait_for("vexel> ", start_pos=pos)
+            finally:
+                client.sock.close()
+            mon.send_cmd("demo contracts")
+            pos = mon.wait_for("| dom=0 tcp=", start_pos=pos)
+            pos = mon.wait_for("vexel> ", start_pos=pos)
+            mon.send_cmd("halt")
+            mon.wait_for("Syncing filesystems and halting CPU...", 60 * x.TIMEOUT_SCALE, pos)
+            time.sleep(.3)
+            proc.terminate()
+            if proc.wait(timeout=5) not in (0, -15):
+                raise RuntimeError(f"QEMU exit {proc.returncode}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if mon:
+                mon.stop()
+    subprocess.run(["e2fsck", "-fn", img], check=True)
+
 
 def main():
-    a=argparse.ArgumentParser(); a.add_argument('--iso',default='build/vexel-os.iso'); a.add_argument('--json-out',default='build/m5-bench.json'); a=a.parse_args(); root=os.path.dirname(os.path.dirname(os.path.abspath(__file__))); iso=a.iso if os.path.isabs(a.iso) else os.path.join(root,a.iso); x=m1(root); wd=tempfile.mkdtemp(prefix='vexel-m5-'); p=mon=None
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--iso", default="build/vexel-os.iso")
+    parser.add_argument("--json-out", default="build/m5-bench.json")
+    args = parser.parse_args()
+    backend = "KVM" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "TCG"
+    result = dict(schema="vexel.m5.bench.v1", all_pass=False, matrix=[],
+                  environment=dict(backend=backend, vcpus=4, memory_mib=1024))
     try:
-        img=x.build_mock_agent_ext4(wd,root); uds=os.path.join(wd,'cr_mux.sock'); ov='/usr/share/OVMF/OVMF_CODE_4M.fd'; backend='KVM' if os.access('/dev/kvm',os.R_OK|os.W_OK) else 'TCG'; cmd=['qemu-system-x86_64','-M','q35','-smp','4','-m','1024M','-display','none','-monitor','none','-no-reboot','-no-shutdown','-net','none','-drive',f'if=pflash,unit=0,format=raw,file={ov},readonly=on','-cdrom',iso,'-drive',f'id=sataext4,file={img},format=raw,if=none','-device','ide-hd,drive=sataext4,bus=ide.0','-serial','stdio','-chardev',f'socket,id=cr_mux,path={uds},server=on,wait=off','-device','isa-serial,chardev=cr_mux,iobase=0x2f8,irq=3']+(['-enable-kvm'] if backend=='KVM' else []); p=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT); mon=x.Com1Monitor(p); pos=mon.wait_for('vexel> ',60); c,pos=x.launch_brokerd_and_connect(mon,uds,pos); x.do_handshake(c)
-        result={'schema':'vexel.m5.bench.v1','environment':{'backend':backend,'vcpus':4,'memory_mib':1024},'matrix':[]}
-        for n in (1,2,4,8):
-            r=batch(x,c,n); result['matrix'].append(r); print(f'{n:>2} agents PASS={r["all_pass"]} wall={r["wall_seconds"]:.3f}s p95={r["p95_latency_seconds"]:.3f}s')
-        z=batch(x,c,8,True); result['chaos_isolation']={'healthy_passed':z['passed'],'all_pass':z['passed']>=6,'row':z}; c.sock.close(); time.sleep(.5); mon.send_cmd('halt')
-        try: mon.wait_for('Syncing filesystems and halting CPU',60)
-        except TimeoutError: pass
-        time.sleep(.3); p.terminate(); p.wait(5); p=None; subprocess.run(['e2fsck','-fn',img],check=True); result['all_pass']=all(r['all_pass'] for r in result['matrix']) and result['chaos_isolation']['all_pass']
-    finally:
-        if mon:mon.stop()
-        if p and p.poll() is None:p.kill();p.wait()
-        shutil.rmtree(wd,ignore_errors=True)
-    out=a.json_out if os.path.isabs(a.json_out) else os.path.join(root,a.json_out); os.makedirs(os.path.dirname(out),exist_ok=True)
-    with open(out,'w',encoding='utf8') as f:json.dump(result,f,ensure_ascii=False,indent=2);f.write('\\n')
-    print(json.dumps(result,ensure_ascii=False)); return 0 if result.get('all_pass') else 1
-if __name__=='__main__':raise SystemExit(main())
+        with tempfile.TemporaryDirectory(prefix="vexel-m5-") as wd:
+            run(m1(ROOT), ROOT / args.iso, wd, result)
+        result["all_pass"] = (tuple(r["agents"] for r in result["matrix"]) == MATRIX
+                              and all(r["all_pass"] and r["passed"] == r["agents"]
+                                      for r in result["matrix"])
+                              and result["chaos_isolation"]["all_pass"])
+    except Exception as exc:
+        result["error"] = repr(exc)
+        print(result["error"], file=sys.stderr)
+
+    out = ROOT / args.json_out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                   encoding="utf-8")
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result["all_pass"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
